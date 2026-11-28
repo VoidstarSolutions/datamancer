@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/datamancer",
+    "crates/datamancer-board",
     "crates/datamancer-client",
     "crates/datamancer-core",
     "crates/datamancer-credentials",
