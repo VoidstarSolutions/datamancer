@@ -13,6 +13,7 @@ mod board;
 mod compute;
 mod delta;
 mod row;
+mod view;
 
 pub use board::{Board, MAX_NOTICES};
 pub use compute::{ChangeUnavailable, HistoryClose, PercentNanos};
@@ -20,4 +21,8 @@ pub use delta::BoardDelta;
 pub use row::{
     BrokerageNotice, DataKind, DayValue, PriorClose, QuoteValue, Row, RowState, Stamped,
     TradeValue, UnshownKind,
+};
+pub use view::{
+    BrokerageFilter, ColumnSpec, Filter, FilterOp, SortKey, SymbolChange, VIEW_FILE_VERSION, View,
+    ViewError, ViewFile, load, save, symbol_change,
 };
