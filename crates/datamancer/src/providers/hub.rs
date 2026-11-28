@@ -2014,6 +2014,45 @@ pub(super) mod tests {
         );
     }
 
+    /// Watched credentials that arrive while the hub waits for their first
+    /// value end the park: the hub connects with them at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_park_on_missing_credentials_ends_when_they_arrive() {
+        let (creds_tx, creds_rx) = watch::channel(None);
+        let sources = HubSources {
+            credentials: CredentialsSource::Watch(creds_rx),
+            ..static_sources()
+        };
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 0, "parked: no connect");
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "provisioned: connects");
+    }
+
+    /// A rotation that lands during a backoff does not cut the sleep short:
+    /// the next connect comes when the backoff is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_during_a_backoff_does_not_end_it() {
+        let (creds_tx, sources) = watched_credentials();
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::Transient)),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "backing off");
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "still backing off");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the backoff ran out");
+    }
+
     /// A rotation that landed before its sender went away is a rotation the
     /// hub has: a rejection then reconnects with it at once, rather than
     /// sleeping a backoff for a pair it already holds.
