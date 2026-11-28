@@ -14,6 +14,7 @@ mod compute;
 mod delta;
 mod row;
 mod view;
+mod wire;
 
 pub use board::{Board, MAX_NOTICES};
 pub use compute::{ChangeUnavailable, HistoryClose, PercentNanos};
@@ -26,3 +27,4 @@ pub use view::{
     BrokerageFilter, ColumnSpec, Filter, FilterOp, SortKey, SymbolChange, VIEW_FILE_VERSION, View,
     ViewError, ViewFile, load, save, symbol_change,
 };
+pub use wire::{WireDelta, WireRow, WireState, decimal, row_key, wire_delta, wire_row};

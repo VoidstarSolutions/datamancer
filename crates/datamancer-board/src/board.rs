@@ -423,6 +423,38 @@ impl Board {
     ///
     /// * `now` - the host's current time, on the same clock as the events'
     ///   `source_ts` (see [`Row::age`]); the crate reads no clock.
+    ///
+    /// # Examples
+    ///
+    /// The delta loop of a host: take the delta at the current time, then
+    /// convert it for the page.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use datamancer_board::{Board, WireState, wire_delta};
+    /// use datamancer_core::{
+    ///     AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
+    /// };
+    ///
+    /// let aapl = Instrument::new(ProviderId::from_static("alpaca"), AssetClass::Equity, "AAPL");
+    /// let mut board = Board::new(Duration::from_nanos(10));
+    /// board.add(aapl.clone());
+    /// board.apply(&MarketEvent::Trade(Trade {
+    ///     price: Price::from_units(100),
+    ///     size: Quantity::from_units(1),
+    ///     seq: Seq(1),
+    ///     source_ts: Timestamp(10),
+    ///     rx_ts: Timestamp(10),
+    ///     instrument: aapl,
+    /// }));
+    /// let delta = wire_delta(&board.take_delta(Timestamp(10)));
+    /// assert_eq!(delta.changed[0].state, WireState::Live);
+    ///
+    /// // No event since, and the row is now older than the limit.
+    /// let delta = wire_delta(&board.take_delta(Timestamp(100)));
+    /// assert_eq!(delta.changed[0].state, WireState::Stale);
+    /// ```
     #[must_use = "the board is already clean; a dropped delta is lost"]
     pub fn take_delta(&mut self, now: Timestamp) -> BoardDelta {
         self.look(now);
