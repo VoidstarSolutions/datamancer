@@ -22,6 +22,7 @@ use datamancer_core::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
 use super::runtime::{SettingsSource, WatchRead, Watched};
@@ -57,8 +58,8 @@ enum Disconnected {
     /// Parked until a watched credential source rotates a rejected key pair,
     /// or can rotate no more.
     RejectedCredentials,
-    /// Sleeping out a backoff of this length before the next connect.
-    Reconnecting(Duration),
+    /// Sleeping out a backoff until this instant before the next connect.
+    Reconnecting(Instant),
 }
 
 impl Disconnected {
@@ -82,13 +83,15 @@ impl Disconnected {
         }
     }
 
-    /// Resolves, with what the hub does next, once the watched credential
-    /// source `rx` ends the wait in this state; pends where it never does.
-    /// A rejected pair whose source can rotate no more is retried like a
-    /// static one; credentials that never came cannot come once their
+    /// Resolves, with what the hub does next, once the wait in this state
+    /// is over: a credential park by what the watched credential source `rx`
+    /// does, a backoff by the clock. Pends where only a settings change ends
+    /// the wait. A rejected pair whose source can rotate no more is retried
+    /// like a static one; credentials that never came cannot come once their
     /// sender is gone, so that park goes on.
-    async fn ended_by_credentials(self, rx: &mut CredentialsRx) -> Next {
+    async fn ended(self, rx: &mut CredentialsRx) -> Next {
         match self {
+            Self::Disabled => std::future::pending().await,
             Self::MissingCredentials => {
                 rx.changed().await;
                 Next::Reconnect
@@ -97,7 +100,10 @@ impl Disconnected {
                 Some(_) => Next::Reconnect,
                 None => Next::BackOff,
             },
-            Self::Disabled | Self::Reconnecting(_) => std::future::pending().await,
+            Self::Reconnecting(deadline) => {
+                tokio::time::sleep_until(deadline).await;
+                Next::Reconnect
+            }
         }
     }
 
@@ -843,16 +849,9 @@ impl<C: Connector> Hub<C> {
             tracing::info!(provider = C::PROVIDER_ID, "{reason}");
             self.broadcast_disconnected(cause, reason.to_string()).await;
         }
-        let mut clock = std::pin::pin!(async {
-            match why {
-                Disconnected::Reconnecting(delay) => tokio::time::sleep(delay).await,
-                _ => std::future::pending().await,
-            }
-        });
         loop {
             tokio::select! {
-                () = &mut clock => return Next::Reconnect,
-                next = why.ended_by_credentials(&mut self.cred_rx) => return next,
+                next = why.ended(&mut self.cred_rx) => return next,
                 _ = self.settings_rx.changed() => return Next::Reconnect,
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -881,8 +880,8 @@ impl<C: Connector> Hub<C> {
             self.backoff_ms
         };
         self.backoff_ms = self.backoff_ms.saturating_mul(2).min(policy.max_backoff_ms);
-        self.idle(Disconnected::Reconnecting(Duration::from_millis(delay_ms)))
-            .await
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        self.idle(Disconnected::Reconnecting(deadline)).await
     }
 
     /// Answer a command that arrives while there is no connection. A
