@@ -84,10 +84,10 @@ impl Disconnected {
     }
 
     /// Resolves, with what the hub does next, once the wait in this state
-    /// is over: a park by what the watched credential source `rx` does, a
-    /// backoff by the clock. Pends where only a settings change ends the
-    /// wait. A rejected pair whose source can rotate no more is retried like
-    /// a static one; credentials that never came cannot come once their
+    /// is over: a credential park by what the watched credential source `rx`
+    /// does, a backoff by the clock. Pends where only a settings change ends
+    /// the wait. A rejected pair whose source can rotate no more is retried
+    /// like a static one; credentials that never came cannot come once their
     /// sender is gone, so that park goes on.
     async fn ended(self, rx: &mut CredentialsRx) -> Next {
         match self {
