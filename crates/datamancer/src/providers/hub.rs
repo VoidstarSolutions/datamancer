@@ -54,7 +54,8 @@ enum Disconnected {
     Disabled,
     /// Parked until a watched credential source delivers its first value.
     MissingCredentials,
-    /// Parked until a watched credential source rotates a rejected key pair.
+    /// Parked until a watched credential source rotates a rejected key pair,
+    /// or can rotate no more.
     RejectedCredentials,
     /// Sleeping out a backoff of this length before the next connect.
     Reconnecting(Duration),
@@ -81,17 +82,22 @@ impl Disconnected {
         }
     }
 
-    /// Whether a credentials rotation ends the wait in this state.
-    const fn wakes_on_rotation(self) -> bool {
-        matches!(self, Self::MissingCredentials | Self::RejectedCredentials)
-    }
-
-    /// What ends the wait in this state once the watched credential source's
-    /// sender goes; `None` where nothing does.
-    const fn on_credentials_gone(self) -> Option<Next> {
+    /// Resolves, with what the hub does next, once the watched credential
+    /// source `rx` ends the wait in this state; pends where it never does.
+    /// A rejected pair whose source can rotate no more is retried like a
+    /// static one; credentials that never came cannot come once their
+    /// sender is gone, so that park goes on.
+    async fn ended_by_credentials(self, rx: &mut CredentialsRx) -> Next {
         match self {
-            Self::RejectedCredentials => Some(Next::BackOff),
-            Self::Disabled | Self::MissingCredentials | Self::Reconnecting(_) => None,
+            Self::MissingCredentials => {
+                rx.changed().await;
+                Next::Reconnect
+            }
+            Self::RejectedCredentials => match rx.changed_or_gone().await {
+                Some(_) => Next::Reconnect,
+                None => Next::BackOff,
+            },
+            Self::Disabled | Self::Reconnecting(_) => std::future::pending().await,
         }
     }
 
@@ -846,14 +852,7 @@ impl<C: Connector> Hub<C> {
         loop {
             tokio::select! {
                 () = &mut clock => return Next::Reconnect,
-                creds = self.cred_rx.changed_or_gone(), if why.wakes_on_rotation() => {
-                    if creds.is_some() {
-                        return Next::Reconnect;
-                    }
-                    if let Some(next) = why.on_credentials_gone() {
-                        return next;
-                    }
-                }
+                next = why.ended_by_credentials(&mut self.cred_rx) => return next,
                 _ = self.settings_rx.changed() => return Next::Reconnect,
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
