@@ -2033,7 +2033,7 @@ pub(super) mod tests {
     }
 
     /// A rotation that lands during a backoff does not cut the sleep short:
-    /// the next connect comes when the backoff is over, and reads it then.
+    /// the next connect comes when the backoff is over.
     #[tokio::test(start_paused = true)]
     async fn a_rotation_during_a_backoff_does_not_end_it() {
         let (creds_tx, sources) = watched_credentials();
