@@ -7,10 +7,12 @@
 //! that owns its `(instrument, kind)`, and handles parking, backoff and
 //! reconnects. A connection quiet for [`PROBE_IDLE`] is probed with its own
 //! subscription set ([`Upstream::probe`]); no answer within
-//! [`PROBE_DEADLINE`] ends it as a "probe timeout", so a half-open socket is
-//! caught rather than read as quiet. Everything provider-specific sits
-//! behind [`Connector`], [`Upstream`] and [`SubscriptionSet`]; the loop
-//! itself is generic, so the per-message path stays monomorphic.
+//! [`PROBE_DEADLINE`] ends it as a "probe timeout", as does a subscribe or
+//! unsubscribe, or the re-subscribe on a fresh connection, left unanswered
+//! that long, so a half-open socket is caught rather than read as quiet.
+//! Everything provider-specific sits behind [`Connector`], [`Upstream`] and
+//! [`SubscriptionSet`]; the loop itself is generic, so the per-message path
+//! stays monomorphic.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -35,7 +37,8 @@ use crate::session::ReconnectPolicy;
 /// upstream applied, before the hub probes it.
 const PROBE_IDLE: Duration = Duration::from_secs(15);
 
-/// How long a probe may go unanswered before the hub ends the connection as
+/// How long a probe, a subscribe, an unsubscribe or the re-subscribe on a
+/// fresh connection may go unanswered before the hub ends the connection as
 /// a "probe timeout".
 const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -323,7 +326,7 @@ enum HubCommand {
         kind: EventKind,
         owner: HandleId,
         sink: mpsc::Sender<MarketEvent>,
-        ack: oneshot::Sender<Result<()>>,
+        ack: oneshot::Sender<SubscribeAnswer>,
     },
     /// Answered with the route's sink when the hub drops `owner`'s route,
     /// and `None` when `owner` has no route for the pair.
@@ -333,6 +336,19 @@ enum HubCommand {
         owner: HandleId,
         ack: oneshot::Sender<Result<Option<mpsc::Sender<MarketEvent>>>>,
     },
+}
+
+/// How the hub answers a subscribe.
+#[derive(Debug)]
+enum SubscribeAnswer {
+    /// The pair is routed and the aggregate set applied.
+    Applied,
+    /// The pair is not routed.
+    Refused(Error),
+    /// The upstream answered nothing within [`PROBE_DEADLINE`]: the pair
+    /// stays routed, for the reconnect to apply, and the session hears this
+    /// error.
+    Unanswered(Error),
 }
 
 /// Which handle a route belongs to, so a handle's commands reach only its
@@ -440,9 +456,16 @@ impl LiveHandle for SharedLiveHandle {
             })
             .await
             .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)??;
+        let answer = rx.await.map_err(|_| Error::SessionClosed)?;
+        // An unanswered subscribe left the pair routed, so the handle records
+        // it as routed, for `unsubscribe` and `close` to release.
+        let res = match answer {
+            SubscribeAnswer::Applied => Ok(()),
+            SubscribeAnswer::Refused(e) => return Err(e),
+            SubscribeAnswer::Unanswered(e) => Err(e),
+        };
         *state = HandleState::Routed { pair, sink: weak };
-        Ok(())
+        res
     }
 
     async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
@@ -478,11 +501,12 @@ impl LiveHandle for SharedLiveHandle {
 // Hub task
 // ---------------------------------------------------------------------------
 
-/// A live session's route: the handle it belongs to and the sink its
-/// events go to.
+/// A live session's route: the handle it belongs to, the sink its events
+/// go to, and whether that sink has heard its pair go active.
 pub(super) struct Route {
     owner: HandleId,
     sink: mpsc::Sender<MarketEvent>,
+    announced: bool,
 }
 
 /// The routes of the live sessions, keyed by the pair each owns.
@@ -512,7 +536,9 @@ enum FailurePoint {
     Resubscribe,
     /// The connected stream.
     Stream,
-    /// A probe of a quiet connection, unanswered within [`PROBE_DEADLINE`].
+    /// An upstream call on the connected socket, a probe of a quiet
+    /// connection, a session's subscribe or unsubscribe, or the re-subscribe
+    /// on a fresh connection, unanswered within [`PROBE_DEADLINE`].
     Probe,
 }
 
@@ -523,7 +549,7 @@ impl FailurePoint {
             Self::Connect => "market-data stream connect failed",
             Self::Resubscribe => "market-data stream re-subscribe refused",
             Self::Stream => "market-data stream failed",
-            Self::Probe => "market-data stream probe unanswered",
+            Self::Probe => "market-data stream call unanswered",
         }
     }
 
@@ -571,7 +597,8 @@ impl Ending {
         }
     }
 
-    /// A probe the upstream left unanswered within [`PROBE_DEADLINE`].
+    /// The upstream answered nothing within [`PROBE_DEADLINE`]: a probe, a
+    /// subscribe, an unsubscribe or a fresh connection's re-subscribe.
     fn probe_timeout() -> Self {
         Self::Failed {
             point: FailurePoint::Probe,
@@ -709,15 +736,24 @@ impl<C: Connector> Hub<C> {
         // refusal that reads as a rejected credential is one, wherever the
         // server says so, and ends this connection like a failed stream; any
         // other refusal is broadcast and the stream stays up, since a
-        // reconnect would only be refused again.
+        // reconnect would only be refused again. No answer within the probe
+        // deadline ends it as a probe timeout.
         let subs = open_set::<C>(&mut self.routes);
         let applied = if subs.is_empty() {
             Ok(())
+        } else if let Ok(added) = tokio::time::timeout(PROBE_DEADLINE, upstream.add(&subs)).await {
+            added
         } else {
-            upstream.add(&subs).await
+            self.deliver_buffered(&mut upstream).await;
+            return self
+                .end_connection(Some(upstream), Ending::probe_timeout())
+                .await;
         };
         match applied {
-            Ok(()) => self.reset_backoff(),
+            Ok(()) => {
+                self.reset_backoff();
+                announce_routes::<C>(&mut self.routes).await;
+            }
             Err(err) => match err.classify() {
                 StreamFailure::Unauthenticated => {
                     let ending = Ending::failed(FailurePoint::Resubscribe, &err);
@@ -750,11 +786,16 @@ impl<C: Connector> Hub<C> {
                         upstream.shut_down().await;
                         return Next::Exit;
                     };
-                    let applied =
-                        handle_route_command::<C>(&mut self.routes, &mut upstream, cmd).await;
-                    if applied {
-                        self.reset_backoff();
-                        quiet.as_mut().reset(Instant::now() + PROBE_IDLE);
+                    match handle_route_command::<C>(&mut self.routes, &mut upstream, cmd).await {
+                        Served::Applied => {
+                            self.reset_backoff();
+                            quiet.as_mut().reset(Instant::now() + PROBE_IDLE);
+                        }
+                        Served::NotApplied => {}
+                        Served::Unanswered => {
+                            self.deliver_buffered(&mut upstream).await;
+                            return self.end_connection(Some(upstream), Ending::probe_timeout()).await;
+                        }
                     }
                 }
                 next = upstream.next_events() => {
@@ -775,7 +816,10 @@ impl<C: Connector> Hub<C> {
                     let subs = open_set::<C>(&mut self.routes);
                     if !subs.is_empty() {
                         match probe(&mut upstream, &subs).await {
-                            Ok(Answered::Applied) => self.reset_backoff(),
+                            Ok(Answered::Applied) => {
+                                self.reset_backoff();
+                                announce_routes::<C>(&mut self.routes).await;
+                            }
                             Ok(Answered::Refused(why)) => {
                                 tracing::debug!(
                                     provider = C::PROVIDER_ID,
@@ -970,7 +1014,7 @@ impl<C: Connector> Hub<C> {
     async fn handle_disconnected_command(&mut self, cmd: HubCommand, why: Disconnected) {
         match cmd {
             HubCommand::Subscribe { ack, .. } => {
-                let _ = ack.send(Err(why.refusal(C::PROVIDER_ID)));
+                let _ = ack.send(SubscribeAnswer::Refused(why.refusal(C::PROVIDER_ID)));
             }
             HubCommand::Unsubscribe {
                 instrument,
@@ -1061,14 +1105,38 @@ pub(super) enum Answered {
     Refused(String),
 }
 
+/// How [`handle_route_command`] went.
+enum Served {
+    /// A subscribe applied the aggregate set.
+    Applied,
+    /// The command was answered without applying the set.
+    NotApplied,
+    /// The upstream answered nothing within [`PROBE_DEADLINE`]; the
+    /// command's session has been told so.
+    Unanswered,
+}
+
+/// The upstream answered a subscribe or unsubscribe with nothing within
+/// [`PROBE_DEADLINE`].
+struct Unanswered;
+
+/// The error a session hears for a call `what` the upstream left unanswered.
+fn unanswered_error<C: Connector>(what: &str) -> Error {
+    Error::Provider {
+        provider: C::PROVIDER_ID.to_string(),
+        message: format!("{what}: no answer within {PROBE_DEADLINE:?}"),
+    }
+}
+
 /// Apply one session's subscribe or unsubscribe on the connected socket and
-/// answer it. Returns whether a subscribe applied the aggregate set, since a
-/// subscribe sends the whole set and its success is the set applied.
+/// answer it, saying whether a subscribe applied the aggregate set, since a
+/// subscribe sends the whole set and its success is the set applied, or
+/// whether the upstream answered nothing within [`PROBE_DEADLINE`].
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
     upstream: &mut C::Upstream,
     cmd: HubCommand,
-) -> bool {
+) -> Served {
     match cmd {
         HubCommand::Subscribe {
             instrument,
@@ -1077,11 +1145,24 @@ async fn handle_route_command<C: Connector>(
             sink,
             ack,
         } => {
-            let route = Route { owner, sink };
-            let res = subscribe_route::<C>(routes, upstream, (instrument, kind), route).await;
-            let applied = res.is_ok();
-            let _ = ack.send(res);
-            applied
+            let route = Route {
+                owner,
+                sink,
+                announced: false,
+            };
+            let Ok(res) = subscribe_route::<C>(routes, upstream, (instrument, kind), route).await
+            else {
+                let _ = ack.send(SubscribeAnswer::Unanswered(unanswered_error::<C>(
+                    "add_subscriptions",
+                )));
+                return Served::Unanswered;
+            };
+            let (served, answer) = match res {
+                Ok(()) => (Served::Applied, SubscribeAnswer::Applied),
+                Err(e) => (Served::NotApplied, SubscribeAnswer::Refused(e)),
+            };
+            let _ = ack.send(answer);
+            served
         }
         HubCommand::Unsubscribe {
             instrument,
@@ -1089,9 +1170,13 @@ async fn handle_route_command<C: Connector>(
             owner,
             ack,
         } => {
-            let res = unsubscribe_route::<C>(routes, upstream, owner, (instrument, kind)).await;
+            let Ok(res) = unsubscribe_route::<C>(routes, upstream, owner, (instrument, kind)).await
+            else {
+                let _ = ack.send(Err(unanswered_error::<C>("remove_subscriptions")));
+                return Served::Unanswered;
+            };
             let _ = ack.send(res);
-            false
+            Served::NotApplied
         }
     }
 }
@@ -1100,22 +1185,27 @@ async fn handle_route_command<C: Connector>(
 /// If the upstream refuses, the route is dropped again, so a reconnect does
 /// not apply a subscription the server rejected. That also clears a route
 /// another handle left behind when its unsubscribe never arrived; the same
-/// handle's earlier route, kept by a refused unsubscribe, stays.
+/// handle's earlier route, kept by a refused unsubscribe, stays. If the
+/// upstream answers nothing within [`PROBE_DEADLINE`], the route stays, so
+/// the reconnect that follows applies it, and the outcome is [`Unanswered`].
 async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
     upstream: &mut C::Upstream,
     key: (Instrument, EventKind),
     route: Route,
-) -> Result<()> {
+) -> std::result::Result<Result<()>, Unanswered> {
     let owner = route.owner;
     let previous = routes.insert(key.clone(), route);
     let subs = open_set::<C>(routes);
     // `open_set` pruned the route if the session went before its subscribe
     // was served; subscribe nothing for it.
     if !routes.contains_key(&key) {
-        return Err(Error::SessionClosed);
+        return Ok(Err(Error::SessionClosed));
     }
-    if let Err(failure) = upstream.add(&subs).await {
+    let Ok(added) = tokio::time::timeout(PROBE_DEADLINE, upstream.add(&subs)).await else {
+        return Err(Unanswered);
+    };
+    if let Err(failure) = added {
         match previous {
             Some(previous) if previous.owner == owner => {
                 routes.insert(key, previous);
@@ -1124,7 +1214,7 @@ async fn subscribe_route<C: Connector>(
                 routes.remove(&key);
             }
         }
-        return Err(ack_error::<C>("add_subscriptions", &failure));
+        return Ok(Err(ack_error::<C>("add_subscriptions", &failure)));
     }
     // We are in the connected loop, so the provider is up.
     // `ProviderConnected` is otherwise only broadcast on the connect *edge*,
@@ -1139,17 +1229,8 @@ async fn subscribe_route<C: Connector>(
         },
     )
     .await;
-    broadcast_control_to(
-        route,
-        ControlKind::SubscriptionChanged {
-            provider: C::PROVIDER_ID.to_string(),
-            instrument: key.0.clone(),
-            kind: key.1,
-            active: true,
-        },
-    )
-    .await;
-    Ok(())
+    announce_routes::<C>(routes).await;
+    Ok(Ok(()))
 }
 
 /// Remove `owner`'s pair upstream, then drop its route, tell its sink the
@@ -1158,24 +1239,28 @@ async fn subscribe_route<C: Connector>(
 /// pruned, is still removed upstream, where it stays live until then. A
 /// refused removal keeps the route, so a reconnect applies the pair again
 /// while its session listens; once the session has gone, its closed sink
-/// takes the pair out of the set.
+/// takes the pair out of the set. An unanswered removal keeps the route the
+/// same way, as [`Unanswered`].
 async fn unsubscribe_route<C: Connector>(
     routes: &mut Routes,
     upstream: &mut C::Upstream,
     owner: HandleId,
     key: (Instrument, EventKind),
-) -> Result<Option<mpsc::Sender<MarketEvent>>> {
+) -> std::result::Result<Result<Option<mpsc::Sender<MarketEvent>>>, Unanswered> {
     if routes.get(&key).is_some_and(|route| route.owner != owner) {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let mut removal = <C::Upstream as Upstream>::Subs::empty();
     removal.insert(&key.0, key.1);
-    match upstream.remove(&removal).await {
+    let Ok(removed) = tokio::time::timeout(PROBE_DEADLINE, upstream.remove(&removal)).await else {
+        return Err(Unanswered);
+    };
+    Ok(match removed {
         // Drop the route after the upstream ack so any tail events still in
         // flight are routable.
         Ok(()) => Ok(end_route::<C>(routes, owner, key).await),
         Err(failure) => Err(ack_error::<C>("remove_subscriptions", &failure)),
-    }
+    })
 }
 
 /// Drop `owner`'s route for `key`, tell its sink that the subscription
@@ -1228,6 +1313,22 @@ async fn broadcast_control(routes: &Routes, kind: ControlKind) {
 /// same fresh fan-out id.
 async fn broadcast_error<C: Connector>(routes: &Routes, message: String) {
     broadcast_control(routes, ControlKind::fanout_error(C::PROVIDER_ID, message)).await;
+}
+
+/// Tell each route not yet told that its pair is active, once the
+/// aggregate set is applied: a new subscribe's route, and one an
+/// unanswered subscribe kept for the reconnect to apply.
+async fn announce_routes<C: Connector>(routes: &mut Routes) {
+    for ((instrument, kind), route) in routes.iter_mut().filter(|(_, r)| !r.announced) {
+        let changed = ControlKind::SubscriptionChanged {
+            provider: C::PROVIDER_ID.to_string(),
+            instrument: instrument.clone(),
+            kind: *kind,
+            active: true,
+        };
+        let _ = route.sink.send(control_event(changed)).await;
+        route.announced = true;
+    }
 }
 
 /// Send a control to one sink, if present.
@@ -1345,6 +1446,20 @@ pub(super) mod tests {
         /// queued for `next_events`, as `oxidized_alpaca` buffers data in
         /// `add_subscriptions`.
         probe_reads: Option<MarketEvent>,
+        /// Which calls pend, as calls on a half-open socket do.
+        stalls: Stalls,
+    }
+
+    /// Which of a [`FakeUpstream`]'s session calls pend.
+    #[derive(Default, Clone, Copy, PartialEq, Eq)]
+    enum Stalls {
+        /// None.
+        #[default]
+        Nothing,
+        /// Every `add` after the first.
+        LaterAdds,
+        /// Every `remove`.
+        Removes,
     }
 
     /// How a [`FakeUpstream`]'s `probe` answers.
@@ -1422,7 +1537,9 @@ pub(super) mod tests {
         type Failure = Refused;
 
         async fn add(&mut self, _subs: &PairSet) -> std::result::Result<(), Refused> {
-            self.adds.fetch_add(1, Ordering::SeqCst);
+            if self.adds.fetch_add(1, Ordering::SeqCst) >= 1 && self.stalls == Stalls::LaterAdds {
+                std::future::pending::<()>().await;
+            }
             match self.refuse_first_add.take().or(self.refuse_add) {
                 Some(refused) => Err(refused),
                 None => Ok(()),
@@ -1431,6 +1548,9 @@ pub(super) mod tests {
 
         async fn remove(&mut self, removal: &PairSet) -> std::result::Result<(), Refused> {
             self.removals.push(removal.clone());
+            if self.stalls == Stalls::Removes {
+                std::future::pending::<()>().await;
+            }
             self.refuse_remove.map_or(Ok(()), Err)
         }
 
@@ -1623,6 +1743,23 @@ pub(super) mod tests {
         })
     }
 
+    /// One SPY trade at time 1.
+    fn spy_trade() -> MarketEvent {
+        let MarketEvent::Trade(mut trade) = aapl_trade() else {
+            unreachable!()
+        };
+        trade.instrument = instrument("SPY");
+        MarketEvent::Trade(trade)
+    }
+
+    /// An upstream that reads one SPY trade.
+    fn spy_trade_upstream() -> FakeUpstream {
+        FakeUpstream {
+            events: VecDeque::from([Ok(vec![spy_trade()])]),
+            ..FakeUpstream::default()
+        }
+    }
+
     /// The kinds of every control queued on `rx`, in order; a data event
     /// there is a test error.
     fn control_kinds(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<ControlKind> {
@@ -1634,6 +1771,24 @@ pub(super) mod tests {
             }
         }
         kinds
+    }
+
+    /// The trades queued on `rx`, and whether a control among them announced
+    /// a pair active.
+    fn trades_and_activation(rx: &mut mpsc::Receiver<MarketEvent>) -> (usize, bool) {
+        let mut trades = 0;
+        let mut active = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                MarketEvent::Trade(_) => trades += 1,
+                MarketEvent::Control(Control {
+                    kind: ControlKind::SubscriptionChanged { active: true, .. },
+                    ..
+                }) => active = true,
+                _ => {}
+            }
+        }
+        (trades, active)
     }
 
     /// The causes of the `ProviderDisconnected` controls queued on `rx`, in
@@ -2879,6 +3034,7 @@ pub(super) mod tests {
         Route {
             owner: HandleId::next(),
             sink,
+            announced: true,
         }
     }
 
@@ -3268,6 +3424,151 @@ pub(super) mod tests {
         assert_eq!(probes.load(Ordering::SeqCst), 0, "a busy stream was probed");
     }
 
+    /// A subscribe that lands on a half-open socket gets no answer: within
+    /// the probe deadline the subscriber is told so, the connection ends as
+    /// a probe timeout, and the reconnect applies the subscriber's pair.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_on_a_half_open_socket_ends_the_connection_and_is_reapplied() {
+        let first = FakeUpstream {
+            stalls: Stalls::LaterAdds,
+            ..FakeUpstream::stalling_probes()
+        };
+        let second = FakeUpstream::idle();
+        let reapplied = second.add_count();
+        let (_hub, mut hub) = ConnectedHub::on(first, vec![Ok(second)]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (sink, _rx) = mpsc::channel(8);
+        let other = SharedLiveHandle::new(hub.cmd_tx.clone(), sink);
+        let res = tokio::time::timeout(
+            ms(10_100),
+            other.subscribe(instrument("SPY"), EventKind::Trade),
+        )
+        .await
+        .expect("answered within the probe deadline");
+        assert!(matches!(res, Err(Error::Provider { .. })), "{res:?}");
+        assert_eq!(
+            disconnect_reasons(&mut hub.rx),
+            vec!["probe timeout".to_string()]
+        );
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+        assert_eq!(
+            reapplied.load(Ordering::SeqCst),
+            1,
+            "the reconnect applied the set"
+        );
+    }
+
+    /// An unsubscribe that lands on a half-open socket gets no answer:
+    /// within the probe deadline the session is told so and the connection
+    /// ends as a probe timeout.
+    #[tokio::test(start_paused = true)]
+    async fn an_unsubscribe_on_a_half_open_socket_ends_the_connection() {
+        let first = FakeUpstream {
+            stalls: Stalls::Removes,
+            ..FakeUpstream::stalling_probes()
+        };
+        let (_hub, mut hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let res =
+            tokio::time::timeout(ms(10_100), hub.handle.unsubscribe(aapl(), EventKind::Trade))
+                .await
+                .expect("answered within the probe deadline");
+        assert!(matches!(res, Err(Error::Provider { .. })), "{res:?}");
+        assert_eq!(
+            disconnect_reasons(&mut hub.rx),
+            vec!["probe timeout".to_string()]
+        );
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+    }
+
+    /// A handle whose subscribe went unanswered owns the route the hub kept:
+    /// the reconnect applies the pair, and the handle's `close` releases it,
+    /// so no data reaches its sink on the connection after that.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_handle_releases_the_route_an_unanswered_subscribe_kept() {
+        let first = FakeUpstream {
+            stalls: Stalls::LaterAdds,
+            ..FakeUpstream::stalling_probes()
+        };
+        let (_hub, hub) = ConnectedHub::on(
+            first,
+            vec![Ok(spy_trade_upstream()), Ok(spy_trade_upstream())],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (sink, mut rx) = mpsc::channel(64);
+        let other = Box::new(SharedLiveHandle::new(hub.cmd_tx.clone(), sink));
+        let res = other.subscribe(instrument("SPY"), EventKind::Trade).await;
+        assert!(matches!(res, Err(Error::Provider { .. })), "{res:?}");
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+        let trades = |rx: &mut mpsc::Receiver<MarketEvent>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|ev| matches!(ev, MarketEvent::Trade(_)))
+                .count()
+        };
+        let after_failed_subscribe = trades(&mut rx);
+        other.close().await.expect("close");
+        hub.rotate_credentials().await;
+        assert_eq!(hub.connects(), 3);
+        let after_close = trades(&mut rx);
+        assert_eq!(
+            after_failed_subscribe, 1,
+            "the reconnect applied the kept route"
+        );
+        assert_eq!(after_close, 0, "close released the kept route");
+    }
+
+    /// The route an unanswered subscribe kept hears its pair go active when
+    /// the reconnect applies it, as any subscribed route does.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_route_hears_its_pair_go_active_when_reapplied() {
+        let first = FakeUpstream {
+            stalls: Stalls::LaterAdds,
+            ..FakeUpstream::stalling_probes()
+        };
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(spy_trade_upstream())]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (sink, mut rx) = mpsc::channel(64);
+        let other = SharedLiveHandle::new(hub.cmd_tx.clone(), sink);
+        let res = other.subscribe(instrument("SPY"), EventKind::Trade).await;
+        assert!(matches!(res, Err(Error::Provider { .. })), "{res:?}");
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+        let (trades, active) = trades_and_activation(&mut rx);
+        assert_eq!(trades, 1, "the reconnect made the pair active");
+        assert!(active, "data flowed for a pair never announced active");
+    }
+
+    /// A kept route the reconnect's re-subscribe could not apply hears its
+    /// pair go active once a probe applies the set.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_route_applied_by_a_probe_hears_its_pair_go_active() {
+        let first = FakeUpstream {
+            stalls: Stalls::LaterAdds,
+            ..FakeUpstream::stalling_probes()
+        };
+        let second = FakeUpstream {
+            refuse_first_add: Some(Refused(StreamFailure::Transient)),
+            probe_reads: Some(spy_trade()),
+            ..FakeUpstream::default()
+        };
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(second)]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (sink, mut rx) = mpsc::channel(64);
+        let other = SharedLiveHandle::new(hub.cmd_tx.clone(), sink);
+        let res = other.subscribe(instrument("SPY"), EventKind::Trade).await;
+        assert!(matches!(res, Err(Error::Provider { .. })), "{res:?}");
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+        tokio::time::sleep(ms(15_100)).await;
+        let (trades, active) = trades_and_activation(&mut rx);
+        assert_eq!(trades, 1, "the probe applied the pair and data flowed");
+        assert!(active, "data flowed for a pair never announced active");
+    }
+
     /// A probe that applies the set a refused re-subscribe left unapplied
     /// starts the backoff ladder over, as a session subscribe that applies it
     /// does.
@@ -3282,6 +3583,36 @@ pub(super) mod tests {
             hub.connects(),
             6,
             "the ladder started over at the set the probe applied"
+        );
+    }
+
+    /// A fresh connection whose re-subscribe of the set gets no answer ends
+    /// as a probe timeout within the probe deadline, so a session's
+    /// subscribe waiting on it is answered, refused while the hub backs off,
+    /// rather than left hanging.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_open_re_subscribe_ends_the_connection() {
+        let second = FakeUpstream {
+            adds: Arc::new(AtomicUsize::new(1)),
+            stalls: Stalls::LaterAdds,
+            ..FakeUpstream::stalling_probes()
+        };
+        let (_hub, mut hub) =
+            ConnectedHub::with_later_connects(vec![Ok(second), Ok(FakeUpstream::idle())]).await;
+        hub.rotate_credentials().await;
+        assert_eq!(hub.connects(), 2);
+        let res = tokio::time::timeout(Duration::from_mins(1), hub.another_subscribe()).await;
+        let reasons = disconnect_reasons(&mut hub.rx);
+        assert!(
+            matches!(
+                res,
+                Ok(Err(Error::Provider { ref message, .. })) if message == "provider is reconnecting"
+            ),
+            "{res:?}"
+        );
+        assert!(
+            reasons.contains(&"probe timeout".to_string()),
+            "{reasons:?}"
         );
     }
 }

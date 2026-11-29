@@ -226,6 +226,17 @@ pub trait LiveHandle: Send + Sync {
     /// before returning. A `ControlKind::SubscriptionChanged` entry on the
     /// sink is the in-band notification of the same change, not a substitute
     /// for returning after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SessionClosed`](crate::Error::SessionClosed) and
+    /// [`Error::DuplicateSubscription`](crate::Error::DuplicateSubscription)
+    /// never leave the pair active. Any other error may: a refused repeat
+    /// subscribe of a pair already active leaves it active, and a subscribe
+    /// the provider got no answer to may still become active, as the provider
+    /// re-applies it once it reconnects. Either way the pair is released as
+    /// any active pair is, by [`LiveHandle::unsubscribe`] or
+    /// [`LiveHandle::close`], whose own refusals may leave it active.
     async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()>;
 
     /// Deactivate `(instrument, kind)`.
