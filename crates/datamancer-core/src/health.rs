@@ -19,9 +19,11 @@
 //! counts as `Live`, not `Quiet` (a cycle-1 triage residual, locked in by a
 //! boundary test rather than "fixed").
 //!
-//! Known blind spot: a socket that stays open and goes silent produces no
-//! disconnect control, so it reads `Quiet`, not `Stale`, until the provider
-//! detects it (no liveness probe exists at the provider boundary yet).
+//! A socket that stays open and goes silent produces no disconnect control
+//! of its own, so its streams read [`Liveness::Quiet`] at first. A provider
+//! that detects such a connection reports
+//! [`ControlKind::ProviderDisconnected`](crate::ControlKind::ProviderDisconnected),
+//! and its streams then read [`Liveness::Stale`].
 //!
 //! Per-surface health: [`ProviderHealth::surfaces`] reports the `history` and
 //! `live` surfaces apart, each as the [`crate::SurfaceOutcome`] of its last

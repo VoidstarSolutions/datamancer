@@ -5,9 +5,12 @@
 //! connection: it connects through the provider's [`Connector`], applies the
 //! aggregate subscription set, routes each event to the sink of the session
 //! that owns its `(instrument, kind)`, and handles parking, backoff and
-//! reconnects. Everything provider-specific sits behind [`Connector`],
-//! [`Upstream`] and [`SubscriptionSet`]; the loop itself is generic, so the
-//! per-message path stays monomorphic.
+//! reconnects. A connection quiet for [`PROBE_IDLE`] is probed with its own
+//! subscription set ([`Upstream::probe`]); no answer within
+//! [`PROBE_DEADLINE`] ends it as a "probe timeout", so a half-open socket is
+//! caught rather than read as quiet. Everything provider-specific sits
+//! behind [`Connector`], [`Upstream`] and [`SubscriptionSet`]; the loop
+//! itself is generic, so the per-message path stays monomorphic.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -22,10 +25,23 @@ use datamancer_core::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
 use super::runtime::{SettingsSource, WatchRead, Watched};
 use crate::session::ReconnectPolicy;
+
+/// How long a connection may go without a message, or a subscribe the
+/// upstream applied, before the hub probes it.
+const PROBE_IDLE: Duration = Duration::from_secs(15);
+
+/// How long a probe may go unanswered before the hub ends the connection as
+/// a "probe timeout".
+const PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The most messages [`Hub::deliver_buffered`] routes before a connection a
+/// probe ended is dropped, so a stream that never pauses cannot hold it.
+const MAX_BUFFERED_DELIVERY: usize = 1024;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
 /// re-subscribe or a failed stream, and so what the hub does about it. A
@@ -136,6 +152,14 @@ pub(super) trait Upstream: Send {
         &mut self,
         removal: &Self::Subs,
     ) -> impl Future<Output = std::result::Result<(), Self::Failure>> + Send;
+    /// Ask the upstream to answer for the aggregate set `subs`: `Ok` once it
+    /// has answered, saying whether it applied the set or refused it; an
+    /// error when no answer could arrive or the answer rejects the
+    /// credentials. The hub bounds it with [`PROBE_DEADLINE`].
+    fn probe(
+        &mut self,
+        subs: &Self::Subs,
+    ) -> impl Future<Output = std::result::Result<Answered, Self::Failure>> + Send;
     /// The next message, translated into 0..N events.
     ///
     /// The hub races this future against its other work and drops it
@@ -488,6 +512,8 @@ enum FailurePoint {
     Resubscribe,
     /// The connected stream.
     Stream,
+    /// A probe of a quiet connection, unanswered within [`PROBE_DEADLINE`].
+    Probe,
 }
 
 impl FailurePoint {
@@ -497,6 +523,7 @@ impl FailurePoint {
             Self::Connect => "market-data stream connect failed",
             Self::Resubscribe => "market-data stream re-subscribe refused",
             Self::Stream => "market-data stream failed",
+            Self::Probe => "market-data stream probe unanswered",
         }
     }
 
@@ -507,6 +534,7 @@ impl FailurePoint {
             Self::Connect => format!("connect failed: {chain}"),
             Self::Resubscribe => format!("re-subscribe refused: {chain}"),
             Self::Stream => format!("websocket: {chain}"),
+            Self::Probe => "probe timeout".to_string(),
         }
     }
 }
@@ -540,6 +568,15 @@ impl Ending {
             point,
             failure: err.classify(),
             chain: error_chain(err),
+        }
+    }
+
+    /// A probe the upstream left unanswered within [`PROBE_DEADLINE`].
+    fn probe_timeout() -> Self {
+        Self::Failed {
+            point: FailurePoint::Probe,
+            failure: StreamFailure::Transient,
+            chain: format!("no answer within {PROBE_DEADLINE:?}"),
         }
     }
 
@@ -702,6 +739,8 @@ impl<C: Connector> Hub<C> {
     /// Serve the connected `upstream`: its messages, the handles' commands
     /// and the credential and settings watches, until the connection ends.
     async fn serve(&mut self, mut upstream: C::Upstream) -> Next {
+        let quiet = tokio::time::sleep(PROBE_IDLE);
+        tokio::pin!(quiet);
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => {
@@ -715,6 +754,7 @@ impl<C: Connector> Hub<C> {
                         handle_route_command::<C>(&mut self.routes, &mut upstream, cmd).await;
                     if applied {
                         self.reset_backoff();
+                        quiet.as_mut().reset(Instant::now() + PROBE_IDLE);
                     }
                 }
                 next = upstream.next_events() => {
@@ -723,12 +763,33 @@ impl<C: Connector> Hub<C> {
                             for ev in events {
                                 dispatch_event(&self.routes, ev).await;
                             }
+                            quiet.as_mut().reset(Instant::now() + PROBE_IDLE);
                         }
                         Err(err) => {
                             let ending = Ending::failed(FailurePoint::Stream, &err);
                             return self.end_connection(Some(upstream), ending).await;
                         }
                     }
+                }
+                () = &mut quiet => {
+                    let subs = open_set::<C>(&mut self.routes);
+                    if !subs.is_empty() {
+                        match probe(&mut upstream, &subs).await {
+                            Ok(Answered::Applied) => self.reset_backoff(),
+                            Ok(Answered::Refused(why)) => {
+                                tracing::debug!(
+                                    provider = C::PROVIDER_ID,
+                                    refusal = %why,
+                                    "market-data stream probe refused"
+                                );
+                            }
+                            Err(ending) => {
+                                self.deliver_buffered(&mut upstream).await;
+                                return self.end_connection(Some(upstream), ending).await;
+                            }
+                        }
+                    }
+                    quiet.as_mut().reset(Instant::now() + PROBE_IDLE);
                 }
                 creds = self.cred_rx.changed() => {
                     let ending = if creds.is_some() {
@@ -746,6 +807,21 @@ impl<C: Connector> Hub<C> {
                     };
                     return self.end_connection(Some(upstream), ending).await;
                 }
+            }
+        }
+    }
+
+    /// Route what `upstream` has already read and holds, up to
+    /// [`MAX_BUFFERED_DELIVERY`] messages, without waiting for more, so data
+    /// a probe read before failing is not dropped with the socket.
+    async fn deliver_buffered(&mut self, upstream: &mut C::Upstream) {
+        for _ in 0..MAX_BUFFERED_DELIVERY {
+            let Ok(Ok(events)) = tokio::time::timeout(Duration::ZERO, upstream.next_events()).await
+            else {
+                return;
+            };
+            for ev in events {
+                dispatch_event(&self.routes, ev).await;
             }
         }
     }
@@ -779,9 +855,10 @@ impl<C: Connector> Hub<C> {
         self.broadcast_disconnected(cause, reason).await;
         if let Some(upstream) = upstream {
             match ending {
-                // The stream has already failed: nothing to close cleanly.
+                // The stream has already failed, or answers nothing: nothing
+                // to close cleanly.
                 Ending::Failed {
-                    point: FailurePoint::Stream,
+                    point: FailurePoint::Stream | FailurePoint::Probe,
                     ..
                 } => drop(upstream),
                 _ => upstream.shut_down().await,
@@ -954,6 +1031,34 @@ fn open_set<C: Connector>(routes: &mut Routes) -> <C::Upstream as Upstream>::Sub
         subs.insert(instrument, *kind);
     }
     subs
+}
+
+/// Probe `upstream` with the aggregate set `subs`: its answer, or the
+/// ending its failure, or its silence past [`PROBE_DEADLINE`], calls for.
+async fn probe<U: Upstream>(
+    upstream: &mut U,
+    subs: &U::Subs,
+) -> std::result::Result<Answered, Ending> {
+    match tokio::time::timeout(PROBE_DEADLINE, upstream.probe(subs)).await {
+        Ok(Ok(answered)) => Ok(answered),
+        Ok(Err(err)) => {
+            let point = match err.classify() {
+                StreamFailure::Unauthenticated => FailurePoint::Resubscribe,
+                StreamFailure::Transient => FailurePoint::Stream,
+            };
+            Err(Ending::failed(point, &err))
+        }
+        Err(_elapsed) => Err(Ending::probe_timeout()),
+    }
+}
+
+/// How the upstream answered a probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Answered {
+    /// It applied the set.
+    Applied,
+    /// It refused the set, for this reason.
+    Refused(String),
 }
 
 /// Apply one session's subscribe or unsubscribe on the connected socket and
@@ -1227,6 +1332,32 @@ pub(super) mod tests {
         /// Whether `shut_down` yields once before returning, as a real
         /// websocket close, network I/O, does.
         yields_on_shut_down: bool,
+        /// How many times `probe` was called, readable after the upstream
+        /// moves into the hub.
+        probes: Arc<AtomicUsize>,
+        /// How every `probe` answers.
+        probe_answer: ProbeAnswer,
+        /// Once `events` runs out, yield an empty message every `tick`
+        /// rather than pend: a connection that is busy but carries nothing
+        /// a route wants.
+        tick: Option<Duration>,
+        /// A trade the upstream reads off the socket while a probe waits,
+        /// queued for `next_events`, as `oxidized_alpaca` buffers data in
+        /// `add_subscriptions`.
+        probe_reads: Option<MarketEvent>,
+    }
+
+    /// How a [`FakeUpstream`]'s `probe` answers.
+    #[derive(Default, Clone, Copy)]
+    enum ProbeAnswer {
+        /// At once: the server took the set.
+        #[default]
+        Answer,
+        /// Never, as a half-open connection does.
+        Stall,
+        /// With this failure: no answer could arrive, or the credentials
+        /// were rejected.
+        Refuse(Refused),
     }
 
     impl FakeUpstream {
@@ -1255,6 +1386,35 @@ pub(super) mod tests {
         fn add_count(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.adds)
         }
+
+        /// An idle upstream whose probes are never answered.
+        fn stalling_probes() -> Self {
+            Self {
+                probe_answer: ProbeAnswer::Stall,
+                ..Self::default()
+            }
+        }
+
+        /// An idle upstream that refuses every probe with `refused`.
+        fn refusing_probes(refused: Refused) -> Self {
+            Self {
+                probe_answer: ProbeAnswer::Refuse(refused),
+                ..Self::default()
+            }
+        }
+
+        /// An upstream that yields an empty message every `every`.
+        fn ticking(every: Duration) -> Self {
+            Self {
+                tick: Some(every),
+                ..Self::default()
+            }
+        }
+
+        /// The counter of `probe` calls, to keep after the upstream moves.
+        fn probe_count(&self) -> Arc<AtomicUsize> {
+            Arc::clone(&self.probes)
+        }
     }
 
     impl Upstream for FakeUpstream {
@@ -1274,10 +1434,26 @@ pub(super) mod tests {
             self.refuse_remove.map_or(Ok(()), Err)
         }
 
+        async fn probe(&mut self, _subs: &PairSet) -> std::result::Result<Answered, Refused> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            if let Some(ev) = self.probe_reads.take() {
+                self.events.push_back(Ok(vec![ev]));
+            }
+            match self.probe_answer {
+                ProbeAnswer::Answer => Ok(Answered::Applied),
+                ProbeAnswer::Stall => std::future::pending().await,
+                ProbeAnswer::Refuse(refused) => Err(refused),
+            }
+        }
+
         async fn next_events(&mut self) -> std::result::Result<Vec<MarketEvent>, Refused> {
-            match self.events.pop_front() {
-                Some(next) => next,
-                None => std::future::pending().await,
+            match (self.events.pop_front(), self.tick) {
+                (Some(next), _) => next,
+                (None, Some(every)) => {
+                    tokio::time::sleep(every).await;
+                    Ok(Vec::new())
+                }
+                (None, None) => std::future::pending().await,
             }
         }
 
@@ -1434,6 +1610,19 @@ pub(super) mod tests {
         instrument("AAPL")
     }
 
+    /// One AAPL trade at time 1.
+    fn aapl_trade() -> MarketEvent {
+        let now = Timestamp(1);
+        MarketEvent::Trade(Trade {
+            instrument: aapl(),
+            source_ts: now,
+            rx_ts: now,
+            seq: Seq(0),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })
+    }
+
     /// The kinds of every control queued on `rx`, in order; a data event
     /// there is a test error.
     fn control_kinds(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<ControlKind> {
@@ -1456,6 +1645,26 @@ pub(super) mod tests {
                 ControlKind::ProviderDisconnected { cause, .. } => Some(cause),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The cause and reason of each `ProviderDisconnected` control queued on
+    /// `rx`, in order, dropping every other control.
+    fn disconnects(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<(DisconnectCause, String)> {
+        control_kinds(rx)
+            .into_iter()
+            .filter_map(|kind| match kind {
+                ControlKind::ProviderDisconnected { cause, reason, .. } => Some((cause, reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The reasons of the `ProviderDisconnected` controls queued on `rx`.
+    fn disconnect_reasons(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<String> {
+        disconnects(rx)
+            .into_iter()
+            .map(|(_, reason)| reason)
             .collect()
     }
 
@@ -1514,6 +1723,27 @@ pub(super) mod tests {
 
         fn connects(&self) -> usize {
             self.connects.load(Ordering::SeqCst)
+        }
+
+        /// Reconnect into a connection whose re-subscribe is refused, with the
+        /// backoff ladder left at four seconds by two failed connects before
+        /// it; a failed connect and then an idle one answer after that.
+        async fn with_re_subscribe_refused() -> (JoinHandle<()>, Self) {
+            let (task, hub) = Self::with_later_connects(vec![
+                Err(Refused(StreamFailure::Transient)),
+                Err(Refused(StreamFailure::Transient)),
+                Ok(FakeUpstream {
+                    refuse_first_add: Some(Refused(StreamFailure::Transient)),
+                    ..FakeUpstream::idle()
+                }),
+                Err(Refused(StreamFailure::Transient)),
+                Ok(FakeUpstream::idle()),
+            ])
+            .await;
+            hub.change_settings().await;
+            tokio::time::sleep(Duration::from_millis(3_100)).await;
+            assert_eq!(hub.connects(), 4, "connected with the re-subscribe refused");
+            (task, hub)
         }
 
         /// Rotate the credentials, which reconnects the hub, and let it run
@@ -1742,22 +1972,7 @@ pub(super) mod tests {
     /// the set applied after all, and starts the backoff ladder over.
     #[tokio::test(start_paused = true)]
     async fn a_subscribe_that_applies_the_set_resets_the_backoff() {
-        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![
-            Err(Refused(StreamFailure::Transient)),
-            Err(Refused(StreamFailure::Transient)),
-            Ok(FakeUpstream {
-                refuse_first_add: Some(Refused(StreamFailure::Transient)),
-                ..FakeUpstream::idle()
-            }),
-            Err(Refused(StreamFailure::Transient)),
-            Ok(FakeUpstream::idle()),
-        ])
-        .await;
-        // Two failed connects climb the ladder to four seconds; the third
-        // connects but has its re-subscribe refused, so the ladder stays.
-        hub.change_settings().await;
-        tokio::time::sleep(Duration::from_millis(3_100)).await;
-        assert_eq!(hub.connects(), 4, "connected with the re-subscribe refused");
+        let (_hub, mut hub) = ConnectedHub::with_re_subscribe_refused().await;
         control_kinds(&mut hub.rx);
         hub.another_subscribe()
             .await
@@ -2842,5 +3057,231 @@ pub(super) mod tests {
         let (handle, _rx) = hub.handle();
         let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
         assert!(matches!(res, Err(Error::Provider { .. })));
+    }
+
+    // --- The liveness probe (#86) -------------------------------------
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A connection with no message for 15 s is probed; an answered probe
+    /// keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_probed_after_15s_and_kept_when_answered() {
+        let first = FakeUpstream::idle();
+        let probes = first.probe_count();
+        let (_hub, mut hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(ms(14_900)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "no probe before 15 s");
+        tokio::time::sleep(ms(200)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "one probe at 15 s");
+        assert_eq!(hub.connects(), 1);
+        assert!(disconnect_reasons(&mut hub.rx).is_empty());
+    }
+
+    /// A quiet connection that answers every probe is never disconnected,
+    /// however long it stays quiet.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_connection_that_answers_is_kept_for_an_hour() {
+        let first = FakeUpstream::idle();
+        let probes = first.probe_count();
+        let (_hub, mut hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(hub.connects(), 1);
+        assert!(disconnect_reasons(&mut hub.rx).is_empty());
+        let n = probes.load(Ordering::SeqCst);
+        assert!(
+            (239..=240).contains(&n),
+            "one probe per quiet 15 s, got {n}"
+        );
+    }
+
+    /// A probe with no answer within 10 s ends the connection as "probe
+    /// timeout", and the hub reconnects after its backoff; the new
+    /// connection is probed on its own schedule.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_probe_disconnects_with_probe_timeout_and_reconnects() {
+        let second = FakeUpstream::idle();
+        let second_probes = second.probe_count();
+        let (_hub, mut hub) =
+            ConnectedHub::on(FakeUpstream::stalling_probes(), vec![Ok(second)]).await;
+        tokio::time::sleep(ms(24_900)).await;
+        assert!(
+            disconnect_reasons(&mut hub.rx).is_empty(),
+            "no disconnect before 15 s + 10 s"
+        );
+        tokio::time::sleep(ms(200)).await;
+        let disconnects = disconnects(&mut hub.rx);
+        assert_eq!(
+            disconnects,
+            vec![(DisconnectCause::Error, "probe timeout".to_string())]
+        );
+        assert_eq!(hub.connects(), 1, "the backoff runs first");
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2, "reconnected after the 1 s backoff");
+        tokio::time::sleep(ms(15_100)).await;
+        assert_eq!(second_probes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection that keeps delivering messages is never probed.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_stream_is_never_probed() {
+        let first = FakeUpstream::ticking(Duration::from_secs(5));
+        let probes = first.probe_count();
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(hub.connects(), 1);
+    }
+
+    /// With nothing subscribed there is nothing to lose, and no probe.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_set_is_never_probed() {
+        let first = FakeUpstream::idle();
+        let probes = first.probe_count();
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        // A route goes once its session's receiver is gone.
+        let ConnectedHub {
+            handle,
+            rx,
+            connects,
+            ..
+        } = hub;
+        drop((handle, rx));
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// A subscribe the upstream answered proves the connection alive and
+    /// pushes the next probe out.
+    #[tokio::test(start_paused = true)]
+    async fn an_applied_subscribe_postpones_the_probe() {
+        let first = FakeUpstream::idle();
+        let probes = first.probe_count();
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        hub.another_subscribe().await.expect("subscribes SPY");
+        tokio::time::sleep(ms(14_900)).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            0,
+            "postponed by the subscribe"
+        );
+        tokio::time::sleep(ms(200)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A probe that fails without an answer, a broken socket say, ends the
+    /// connection as a failed stream, and the hub reconnects after its
+    /// backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_failing_without_an_answer_ends_the_connection_as_a_stream_failure() {
+        let (_hub, mut hub) = ConnectedHub::on(
+            FakeUpstream::refusing_probes(Refused(StreamFailure::Transient)),
+            vec![Ok(FakeUpstream::idle())],
+        )
+        .await;
+        tokio::time::sleep(ms(15_100)).await;
+        let reasons = disconnect_reasons(&mut hub.rx);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].starts_with("websocket:"), "{reasons:?}");
+        tokio::time::sleep(ms(1_100)).await;
+        assert_eq!(hub.connects(), 2);
+    }
+
+    /// A probe refused as a rejected credential ends the connection as an
+    /// unauthenticated re-subscribe, not as a probe timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_refused_as_unauthenticated_ends_the_connection() {
+        let (_hub, mut hub) = ConnectedHub::on(
+            FakeUpstream::refusing_probes(Refused(StreamFailure::Unauthenticated)),
+            vec![Ok(FakeUpstream::idle())],
+        )
+        .await;
+        tokio::time::sleep(ms(15_100)).await;
+        let disconnects = disconnects(&mut hub.rx);
+        assert_eq!(disconnects.len(), 1, "{disconnects:?}");
+        assert_eq!(disconnects[0].0, DisconnectCause::Unauthenticated);
+        assert!(
+            disconnects[0].1.starts_with("re-subscribe refused:"),
+            "{disconnects:?}"
+        );
+    }
+
+    /// A credentials rotation while a probe stalls still ends in a fresh
+    /// connection, whichever ending wins.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_during_a_stalled_probe_still_reconnects() {
+        let (_hub, hub) = ConnectedHub::on(
+            FakeUpstream::stalling_probes(),
+            vec![Ok(FakeUpstream::idle())],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        hub.rotate_credentials().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(hub.connects(), 2);
+    }
+
+    /// Data the upstream read while a probe waited reaches its route before
+    /// the probe timeout's disconnect, rather than going down with the socket.
+    #[tokio::test(start_paused = true)]
+    async fn data_read_during_a_timed_out_probe_reaches_the_route_first() {
+        let first = FakeUpstream {
+            probe_answer: ProbeAnswer::Stall,
+            probe_reads: Some(aapl_trade()),
+            ..FakeUpstream::default()
+        };
+        let (_hub, mut hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        tokio::time::sleep(ms(25_100)).await;
+        let first = hub.rx.try_recv();
+        assert!(matches!(first, Ok(MarketEvent::Trade(_))), "{first:?}");
+    }
+
+    /// A busy stream whose subscriber is slow to take its data is still
+    /// busy: the wait to deliver is not silence, and it is never probed.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_stream_with_a_slow_subscriber_is_never_probed() {
+        let first = FakeUpstream {
+            events: (0..64).map(|_| Ok(vec![aapl_trade()])).collect(),
+            ..FakeUpstream::default()
+        };
+        let probes = first.probe_count();
+        let (_creds_tx, sources) = watched_credentials();
+        let (_settings_tx, sources) = with_watched_settings(sources);
+        let connector = FakeConnector::scripted(vec![Ok(first), Ok(FakeUpstream::idle())]);
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let (sink, mut rx) = mpsc::channel(8);
+        let handle = SharedLiveHandle::new(cmd_tx, sink);
+        handle
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribes");
+        // Drain one event every 20 s: the upstream always has a message
+        // ready, so this stream is never silent.
+        for _ in 0..24 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let _ = rx.try_recv();
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "a busy stream was probed");
+    }
+
+    /// A probe that applies the set a refused re-subscribe left unapplied
+    /// starts the backoff ladder over, as a session subscribe that applies it
+    /// does.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_applies_the_set_resets_the_backoff() {
+        let (_hub, hub) = ConnectedHub::with_re_subscribe_refused().await;
+        // The probe at 15 s re-sends the set and it is applied.
+        tokio::time::sleep(Duration::from_millis(15_100)).await;
+        hub.change_settings().await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(
+            hub.connects(),
+            6,
+            "the ladder started over at the set the probe applied"
+        );
     }
 }

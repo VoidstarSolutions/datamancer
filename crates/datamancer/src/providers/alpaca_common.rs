@@ -5,7 +5,24 @@
 use datamancer_core::{BarInterval, EventKind, Instrument};
 use oxidized_alpaca::streaming::StreamErrorCode;
 
-use super::hub::{Classify, StreamFailure};
+use super::hub::{Answered, Classify, StreamFailure, error_chain};
+
+/// A probe's re-subscribe outcome as [`super::hub::Upstream::probe`]
+/// reports it: a refusal or error envelope from the server is an answer,
+/// so `Ok`, unless it rejects the credentials; a failure that carries no
+/// envelope is no answer and stays an error.
+pub(super) fn answered(
+    result: std::result::Result<(), oxidized_alpaca::Error>,
+) -> std::result::Result<Answered, oxidized_alpaca::Error> {
+    match result {
+        Ok(()) => Ok(Answered::Applied),
+        Err(
+            ref err @ (oxidized_alpaca::Error::StreamingSubscribe(ref e)
+            | oxidized_alpaca::Error::StreamingError(ref e)),
+        ) if e.code != StreamErrorCode::AuthFailed => Ok(Answered::Refused(error_chain(err))),
+        Err(e) => Err(e),
+    }
+}
 
 /// Classify a connect-time, subscribe or mid-stream error from
 /// `oxidized_alpaca`.
@@ -101,5 +118,62 @@ impl<'a> SymbolLists<'a> {
             Slot::Bars => self.bars,
             Slot::DailyBars => self.daily_bars,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oxidized_alpaca::Error;
+    use oxidized_alpaca::streaming::StreamError;
+
+    use super::answered;
+    use crate::providers::hub::{Answered, Classify, StreamFailure};
+
+    fn envelope(code: u16) -> StreamError {
+        serde_json::from_value(serde_json::json!({ "code": code, "msg": "refused" }))
+            .expect("a streaming error envelope")
+    }
+
+    /// The server refusing the re-subscribe, for a symbol limit say, has
+    /// answered: the connection is alive, and the answer keeps the server's
+    /// refusal for the log.
+    #[test]
+    fn a_subscribe_refusal_is_an_answer() {
+        let answer = answered(Err(Error::StreamingSubscribe(envelope(405))));
+        assert!(
+            matches!(answer, Ok(Answered::Refused(ref why)) if why.contains("SymbolLimitExceeded")),
+            "{answer:?}"
+        );
+    }
+
+    /// An error envelope the server sends while the probe waits is an
+    /// answer too.
+    #[test]
+    fn an_error_envelope_is_an_answer() {
+        assert!(matches!(
+            answered(Err(Error::StreamingError(envelope(407)))),
+            Ok(Answered::Refused(_))
+        ));
+    }
+
+    /// A refusal that rejects the credentials is not proof of life to keep
+    /// serving on: it stays an error, classified as unauthenticated.
+    #[test]
+    fn a_rejected_credential_stays_an_error() {
+        let err = answered(Err(Error::StreamingSubscribe(envelope(402)))).unwrap_err();
+        assert_eq!(err.classify(), StreamFailure::Unauthenticated);
+    }
+
+    /// A re-subscribe the server took applied the set.
+    #[test]
+    fn a_taken_subscribe_applied_the_set() {
+        assert!(matches!(answered(Ok(())), Ok(Answered::Applied)));
+    }
+
+    /// A failure that carries no word from the server is no answer.
+    #[test]
+    fn a_failure_without_an_envelope_is_no_answer() {
+        let err = answered(Err(Error::UnexpectedConnectionMessage("eof".to_string())));
+        assert!(err.is_err());
     }
 }

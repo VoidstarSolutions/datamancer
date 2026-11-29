@@ -52,9 +52,11 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::SymbolLists;
+use super::alpaca_common::{SymbolLists, answered};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, Upstream, wall_clock_ts};
+use super::hub::{
+    Answered, Connector, HubSlot, HubSources, SubscriptionSet, Upstream, wall_clock_ts,
+};
 use super::runtime::{SettingsSource, Watched};
 use crate::session::ReconnectPolicy;
 
@@ -477,6 +479,16 @@ impl Upstream for StreamingCryptoClient {
         removal: &CryptoSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
         self.remove_subscriptions(removal).await.map(|_| ())
+    }
+
+    /// Re-subscribe `subs`, the aggregate set: Alpaca answers every
+    /// subscribe with a confirmation or a refusal, which `add_subscriptions`
+    /// waits for.
+    async fn probe(
+        &mut self,
+        subs: &CryptoSubscriptionList,
+    ) -> std::result::Result<Answered, oxidized_alpaca::Error> {
+        answered(self.add_subscriptions(subs).await.map(|_| ()))
     }
 
     async fn next_events(
