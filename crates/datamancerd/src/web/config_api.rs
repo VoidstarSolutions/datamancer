@@ -297,7 +297,7 @@ mod tests {
     const MINIMAL: &str = "[provider.alpaca]\naccount_type = \"paper\"\n";
 
     fn config_state(path: PathBuf, boot: Config) -> ConfigState {
-        let (hub, _sources) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
         ConfigState::new(path, boot, hub)
     }
 
@@ -477,8 +477,8 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
         boot.save(&path).unwrap();
-        let (hub, sources) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
-        let state = ConfigState::new(path, boot.clone(), hub);
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
+        let state = ConfigState::new(path, boot.clone(), hub.clone());
 
         let mut edited = boot.clone();
         edited.provider.alpaca = Some(crate::config::AlpacaSection {
@@ -490,7 +490,11 @@ mod tests {
             !state.restart_required(),
             "hot-only edit must not require restart"
         );
-        assert!(sources.alpaca.current().is_some(), "hot edit applies live");
+        assert_ne!(
+            hub.slot_applied("alpaca").as_deref(),
+            Some("None"),
+            "hot edit applies live"
+        );
     }
 
     #[tokio::test]
@@ -499,7 +503,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
         boot.save(&path).unwrap();
-        let (hub, _sources) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
         let state = ConfigState::new(path, boot.clone(), hub);
 
         let mut edited = boot.clone();

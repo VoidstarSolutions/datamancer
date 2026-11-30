@@ -8,16 +8,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use datamancer::providers::{
-    AlpacaCryptoSettings, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
-};
-use tokio::sync::watch;
-
-use crate::config::{AlpacaCryptoSection, AlpacaSection, Config};
+use crate::config::Config;
 use crate::config_class::restart_divergence;
 use crate::control::{Reply, codes};
 use crate::error::Result;
-use crate::provider_entries::{AlpacaCryptoEntry, AlpacaEntry, DaemonProvider};
+use crate::provider_entries::{ProviderSeeds, SettingsSlot, find, start};
 
 /// Placeholder emitted in place of a real secret (currently `[ws].auth_token`)
 /// wherever a full [`Config`] is handed to a client: the control-socket
@@ -27,14 +22,6 @@ use crate::provider_entries::{AlpacaCryptoEntry, AlpacaEntry, DaemonProvider};
 /// it unconditionally. A UI shows this like a masked password field:
 /// submitting it back verbatim means "don't touch the secret".
 pub(crate) const REDACTED_SECRET: &str = "<redacted>";
-
-/// The per-provider settings sources handed to `build_runtime`.
-pub(crate) struct ProviderSettingsSources {
-    pub alpaca: SettingsSource<AlpacaSettings>,
-    pub alpaca_crypto: SettingsSource<AlpacaCryptoSettings>,
-    #[cfg(feature = "scripted-provider")]
-    pub scripted: SettingsSource<crate::scripted::ScriptedSettings>,
-}
 
 struct HubState {
     /// The authoritative current config (starts as the boot config; every
@@ -49,51 +36,43 @@ pub(crate) struct ConfigHub {
     /// restart required.
     boot: Config,
     state: tokio::sync::Mutex<HubState>,
-    alpaca_tx: watch::Sender<Option<AlpacaSettings>>,
-    alpaca_crypto_tx: watch::Sender<Option<AlpacaCryptoSettings>>,
-    #[cfg(feature = "scripted-provider")]
-    scripted_tx: watch::Sender<Option<crate::scripted::ScriptedSettings>>,
+    /// One settings watch per compiled-in provider, in list order.
+    slots: Vec<Box<dyn SettingsSlot>>,
 }
 
 impl ConfigHub {
     /// Seed one settings watch per compiled-in provider from the boot
-    /// config (section present ⇒ enabled, absent ⇒ disabled) and return the
-    /// sources for `build_runtime`.
-    pub(crate) fn bootstrap(config: Config, path: PathBuf) -> (Arc<Self>, ProviderSettingsSources) {
-        let (alpaca_tx, alpaca_rx) = watch::channel(
-            config
-                .provider
-                .alpaca
-                .as_ref()
-                .map(<AlpacaEntry as DaemonProvider>::settings),
-        );
-        let (crypto_tx, crypto_rx) = watch::channel(
-            config
-                .provider
-                .alpaca_crypto
-                .as_ref()
-                .map(<AlpacaCryptoEntry as DaemonProvider>::settings),
-        );
-        #[cfg(feature = "scripted-provider")]
-        let (scripted_tx, scripted_rx) = watch::channel(config.provider.scripted.clone());
+    /// config (section present => enabled, absent => disabled) and return
+    /// the seeds for `build_runtime`.
+    pub(crate) fn bootstrap(config: Config, path: PathBuf) -> (Arc<Self>, ProviderSeeds) {
+        let (slots, seeds) = start(&config.provider);
         let hub = Self {
             path,
             boot: config.clone(),
             state: tokio::sync::Mutex::new(HubState { current: config }),
-            alpaca_tx,
-            alpaca_crypto_tx: crypto_tx,
-            #[cfg(feature = "scripted-provider")]
-            scripted_tx,
+            slots,
         };
-        (
-            Arc::new(hub),
-            ProviderSettingsSources {
-                alpaca: SettingsSource::Watch(alpaca_rx),
-                alpaca_crypto: SettingsSource::Watch(crypto_rx),
-                #[cfg(feature = "scripted-provider")]
-                scripted: SettingsSource::Watch(scripted_rx),
-            },
-        )
+        (Arc::new(hub), seeds)
+    }
+
+    /// The `Debug` of the provider's watch value (tests only).
+    #[cfg(test)]
+    pub(crate) fn slot_applied(&self, id: &str) -> Option<String> {
+        self.slots
+            .iter()
+            .find(|s| s.id() == id)
+            .map(|s| s.applied())
+    }
+
+    /// Whether the provider's watch woke its receivers since the last call
+    /// (tests only). Panics on an id with no slot.
+    #[cfg(test)]
+    pub(crate) fn slot_woke(&self, id: &str) -> bool {
+        self.slots
+            .iter()
+            .find(|s| s.id() == id)
+            .unwrap_or_else(|| panic!("no slot for {id}"))
+            .woke()
     }
 
     /// The authoritative current config (clones under the lock).
@@ -142,25 +121,11 @@ impl ConfigHub {
         };
         let mut state = self.state.lock().await;
         let mut candidate = state.current.clone();
-        match provider {
-            alpaca::PROVIDER_ID => match serde_json::from_value::<AlpacaSection>(settings) {
-                Ok(section) => candidate.provider.alpaca = Some(section),
-                Err(e) => return settings_error(&e),
-            },
-            alpaca_crypto::PROVIDER_ID => {
-                match serde_json::from_value::<AlpacaCryptoSection>(settings) {
-                    Ok(section) => candidate.provider.alpaca_crypto = Some(section),
-                    Err(e) => return settings_error(&e),
-                }
-            }
-            #[cfg(feature = "scripted-provider")]
-            crate::scripted::PROVIDER_ID => {
-                match serde_json::from_value::<crate::scripted::ScriptedSettings>(settings) {
-                    Ok(section) => candidate.provider.scripted = Some(section),
-                    Err(e) => return settings_error(&e),
-                }
-            }
-            _ => return unknown_provider(provider),
+        let Some(entry) = find(&candidate.provider, provider) else {
+            return unknown_provider(provider);
+        };
+        if let Err(e) = entry.set_from_json(&mut candidate.provider, settings) {
+            return settings_error(&e);
         }
         match self.persist(&mut state, candidate).await {
             Ok(()) => {
@@ -177,13 +142,10 @@ impl ConfigHub {
     pub(crate) async fn remove_provider(&self, provider: &str) -> Reply {
         let mut state = self.state.lock().await;
         let mut candidate = state.current.clone();
-        match provider {
-            alpaca::PROVIDER_ID => candidate.provider.alpaca = None,
-            alpaca_crypto::PROVIDER_ID => candidate.provider.alpaca_crypto = None,
-            #[cfg(feature = "scripted-provider")]
-            crate::scripted::PROVIDER_ID => candidate.provider.scripted = None,
-            _ => return unknown_provider(provider),
-        }
+        let Some(entry) = find(&candidate.provider, provider) else {
+            return unknown_provider(provider);
+        };
+        entry.clear(&mut candidate.provider);
         match self.persist(&mut state, candidate).await {
             Ok(()) => {
                 self.apply(&state.current);
@@ -266,28 +228,8 @@ impl ConfigHub {
     /// on an unchanged value still wakes receivers, which would force a
     /// needless provider reconnect on a no-op reconfigure.
     fn apply(&self, current: &Config) {
-        let alpaca = current
-            .provider
-            .alpaca
-            .as_ref()
-            .map(<AlpacaEntry as DaemonProvider>::settings);
-        if *self.alpaca_tx.borrow() != alpaca {
-            self.alpaca_tx.send_replace(alpaca);
-        }
-        let crypto = current
-            .provider
-            .alpaca_crypto
-            .as_ref()
-            .map(<AlpacaCryptoEntry as DaemonProvider>::settings);
-        if *self.alpaca_crypto_tx.borrow() != crypto {
-            self.alpaca_crypto_tx.send_replace(crypto);
-        }
-        #[cfg(feature = "scripted-provider")]
-        {
-            let scripted = current.provider.scripted.clone();
-            if *self.scripted_tx.borrow() != scripted {
-                self.scripted_tx.send_replace(scripted);
-            }
+        for slot in &self.slots {
+            slot.apply(&current.provider);
         }
     }
 }
@@ -314,43 +256,84 @@ fn unknown_provider(provider: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{AlpacaSection, Config};
+    use datamancer::providers::{AccountType, AlpacaSettings, alpaca, alpaca_crypto};
 
-    fn hub_with(
-        toml: &str,
-    ) -> (
-        std::sync::Arc<ConfigHub>,
-        ProviderSettingsSources,
-        tempfile::TempDir,
-    ) {
+    fn hub_with(toml: &str) -> (std::sync::Arc<ConfigHub>, ProviderSeeds, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = Config::parse(toml).expect("parse");
         config.save(&path).expect("seed file");
-        let (hub, sources) = ConfigHub::bootstrap(config, path);
-        (hub, sources, dir)
+        let (hub, seeds) = ConfigHub::bootstrap(config, path);
+        (hub, seeds, dir)
+    }
+
+    /// The `Debug` the slot observation reports for `settings`.
+    fn shown(settings: &impl std::fmt::Debug) -> String {
+        format!("{settings:?}")
+    }
+
+    fn alpaca_applied(hub: &ConfigHub) -> String {
+        hub.slot_applied(alpaca::PROVIDER_ID).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_listed_provider_is_reached_by_configure_apply_and_remove() {
+        let (hub, _seeds, _dir) = hub_with("[provider]\n");
+        for id in crate::config::compiled_provider_ids() {
+            assert!(!hub.slot_woke(id), "{id}: nothing pushed yet");
+            let reply = hub.configure_provider(id, serde_json::Value::Null).await;
+            assert!(reply.ok, "{id}: {reply:?}");
+            assert!(hub.slot_woke(id), "{id}: configure must push");
+            assert_ne!(hub.slot_applied(id).as_deref(), Some("None"), "{id}");
+            assert!(hub.current().await.provider_ids().contains(&id), "{id}");
+
+            let reply = hub
+                .configure_provider(id, serde_json::json!({"no_such_key": 1}))
+                .await;
+            assert_eq!(
+                reply.code.as_deref(),
+                Some(codes::UNKNOWN_CONFIG_FIELD),
+                "{id}: {reply:?}"
+            );
+            assert!(!hub.slot_woke(id), "{id}: a refused payload must not push");
+
+            let reply = hub.remove_provider(id).await;
+            assert!(reply.ok, "{id}: {reply:?}");
+            assert_eq!(hub.slot_applied(id).as_deref(), Some("None"), "{id}");
+            assert!(!hub.current().await.provider_ids().contains(&id), "{id}");
+        }
     }
 
     #[tokio::test]
     async fn boot_seeds_watches_from_sections() {
-        let (_hub, sources, _dir) = hub_with("[provider.alpaca]\naccount_type = \"live\"\n");
+        let (hub, _seeds, _dir) = hub_with("[provider.alpaca]\naccount_type = \"live\"\n");
         assert_eq!(
-            sources.alpaca.current(),
-            Some(datamancer::providers::AlpacaSettings {
-                account_type: datamancer::providers::AccountType::Live,
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Live,
                 history_feed: None,
-            })
+            }))
         );
         // Unconfigured provider: constructed but disabled.
-        assert_eq!(sources.alpaca_crypto.current(), None);
+        assert_eq!(
+            hub.slot_applied(alpaca_crypto::PROVIDER_ID).as_deref(),
+            Some("None")
+        );
     }
 
     /// `history_feed` is a `provider.*` field, so it is Hot: `configure-provider`
     /// lands it on the running provider's settings watch without a restart.
     #[tokio::test]
     async fn configure_provider_hot_applies_the_history_feed() {
-        let (hub, sources, _dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
-        assert_eq!(sources.alpaca.current().unwrap().history_feed, None);
+        let (hub, _seeds, _dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
+        assert_eq!(
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Paper,
+                history_feed: None,
+            }))
+        );
         let reply = hub
             .configure_provider(
                 "alpaca",
@@ -359,21 +342,30 @@ mod tests {
             .await;
         assert!(reply.ok, "{reply:?}");
         assert_eq!(
-            sources.alpaca.current().unwrap().history_feed,
-            Some(datamancer::providers::AlpacaHistoryFeed::Iex)
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Paper,
+                history_feed: Some(datamancer::providers::AlpacaHistoryFeed::Iex),
+            }))
         );
         // Omitting it again returns to the default rule.
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "paper"}))
             .await;
         assert!(reply.ok, "{reply:?}");
-        assert_eq!(sources.alpaca.current().unwrap().history_feed, None);
+        assert_eq!(
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Paper,
+                history_feed: None,
+            }))
+        );
     }
 
     #[tokio::test]
     async fn configure_provider_persists_then_applies() {
-        let (hub, sources, dir) = hub_with("[provider]\n");
-        assert_eq!(sources.alpaca.current(), None);
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
+        assert_eq!(alpaca_applied(&hub), "None");
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "live"}))
             .await;
@@ -381,8 +373,11 @@ mod tests {
         assert_eq!(reply.applied.as_deref(), Some("live"));
         // Applied live on the watch:
         assert_eq!(
-            sources.alpaca.current().map(|s| s.account_type),
-            Some(datamancer::providers::AccountType::Live)
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Live,
+                history_feed: None,
+            }))
         );
         // Persisted atomically:
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
@@ -402,14 +397,15 @@ always_on = true
 
     #[tokio::test]
     async fn enabling_a_provider_with_a_skipped_anchor_answers_restart_required() {
-        let (hub, sources, _dir) = hub_with(SKIPPED_ANCHOR);
+        let (hub, _seeds, _dir) = hub_with(SKIPPED_ANCHOR);
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "paper"}))
             .await;
         assert!(reply.ok, "{reply:?}");
         assert_eq!(reply.applied.as_deref(), Some(codes::RESTART_REQUIRED));
-        assert!(
-            sources.alpaca.current().is_some(),
+        assert_ne!(
+            alpaca_applied(&hub),
+            "None",
             "the provider still applies live"
         );
         assert_eq!(hub.get_config().await.restart_required, Some(true));
@@ -417,7 +413,7 @@ always_on = true
 
     #[tokio::test]
     async fn a_provider_with_no_skipped_anchor_answers_applied_live() {
-        let (hub, _sources, _dir) = hub_with(SKIPPED_ANCHOR);
+        let (hub, _seeds, _dir) = hub_with(SKIPPED_ANCHOR);
         let reply = hub
             .configure_provider(
                 alpaca_crypto::PROVIDER_ID,
@@ -431,7 +427,7 @@ always_on = true
 
     #[tokio::test]
     async fn remove_provider_answers_restart_required_while_a_skipped_anchor_waits() {
-        let (hub, _sources, _dir) = hub_with(SKIPPED_ANCHOR);
+        let (hub, _seeds, _dir) = hub_with(SKIPPED_ANCHOR);
         hub.configure_provider("alpaca", serde_json::json!({"account_type": "paper"}))
             .await;
         hub.configure_provider(
@@ -452,7 +448,7 @@ always_on = true
 
     #[tokio::test]
     async fn configure_provider_rejects_unknown_field_without_applying() {
-        let (hub, sources, dir) = hub_with("[provider]\n");
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
         let reply = hub
             .configure_provider(
                 "alpaca",
@@ -461,33 +457,33 @@ always_on = true
             .await;
         assert!(!reply.ok);
         assert_eq!(reply.code.as_deref(), Some("unknown_config_field"));
-        assert_eq!(sources.alpaca.current(), None, "must not apply");
+        assert_eq!(alpaca_applied(&hub), "None", "must not apply");
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
         assert!(on_disk.provider.alpaca.is_none(), "must not persist");
     }
 
     #[tokio::test]
     async fn configure_provider_rejects_unknown_provider() {
-        let (hub, _sources, _dir) = hub_with("[provider]\n");
+        let (hub, _seeds, _dir) = hub_with("[provider]\n");
         let reply = hub.configure_provider("nope", serde_json::json!({})).await;
         assert_eq!(reply.code.as_deref(), Some("unknown_provider"));
     }
 
     #[tokio::test]
     async fn remove_provider_disables_and_persists() {
-        let (hub, sources, dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
-        assert!(sources.alpaca.current().is_some());
+        let (hub, _seeds, dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
+        assert_ne!(alpaca_applied(&hub), "None");
         let reply = hub.remove_provider("alpaca").await;
         assert!(reply.ok, "{reply:?}");
         assert_eq!(reply.applied.as_deref(), Some("live"));
-        assert_eq!(sources.alpaca.current(), None);
+        assert_eq!(alpaca_applied(&hub), "None");
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
         assert!(on_disk.provider.alpaca.is_none());
     }
 
     #[tokio::test]
     async fn get_config_reports_no_divergence_at_boot_and_after_hot_ops() {
-        let (hub, _sources, _dir) = hub_with("[provider]\n");
+        let (hub, _seeds, _dir) = hub_with("[provider]\n");
         let reply = hub.get_config().await;
         assert!(reply.ok);
         assert_eq!(reply.restart_required, Some(false));
@@ -513,7 +509,7 @@ always_on = true
         let bad_path = blocking_file.join("config.toml");
 
         let config = Config::parse("[provider]\n").expect("parse");
-        let (hub, sources) = ConfigHub::bootstrap(config, bad_path);
+        let (hub, _seeds) = ConfigHub::bootstrap(config, bad_path);
 
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "live"}))
@@ -528,8 +524,8 @@ always_on = true
         // The settings watch never observed the candidate: persist failed
         // before `apply` ran.
         assert_eq!(
-            sources.alpaca.current(),
-            None,
+            alpaca_applied(&hub),
+            "None",
             "a failed persist must not hot-apply"
         );
 
@@ -545,8 +541,8 @@ always_on = true
 
     #[tokio::test]
     async fn apply_full_with_cold_and_hot_changes_reports_divergence_applies_and_persists() {
-        let (hub, sources, dir) = hub_with("[provider]\n");
-        assert_eq!(sources.alpaca.current(), None);
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
+        assert_eq!(alpaca_applied(&hub), "None");
 
         let mut new = hub.current().await;
         new.provider.alpaca = Some(AlpacaSection {
@@ -558,8 +554,11 @@ always_on = true
         let restart_required = hub.apply_full(new.clone()).await.expect("apply_full");
         assert!(restart_required, "cold field changed vs boot");
         assert_eq!(
-            sources.alpaca.current().map(|s| s.account_type),
-            Some(datamancer::providers::AccountType::Live),
+            alpaca_applied(&hub),
+            shown(&Some(AlpacaSettings {
+                account_type: AccountType::Live,
+                history_feed: None,
+            })),
             "hot provider change applied live"
         );
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
@@ -568,7 +567,7 @@ always_on = true
 
     #[tokio::test]
     async fn apply_full_with_only_hot_changes_reports_no_divergence() {
-        let (hub, sources, _dir) = hub_with("[provider]\n");
+        let (hub, _seeds, _dir) = hub_with("[provider]\n");
 
         let mut new = hub.current().await;
         new.provider.alpaca = Some(AlpacaSection {
@@ -578,25 +577,20 @@ always_on = true
 
         let restart_required = hub.apply_full(new).await.expect("apply_full");
         assert!(!restart_required, "no cold field changed vs boot");
-        assert!(sources.alpaca.current().is_some());
+        assert_ne!(alpaca_applied(&hub), "None");
     }
 
     #[tokio::test]
     async fn reconfiguring_with_identical_settings_does_not_bump_the_watch() {
-        let (hub, sources, _dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
-        let rx = match &sources.alpaca {
-            SettingsSource::Watch(rx) => rx.clone(),
-            SettingsSource::Static(_) => unreachable!("bootstrap always seeds a Watch source"),
-        };
-        // Mark the current value as seen.
-        assert!(!rx.has_changed().unwrap());
+        let (hub, _seeds, _dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
+        assert!(!hub.slot_woke(alpaca::PROVIDER_ID));
 
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "paper"}))
             .await;
         assert!(reply.ok, "{reply:?}");
         assert!(
-            !rx.has_changed().unwrap(),
+            !hub.slot_woke(alpaca::PROVIDER_ID),
             "a no-op reconfigure must not bump the watch and force a reconnect"
         );
     }
@@ -604,20 +598,20 @@ always_on = true
     #[cfg(feature = "scripted-provider")]
     #[tokio::test]
     async fn get_config_omits_an_absent_scripted_section() {
-        let (hub, _sources, _dir) = hub_with("[provider]\n");
+        let (hub, _seeds, _dir) = hub_with("[provider]\n");
         let reply = hub.get_config().await;
         assert!(reply.ok, "{reply:?}");
         let config = reply.config.expect("config");
         assert_eq!(config["provider"].get("scripted"), None, "{config}");
 
-        let (hub, _sources, _dir) = hub_with("[provider.scripted]\n");
+        let (hub, _seeds, _dir) = hub_with("[provider.scripted]\n");
         let config = hub.get_config().await.config.expect("config");
         assert!(config["provider"]["scripted"].is_object(), "{config}");
     }
 
     #[tokio::test]
     async fn get_config_redacts_ws_auth_token() {
-        let (hub, _sources, _dir) =
+        let (hub, _seeds, _dir) =
             hub_with("[provider]\n\n[ws]\nenabled = true\nauth_token = \"super-secret-token\"\n");
         let reply = hub.get_config().await;
         assert!(reply.ok, "{reply:?}");

@@ -22,10 +22,7 @@ use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
     Adjustment, CredentialsSource, Datamancer, Instrument, LiveScope, PersistenceOptions,
     ProviderId, Timestamp,
-    providers::{
-        AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoVenue, AlpacaProvider,
-        AlpacaProviderConfig, alpaca, alpaca_crypto,
-    },
+    providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
 use datamancer_core::ScopeName;
@@ -866,10 +863,8 @@ impl Config {
             .collect()
     }
 
-    /// The ids of the configured providers, as
-    /// [`configured_providers`](Self::configured_providers) lists them, plus
-    /// the scripted test provider when its section is present (it needs no
-    /// credentials, so `configured_providers` omits it).
+    /// The ids of the providers whose section is present, in the order of the
+    /// provider entry list (`provider_entries::entries`).
     #[must_use]
     pub fn provider_ids(&self) -> Vec<&'static str> {
         crate::provider_entries::entries(&self.provider)
@@ -893,7 +888,7 @@ impl Config {
     pub async fn build_runtime(
         self,
         sources: &HashMap<String, CredentialsSource>,
-        settings: crate::config_hub::ProviderSettingsSources,
+        seeds: crate::provider_entries::ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
             .resume_buffer_events(self.session.resume_buffer_events)
@@ -915,28 +910,9 @@ impl Config {
         // parked unless its settings watch carries a value. Presence of a
         // `[provider.*]` section is enablement, applied through the watch —
         // not through conditional construction.
-        let provider = AlpacaProvider::new(AlpacaProviderConfig {
-            settings: settings.alpaca,
-            credentials: sources
-                .get(alpaca::PROVIDER_ID)
-                .cloned()
-                .unwrap_or_default(),
-            ..Default::default()
-        });
-        builder = builder.provider(Box::new(provider));
-        let provider = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
-            settings: settings.alpaca_crypto,
-            credentials: sources
-                .get(alpaca_crypto::PROVIDER_ID)
-                .cloned()
-                .unwrap_or_default(),
-            ..Default::default()
-        });
-        builder = builder.provider(Box::new(provider));
-        #[cfg(feature = "scripted-provider")]
-        {
-            let provider = crate::scripted::ScriptedProvider::new(settings.scripted);
-            builder = builder.provider(Box::new(provider));
+        for seed in seeds {
+            let credentials = sources.get(seed.id()).cloned().unwrap_or_default();
+            builder = builder.provider(seed.build(credentials));
         }
 
         if let Some(cache_cfg) = &self.cache {
@@ -1034,6 +1010,7 @@ fn storage_to_tap_config(cfg: &StorageConfig) -> Result<TursoTapLogConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datamancer::providers::{alpaca, alpaca_crypto};
     use datamancer::{BarInterval, EventKind};
 
     const MINIMAL: &str = r#"

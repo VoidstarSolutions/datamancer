@@ -4,13 +4,18 @@
 //! section is present, whether the legacy `ALPACA_*` env fallback applies,
 //! and its section validation) lives on a [`DaemonProvider`] impl, and
 //! [`entries`] is the single list that config validation and the id
-//! accessors walk.
+//! accessors walk. The config hub (bootstrap, configure, remove, apply)
+//! and runtime construction (`Config::build_runtime`, through the seeds)
+//! walk it too.
 
 use std::marker::PhantomData;
 
+use datamancer::CredentialsSource;
 use datamancer::providers::{
-    AccountType, AlpacaCryptoSettings, AlpacaSettings, alpaca, alpaca_crypto,
+    AccountType, AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings,
+    AlpacaProvider, AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
+use tokio::sync::watch;
 
 use crate::config::{AlpacaCryptoSection, AlpacaSection, ProviderConfig};
 use crate::error::Result;
@@ -33,6 +38,9 @@ pub(crate) trait DaemonProvider: 'static {
     /// This provider's section within the provider block.
     fn section(p: &ProviderConfig) -> Option<&Self::Section>;
 
+    /// This provider's section within the provider block, mutably.
+    fn section_mut(p: &mut ProviderConfig) -> &mut Option<Self::Section>;
+
     /// The account type the legacy `ALPACA_*` env fallback applies to, or
     /// `None` when that fallback does not apply to this provider.
     fn env_fallback_account(section: &Self::Section) -> Option<AccountType>;
@@ -49,6 +57,12 @@ pub(crate) trait DaemonProvider: 'static {
 
     /// Convert the config section to the runtime settings.
     fn settings(section: &Self::Section) -> Self::Settings;
+
+    /// Construct the provider, wired to its settings and credential sources.
+    fn build(
+        settings: SettingsSource<Self::Settings>,
+        credentials: CredentialsSource,
+    ) -> Box<dyn datamancer::Provider>;
 }
 
 /// Object-safe view of a [`DaemonProvider`] for the entry list.
@@ -66,6 +80,67 @@ pub(crate) trait ProviderEntry: Send + Sync {
     ///
     /// The provider's own validation error.
     fn validate(&self, p: &ProviderConfig) -> Result<()>;
+    /// Replace the provider's section with one deserialized from `settings`.
+    ///
+    /// # Errors
+    ///
+    /// The deserialization error when `settings` is not a valid section.
+    fn set_from_json(
+        &self,
+        p: &mut ProviderConfig,
+        settings: serde_json::Value,
+    ) -> std::result::Result<(), serde_json::Error>;
+    /// Remove the provider's section.
+    fn clear(&self, p: &mut ProviderConfig);
+    /// Create the provider's settings watch, seeded from `p`: the slot the
+    /// hub keeps and the seed the runtime builds the provider from.
+    fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>);
+}
+
+/// The hub's end of one provider's settings watch.
+pub(crate) trait SettingsSlot: Send + Sync {
+    /// The provider id (the hub looks slots up by it in tests).
+    #[cfg(test)]
+    fn id(&self) -> &'static str;
+    /// Push the provider's settings from `p` (or `None` when its section is
+    /// absent) when they differ from the watch's value; an equal value wakes
+    /// no receiver.
+    fn apply(&self, p: &ProviderConfig);
+    /// The watch's current value, `Debug`-formatted.
+    #[cfg(test)]
+    fn applied(&self) -> String;
+    /// Whether the watch woke its receivers since the last call, as a
+    /// receiver of its own sees it.
+    #[cfg(test)]
+    fn woke(&self) -> bool;
+}
+
+/// The runtime's end of one provider's settings watch, consumed to build it.
+pub(crate) trait ProviderSeed: Send {
+    /// The provider id.
+    fn id(&self) -> &'static str;
+    /// Build the provider on its watch and `credentials`.
+    fn build(self: Box<Self>, credentials: CredentialsSource) -> Box<dyn datamancer::Provider>;
+}
+
+/// The seeds for every compiled-in provider, in list order. Built only by
+/// [`start`].
+pub(crate) struct ProviderSeeds(Vec<Box<dyn ProviderSeed>>);
+
+impl IntoIterator for ProviderSeeds {
+    type Item = Box<dyn ProviderSeed>;
+    type IntoIter = std::vec::IntoIter<Box<dyn ProviderSeed>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Start every compiled-in provider's settings watch from `p`: the hub's
+/// slots and the runtime's seeds, one each per entry, in list order.
+pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, ProviderSeeds) {
+    let (slots, seeds) = entries(p).iter().map(|e| e.start(p)).unzip();
+    (slots, ProviderSeeds(seeds))
 }
 
 /// Alpaca equities.
@@ -80,6 +155,10 @@ impl DaemonProvider for AlpacaEntry {
         p.alpaca.as_ref()
     }
 
+    fn section_mut(p: &mut ProviderConfig) -> &mut Option<AlpacaSection> {
+        &mut p.alpaca
+    }
+
     fn env_fallback_account(section: &AlpacaSection) -> Option<AccountType> {
         Some(section.account_type.into())
     }
@@ -89,6 +168,17 @@ impl DaemonProvider for AlpacaEntry {
             account_type: section.account_type.into(),
             history_feed: section.history_feed.map(Into::into),
         }
+    }
+
+    fn build(
+        settings: SettingsSource<AlpacaSettings>,
+        credentials: CredentialsSource,
+    ) -> Box<dyn datamancer::Provider> {
+        Box::new(AlpacaProvider::new(AlpacaProviderConfig {
+            settings,
+            credentials,
+            ..Default::default()
+        }))
     }
 }
 
@@ -104,6 +194,10 @@ impl DaemonProvider for AlpacaCryptoEntry {
         p.alpaca_crypto.as_ref()
     }
 
+    fn section_mut(p: &mut ProviderConfig) -> &mut Option<AlpacaCryptoSection> {
+        &mut p.alpaca_crypto
+    }
+
     fn env_fallback_account(section: &AlpacaCryptoSection) -> Option<AccountType> {
         Some(section.account_type.into())
     }
@@ -113,6 +207,17 @@ impl DaemonProvider for AlpacaCryptoEntry {
             account_type: section.account_type.into(),
             venue: section.venue.into(),
         }
+    }
+
+    fn build(
+        settings: SettingsSource<AlpacaCryptoSettings>,
+        credentials: CredentialsSource,
+    ) -> Box<dyn datamancer::Provider> {
+        Box::new(AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+            settings,
+            credentials,
+            ..Default::default()
+        }))
     }
 }
 
@@ -135,6 +240,89 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
     fn validate(&self, p: &ProviderConfig) -> Result<()> {
         P::section(p).map_or(Ok(()), P::validate)
     }
+
+    fn set_from_json(
+        &self,
+        p: &mut ProviderConfig,
+        settings: serde_json::Value,
+    ) -> std::result::Result<(), serde_json::Error> {
+        *P::section_mut(p) = Some(serde_json::from_value::<P::Section>(settings)?);
+        Ok(())
+    }
+
+    fn clear(&self, p: &mut ProviderConfig) {
+        *P::section_mut(p) = None;
+    }
+
+    fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {
+        let (tx, rx) = watch::channel(P::section(p).map(P::settings));
+        (
+            Box::new(Slot::<P> {
+                #[cfg(test)]
+                observer: std::sync::Mutex::new(tx.subscribe()),
+                tx,
+            }),
+            Box::new(Seed::<P> { rx }),
+        )
+    }
+}
+
+/// The sender half of a provider's settings watch.
+struct Slot<P: DaemonProvider> {
+    tx: watch::Sender<Option<P::Settings>>,
+    #[cfg(test)]
+    observer: std::sync::Mutex<watch::Receiver<Option<P::Settings>>>,
+}
+
+impl<P: DaemonProvider> SettingsSlot for Slot<P> {
+    #[cfg(test)]
+    fn id(&self) -> &'static str {
+        P::ID
+    }
+
+    fn apply(&self, p: &ProviderConfig) {
+        let next = P::section(p).map(P::settings);
+        self.tx.send_if_modified(|current| {
+            let changed = *current != next;
+            if changed {
+                *current = next;
+            }
+            changed
+        });
+    }
+
+    #[cfg(test)]
+    fn applied(&self) -> String {
+        format!("{:?}", *self.tx.borrow())
+    }
+
+    #[cfg(test)]
+    fn woke(&self) -> bool {
+        let mut observer = self.observer.lock().expect("observer lock");
+        let woke = observer.has_changed().expect("the slot holds the sender");
+        observer.mark_unchanged();
+        woke
+    }
+}
+
+/// The receiver half of a provider's settings watch.
+struct Seed<P: DaemonProvider> {
+    rx: watch::Receiver<Option<P::Settings>>,
+}
+
+impl<P: DaemonProvider> ProviderSeed for Seed<P> {
+    fn id(&self) -> &'static str {
+        P::ID
+    }
+
+    fn build(self: Box<Self>, credentials: CredentialsSource) -> Box<dyn datamancer::Provider> {
+        P::build(SettingsSource::Watch(self.rx), credentials)
+    }
+}
+
+/// The entry for provider `id`, if one is compiled in.
+pub(crate) fn find(p: &ProviderConfig, id: &str) -> Option<Box<dyn ProviderEntry>> {
+    entries(p).into_iter().find(|e| e.id() == id)
 }
 
 /// Tie one list element to its field's type.

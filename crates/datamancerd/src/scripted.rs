@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use datamancer::CredentialsSource;
 use datamancer::providers::{AccountType, SettingsSource};
 
 use crate::config::ProviderConfig;
@@ -357,6 +358,10 @@ impl DaemonProvider for ScriptedEntry {
         p.scripted.as_ref()
     }
 
+    fn section_mut(p: &mut ProviderConfig) -> &mut Option<ScriptedSettings> {
+        &mut p.scripted
+    }
+
     fn env_fallback_account(_section: &ScriptedSettings) -> Option<AccountType> {
         None
     }
@@ -372,6 +377,13 @@ impl DaemonProvider for ScriptedEntry {
 
     fn settings(section: &ScriptedSettings) -> ScriptedSettings {
         section.clone()
+    }
+
+    fn build(
+        settings: SettingsSource<ScriptedSettings>,
+        _credentials: CredentialsSource,
+    ) -> Box<dyn Provider> {
+        Box::new(ScriptedProvider::new(settings))
     }
 }
 
