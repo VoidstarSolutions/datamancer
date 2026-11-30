@@ -695,12 +695,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// enable/disable).
 #[must_use]
 pub fn compiled_provider_ids() -> Vec<&'static str> {
-    vec![
-        alpaca::PROVIDER_ID,
-        alpaca_crypto::PROVIDER_ID,
-        #[cfg(feature = "scripted-provider")]
-        crate::scripted::PROVIDER_ID,
-    ]
+    crate::provider_entries::entries(&ProviderConfig::default())
+        .iter()
+        .map(|e| e.id())
+        .collect()
 }
 
 impl Config {
@@ -791,16 +789,8 @@ impl Config {
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
         }
-        #[cfg(feature = "scripted-provider")]
-        if self
-            .provider
-            .scripted
-            .as_ref()
-            .is_some_and(|s| s.live_interval_ms == 0)
-        {
-            return Err(DaemonError::ConfigInvalid(
-                "[provider.scripted].live_interval_ms must be greater than 0".to_string(),
-            ));
+        for entry in crate::provider_entries::entries(&self.provider) {
+            entry.validate(&self.provider)?;
         }
         if self.session.max_backfill_days == 0 {
             return Err(DaemonError::ConfigInvalid(
@@ -867,14 +857,13 @@ impl Config {
     /// the credential hub seeds its per-provider watch channels from.
     #[must_use]
     pub fn configured_providers(&self) -> Vec<(&'static str, AccountType)> {
-        let mut providers = Vec::new();
-        if let Some(a) = &self.provider.alpaca {
-            providers.push((alpaca::PROVIDER_ID, a.account_type.into()));
-        }
-        if let Some(c) = &self.provider.alpaca_crypto {
-            providers.push((alpaca_crypto::PROVIDER_ID, c.account_type.into()));
-        }
-        providers
+        crate::provider_entries::entries(&self.provider)
+            .iter()
+            .filter_map(|e| {
+                e.env_fallback_account(&self.provider)
+                    .map(|account| (e.id(), account))
+            })
+            .collect()
     }
 
     /// The ids of the configured providers, as
@@ -883,15 +872,11 @@ impl Config {
     /// credentials, so `configured_providers` omits it).
     #[must_use]
     pub fn provider_ids(&self) -> Vec<&'static str> {
-        let ids = self.configured_providers().into_iter().map(|(id, _)| id);
-        #[cfg(feature = "scripted-provider")]
-        let ids = ids.chain(
-            self.provider
-                .scripted
-                .is_some()
-                .then_some(crate::scripted::PROVIDER_ID),
-        );
-        ids.collect()
+        crate::provider_entries::entries(&self.provider)
+            .iter()
+            .filter(|e| e.enabled(&self.provider))
+            .map(|e| e.id())
+            .collect()
     }
 
     /// Build the full daemon runtime: construct every compiled-in provider

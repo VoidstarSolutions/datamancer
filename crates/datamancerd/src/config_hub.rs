@@ -17,6 +17,7 @@ use crate::config::{AlpacaCryptoSection, AlpacaSection, Config};
 use crate::config_class::restart_divergence;
 use crate::control::{Reply, codes};
 use crate::error::Result;
+use crate::provider_entries::{AlpacaCryptoEntry, AlpacaEntry, DaemonProvider};
 
 /// Placeholder emitted in place of a real secret (currently `[ws].auth_token`)
 /// wherever a full [`Config`] is handed to a client: the control-socket
@@ -54,33 +55,24 @@ pub(crate) struct ConfigHub {
     scripted_tx: watch::Sender<Option<crate::scripted::ScriptedSettings>>,
 }
 
-fn alpaca_settings(section: &AlpacaSection) -> AlpacaSettings {
-    AlpacaSettings {
-        account_type: section.account_type.into(),
-        history_feed: section.history_feed.map(Into::into),
-    }
-}
-
-fn alpaca_crypto_settings(section: &AlpacaCryptoSection) -> AlpacaCryptoSettings {
-    AlpacaCryptoSettings {
-        account_type: section.account_type.into(),
-        venue: section.venue.into(),
-    }
-}
-
 impl ConfigHub {
     /// Seed one settings watch per compiled-in provider from the boot
     /// config (section present ⇒ enabled, absent ⇒ disabled) and return the
     /// sources for `build_runtime`.
     pub(crate) fn bootstrap(config: Config, path: PathBuf) -> (Arc<Self>, ProviderSettingsSources) {
-        let (alpaca_tx, alpaca_rx) =
-            watch::channel(config.provider.alpaca.as_ref().map(alpaca_settings));
+        let (alpaca_tx, alpaca_rx) = watch::channel(
+            config
+                .provider
+                .alpaca
+                .as_ref()
+                .map(<AlpacaEntry as DaemonProvider>::settings),
+        );
         let (crypto_tx, crypto_rx) = watch::channel(
             config
                 .provider
                 .alpaca_crypto
                 .as_ref()
-                .map(alpaca_crypto_settings),
+                .map(<AlpacaCryptoEntry as DaemonProvider>::settings),
         );
         #[cfg(feature = "scripted-provider")]
         let (scripted_tx, scripted_rx) = watch::channel(config.provider.scripted.clone());
@@ -274,7 +266,11 @@ impl ConfigHub {
     /// on an unchanged value still wakes receivers, which would force a
     /// needless provider reconnect on a no-op reconfigure.
     fn apply(&self, current: &Config) {
-        let alpaca = current.provider.alpaca.as_ref().map(alpaca_settings);
+        let alpaca = current
+            .provider
+            .alpaca
+            .as_ref()
+            .map(<AlpacaEntry as DaemonProvider>::settings);
         if *self.alpaca_tx.borrow() != alpaca {
             self.alpaca_tx.send_replace(alpaca);
         }
@@ -282,7 +278,7 @@ impl ConfigHub {
             .provider
             .alpaca_crypto
             .as_ref()
-            .map(alpaca_crypto_settings);
+            .map(<AlpacaCryptoEntry as DaemonProvider>::settings);
         if *self.alpaca_crypto_tx.borrow() != crypto {
             self.alpaca_crypto_tx.send_replace(crypto);
         }
