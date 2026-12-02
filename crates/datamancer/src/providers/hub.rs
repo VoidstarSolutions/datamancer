@@ -22,6 +22,7 @@ use datamancer_core::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
 use super::runtime::{SettingsSource, WatchRead, Watched};
@@ -54,12 +55,11 @@ enum Disconnected {
     Disabled,
     /// Parked until a watched credential source delivers its first value.
     MissingCredentials,
-    /// Parked until a watched credential source rotates a rejected key pair;
-    /// if that source's sender goes away the park ends and the hub backs off
-    /// ([`Reconnecting`](Self::Reconnecting)).
+    /// Parked until a watched credential source rotates a rejected key pair,
+    /// or can rotate no more.
     RejectedCredentials,
-    /// Sleeping out a backoff of this length before the next connect.
-    Reconnecting(Duration),
+    /// Sleeping out a backoff until this instant before the next connect.
+    Reconnecting(Instant),
 }
 
 impl Disconnected {
@@ -83,9 +83,28 @@ impl Disconnected {
         }
     }
 
-    /// Whether a credentials rotation ends the wait in this state.
-    const fn wakes_on_rotation(self) -> bool {
-        matches!(self, Self::MissingCredentials | Self::RejectedCredentials)
+    /// Resolves, with what the hub does next, once the wait in this state
+    /// is over: a credential park by what the watched credential source `rx`
+    /// does, a backoff by the clock. Pends where only a settings change ends
+    /// the wait. A rejected pair whose source can rotate no more is retried
+    /// like a static one; credentials that never came cannot come once their
+    /// sender is gone, so that park goes on.
+    async fn ended(self, rx: &mut CredentialsRx) -> Next {
+        match self {
+            Self::Disabled => std::future::pending().await,
+            Self::MissingCredentials => {
+                rx.changed().await;
+                Next::Reconnect
+            }
+            Self::RejectedCredentials => match rx.changed_or_gone().await {
+                Some(_) => Next::Reconnect,
+                None => Next::BackOff,
+            },
+            Self::Reconnecting(deadline) => {
+                tokio::time::sleep_until(deadline).await;
+                Next::Reconnect
+            }
+        }
     }
 
     /// What the routes are told on entering this state, once, unless they
@@ -830,26 +849,9 @@ impl<C: Connector> Hub<C> {
             tracing::info!(provider = C::PROVIDER_ID, "{reason}");
             self.broadcast_disconnected(cause, reason.to_string()).await;
         }
-        let mut clock = std::pin::pin!(async {
-            match why {
-                Disconnected::Reconnecting(delay) => tokio::time::sleep(delay).await,
-                _ => std::future::pending().await,
-            }
-        });
         loop {
             tokio::select! {
-                () = &mut clock => return Next::Reconnect,
-                creds = self.cred_rx.changed_or_gone(), if why.wakes_on_rotation() => {
-                    if creds.is_some() {
-                        return Next::Reconnect;
-                    }
-                    // No rotation can come any more. A rejected pair is then
-                    // retried like a static one, since a rejection may yet
-                    // clear on its own; missing credentials stay missing.
-                    if matches!(why, Disconnected::RejectedCredentials) {
-                        return Next::BackOff;
-                    }
-                }
+                next = why.ended(&mut self.cred_rx) => return next,
                 _ = self.settings_rx.changed() => return Next::Reconnect,
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -878,8 +880,8 @@ impl<C: Connector> Hub<C> {
             self.backoff_ms
         };
         self.backoff_ms = self.backoff_ms.saturating_mul(2).min(policy.max_backoff_ms);
-        self.idle(Disconnected::Reconnecting(Duration::from_millis(delay_ms)))
-            .await
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        self.idle(Disconnected::Reconnecting(deadline)).await
     }
 
     /// Answer a command that arrives while there is no connection. A
@@ -1980,6 +1982,73 @@ pub(super) mod tests {
             .subscribe(aapl(), EventKind::Trade)
             .await
             .expect("the retry connected");
+    }
+
+    /// Watched credentials whose sender goes away while the hub waits for
+    /// their first value can never arrive: the park goes on, rather than
+    /// giving way to a backoff as a rejected pair does.
+    #[tokio::test(start_paused = true)]
+    async fn a_park_on_missing_credentials_goes_on_once_the_sender_goes() {
+        let (creds_tx, creds_rx) = watch::channel(None);
+        let sources = HubSources {
+            credentials: CredentialsSource::Watch(creds_rx),
+            ..static_sources()
+        };
+        let (_hub, cmd_tx) = spawn_hub(FakeConnector::never_connects(), sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        drop(creds_tx);
+        // Inside the first backoff a hub that had given way would answer as
+        // reconnecting.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (sink, _rx) = mpsc::channel(8);
+        let handle = SharedLiveHandle::new(cmd_tx, sink);
+        let refused = handle.subscribe(aapl(), EventKind::Trade).await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Unauthenticated { ref message, .. }) if message == "waiting for credentials"
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// Watched credentials that arrive while the hub waits for their first
+    /// value end the park: the hub connects with them at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_park_on_missing_credentials_ends_when_they_arrive() {
+        let (creds_tx, creds_rx) = watch::channel(None);
+        let sources = HubSources {
+            credentials: CredentialsSource::Watch(creds_rx),
+            ..static_sources()
+        };
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 0, "parked: no connect");
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "provisioned: connects");
+    }
+
+    /// A rotation that lands during a backoff does not cut the sleep short:
+    /// the next connect comes when the backoff is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_during_a_backoff_does_not_end_it() {
+        let (creds_tx, sources) = watched_credentials();
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::Transient)),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "backing off");
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "still backing off");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the backoff ran out");
     }
 
     /// A rotation that landed before its sender went away is a rotation the
