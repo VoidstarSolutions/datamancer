@@ -476,7 +476,7 @@ One JSON object per line; one reply line per request.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v3/data/0"}
+  -> {"ok":true,"service":"datamancerd/1729600000-4321/v4/data/0"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
@@ -488,7 +488,7 @@ One JSON object per line; one reply line per request.
 {"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
 {"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v3/data/0"}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v4/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}
@@ -1094,11 +1094,30 @@ silently deserializing as "supports nothing." `datamancer-client` and
 Errors reuse the **same stable `codes` table** as the UDS control surface
 (`{"id":5,"ok":false,"code":"unsupported_event_kind","message":"…"}`). Event
 frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/
-`subscription_changed`/`session_closing`) and control replies share the one
+`subscription_changed`/`market_data_state`/`session_closing`) and control replies share the one
 outbound socket, ordered by a single per-connection writer task — a client
 distinguishes them by the presence of `type` vs. `id`/`ok`. Connection-scoped
 controls (provider connect/disconnect/error) are **not** carried on the event
 stream; read connectivity via the `snapshot` reply instead.
+
+A `market_data_state` frame says whether the data the instrument's provider
+sends for one pair is `Realtime`, `Delayed` (lagging, still updating), `Frozen`
+(not lagging by design, no longer updating), `DelayedFrozen` (lagging and no
+longer updating, for example a delayed feed after the close) or `Unknown`, and names
+the pair by `instrument` and `kind` (in the same form as
+`subscription_changed`'s `kind`):
+`{"type":"market_data_state","instrument":{…},"kind":"Trade","seq":…,"source_ts":…,"rx_ts":…,"state":"Delayed"}`.
+Each subscribed pair gets its own, sent when the pair's state is first known on
+a connection and whenever it changes, including after the provider reconnects
+and re-subscribes; hold the last one per pair. A state holds for the provider
+connection it was reported on and ends with it: when the provider disconnects,
+each pair told a state other than `Unknown` gets a `market_data_state` of
+`Unknown`, so holding the last one per pair is enough. A client must not rely on
+its position relative to the pair's `subscription_changed`. A pair that has
+received no `market_data_state` has an unknown state; it is not to be read as
+real-time, and `Unknown` is the explicit form of the same thing.
+`datamancer-client` reads a `state` string it does not know as `Unknown`. A
+client that joins a pair another client already holds is replayed the last one.
 
 A full outbound channel (`channel_depth`) holds the stream for up to 30 s. A
 remote consumer that has still not read is disconnected. One that keeps reading

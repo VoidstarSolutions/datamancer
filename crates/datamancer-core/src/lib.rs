@@ -31,7 +31,7 @@ pub use credentials::ProviderCredentials;
 pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
-    GapSpan, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
+    GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,

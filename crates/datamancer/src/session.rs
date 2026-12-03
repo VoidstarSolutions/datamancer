@@ -3019,7 +3019,9 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// The pending ring ([`EventRing::seam`]) evicts data and `Gap`s only. The
 /// provider's other controls (connect, subscription state, errors) stay, outside
 /// `capacity`, so an overflow cannot take the session's subscription state from
-/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes.
+/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes, never
+/// a pair's `MarketDataState`. A pair's newer state replaces its older one, so
+/// the ring holds at most one per pair and its consumer still learns it.
 struct EventRing {
     capacity: usize,
     buf: std::collections::VecDeque<MarketEvent>,
@@ -3044,6 +3046,17 @@ struct EventRing {
 
 /// Provider controls a pending ring keeps past its capacity.
 pub(crate) const SEAM_CONTROL_CAP: usize = 64;
+
+/// The pair a `MarketDataState` control names; `None` for any other event.
+fn state_pair(ev: &MarketEvent) -> Option<(&Instrument, EventKind)> {
+    match ev {
+        MarketEvent::Control(Control {
+            kind: kind @ ControlKind::MarketDataState { .. },
+            ..
+        }) => kind.pair(),
+        _ => None,
+    }
+}
 
 impl EventRing {
     fn new(capacity: usize) -> Self {
@@ -3079,10 +3092,19 @@ impl EventRing {
     /// [`SEAM_CONTROL_CAP`], and that does not count.
     fn push(&mut self, ev: MarketEvent) -> bool {
         if self.keeps(&ev) {
+            if let Some(pair) = state_pair(&ev)
+                && let Some(at) = self.buf.iter().position(|e| state_pair(e) == Some(pair))
+            {
+                self.buf.remove(at);
+                self.controls -= 1;
+            }
             self.buf.push_back(ev);
             self.controls += 1;
             if self.controls > SEAM_CONTROL_CAP
-                && let Some(at) = self.buf.iter().position(|e| self.keeps(e))
+                && let Some(at) = self
+                    .buf
+                    .iter()
+                    .position(|e| self.keeps(e) && state_pair(e).is_none())
                 && let Some(old) = self.buf.remove(at)
             {
                 self.controls -= 1;

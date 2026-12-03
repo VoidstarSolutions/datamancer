@@ -37,8 +37,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use datamancer_core::{
     AssetClass, Bar, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketEvent, OrderType, Price,
-    Provider, ProviderId, Quantity, Quote, Result, Seq, Surface, TimeInForce, Timestamp, Trade,
+    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent,
+    OrderType, Price, Provider, ProviderId, Quantity, Quote, Result, Seq, Surface, TimeInForce,
+    Timestamp, Trade,
 };
 use oxidized_alpaca::{
     AccountType, CryptoFeed, MarketDataClient, TradingClient,
@@ -52,9 +53,9 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::SymbolLists;
+use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, Upstream, wall_clock_ts};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
 use super::runtime::{SettingsSource, Watched};
 use crate::session::ReconnectPolicy;
 
@@ -425,16 +426,24 @@ impl Provider for AlpacaCryptoProvider {
 /// How the hub opens the crypto market-data stream.
 struct CryptoConnector;
 
+impl CryptoConnector {
+    /// The hub's upstream over `stream`, a connection on any venue, whose
+    /// data is real-time for every pair.
+    const fn upstream<S: AlpacaStream>(stream: S) -> AlpacaUpstream<S> {
+        AlpacaUpstream::new(stream, MarketDataState::Realtime)
+    }
+}
+
 impl Connector for CryptoConnector {
     const PROVIDER_ID: &'static str = PROVIDER_ID;
     type Settings = AlpacaCryptoSettings;
-    type Upstream = StreamingCryptoClient;
+    type Upstream = AlpacaUpstream<StreamingCryptoClient>;
 
     async fn connect(
         &self,
         settings: &AlpacaCryptoSettings,
         credentials: PresentCredentials,
-    ) -> std::result::Result<StreamingCryptoClient, oxidized_alpaca::Error> {
+    ) -> std::result::Result<AlpacaUpstream<StreamingCryptoClient>, oxidized_alpaca::Error> {
         let feed = match settings.venue {
             AlpacaCryptoVenue::Us => CryptoFeed::Us,
             AlpacaCryptoVenue::UsKraken => CryptoFeed::UsKraken,
@@ -445,7 +454,7 @@ impl Connector for CryptoConnector {
             account_type = ?settings.account_type,
             "connecting to the market-data stream"
         );
-        match credentials {
+        let stream = match credentials {
             PresentCredentials::Env => {
                 StreamingCryptoClient::new(settings.account_type, feed).await
             }
@@ -457,26 +466,26 @@ impl Connector for CryptoConnector {
                 )
                 .await
             }
-        }
+        }?;
+        Ok(Self::upstream(stream))
     }
 }
 
-impl Upstream for StreamingCryptoClient {
-    type Subs = CryptoSubscriptionList;
-    type Failure = oxidized_alpaca::Error;
+impl AlpacaStream for StreamingCryptoClient {
+    type List = CryptoSubscriptionList;
 
-    async fn add(
+    async fn subscribe(
         &mut self,
-        subs: &CryptoSubscriptionList,
+        list: &CryptoSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.add_subscriptions(subs).await.map(|_| ())
+        self.add_subscriptions(list).await.map(|_| ())
     }
 
-    async fn remove(
+    async fn unsubscribe(
         &mut self,
-        removal: &CryptoSubscriptionList,
+        list: &CryptoSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.remove_subscriptions(removal).await.map(|_| ())
+        self.remove_subscriptions(list).await.map(|_| ())
     }
 
     async fn next_events(
@@ -485,7 +494,7 @@ impl Upstream for StreamingCryptoClient {
         self.next_message().await.map(translate_crypto_message)
     }
 
-    async fn shut_down(self) {
+    async fn close(self) {
         let _ = StreamingCryptoClient::shut_down(self).await;
     }
 }
@@ -653,6 +662,7 @@ fn crypto_snapshot_to_event(
 mod tests {
     use super::*;
     use crate::providers::alpaca::tests::server_error;
+    use crate::providers::alpaca_common::tests::check_applied_sets_report;
     use crate::providers::hub::tests::{fanout_ids, two_routes};
     use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
     use oxidized_alpaca::streaming::StreamErrorCode;
@@ -1019,5 +1029,26 @@ mod tests {
             crypto_snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::FiveMinute), rx)
                 .is_none()
         );
+    }
+
+    /// The crypto connector's upstream, once a set is applied, reports each
+    /// applied pair real-time before any data; a dropped `next_events`
+    /// future loses none of the reports.
+    #[tokio::test]
+    async fn the_crypto_upstream_reports_realtime_for_each_applied_pair() {
+        let pairs = [
+            (provider_instrument("BTC/USD"), EventKind::Trade),
+            (provider_instrument("BTC/USD"), EventKind::Quote),
+            (
+                provider_instrument("ETH/USD"),
+                EventKind::Bar(BarInterval::OneDay),
+            ),
+        ];
+        check_applied_sets_report::<CryptoSubscriptionList>(
+            CryptoConnector::upstream,
+            &pairs,
+            MarketDataState::Realtime,
+        )
+        .await;
     }
 }

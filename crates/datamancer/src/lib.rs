@@ -45,11 +45,11 @@ pub use datamancer_core::{
     ConnectionState, Control, ControlKind, DaemonHealth, DisconnectCause, Error, ErrorOrigin,
     EventKind, FanoutId, GapSpan, HealthView, HistoricalCache, HistoryRequest, Instrument,
     InstrumentCapabilities, InstrumentEntry, InstrumentInfo, LatencySummary, LiveHandle, LiveScope,
-    Liveness, MarketEvent, Price, Provider, ProviderHealth, ProviderId, ProviderMetrics,
-    ProviderSnapshot, ProviderState, ProviderSurfaces, Quantity, Quote, REPLAY_STALL_LIMIT,
-    ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot, ScopeMismatch, ScopeName, Seq,
-    StreamConnection, StreamHealth, Subscribed, SubscriptionRef, Surface, SurfaceOutcome,
-    SystemSnapshot, TapLog, Timestamp, Trade,
+    Liveness, MarketDataState, MarketEvent, Price, Provider, ProviderHealth, ProviderId,
+    ProviderMetrics, ProviderSnapshot, ProviderState, ProviderSurfaces, Quantity, Quote,
+    REPLAY_STALL_LIMIT, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot, ScopeMismatch,
+    ScopeName, Seq, StreamConnection, StreamHealth, Subscribed, SubscriptionRef, Surface,
+    SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 #[cfg(feature = "provider-alpaca")]
 pub use providers::{

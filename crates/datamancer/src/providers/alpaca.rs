@@ -75,8 +75,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use datamancer_core::{
     Adjustment, AssetClass, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketEvent, OrderType, Price,
-    Provider, ProviderId, Quantity, Result, Seq, Surface, TimeInForce, Timestamp, Trade,
+    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent,
+    OrderType, Price, Provider, ProviderId, Quantity, Result, Seq, Surface, TimeInForce, Timestamp,
+    Trade,
 };
 use datamancer_core::{Bar, Quote};
 use oxidized_alpaca::{
@@ -96,9 +97,9 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::SymbolLists;
+use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, Upstream, wall_clock_ts};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
 use super::runtime::{SettingsSource, Watched};
 use crate::session::ReconnectPolicy;
 
@@ -597,18 +598,31 @@ impl StockConnector {
             stream_feed: cfg.stream_feed,
         }
     }
+
+    /// The hub's upstream over `stream`, a connection on this connector's
+    /// feed, whose data is real-time for every pair on every feed but the
+    /// delayed SIP feed, which is delayed.
+    const fn upstream<S: AlpacaStream>(&self, stream: S) -> AlpacaUpstream<S> {
+        let state = match self.stream_feed {
+            AlpacaStreamFeed::Iex | AlpacaStreamFeed::Sip | AlpacaStreamFeed::Test => {
+                MarketDataState::Realtime
+            }
+            AlpacaStreamFeed::DelayedSip => MarketDataState::Delayed,
+        };
+        AlpacaUpstream::new(stream, state)
+    }
 }
 
 impl Connector for StockConnector {
     const PROVIDER_ID: &'static str = PROVIDER_ID;
     type Settings = AlpacaSettings;
-    type Upstream = StreamingStockClient;
+    type Upstream = AlpacaUpstream<StreamingStockClient>;
 
     async fn connect(
         &self,
         settings: &AlpacaSettings,
         credentials: PresentCredentials,
-    ) -> std::result::Result<StreamingStockClient, oxidized_alpaca::Error> {
+    ) -> std::result::Result<AlpacaUpstream<StreamingStockClient>, oxidized_alpaca::Error> {
         let feed = streaming_feed(self.stream_feed);
         // Every path connects through `new_with_credentials` so the account
         // type it sees is `STREAM_ACCOUNT_TYPE` (the production data host);
@@ -623,31 +637,31 @@ impl Connector for StockConnector {
             PresentCredentials::Env => AlpacaCredentials::from_env(settings.account_type)?,
             PresentCredentials::Creds(c) => c,
         };
-        StreamingStockClient::new_with_credentials(
+        let stream = StreamingStockClient::new_with_credentials(
             STREAM_ACCOUNT_TYPE,
             feed,
             credentials.to_api_key(),
         )
-        .await
+        .await?;
+        Ok(self.upstream(stream))
     }
 }
 
-impl Upstream for StreamingStockClient {
-    type Subs = StockSubscriptionList;
-    type Failure = oxidized_alpaca::Error;
+impl AlpacaStream for StreamingStockClient {
+    type List = StockSubscriptionList;
 
-    async fn add(
+    async fn subscribe(
         &mut self,
-        subs: &StockSubscriptionList,
+        list: &StockSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.add_subscriptions(subs).await.map(|_| ())
+        self.add_subscriptions(list).await.map(|_| ())
     }
 
-    async fn remove(
+    async fn unsubscribe(
         &mut self,
-        removal: &StockSubscriptionList,
+        list: &StockSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.remove_subscriptions(removal).await.map(|_| ())
+        self.remove_subscriptions(list).await.map(|_| ())
     }
 
     async fn next_events(
@@ -656,7 +670,7 @@ impl Upstream for StreamingStockClient {
         self.next_message().await.map(translate_stock_message)
     }
 
-    async fn shut_down(self) {
+    async fn close(self) {
         let _ = StreamingStockClient::shut_down(self).await;
     }
 }
@@ -1045,6 +1059,7 @@ async fn fetch_history_via(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::providers::alpaca_common::tests::check_applied_sets_report;
     use crate::providers::hub::tests::{fanout_ids, two_routes};
     use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
     use datamancer_core::ErrorOrigin;
@@ -1815,6 +1830,36 @@ pub(super) mod tests {
                 StreamFailure::Transient,
                 "code {code:?}"
             );
+        }
+    }
+
+    /// The stock connector's upstream, once a set is applied, reports each
+    /// applied pair's state before any data: real-time on every feed but the
+    /// delayed SIP feed, which is delayed; a dropped `next_events` future
+    /// loses none of the reports.
+    #[tokio::test]
+    async fn the_stock_upstream_reports_its_feeds_state_for_each_applied_pair() {
+        let pairs = [
+            (provider_instrument("AAPL"), EventKind::Trade),
+            (provider_instrument("AAPL"), EventKind::Quote),
+            (
+                Instrument::new(ProviderId::from_static(PROVIDER_ID), AssetClass::Etf, "SPY"),
+                EventKind::Bar(BarInterval::OneMinute),
+            ),
+        ];
+        for (stream_feed, state) in [
+            (AlpacaStreamFeed::Iex, MarketDataState::Realtime),
+            (AlpacaStreamFeed::Sip, MarketDataState::Realtime),
+            (AlpacaStreamFeed::DelayedSip, MarketDataState::Delayed),
+            (AlpacaStreamFeed::Test, MarketDataState::Realtime),
+        ] {
+            let connector = StockConnector { stream_feed };
+            check_applied_sets_report::<StockSubscriptionList>(
+                |stream| connector.upstream(stream),
+                &pairs,
+                state,
+            )
+            .await;
         }
     }
 }

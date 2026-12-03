@@ -89,14 +89,18 @@ integer support (Rust `serde_json` does; JS needs a BigInt-aware parser).
 `datamancer-client` is the supported consumer.
 
 Tagged JSON, `type` field, snake_case: `trade`, `quote`, `bar`, `gap`,
-`subscription_changed`, `session_closing`.
+`subscription_changed`, `market_data_state`, `session_closing`.
+
+A client that does not know a frame type (for example one built before
+`market_data_state` existed) skips the frame, and sees its `seq` slot as a
+hole with no `gap`.
 
 Control routing matches the iceoryx2 transport's rule: connection-scoped
 controls (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are
 **suppressed** from the event stream (`to_wire` returns `None`) — a client
-reads connectivity via the `snapshot` reply instead. Per-symbol `Gap` and
-`SubscriptionChanged`, and the terminal `SessionClosing`, are carried on the
-stream.
+reads connectivity via the `snapshot` reply instead. Per-symbol `Gap`,
+`SubscriptionChanged` and `MarketDataState`, and the terminal
+`SessionClosing`, are carried on the stream.
 
 ## Backpressure
 

@@ -385,6 +385,7 @@ impl LiveStats {
                 | ControlKind::ProviderDisconnected { .. }
                 | ControlKind::ProviderError { .. }
                 | ControlKind::SubscriptionChanged { .. }
+                | ControlKind::MarketDataState { .. }
                 | ControlKind::SessionClosing => {}
             },
             _ => {}
@@ -670,6 +671,8 @@ struct Referrer {
     awaits_seed: bool,
     /// The [`FanOut::subscription_changes`] count replayed to it at its add.
     subscription_changes: u64,
+    /// The [`FanOut::data_state_changes`] count replayed to it at its add.
+    data_state_changes: u64,
     /// The [`FanOut::connection_changes`] count at its add.
     connection_changes: u64,
 }
@@ -687,6 +690,7 @@ impl Referrer {
             free_at_wait: 0,
             awaits_seed: false,
             subscription_changes: 0,
+            data_state_changes: 0,
             connection_changes: 0,
         }
     }
@@ -842,9 +846,22 @@ impl From<mpsc::error::TrySendError<MarketEvent>> for Refused {
     }
 }
 
+/// Pass `tx` each cached event present, in `seq` order (best-effort).
+fn replay_in_seq_order<const N: usize>(
+    tx: &mpsc::Sender<MarketEvent>,
+    cached: [Option<&MarketEvent>; N],
+) {
+    let mut cached: Vec<&MarketEvent> = cached.into_iter().flatten().collect();
+    cached.sort_by_key(|ev| ev.seq());
+    for ev in cached {
+        let _ = tx.try_send(ev.clone());
+    }
+}
+
 /// Whether `newer` replaces `older` as an owed control: a connect or disconnect
 /// replaces the provider's last one, a fan-out `ProviderError` the provider's
-/// last fan-out error, and a `SubscriptionChanged` the instrument's. A
+/// last fan-out error, a `SubscriptionChanged` the instrument's, and a
+/// `MarketDataState` its pair's. A
 /// subscription error is never replaced, and never replaces one: it has no
 /// copy elsewhere (only the oldest past [`SEAM_CONTROL_CAP`] owed goes, see
 /// [`Referrer::owe`]).
@@ -873,6 +890,9 @@ fn supersedes(newer: &ControlKind, older: &ControlKind) -> bool {
             ControlKind::SubscriptionChanged { instrument: a, .. },
             ControlKind::SubscriptionChanged { instrument: b, .. },
         ) => a == b,
+        (ControlKind::MarketDataState { .. }, ControlKind::MarketDataState { .. }) => {
+            newer.pair() == older.pair()
+        }
         (ControlKind::SessionClosing, ControlKind::SessionClosing) => true,
         _ => connection_provider(newer)
             .is_some_and(|provider| connection_provider(older) == Some(provider)),
@@ -949,6 +969,12 @@ pub(crate) struct FanOut {
     last_subscription_changed: Option<MarketEvent>,
     /// How many times [`Self::last_subscription_changed`] has been set.
     subscription_changes: u64,
+    /// Last `MarketDataState` (a real, source-stamped event), replayed to
+    /// each new subscriber with [`Self::last_subscription_changed`], in
+    /// `seq` order, so a late join sees the pair's data state too.
+    last_data_state: Option<MarketEvent>,
+    /// How many times [`Self::last_data_state`] has been set.
+    data_state_changes: u64,
     /// Last `ProviderConnected` or `ProviderDisconnected`, replayed at
     /// [`Self::seed_settled`] to a referrer that waited through it.
     last_connection: Option<MarketEvent>,
@@ -969,6 +995,8 @@ impl FanOut {
             room_at_wait: false,
             last_subscription_changed: None,
             subscription_changes: 0,
+            last_data_state: None,
+            data_state_changes: 0,
             last_connection: None,
             connection_changes: 0,
             had_subscriber: false,
@@ -976,9 +1004,10 @@ impl FanOut {
         }
     }
 
-    /// Add a referrer, replaying the cached subscription state to it. One that
-    /// `awaits_seed` is passed nothing further until [`Self::seed_settled`]
-    /// replays what it missed of the subscription and connection state.
+    /// Add a referrer, replaying the cached data state and subscription
+    /// state to it, in `seq` order. One that `awaits_seed` is passed nothing
+    /// further until [`Self::seed_settled`] replays what it missed of the
+    /// data, subscription and connection state.
     pub(crate) fn add(
         &mut self,
         id: SubscriberId,
@@ -986,15 +1015,19 @@ impl FanOut {
         awaits_seed: bool,
     ) {
         self.had_subscriber = true;
-        // Replay the cached subscription state to the joiner (best-effort).
-        if let Some(ev) = &self.last_subscription_changed {
-            let _ = sender.try_send(ev.clone());
-        }
+        replay_in_seq_order(
+            &sender,
+            [
+                self.last_data_state.as_ref(),
+                self.last_subscription_changed.as_ref(),
+            ],
+        );
         self.subscribers.insert(
             id,
             Referrer {
                 awaits_seed,
                 subscription_changes: self.subscription_changes,
+                data_state_changes: self.data_state_changes,
                 connection_changes: self.connection_changes,
                 ..Referrer::new(sender)
             },
@@ -1004,28 +1037,27 @@ impl FanOut {
 
     /// The seed was delivered, resolved empty, or is about to be beaten by a
     /// data event: every referrer is passed what follows. One that waited is
-    /// first passed the cached subscription state and connection state, each
-    /// if it changed while it waited, in `seq` order.
+    /// first passed the cached data state, subscription state and connection
+    /// state, each if it changed while it waited, in `seq` order.
     pub(crate) fn seed_settled(&mut self) {
         for referrer in self.subscribers.values_mut() {
             if !std::mem::take(&mut referrer.awaits_seed) {
                 continue;
             }
-            let mut missed: Vec<&MarketEvent> = Vec::with_capacity(2);
-            if referrer.subscription_changes != self.subscription_changes
-                && let Some(ev) = &self.last_subscription_changed
-            {
-                missed.push(ev);
-            }
-            if referrer.connection_changes != self.connection_changes
-                && let Some(ev) = &self.last_connection
-            {
-                missed.push(ev);
-            }
-            missed.sort_by_key(|ev| ev.seq());
-            for ev in missed {
-                let _ = referrer.tx.try_send(ev.clone());
-            }
+            replay_in_seq_order(
+                &referrer.tx,
+                [
+                    self.last_data_state
+                        .as_ref()
+                        .filter(|_| referrer.data_state_changes != self.data_state_changes),
+                    self.last_subscription_changed
+                        .as_ref()
+                        .filter(|_| referrer.subscription_changes != self.subscription_changes),
+                    self.last_connection
+                        .as_ref()
+                        .filter(|_| referrer.connection_changes != self.connection_changes),
+                ],
+            );
         }
     }
 
@@ -1181,24 +1213,28 @@ impl FanOut {
     }
 
     /// Deliver one fully-stamped event to every referrer. Caches a
-    /// `SubscriptionChanged { active: true }` for late-join replay. Removes any
-    /// referrer whose channel has closed.
+    /// `SubscriptionChanged { active: true }` and a `MarketDataState` for
+    /// late-join replay. Removes any referrer whose channel has closed.
     pub(crate) fn fanout(&mut self, ev: &MarketEvent) {
-        if let MarketEvent::Control(Control {
-            kind: ControlKind::SubscriptionChanged { active: true, .. },
-            ..
-        }) = ev
-        {
-            self.last_subscription_changed = Some(ev.clone());
-            self.subscription_changes += 1;
-        }
-        if let MarketEvent::Control(Control {
-            kind: ControlKind::ProviderConnected { .. } | ControlKind::ProviderDisconnected { .. },
-            ..
-        }) = ev
-        {
-            self.last_connection = Some(ev.clone());
-            self.connection_changes += 1;
+        if let MarketEvent::Control(Control { kind, .. }) = ev {
+            let cache = match kind {
+                ControlKind::SubscriptionChanged { active: true, .. } => Some((
+                    &mut self.last_subscription_changed,
+                    &mut self.subscription_changes,
+                )),
+                ControlKind::MarketDataState { .. } => {
+                    Some((&mut self.last_data_state, &mut self.data_state_changes))
+                }
+                ControlKind::ProviderConnected { .. }
+                | ControlKind::ProviderDisconnected { .. } => {
+                    Some((&mut self.last_connection, &mut self.connection_changes))
+                }
+                _ => None,
+            };
+            if let Some((last, changes)) = cache {
+                *last = Some(ev.clone());
+                *changes += 1;
+            }
         }
         let mut dead: Vec<SubscriberId> = Vec::new();
         for (id, r) in &mut self.subscribers {
@@ -1271,6 +1307,18 @@ struct DroppedSpan {
     provider: String,
 }
 
+/// What a [`ClientRing::push`] evicted.
+pub(crate) struct Evicted {
+    /// The evicted event.
+    event: MarketEvent,
+    /// The provider it came from.
+    provider: String,
+    /// How many events the client has missed by it: none for a
+    /// `MarketDataState` the ring keeps for the flush, and one more than
+    /// its own when it also made the ring forget a kept state.
+    missed: u64,
+}
+
 /// Bounded per-client FIFO with **per-instrument** loss accounting.
 ///
 /// A single per-client ring backs the multiplexed stream, but overflow must not
@@ -1279,10 +1327,21 @@ struct DroppedSpan {
 /// `seq` (the hole start). Flush emits one `Control::Gap` per affected
 /// instrument in first-evicted-`seq` order, then replays survivors in arrival
 /// order — neither is renumbered (events are already source-stamped).
+///
+/// An evicted `MarketDataState` is not lost: the ring keeps the last one per
+/// `(instrument, kind)` pair and hands it over on flush with its original
+/// `seq`, ordered by `seq` among the `Gap`s and ahead of the survivors, so
+/// within one subscription each pair's `seq` still rises. A kept state is
+/// forgotten once the `SubscriptionChanged` that ended its pair's
+/// subscription has reached the ring, whether the ring evicts it or still
+/// holds it at the flush: a later subscription of the pair starts its `seq`
+/// over. Other evicted controls are gone.
 pub(crate) struct ClientRing {
     capacity: usize,
     buf: VecDeque<(MarketEvent, String)>,
     dropped: HashMap<Instrument, DroppedSpan>,
+    /// The last evicted `MarketDataState` of each pair, with its provider.
+    states: HashMap<(Instrument, EventKind), (MarketEvent, String)>,
 }
 
 impl ClientRing {
@@ -1291,26 +1350,45 @@ impl ClientRing {
             capacity: capacity.max(1),
             buf: VecDeque::new(),
             dropped: HashMap::new(),
+            states: HashMap::new(),
         }
     }
 
-    /// Push one event; returns the oldest, with its provider, if this
-    /// evicted it (overflow).
-    pub(crate) fn push(
-        &mut self,
-        ev: MarketEvent,
-        provider: String,
-    ) -> Option<(MarketEvent, String)> {
+    /// Push one event; returns the oldest if this evicted it (overflow).
+    pub(crate) fn push(&mut self, ev: MarketEvent, provider: String) -> Option<Evicted> {
         let evicted = if self.buf.len() == self.capacity {
             self.buf.pop_front()
         } else {
             None
         };
-        if let Some((evicted, evicted_provider)) = &evicted {
-            self.note_drop(evicted, evicted_provider);
-        }
+        let evicted = evicted.map(|(event, provider)| {
+            let missed = self.note_drop(&event, &provider);
+            Evicted {
+                event,
+                provider,
+                missed,
+            }
+        });
         self.buf.push_back((ev, provider));
         evicted
+    }
+
+    /// Forget a pair's kept data state when the evicted `ev` ended the
+    /// pair's subscription. The ring evicts in arrival order, so whatever it
+    /// kept for the pair came before that end, and a later subscription of
+    /// the pair is a new session whose `seq` starts over: the ended one's
+    /// state must not open its stream. Returns whether a state was
+    /// forgotten: the flush will not deliver it, so the client has missed it.
+    fn end_kept_state(&mut self, ev: &MarketEvent) -> bool {
+        if let MarketEvent::Control(Control {
+            kind: control @ ControlKind::SubscriptionChanged { active: false, .. },
+            ..
+        }) = ev
+            && let Some((instrument, kind)) = control.pair()
+        {
+            return self.states.remove(&(instrument.clone(), kind)).is_some();
+        }
+        false
     }
 
     /// Remove the buffered copy of fan-out `id` from `provider`, if any.
@@ -1329,9 +1407,38 @@ impl ClientRing {
 
     /// Extend the dropped span for the evicted event's instrument. Data events
     /// count as `[ts, ts+1)`; an evicted `Control::Gap` contributes its embedded
-    /// span (and its own provider id). Non-instrument controls are skipped —
-    /// they are coalesced upstream and carry no market-data span.
-    fn note_drop(&mut self, ev: &MarketEvent, provider: &str) {
+    /// span (and its own provider id). An evicted `MarketDataState` replaces
+    /// its pair's kept one: the ring evicts in arrival order, so it is the
+    /// pair's latest. Other controls are skipped — they are coalesced
+    /// upstream and carry no market-data span.
+    ///
+    /// Returns how many events the client has missed by this eviction. A
+    /// `MarketDataState` that is the first its pair keeps counts none, since
+    /// the flush still delivers it; one that replaces a kept one counts the
+    /// older. Any other event counts itself, and a kept state it made the
+    /// ring forget.
+    fn note_drop(&mut self, ev: &MarketEvent, provider: &str) -> u64 {
+        let forgotten = self.end_kept_state(ev);
+        u64::from(forgotten) + u64::from(self.note_evicted(ev, provider))
+    }
+
+    /// [`Self::note_drop`] for the evicted event itself: whether the client
+    /// has missed it, or the kept state it replaced.
+    fn note_evicted(&mut self, ev: &MarketEvent, provider: &str) -> bool {
+        if let MarketEvent::Control(Control {
+            kind: control @ ControlKind::MarketDataState { .. },
+            ..
+        }) = ev
+            && let Some((instrument, kind)) = control.pair()
+        {
+            return self
+                .states
+                .insert(
+                    (instrument.clone(), kind),
+                    (ev.clone(), provider.to_string()),
+                )
+                .is_some();
+        }
         let (instrument, from, to, gap_provider) = match ev {
             MarketEvent::Control(Control {
                 kind:
@@ -1349,10 +1456,10 @@ impl ClientRing {
             ),
             MarketEvent::Trade(_) | MarketEvent::Quote(_) | MarketEvent::Bar(_) => {
                 let Some(instrument) = data_instrument(ev) else {
-                    return;
+                    return true;
                 };
                 let Some(ts) = data_source_ts(ev) else {
-                    return;
+                    return true;
                 };
                 (
                     instrument,
@@ -1361,7 +1468,7 @@ impl ClientRing {
                     provider.to_string(),
                 )
             }
-            _ => return,
+            _ => return true,
         };
         let seq = ev.seq().unwrap_or(Seq::SYNTHETIC);
         match self.dropped.get_mut(&instrument) {
@@ -1383,6 +1490,52 @@ impl ClientRing {
                 );
             }
         }
+        true
+    }
+
+    /// What the ring hands a re-attaching consumer, each event with its
+    /// provider: one `Gap` per affected instrument and each pair's last
+    /// evicted `MarketDataState`, in `seq` order, then the survivors in
+    /// arrival order. Within one subscription of a pair everything evicted
+    /// came before every survivor, so the pair's `seq` rises. A `Gap` names
+    /// an instrument and outlives a subscription that ended while the client
+    /// was detached, so a pair subscribed again in that time can be handed
+    /// the earlier subscription's `Gap` among the later one's events.
+    ///
+    /// A kept state whose pair's subscription ended in a survivor is not
+    /// handed over: the ring evicts in arrival order, so that state came
+    /// before the end. Returns, beside the events, how many such states the
+    /// client has missed.
+    fn drain(mut self) -> (VecDeque<(MarketEvent, String)>, u64) {
+        let buf = std::mem::take(&mut self.buf);
+        let forgotten = buf
+            .iter()
+            .map(|(ev, _)| u64::from(self.end_kept_state(ev)))
+            .sum();
+        self.buf = buf;
+        let states: Vec<_> = self.states.drain().map(|(_, kept)| kept).collect();
+        let (gaps, events) = self.into_parts();
+        let mut drained: Vec<_> = gaps
+            .into_iter()
+            .map(|(first_seq, instrument, span, provider)| {
+                let gap = MarketEvent::Control(Control {
+                    source_ts: span.from_source_ts,
+                    rx_ts: span.from_source_ts,
+                    seq: first_seq,
+                    kind: ControlKind::Gap {
+                        provider: provider.clone(),
+                        instrument,
+                        span,
+                    },
+                });
+                (gap, provider)
+            })
+            .collect();
+        drained.extend(states);
+        drained.sort_by_key(|(ev, _)| ev.seq());
+        let mut drained = VecDeque::from(drained);
+        drained.extend(events);
+        (drained, forgotten)
     }
 
     /// `(gaps, events)`. Gaps are `(first_seq, instrument, span, provider)`
@@ -1525,6 +1678,11 @@ struct ClientController {
     /// client's own controls. The run loop delivers them as the sink has room.
     backlog: VecDeque<(MarketEvent, String)>,
     ring_capacity: usize,
+    /// How many events the last flushed ring handed the backlog. A drained
+    /// ring may exceed `ring_capacity` (a gap per instrument, a kept state per
+    /// pair), so client-local controls are bounded on top of whichever is
+    /// larger.
+    flushed: usize,
     seen_provider_state: HashMap<String, ConnState>,
     /// The fan-out ids delivered per provider: a substream can carry an old
     /// copy later, including one it joined with in flight.
@@ -1619,6 +1777,14 @@ impl ClientController {
                 true
             }
             ClientCommand::Take(reply) => {
+                // What was queued while detached reaches the ring before it
+                // drains, as the loop would have delivered it, so the drain
+                // sees a subscription's end however the loop was scheduled.
+                if matches!(self.sink, ClientSink::Detached(_)) {
+                    while let Some((ev, provider)) = self.backlog.pop_front() {
+                        self.deliver(ev, provider).await;
+                    }
+                }
                 match self.prepare_attach() {
                     Ok((rx, prior)) => {
                         let _ = reply.send(Ok(rx));
@@ -1712,7 +1878,7 @@ impl ClientController {
     }
 
     /// Route one substream event into the per-client stream. Per-symbol controls
-    /// (`Gap`, `SubscriptionChanged`) ride through unchanged; connection-scoped
+    /// (`Gap`, `SubscriptionChanged`, `MarketDataState`) ride through unchanged; connection-scoped
     /// controls are coalesced so each distinct transition appears once;
     /// `SessionClosing` from a substream is suppressed (the client emits its own
     /// on `close`). **No `seq` stamping, no sorting** — arrival order across
@@ -1758,6 +1924,7 @@ impl ClientController {
                 }
                 ControlKind::ProviderError { .. }
                 | ControlKind::SubscriptionChanged { .. }
+                | ControlKind::MarketDataState { .. }
                 | ControlKind::Gap { .. } => {}
             }
         }
@@ -1778,7 +1945,8 @@ impl ClientController {
     /// Queue a client-local control. Past [`CONTROL_BACKLOG`] on top of a
     /// drained ring the consumer has stopped reading, and the control is lost.
     fn queue_control(&mut self, ev: MarketEvent, provider: String) {
-        if self.backlog.len() < self.ring_capacity.saturating_add(CONTROL_BACKLOG) {
+        let drained = self.ring_capacity.max(self.flushed);
+        if self.backlog.len() < drained.saturating_add(CONTROL_BACKLOG) {
             self.backlog.push_back((ev, provider));
             self.sync_occupancy();
         }
@@ -1798,32 +1966,32 @@ impl ClientController {
         if matches!(self.sink, ClientSink::Attached(_)) {
             self.sink = ClientSink::Detached(ClientRing::new(self.ring_capacity));
         }
-        let (evicted, occupancy) = if let ClientSink::Detached(ring) = &mut self.sink {
+        let (missed, occupancy) = if let ClientSink::Detached(ring) = &mut self.sink {
             let evicted = ring.push(ev, provider);
             // A fan-out error the ring evicts was never delivered: forget its
             // id, so a later copy on another subscription is delivered.
-            if let Some((
-                MarketEvent::Control(Control {
-                    kind:
-                        ControlKind::ProviderError {
-                            origin: ErrorOrigin::Fanout(id),
-                            ..
-                        },
-                    ..
-                }),
-                evicted_provider,
-            )) = &evicted
+            if let Some(Evicted {
+                event:
+                    MarketEvent::Control(Control {
+                        kind:
+                            ControlKind::ProviderError {
+                                origin: ErrorOrigin::Fanout(id),
+                                ..
+                            },
+                        ..
+                    }),
+                provider: evicted_provider,
+                ..
+            }) = &evicted
                 && let Some(delivered) = self.delivered_fanouts.get_mut(evicted_provider)
             {
                 delivered.forget(*id);
             }
-            (evicted.is_some(), ring.len())
+            (evicted.map_or(0, |e| e.missed), ring.len())
         } else {
-            (false, 0)
+            (0, 0)
         };
-        if evicted {
-            self.stats.record_drops(1);
-        }
+        self.stats.record_drops(missed);
         self.stats.set_occupancy(occupancy);
     }
 
@@ -1853,28 +2021,13 @@ impl ClientController {
     }
 
     /// Drain a detached ring on re-attach: one `Gap` per affected instrument
-    /// (first-evicted-`seq` order), then survivors in arrival order. Replayed
-    /// events keep their source-stamped `seq` — the eviction `Gap` rides the
-    /// first-evicted slot.
+    /// and each pair's last evicted `MarketDataState` (in `seq` order), then
+    /// survivors in arrival order. Replayed events keep their source-stamped
+    /// `seq` — the eviction `Gap` rides the first-evicted slot.
     fn flush_ring(&mut self, ring: ClientRing) {
-        let (gaps, events) = ring.into_parts();
-        let mut drained: VecDeque<_> = gaps
-            .into_iter()
-            .map(|(first_seq, instrument, span, provider)| {
-                let gap = MarketEvent::Control(Control {
-                    source_ts: span.from_source_ts,
-                    rx_ts: span.from_source_ts,
-                    seq: first_seq,
-                    kind: ControlKind::Gap {
-                        provider: provider.clone(),
-                        instrument,
-                        span,
-                    },
-                });
-                (gap, provider)
-            })
-            .collect();
-        drained.extend(events);
+        let (mut drained, forgotten) = ring.drain();
+        self.stats.record_drops(forgotten);
+        self.flushed = drained.len();
         drained.append(&mut self.backlog);
         self.backlog = drained;
         self.sync_occupancy();
@@ -2155,6 +2308,7 @@ pub(crate) fn spawn_client(
         sink: ClientSink::Detached(ClientRing::new(ring_capacity)),
         backlog: VecDeque::new(),
         ring_capacity,
+        flushed: 0,
         seen_provider_state: HashMap::new(),
         delivered_fanouts: HashMap::new(),
         stats,
@@ -2308,9 +2462,12 @@ impl ClientSession {
     /// Take the multiplexed event stream. Multi-shot: dropping the stream
     /// detaches the consumer (events buffer into the per-client resume ring); a
     /// later call re-attaches, first surfacing one `Gap` per affected instrument
-    /// for anything the buffer evicted. Events still unread in a dropped
+    /// for anything the buffer evicted and each pair's last evicted
+    /// [`ControlKind::MarketDataState`], in `seq` order (the ordering and its
+    /// exceptions are on [`MarketEvent`]). Events still unread in a dropped
     /// stream's channel are lost with no `Gap`, and the next stream goes on
-    /// past their `seq` slots: drain before dropping to keep them.
+    /// past their `seq` slots: drain before dropping to keep them. A lost
+    /// [`ControlKind::MarketDataState`] is not told again.
     ///
     /// # Errors
     ///
@@ -2459,8 +2616,8 @@ mod live_stats_tests {
 mod client_ring_tests {
     use super::ClientRing;
     use datamancer_core::{
-        AssetClass, Control, ControlKind, GapSpan, Instrument, MarketEvent, Price, ProviderId, Seq,
-        Timestamp, Trade,
+        AssetClass, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState,
+        MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
@@ -2524,6 +2681,267 @@ mod client_ring_tests {
         assert_eq!(gaps[1].2.from_source_ts, Timestamp(200));
         assert_eq!(gaps[1].2.to_source_ts, Timestamp(201));
         assert_eq!(events.len(), 2);
+    }
+
+    fn data_state(symbol: &str, kind: EventKind, seq: u64, state: MarketDataState) -> MarketEvent {
+        MarketEvent::Control(Control {
+            source_ts: Timestamp(0),
+            rx_ts: Timestamp(0),
+            seq: Seq(seq),
+            kind: ControlKind::MarketDataState {
+                instrument: inst(symbol),
+                kind,
+                state,
+            },
+        })
+    }
+
+    /// AAPL trades' `SubscriptionChanged` from provider `p`.
+    fn sub(seq: u64, active: bool) -> MarketEvent {
+        MarketEvent::Control(Control {
+            source_ts: Timestamp(0),
+            rx_ts: Timestamp(0),
+            seq: Seq(seq),
+            kind: ControlKind::SubscriptionChanged {
+                provider: "p".to_string(),
+                instrument: inst("AAPL"),
+                kind: EventKind::Trade,
+                active,
+            },
+        })
+    }
+
+    /// What a drained ring hands the consumer, as `(seq, what)`.
+    fn drained(ring: ClientRing) -> Vec<(u64, String)> {
+        ring.drain()
+            .0
+            .into_iter()
+            .map(|(ev, _)| {
+                let what = match &ev {
+                    MarketEvent::Control(c) => match &c.kind {
+                        ControlKind::Gap { instrument, .. } => {
+                            format!("gap {}", instrument.symbol())
+                        }
+                        ControlKind::MarketDataState {
+                            instrument,
+                            kind,
+                            state,
+                            ..
+                        } => format!("state {} {kind:?} {state:?}", instrument.symbol()),
+                        other => format!("{other:?}"),
+                    },
+                    _ => "data".to_string(),
+                };
+                (ev.seq().unwrap().0, what)
+            })
+            .collect()
+    }
+
+    /// A detached ring that evicts a pair's state, the provider's disconnect
+    /// and the hub's `Unknown` that ends the state, while another provider's
+    /// pair keeps flowing, hands over the `Unknown` as the pair's state, not
+    /// the ended one.
+    #[test]
+    fn a_ring_hands_over_the_unknown_that_ended_an_evicted_state() {
+        let mut ring = ClientRing::new(2);
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Realtime),
+            "p".to_string(),
+        );
+        ring.push(
+            MarketEvent::Control(Control {
+                source_ts: Timestamp(0),
+                rx_ts: Timestamp(0),
+                seq: Seq(1),
+                kind: ControlKind::ProviderDisconnected {
+                    provider: "p".to_string(),
+                    reason: "reset".to_string(),
+                    cause: datamancer_core::DisconnectCause::Error,
+                },
+            }),
+            "p".to_string(),
+        );
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 2, MarketDataState::Unknown),
+            "p".to_string(),
+        );
+        for seq in 0..3 {
+            let mut ev = trade("MSFT", 100 + i64::try_from(seq).unwrap(), seq);
+            if let MarketEvent::Trade(t) = &mut ev {
+                t.instrument =
+                    Instrument::new(ProviderId::from_static("q"), AssetClass::Equity, "MSFT");
+            }
+            ring.push(ev, "q".to_string());
+        }
+        let states: Vec<String> = drained(ring)
+            .into_iter()
+            .map(|(_, what)| what)
+            .filter(|what| what.starts_with("state AAPL"))
+            .collect();
+        assert_eq!(states, ["state AAPL Trade Unknown"]);
+    }
+
+    /// A detached ring that overflows on a busy pair evicts the pair's
+    /// state, which came first; the flush still hands over the pair's last
+    /// state, in `seq` order with the `Gap`, ahead of the survivors.
+    #[test]
+    fn an_overflowing_ring_keeps_a_pairs_last_data_state() {
+        let mut ring = ClientRing::new(2);
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Delayed),
+            "p".to_string(),
+        );
+        for seq in 1..=4 {
+            ring.push(
+                trade("AAPL", 100 * i64::try_from(seq).unwrap(), seq),
+                "p".to_string(),
+            );
+        }
+        assert_eq!(
+            drained(ring),
+            [
+                (0, "state AAPL Trade Delayed".to_string()),
+                (1, "gap AAPL".to_string()),
+                (3, "data".to_string()),
+                (4, "data".to_string()),
+            ]
+        );
+    }
+
+    /// A pair's subscription ends and a new one begins while the client is
+    /// detached, so the pair's `seq` starts over. Once the ring evicts the
+    /// first subscription's `active: false`, the state it kept from that
+    /// subscription is forgotten, and the pair's `seq` rises across the
+    /// drain.
+    #[test]
+    fn an_ended_subscriptions_kept_state_does_not_open_the_next_one() {
+        let mut ring = ClientRing::new(3);
+        // First subscription: state, active, then a reconnect re-tells the
+        // state (seq 4).
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Realtime),
+            "p".to_string(),
+        );
+        ring.push(sub(1, true), "p".to_string());
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 4, MarketDataState::Realtime),
+            "p".to_string(),
+        );
+        // The client's own unsubscribe control (synthetic).
+        ring.push(sub(u64::MAX, false), "p".to_string());
+        // Second subscription, a new authoritative session from seq 0.
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Delayed),
+            "p".to_string(),
+        );
+        ring.push(sub(1, true), "p".to_string());
+        ring.push(trade("AAPL", 100, 2), "p".to_string());
+        let seqs: Vec<u64> = drained(ring)
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .filter(|seq| *seq != u64::MAX)
+            .collect();
+        assert!(
+            seqs.windows(2).all(|w| w[0] < w[1]),
+            "the pair's seq falls across the drain: {seqs:?}"
+        );
+    }
+
+    /// Of two evicted states of one pair the later is kept, each pair keeps
+    /// its own, and an evicted state that came after evicted data follows
+    /// the `Gap`, so each pair's `seq` still rises.
+    #[test]
+    fn a_ring_keeps_the_last_data_state_of_each_pair() {
+        let mut ring = ClientRing::new(1);
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Delayed),
+            "p".to_string(),
+        );
+        ring.push(trade("AAPL", 100, 1), "p".to_string());
+        ring.push(
+            data_state("AAPL", EventKind::Trade, 2, MarketDataState::Realtime),
+            "p".to_string(),
+        );
+        ring.push(
+            data_state("AAPL", EventKind::Quote, 0, MarketDataState::Delayed),
+            "p".to_string(),
+        );
+        ring.push(trade("AAPL", 300, 3), "p".to_string());
+        assert_eq!(
+            drained(ring),
+            [
+                (0, "state AAPL Quote Delayed".to_string()),
+                (1, "gap AAPL".to_string()),
+                (2, "state AAPL Trade Realtime".to_string()),
+                (3, "data".to_string()),
+            ]
+        );
+    }
+
+    /// A pair whose subscription ended while the client was detached loses
+    /// its evicted state even when the end itself is still in the ring at
+    /// the flush, and the client is counted as having missed it.
+    #[test]
+    fn an_ended_subscriptions_evicted_state_is_gone_when_its_end_survives() {
+        let mut ring = ClientRing::new(2);
+        let mut missed = 0;
+        for ev in [
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Delayed),
+            trade("AAPL", 100, 1),
+            trade("AAPL", 200, 2),
+            sub(u64::MAX, false),
+        ] {
+            missed += ring.push(ev, "p".to_string()).map_or(0, |e| e.missed);
+        }
+        let (events, forgotten) = ring.drain();
+        let states = events
+            .iter()
+            .filter(|(ev, _)| {
+                matches!(
+                    ev,
+                    MarketEvent::Control(Control {
+                        kind: ControlKind::MarketDataState { .. },
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(
+            states, 0,
+            "the ended subscription's evicted state was delivered"
+        );
+        assert_eq!(
+            missed + forgotten,
+            2,
+            "the evicted trade and the forgotten state"
+        );
+    }
+
+    /// A kept state the ring later forgets, when it evicts its pair's
+    /// `active: false`, is never delivered, so that eviction counts it:
+    /// every pushed event is either drained or counted as missed.
+    #[test]
+    fn a_forgotten_kept_state_is_counted_as_missed() {
+        let mut ring = ClientRing::new(1);
+        let pushed = [
+            data_state("AAPL", EventKind::Trade, 0, MarketDataState::Delayed),
+            sub(1, true),
+            sub(u64::MAX, false),
+            sub(1, true),
+        ];
+        let total = pushed.len() as u64;
+        let mut missed = 0;
+        for ev in pushed {
+            missed += ring.push(ev, "p".to_string()).map_or(0, |e| e.missed);
+        }
+        let (events, forgotten) = ring.drain();
+        let delivered = events.len() as u64;
+        let missed = missed + forgotten;
+        assert_eq!(
+            delivered + missed,
+            total,
+            "pushed {total}, delivered {delivered}, counted missed {missed}"
+        );
     }
 
     #[test]
@@ -2597,7 +3015,8 @@ mod fanout_tests {
 
     use super::{FanOut, SEAM_CONTROL_CAP, SubscriberId};
     use datamancer_core::{
-        AssetClass, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
+        AssetClass, ControlKind, Instrument, MarketDataState, MarketEvent, Price, ProviderId, Seq,
+        Timestamp, Trade,
     };
     use tokio::sync::mpsc;
 
@@ -2711,6 +3130,11 @@ mod fanout_tests {
     ) -> Vec<(u64, &'static str)> {
         while rx.try_recv().is_ok() {}
         fanout.fanout(next);
+        received(rx)
+    }
+
+    /// What `rx` holds, as `(seq, what)`.
+    fn received(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<(u64, &'static str)> {
         let mut got = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             let what = match &ev {
@@ -2721,6 +3145,18 @@ mod fanout_tests {
                     ControlKind::ProviderError { .. } => "error",
                     ControlKind::SubscriptionChanged { active: true, .. } => "active",
                     ControlKind::SubscriptionChanged { active: false, .. } => "inactive",
+                    ControlKind::MarketDataState {
+                        state: MarketDataState::Realtime,
+                        ..
+                    } => "realtime",
+                    ControlKind::MarketDataState {
+                        state: MarketDataState::Delayed,
+                        ..
+                    } => "delayed",
+                    ControlKind::MarketDataState {
+                        state: MarketDataState::Unknown,
+                        ..
+                    } => "unknown",
                     _ => "other control",
                 },
                 _ => "data",
@@ -2728,6 +3164,127 @@ mod fanout_tests {
             got.push((ev.seq().unwrap().0, what));
         }
         got
+    }
+
+    fn data_state(seq: u64, state: MarketDataState) -> MarketEvent {
+        control(
+            seq,
+            ControlKind::MarketDataState {
+                instrument: inst("AAPL"),
+                kind: datamancer_core::EventKind::Trade,
+                state,
+            },
+        )
+    }
+
+    /// A joiner of a shared pair is replayed the pair's last data state,
+    /// then its subscription state.
+    #[test]
+    fn a_joiner_is_replayed_the_data_state_then_the_subscription_state() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&connected(0));
+        fanout.fanout(&data_state(1, MarketDataState::Delayed));
+        fanout.fanout(&subscription_changed(2, true));
+        fanout.fanout(&trade(3, 3));
+        let (joiner, mut joiner_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), joiner, false);
+        assert_eq!(received(&mut joiner_rx), [(1, "delayed"), (2, "active")]);
+    }
+
+    /// A data state told again after the subscription state, as after a
+    /// reconnect, replaces the cached one and is replayed after the
+    /// subscription state, in `seq` order.
+    #[test]
+    fn a_newer_data_state_is_replayed_after_the_subscription_state() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&data_state(1, MarketDataState::Delayed));
+        fanout.fanout(&subscription_changed(2, true));
+        fanout.fanout(&data_state(5, MarketDataState::Realtime));
+        let (joiner, mut joiner_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), joiner, false);
+        assert_eq!(received(&mut joiner_rx), [(2, "active"), (5, "realtime")]);
+    }
+
+    /// A pair's data state ends with its connection, in the `Unknown` the
+    /// hub tells the pair after the disconnect: a joiner after the drop is
+    /// replayed that, not the old state, whether it joins then or waited on
+    /// the seed through the drop.
+    #[test]
+    fn a_joiner_after_a_disconnect_is_told_the_state_ended() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        fanout.fanout(&data_state(1, MarketDataState::Realtime));
+        fanout.fanout(&subscription_changed(2, true));
+        fanout.fanout(&disconnected(3));
+        fanout.fanout(&data_state(4, MarketDataState::Unknown));
+        let (joiner, mut joiner_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(3), joiner, false);
+        assert_eq!(received(&mut joiner_rx), [(2, "active"), (4, "unknown")]);
+        fanout.seed_settled();
+        assert_eq!(
+            received(&mut waiter_rx),
+            [(2, "active"), (3, "disconnected"), (4, "unknown")]
+        );
+    }
+
+    /// A referrer whose channel stays full across a pair's state, the
+    /// disconnect, the hub's `Unknown` and the reconnect is owed the
+    /// `Unknown`, not the old state: the connect replacing the owed
+    /// disconnect does not leave the old state standing.
+    #[test]
+    fn an_owed_state_is_replaced_by_the_unknown_that_ends_it() {
+        let (mut fanout, mut rx) = full_referrer(4);
+        fanout.fanout(&data_state(2, MarketDataState::Realtime));
+        fanout.fanout(&disconnected(3));
+        fanout.fanout(&data_state(4, MarketDataState::Unknown));
+        fanout.fanout(&connected(5));
+        let got = drain_then(&mut fanout, &mut rx, &trade(6, 6));
+        assert!(
+            !got.iter().any(|(_, what)| *what == "realtime"),
+            "the old connection's state is not handed over: {got:?}"
+        );
+        assert!(got.contains(&(4, "unknown")), "{got:?}");
+    }
+
+    /// A joiner waiting on the seed, replayed the pair's state at its add,
+    /// is passed the `Unknown` that ended it when the seed settles, though
+    /// the connect has replaced the disconnect in the connection cache.
+    #[test]
+    fn a_seed_waiter_is_passed_the_unknown_that_ends_its_replayed_state() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&data_state(1, MarketDataState::Realtime));
+        fanout.fanout(&subscription_changed(2, true));
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        assert_eq!(received(&mut waiter_rx), [(1, "realtime"), (2, "active")]);
+        fanout.fanout(&disconnected(3));
+        fanout.fanout(&data_state(4, MarketDataState::Unknown));
+        fanout.fanout(&connected(5));
+        fanout.seed_settled();
+        assert_eq!(received(&mut waiter_rx), [(4, "unknown"), (5, "connected")]);
+    }
+
+    /// A joiner that waited on the seed is passed the data state it missed,
+    /// with the subscription state, in `seq` order.
+    #[test]
+    fn a_joiner_that_waited_on_the_seed_is_passed_the_data_state_it_missed() {
+        let mut fanout = FanOut::new();
+        let (joiner, mut joiner_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), joiner, true);
+        fanout.fanout(&data_state(1, MarketDataState::Delayed));
+        fanout.fanout(&subscription_changed(2, true));
+        assert!(received(&mut joiner_rx).is_empty(), "it waits on the seed");
+        fanout.seed_settled();
+        assert_eq!(received(&mut joiner_rx), [(1, "delayed"), (2, "active")]);
     }
 
     #[test]
@@ -2743,6 +3300,19 @@ mod fanout_tests {
         assert_eq!(
             drain_then(&mut fanout, &mut rx, &trade(3, 3)),
             [(2, "inactive"), (3, "data")]
+        );
+    }
+
+    /// A referrer whose channel stays full across two state controls for
+    /// one pair is owed one, the newer.
+    #[test]
+    fn a_newer_owed_data_state_replaces_the_older() {
+        let (mut fanout, mut rx) = full_referrer(2);
+        fanout.fanout(&data_state(2, MarketDataState::Delayed));
+        fanout.fanout(&data_state(3, MarketDataState::Realtime));
+        assert_eq!(
+            drain_then(&mut fanout, &mut rx, &trade(4, 4)),
+            [(3, "realtime"), (4, "data")]
         );
     }
 

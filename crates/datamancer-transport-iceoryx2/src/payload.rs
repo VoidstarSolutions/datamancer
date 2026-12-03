@@ -8,14 +8,14 @@
 //! Connection-scoped controls (`ProviderConnected`/`ProviderDisconnected`/
 //! `ProviderError`) are **suppressed** here — they ride the diagnostics plane
 //! only — so [`to_pod`] returns `None` for them. `SessionClosing` is a bare tag
-//! routed to [`SymbolId::CONNECTION`]; per-symbol `Gap`/`SubscriptionChanged`
-//! carry their real [`SymbolId`]. The `provider` string on those controls is
-//! recovered from the resolved [`Instrument`] (Alpaca-only), never carried on
-//! the hot path.
+//! routed to [`SymbolId::CONNECTION`]; per-symbol `Gap`/`SubscriptionChanged`/
+//! `MarketDataState` carry their real [`SymbolId`]. The `provider` string on
+//! `Gap` and `SubscriptionChanged` is recovered from the resolved
+//! [`Instrument`] (Alpaca-only), never carried on the hot path.
 
 use datamancer_core::{
-    Bar, BarInterval, Control, ControlKind, EventKind, GapSpan, Instrument, MarketEvent, Price,
-    Quantity, Quote, Seq, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState,
+    MarketEvent, Price, Quantity, Quote, Seq, Timestamp, Trade,
 };
 use iceoryx2::prelude::ZeroCopySend;
 
@@ -38,6 +38,56 @@ pub enum ControlTag {
     Gap = 0,
     SubscriptionChanged = 1,
     SessionClosing = 2,
+    /// The state of a pair's data, in field `a`; the pair's kind in `sub_kind`
+    /// and `interval`. A consumer decodes a payload through [`from_pod`], which
+    /// yields the typed state.
+    MarketDataState = 3,
+}
+
+/// `MarketDataState`'s wire values in field `a`: each state's value is its
+/// index here, read in both directions, so a state is encoded and decoded
+/// from this one table. A state missing from it fails to build
+/// ([`state_to_wire`]); a value past its end is read as unknown.
+const WIRE_STATES: [MarketDataState; 5] = [
+    MarketDataState::Realtime,
+    MarketDataState::Delayed,
+    MarketDataState::Frozen,
+    MarketDataState::Unknown,
+    MarketDataState::DelayedFrozen,
+];
+
+/// `state`'s index in [`WIRE_STATES`]; evaluated at build time, where a
+/// state the table lacks stops the build.
+const fn wire_value(state: MarketDataState) -> i64 {
+    let mut i = 0;
+    while i < WIRE_STATES.len() {
+        if WIRE_STATES[i] as u8 == state as u8 {
+            #[allow(clippy::cast_possible_wrap, reason = "the table has five entries")]
+            return i as i64;
+        }
+        i += 1;
+    }
+    panic!("a MarketDataState is missing from WIRE_STATES");
+}
+
+fn state_to_wire(state: MarketDataState) -> i64 {
+    // Exhaustive, so a new state must be given an arm, and each arm is
+    // checked against the table at build time.
+    match state {
+        MarketDataState::Realtime => const { wire_value(MarketDataState::Realtime) },
+        MarketDataState::Delayed => const { wire_value(MarketDataState::Delayed) },
+        MarketDataState::Frozen => const { wire_value(MarketDataState::Frozen) },
+        MarketDataState::Unknown => const { wire_value(MarketDataState::Unknown) },
+        MarketDataState::DelayedFrozen => const { wire_value(MarketDataState::DelayedFrozen) },
+    }
+}
+
+fn state_from_wire(a: i64) -> MarketDataState {
+    usize::try_from(a)
+        .ok()
+        .and_then(|i| WIRE_STATES.get(i))
+        .copied()
+        .unwrap_or_default()
 }
 
 const BAR_TAG_TRADE: u8 = 0;
@@ -95,9 +145,12 @@ pub struct DataPayload {
     pub kind: u8,
     /// [`ControlTag`] discriminant (only when `kind == Control`).
     pub control_tag: u8,
-    /// Bar interval tag (Bar variant) or `SubscriptionChanged`'s bar interval.
+    /// Bar interval tag (Bar variant), or the bar interval of
+    /// [`ControlKind::SubscriptionChanged`]'s or
+    /// [`ControlKind::MarketDataState`]'s kind.
     pub interval: u8,
-    /// `SubscriptionChanged`'s `EventKind` tag.
+    /// [`ControlKind::SubscriptionChanged`]'s or
+    /// [`ControlKind::MarketDataState`]'s [`EventKind`] tag.
     pub sub_kind: u8,
     /// `SubscriptionChanged`'s `active` flag (0/1).
     pub active: u8,
@@ -106,7 +159,9 @@ pub struct DataPayload {
     pub seq: u64,
     pub source_ts: i64,
     pub rx_ts: i64,
-    /// Trade price / Quote bid / Bar open / Gap `from_source_ts`.
+    /// Trade price / Quote bid / Bar open / Gap `from_source_ts` /
+    /// [`ControlKind::MarketDataState`]'s state (see
+    /// [`ControlTag::MarketDataState`]).
     pub a: i64,
     /// Quote ask / Bar high / Gap `to_source_ts`.
     pub b: i64,
@@ -216,34 +271,27 @@ fn control_to_pod(
     c: &Control,
     table: &mut SymbolTable,
 ) -> Result<Option<DataPayload>, InstrumentTooLong> {
+    let blank = |tag: ControlTag, symbol: SymbolId| {
+        let mut p = DataPayload::blank(
+            PayloadKind::Control,
+            symbol,
+            c.source_ts.0,
+            c.rx_ts.0,
+            c.seq.0,
+        );
+        p.control_tag = tag as u8;
+        p
+    };
     let payload = match &c.kind {
         // Connection-scoped, free-text: suppressed on the data plane.
         ControlKind::ProviderConnected { .. }
         | ControlKind::ProviderDisconnected { .. }
         | ControlKind::ProviderError { .. } => return Ok(None),
-        ControlKind::SessionClosing => {
-            let mut p = DataPayload::blank(
-                PayloadKind::Control,
-                SymbolId::CONNECTION,
-                c.source_ts.0,
-                c.rx_ts.0,
-                c.seq.0,
-            );
-            p.control_tag = ControlTag::SessionClosing as u8;
-            p
-        }
+        ControlKind::SessionClosing => blank(ControlTag::SessionClosing, SymbolId::CONNECTION),
         ControlKind::Gap {
             instrument, span, ..
         } => {
-            let symbol = table.intern(instrument)?;
-            let mut p = DataPayload::blank(
-                PayloadKind::Control,
-                symbol,
-                c.source_ts.0,
-                c.rx_ts.0,
-                c.seq.0,
-            );
-            p.control_tag = ControlTag::Gap as u8;
+            let mut p = blank(ControlTag::Gap, table.intern(instrument)?);
             p.a = span.from_source_ts.0;
             p.b = span.to_source_ts.0;
             p
@@ -254,19 +302,19 @@ fn control_to_pod(
             active,
             ..
         } => {
-            let symbol = table.intern(instrument)?;
-            let mut p = DataPayload::blank(
-                PayloadKind::Control,
-                symbol,
-                c.source_ts.0,
-                c.rx_ts.0,
-                c.seq.0,
-            );
-            p.control_tag = ControlTag::SubscriptionChanged as u8;
-            let (kind_tag, interval_tag) = event_kind_to_tags(*kind);
-            p.sub_kind = kind_tag;
-            p.interval = interval_tag;
+            let mut p = blank(ControlTag::SubscriptionChanged, table.intern(instrument)?);
+            (p.sub_kind, p.interval) = event_kind_to_tags(*kind);
             p.active = u8::from(*active);
+            p
+        }
+        ControlKind::MarketDataState {
+            instrument,
+            kind,
+            state,
+        } => {
+            let mut p = blank(ControlTag::MarketDataState, table.intern(instrument)?);
+            (p.sub_kind, p.interval) = event_kind_to_tags(*kind);
+            p.a = state_to_wire(*state);
             p
         }
     };
@@ -394,6 +442,17 @@ fn control_from_pod(
                 active: p.active != 0,
             }
         }
+        x if x == ControlTag::MarketDataState as u8 => {
+            let instrument = resolve(resolver, p.symbol)?.clone();
+            let kind =
+                tags_to_event_kind(p.sub_kind, p.interval).ok_or(FromPodError::BadDiscriminant)?;
+            let state = state_from_wire(p.a);
+            ControlKind::MarketDataState {
+                instrument,
+                kind,
+                state,
+            }
+        }
         _ => return Err(FromPodError::BadDiscriminant),
     };
     Ok(MarketEvent::Control(Control {
@@ -410,7 +469,8 @@ mod tests {
     use crate::symbol_table::{SymbolId, SymbolResolver, SymbolTable};
     use datamancer_core::{
         AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan,
-        Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
+        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
+        Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
@@ -421,15 +481,21 @@ mod tests {
         )
     }
 
-    /// Round-trip a logical event through `to_pod` -> `from_pod`, building a
-    /// resolver from the table's announcements.
-    fn round_trip(ev: &MarketEvent) -> MarketEvent {
+    /// `ev` through `to_pod`, and a resolver built from the table's
+    /// announcements.
+    fn encoded(ev: &MarketEvent) -> (DataPayload, SymbolResolver) {
         let mut table = SymbolTable::new();
         let pod = to_pod(ev, &mut table).unwrap().unwrap();
         let mut resolver = SymbolResolver::new();
         for a in table.announcements() {
             resolver.apply(&a).unwrap();
         }
+        (pod, resolver)
+    }
+
+    /// Round-trip a logical event through `to_pod` -> `from_pod`.
+    fn round_trip(ev: &MarketEvent) -> MarketEvent {
+        let (pod, resolver) = encoded(ev);
         from_pod(&pod, &resolver).unwrap()
     }
 
@@ -521,6 +587,109 @@ mod tests {
             },
         });
         assert_eq!(round_trip(&ev), ev);
+    }
+
+    #[test]
+    fn market_data_state_round_trips_each_state_in_field_a() {
+        // The values are fixed: a same-host peer of the same wire version reads them.
+        for (state, a) in [
+            (MarketDataState::Realtime, 0),
+            (MarketDataState::Delayed, 1),
+            (MarketDataState::Frozen, 2),
+            (MarketDataState::Unknown, 3),
+            (MarketDataState::DelayedFrozen, 4),
+        ] {
+            let ev = MarketEvent::Control(Control {
+                source_ts: Timestamp(1),
+                rx_ts: Timestamp(2),
+                seq: Seq(9),
+                kind: ControlKind::MarketDataState {
+                    instrument: inst("BTC/USD"),
+                    kind: EventKind::Trade,
+                    state,
+                },
+            });
+            let mut table = SymbolTable::new();
+            let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+            assert_eq!(pod.a, a, "{state:?}");
+            assert_ne!(pod.symbol, SymbolId::CONNECTION, "{state:?}");
+            assert_eq!(round_trip(&ev), ev, "{state:?}");
+        }
+    }
+
+    /// The state names its pair: the kind rides `sub_kind` and `interval`
+    /// as `SubscriptionChanged`'s does, and comes back for every kind.
+    #[test]
+    fn market_data_state_carries_its_kind() {
+        for kind in EventKind::enumerate() {
+            let ev = MarketEvent::Control(Control {
+                source_ts: Timestamp(1),
+                rx_ts: Timestamp(2),
+                seq: Seq(9),
+                kind: ControlKind::MarketDataState {
+                    instrument: inst("BTC/USD"),
+                    kind,
+                    state: MarketDataState::Delayed,
+                },
+            });
+            let mut table = SymbolTable::new();
+            let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+            assert_eq!(
+                (pod.sub_kind, pod.interval),
+                super::event_kind_to_tags(kind),
+                "{kind:?}"
+            );
+            assert_eq!(round_trip(&ev), ev, "{kind:?}");
+        }
+    }
+
+    /// A state control whose state field holds a value this build does not
+    /// know decodes to `Unknown`, and the stream goes on.
+    #[test]
+    fn market_data_state_with_an_unrecognised_value_decodes_to_unknown() {
+        let ev = MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(9),
+            kind: ControlKind::MarketDataState {
+                instrument: inst("BTC/USD"),
+                kind: EventKind::Trade,
+                state: MarketDataState::Delayed,
+            },
+        });
+        let (mut pod, resolver) = encoded(&ev);
+        let next = pod;
+        pod.a = 99;
+        let MarketEvent::Control(Control {
+            kind: ControlKind::MarketDataState { state, .. },
+            ..
+        }) = from_pod(&pod, &resolver).unwrap()
+        else {
+            panic!("not a state control");
+        };
+        assert_eq!(state, MarketDataState::Unknown);
+        assert_eq!(from_pod(&next, &resolver).unwrap(), ev);
+    }
+
+    /// A state control whose kind tags name no kind is a bad discriminant.
+    #[test]
+    fn market_data_state_with_a_bad_kind_is_a_bad_discriminant() {
+        let ev = MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(9),
+            kind: ControlKind::MarketDataState {
+                instrument: inst("BTC/USD"),
+                kind: EventKind::Bar(BarInterval::OneDay),
+                state: MarketDataState::Delayed,
+            },
+        });
+        let (mut pod, resolver) = encoded(&ev);
+        pod.interval = u8::MAX;
+        assert_eq!(
+            from_pod(&pod, &resolver),
+            Err(FromPodError::BadDiscriminant)
+        );
     }
 
     #[test]

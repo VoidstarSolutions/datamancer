@@ -350,6 +350,15 @@ fn describe_control(kind: &ControlKind) -> String {
             format!("ProviderError provider={provider} message={message}")
         }
         ControlKind::SessionClosing => "SessionClosing".to_string(),
+        ControlKind::MarketDataState {
+            instrument,
+            kind,
+            state,
+        } => format!(
+            "MarketDataState provider={} {} {kind:?} state={state:?}",
+            instrument.provider().as_str(),
+            instrument.symbol()
+        ),
     }
 }
 

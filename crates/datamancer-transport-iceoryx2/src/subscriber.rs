@@ -221,7 +221,7 @@ mod runtime {
 #[cfg(test)]
 mod tests {
     use super::HoldBuffer;
-    use crate::payload::to_pod;
+    use crate::payload::{ControlTag, PayloadKind, to_pod};
     use crate::symbol_table::SymbolTable;
     use datamancer_core::{
         AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
@@ -241,6 +241,29 @@ mod tests {
             price: Price(100),
             size: Quantity::from_raw(1),
         })
+    }
+
+    /// A control sample from a newer peer, its tag one past the last this
+    /// build knows, is dropped and the stream goes on: the next sample
+    /// still decodes.
+    #[test]
+    fn an_unknown_control_tag_is_skipped_not_fatal() {
+        let mut table = SymbolTable::new();
+        let mut buffer = HoldBuffer::new();
+        let mut unknown = to_pod(&trade("BTC/USD", 1), &mut table).unwrap().unwrap();
+        unknown.kind = PayloadKind::Control as u8;
+        unknown.control_tag = ControlTag::MarketDataState as u8 + 1;
+        let announcement = table.announcement(unknown.symbol).unwrap();
+        assert!(buffer.apply_announcement(&announcement).unwrap().is_empty());
+
+        assert!(
+            buffer.offer(unknown).is_empty(),
+            "no event for the unknown tag"
+        );
+        assert_eq!(buffer.held_len(), 0, "nor is it held");
+        let next = trade("BTC/USD", 2);
+        let pod = to_pod(&next, &mut table).unwrap().unwrap();
+        assert_eq!(buffer.offer(pod), vec![next], "the stream goes on");
     }
 
     #[test]

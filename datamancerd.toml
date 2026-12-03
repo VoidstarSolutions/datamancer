@@ -49,7 +49,7 @@ max_backfill_days = 7             # oldest start a client's live_backfill may as
 # ── Control surface + service naming ───────────────────────────────────────
 [server]
 admin_socket = "./.datamancerd/admin.sock"     # newline-JSON control socket; default: the per-user control.sock clients discover
-service_prefix = "datamancerd"                 # iceoryx2 service-name prefix: {prefix}/{boot_id}/v3/...
+service_prefix = "datamancerd"                 # iceoryx2 service-name prefix: {prefix}/{boot_id}/v{WIRE_VERSION}/...
 shutdown_timeout_secs = 30                      # bounds the graceful exit; at least 1
 max_concurrent_backfills = 2                    # client backfills fetching history at once
 

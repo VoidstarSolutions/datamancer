@@ -10,8 +10,8 @@
 //! routing rule; a remote client reads connectivity from the `snapshot` reply.
 
 use datamancer_core::{
-    Bar, Control, ControlKind, EventKind, GapSpan, Instrument, MarketEvent, Price, Quantity, Quote,
-    Seq, Timestamp, Trade,
+    Bar, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState, MarketEvent, Price,
+    Quantity, Quote, Seq, Timestamp, Trade,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,12 @@ use serde::{Deserialize, Serialize};
 /// whether it means whole units or raw 1e-9 units). History: v1 (implicit —
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
 /// as raw 1e-9 `Quantity` units.
+///
+/// A new frame `type` is not such a reinterpretation and does not change the
+/// token: a client that does not know the type skips the frame, and sees its
+/// `seq` slot as a hole. The same-host wire differs because its payload is
+/// positional: there a new control gives existing fields a new meaning, so
+/// its own version is bumped.
 ///
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the
@@ -84,6 +90,22 @@ pub enum EventFrame {
         seq: Seq,
         source_ts: Timestamp,
         rx_ts: Timestamp,
+    },
+    /// The [`MarketDataState`] of the data the instrument's provider sends
+    /// for the pair of `instrument` and `kind`.
+    MarketDataState {
+        /// The instrument whose data this describes; it names the provider.
+        instrument: Instrument,
+        /// The event kind whose data this describes.
+        kind: EventKind,
+        /// The ordering slot the control takes.
+        seq: Seq,
+        /// When the state was stamped.
+        source_ts: Timestamp,
+        /// Wall clock at receipt; observability only.
+        rx_ts: Timestamp,
+        /// The state; see [`MarketDataState`].
+        state: MarketDataState,
     },
 }
 
@@ -171,6 +193,18 @@ fn control_to_wire(c: &Control) -> Option<EventFrame> {
             source_ts: c.source_ts,
             rx_ts: c.rx_ts,
         }),
+        ControlKind::MarketDataState {
+            instrument,
+            kind,
+            state,
+        } => Some(EventFrame::MarketDataState {
+            instrument: instrument.clone(),
+            kind: *kind,
+            seq: c.seq,
+            source_ts: c.source_ts,
+            rx_ts: c.rx_ts,
+            state: *state,
+        }),
     }
 }
 
@@ -237,7 +271,8 @@ pub fn from_wire(f: &EventFrame) -> MarketEvent {
         }),
         frame @ (EventFrame::Gap { .. }
         | EventFrame::SubscriptionChanged { .. }
-        | EventFrame::SessionClosing { .. }) => control_from_wire(frame),
+        | EventFrame::SessionClosing { .. }
+        | EventFrame::MarketDataState { .. }) => control_from_wire(frame),
     }
 }
 
@@ -296,6 +331,23 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
             seq: *seq,
             kind: ControlKind::SessionClosing,
         }),
+        EventFrame::MarketDataState {
+            instrument,
+            kind,
+            seq,
+            source_ts,
+            rx_ts,
+            state,
+        } => MarketEvent::Control(Control {
+            source_ts: *source_ts,
+            rx_ts: *rx_ts,
+            seq: *seq,
+            kind: ControlKind::MarketDataState {
+                instrument: instrument.clone(),
+                kind: *kind,
+                state: *state,
+            },
+        }),
         EventFrame::Trade { .. } | EventFrame::Quote { .. } | EventFrame::Bar { .. } => {
             unreachable!("data variants are handled by from_wire before dispatch")
         }
@@ -307,7 +359,8 @@ mod tests {
     use super::{EventFrame, from_wire, to_wire};
     use datamancer_core::{
         AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan,
-        Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
+        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
+        Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
@@ -460,6 +513,64 @@ mod tests {
             },
         });
         assert_eq!(round_trip(&ev), ev);
+    }
+
+    #[test]
+    fn market_data_state_round_trips_each_state() {
+        for (state, tag) in [
+            (MarketDataState::Realtime, "Realtime"),
+            (MarketDataState::Delayed, "Delayed"),
+            (MarketDataState::Frozen, "Frozen"),
+            (MarketDataState::DelayedFrozen, "DelayedFrozen"),
+            (MarketDataState::Unknown, "Unknown"),
+        ] {
+            let ev = MarketEvent::Control(Control {
+                source_ts: Timestamp(1),
+                rx_ts: Timestamp(2),
+                seq: Seq(9),
+                kind: ControlKind::MarketDataState {
+                    instrument: inst("BTC/USD"),
+                    kind: EventKind::Bar(BarInterval::FiveMinute),
+                    state,
+                },
+            });
+            let json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
+            assert_eq!(json["type"], "market_data_state", "{state:?}");
+            assert_eq!(json["state"], tag, "{state:?}");
+            assert_eq!(
+                json["kind"],
+                serde_json::to_value(EventKind::Bar(BarInterval::FiveMinute)).expect("ser"),
+                "{state:?}"
+            );
+            assert_eq!(round_trip(&ev), ev, "{state:?}");
+        }
+    }
+
+    /// A frame whose state is a string this build does not know decodes to
+    /// `Unknown` rather than failing the frame.
+    #[test]
+    fn market_data_state_with_an_unrecognised_state_decodes_to_unknown() {
+        let ev = MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(9),
+            kind: ControlKind::MarketDataState {
+                instrument: inst("BTC/USD"),
+                kind: EventKind::Trade,
+                state: MarketDataState::Delayed,
+            },
+        });
+        let mut json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
+        json["state"] = serde_json::Value::from("not_a_state_yet");
+        let frame: EventFrame = serde_json::from_value(json).expect("decodes");
+        let MarketEvent::Control(Control {
+            kind: ControlKind::MarketDataState { state, .. },
+            ..
+        }) = from_wire(&frame)
+        else {
+            panic!("not a state control");
+        };
+        assert_eq!(state, MarketDataState::Unknown);
     }
 
     #[test]

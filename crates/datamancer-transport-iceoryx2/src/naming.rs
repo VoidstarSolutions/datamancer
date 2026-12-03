@@ -27,13 +27,19 @@ use crate::error::{Result, TransportError};
 ///
 /// Bump this whenever the layout **or the interpretation** of
 /// [`DataPayload`](crate::DataPayload) / [`SymbolAnnouncement`](crate::SymbolAnnouncement)
-/// fields changes, or the name shape itself. History: v1 (implicit,
-/// unversioned service names) carried sizes as whole base units; v2 carries
+/// fields changes, or the name shape itself. A new control tag is such a
+/// change: it gives payload fields a meaning they did not have, and a
+/// reader built before it drops the sample without a word. History: v1
+/// (implicit, unversioned service names) carried sizes as whole base units;
+/// v2 carries
 /// them as raw 1e-9 `Quantity` units under a fixed `datamancer/` namespace;
 /// v3 keeps the v2 payload and scopes every per-client name by the daemon's
 /// configured service prefix, so the name a daemon advertises is the name of
-/// the service it created.
-pub const WIRE_VERSION: u32 = 3;
+/// the service it created; v4 keeps the v3 names and adds the
+/// [`ControlTag::MarketDataState`](crate::ControlTag::MarketDataState) control tag, which gives field [`a`](crate::DataPayload::a) (the state) and
+/// fields [`sub_kind`](crate::DataPayload::sub_kind) and [`interval`](crate::DataPayload::interval) (the pair's kind) a meaning under that
+/// tag.
+pub const WIRE_VERSION: u32 = 4;
 
 /// A daemon's `[server].service_prefix`, validated once: non-empty, and short
 /// enough that every per-client name derived from it is a legal iceoryx2
@@ -296,18 +302,18 @@ mod tests {
     #[test]
     fn service_names_embed_the_scoped_prefix_and_the_wire_version() {
         let name = DataServiceName::new(&scoped("datamancerd"), 7);
-        assert_eq!(name.to_string(), "datamancerd/1729600000-4321/v3/data/7");
+        assert_eq!(name.to_string(), "datamancerd/1729600000-4321/v4/data/7");
         assert_eq!(name.prefix().as_str(), "datamancerd/1729600000-4321");
         assert_eq!(name.client_id(), 7);
         let (data, announcement) = name.service_names();
-        assert_eq!(data.as_str(), "datamancerd/1729600000-4321/v3/data/7");
+        assert_eq!(data.as_str(), "datamancerd/1729600000-4321/v4/data/7");
         assert_eq!(
             announcement.as_str(),
-            "datamancerd/1729600000-4321/v3/symbols/7"
+            "datamancerd/1729600000-4321/v4/symbols/7"
         );
         assert_eq!(
             DataServiceName::new(&scoped("run-42"), 0).to_string(),
-            "run-42/1729600000-4321/v3/data/0"
+            "run-42/1729600000-4321/v4/data/0"
         );
     }
 
@@ -333,6 +339,7 @@ mod tests {
         assert_ne!(name, "datamancer/data/7");
         assert_ne!(name, "datamancer/v2/data/7");
         assert_ne!(name, "datamancer/v3/data/7");
+        assert_ne!(name, "datamancer/1729600000-4321/v3/data/7");
     }
 
     #[test]
@@ -346,7 +353,7 @@ mod tests {
         );
         assert_eq!(parsed.client_id(), 40);
         // A prefix may itself contain slashes; the last marker wins.
-        let parsed: DataServiceName = "team/box/v3/data/3".parse().expect("parses");
+        let parsed: DataServiceName = "team/box/v4/data/3".parse().expect("parses");
         assert_eq!(parsed.prefix().as_str(), "team/box");
         assert_eq!(parsed.client_id(), 3);
     }
@@ -356,12 +363,13 @@ mod tests {
         for bad in [
             "datamancer/v2/data/3",
             "datamancer/data/3",
-            "/v3/data/3",
-            "p/v3/data/",
-            "p/v3/data/not-a-number",
-            "p/v3/data/-1",
-            "p/v3/data/99999999999999999999",
-            "p/v3/symbols/3",
+            "p/v3/data/3",
+            "/v4/data/3",
+            "p/v4/data/",
+            "p/v4/data/not-a-number",
+            "p/v4/data/-1",
+            "p/v4/data/99999999999999999999",
+            "p/v4/symbols/3",
             "3",
         ] {
             let err = bad.parse::<DataServiceName>().unwrap_err();
