@@ -22,16 +22,14 @@ use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
     Adjustment, CredentialsSource, Datamancer, Instrument, LiveScope, PersistenceOptions,
     ProviderId, Timestamp,
-    providers::{
-        AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoVenue, AlpacaProvider,
-        AlpacaProviderConfig, alpaca, alpaca_crypto,
-    },
+    providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
 use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DaemonError, Result};
+use crate::provider_entries::{ProviderSeeds, entries};
 
 /// Top-level daemon configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -695,12 +693,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// enable/disable).
 #[must_use]
 pub fn compiled_provider_ids() -> Vec<&'static str> {
-    vec![
-        alpaca::PROVIDER_ID,
-        alpaca_crypto::PROVIDER_ID,
-        #[cfg(feature = "scripted-provider")]
-        crate::scripted::PROVIDER_ID,
-    ]
+    entries(&ProviderConfig::default())
+        .iter()
+        .map(|e| e.id())
+        .collect()
 }
 
 impl Config {
@@ -791,16 +787,8 @@ impl Config {
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
         }
-        #[cfg(feature = "scripted-provider")]
-        if self
-            .provider
-            .scripted
-            .as_ref()
-            .is_some_and(|s| s.live_interval_ms == 0)
-        {
-            return Err(DaemonError::ConfigInvalid(
-                "[provider.scripted].live_interval_ms must be greater than 0".to_string(),
-            ));
+        for entry in entries(&self.provider) {
+            entry.validate(&self.provider)?;
         }
         if self.session.max_backfill_days == 0 {
             return Err(DaemonError::ConfigInvalid(
@@ -867,31 +855,24 @@ impl Config {
     /// the credential hub seeds its per-provider watch channels from.
     #[must_use]
     pub fn configured_providers(&self) -> Vec<(&'static str, AccountType)> {
-        let mut providers = Vec::new();
-        if let Some(a) = &self.provider.alpaca {
-            providers.push((alpaca::PROVIDER_ID, a.account_type.into()));
-        }
-        if let Some(c) = &self.provider.alpaca_crypto {
-            providers.push((alpaca_crypto::PROVIDER_ID, c.account_type.into()));
-        }
-        providers
+        entries(&self.provider)
+            .iter()
+            .filter_map(|e| {
+                e.env_fallback_account(&self.provider)
+                    .map(|account| (e.id(), account))
+            })
+            .collect()
     }
 
-    /// The ids of the configured providers, as
-    /// [`configured_providers`](Self::configured_providers) lists them, plus
-    /// the scripted test provider when its section is present (it needs no
-    /// credentials, so `configured_providers` omits it).
+    /// The ids of the providers whose section is present, in the order of the
+    /// provider entry list (`provider_entries::entries`).
     #[must_use]
     pub fn provider_ids(&self) -> Vec<&'static str> {
-        let ids = self.configured_providers().into_iter().map(|(id, _)| id);
-        #[cfg(feature = "scripted-provider")]
-        let ids = ids.chain(
-            self.provider
-                .scripted
-                .is_some()
-                .then_some(crate::scripted::PROVIDER_ID),
-        );
-        ids.collect()
+        entries(&self.provider)
+            .iter()
+            .filter(|e| e.enabled(&self.provider))
+            .map(|e| e.id())
+            .collect()
     }
 
     /// Build the full daemon runtime: construct every compiled-in provider
@@ -908,7 +889,7 @@ impl Config {
     pub async fn build_runtime(
         self,
         sources: &HashMap<String, CredentialsSource>,
-        settings: crate::config_hub::ProviderSettingsSources,
+        seeds: ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
             .resume_buffer_events(self.session.resume_buffer_events)
@@ -930,28 +911,9 @@ impl Config {
         // parked unless its settings watch carries a value. Presence of a
         // `[provider.*]` section is enablement, applied through the watch —
         // not through conditional construction.
-        let provider = AlpacaProvider::new(AlpacaProviderConfig {
-            settings: settings.alpaca,
-            credentials: sources
-                .get(alpaca::PROVIDER_ID)
-                .cloned()
-                .unwrap_or_default(),
-            ..Default::default()
-        });
-        builder = builder.provider(Box::new(provider));
-        let provider = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
-            settings: settings.alpaca_crypto,
-            credentials: sources
-                .get(alpaca_crypto::PROVIDER_ID)
-                .cloned()
-                .unwrap_or_default(),
-            ..Default::default()
-        });
-        builder = builder.provider(Box::new(provider));
-        #[cfg(feature = "scripted-provider")]
-        {
-            let provider = crate::scripted::ScriptedProvider::new(settings.scripted);
-            builder = builder.provider(Box::new(provider));
+        for seed in seeds {
+            let credentials = sources.get(seed.id()).cloned().unwrap_or_default();
+            builder = builder.provider(seed.build(credentials));
         }
 
         if let Some(cache_cfg) = &self.cache {
@@ -1049,6 +1011,7 @@ fn storage_to_tap_config(cfg: &StorageConfig) -> Result<TursoTapLogConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datamancer::providers::{alpaca, alpaca_crypto};
     use datamancer::{BarInterval, EventKind};
 
     const MINIMAL: &str = r#"

@@ -36,7 +36,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use datamancer::CredentialsSource;
 use datamancer::providers::SettingsSource;
+
+use crate::config::ProviderConfig;
+use crate::error::DaemonError;
+use crate::provider_entries::DaemonProvider;
 
 /// The provider id, as `Provider::id` reports it and as `[provider.scripted]`
 /// names it.
@@ -338,6 +343,43 @@ impl LiveHandle for ScriptedLiveHandle {
             task.abort();
         }
         Ok(())
+    }
+}
+
+/// The scripted, network-free test provider.
+pub(crate) struct ScriptedEntry;
+
+impl DaemonProvider for ScriptedEntry {
+    const ID: &'static str = PROVIDER_ID;
+    type Section = ScriptedSettings;
+    type Settings = ScriptedSettings;
+
+    fn section(p: &ProviderConfig) -> Option<&ScriptedSettings> {
+        p.scripted.as_ref()
+    }
+
+    fn section_mut(p: &mut ProviderConfig) -> &mut Option<ScriptedSettings> {
+        &mut p.scripted
+    }
+
+    fn validate(section: &ScriptedSettings) -> crate::error::Result<()> {
+        if section.live_interval_ms == 0 {
+            return Err(DaemonError::ConfigInvalid(
+                "[provider.scripted].live_interval_ms must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn settings(section: &ScriptedSettings) -> ScriptedSettings {
+        section.clone()
+    }
+
+    fn build(
+        settings: SettingsSource<ScriptedSettings>,
+        _credentials: CredentialsSource,
+    ) -> Box<dyn Provider> {
+        Box::new(ScriptedProvider::new(settings))
     }
 }
 

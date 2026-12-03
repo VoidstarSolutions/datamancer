@@ -623,13 +623,13 @@ impl Server {
         let (hub, sources) = CredentialHub::bootstrap(&all_ids, &env_fallback)?;
         let credential_backend = hub.backend_name();
 
-        let (config_hub, provider_settings) =
+        let (config_hub, seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path.clone());
         #[cfg(feature = "web-ui")]
         let config_state =
             crate::web::ConfigState::new(config_path.clone(), config.clone(), config_hub.clone());
 
-        let built = config.build_runtime(&sources, provider_settings).await?;
+        let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
         let tap_log = built.tap_log;
 
@@ -2949,7 +2949,7 @@ mod tests {
             datamancer_credentials::FileBackend::new(dir.path().join("creds.json")),
         ));
         let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
-        let (config_hub, _settings) = crate::config_hub::ConfigHub::bootstrap(
+        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
             Config::parse("").expect("empty config parses to defaults"),
             dir.path().join("config.toml"),
         );
@@ -2969,11 +2969,11 @@ mod tests {
 
     async fn runtime_for(config: &Config) -> (Datamancer, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (_hub, settings) =
+        let (_hub, seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.path().join("config.toml"));
         let dm = config
             .clone()
-            .build_runtime(&std::collections::HashMap::new(), settings)
+            .build_runtime(&std::collections::HashMap::new(), seeds)
             .await
             .expect("runtime")
             .datamancer;
@@ -3021,7 +3021,7 @@ mod tests {
             datamancer_credentials::FileBackend::new(dir.join("creds.json")),
         ));
         let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
-        let (config_hub, _settings) =
+        let (config_hub, _seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.join("config.toml"));
         Server {
             dm,

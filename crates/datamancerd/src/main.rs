@@ -34,6 +34,7 @@ mod control;
 mod credentials;
 mod error;
 mod paths;
+mod provider_entries;
 #[cfg(feature = "scripted-provider")]
 mod scripted;
 mod server;
