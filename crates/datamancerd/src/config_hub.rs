@@ -223,10 +223,8 @@ impl ConfigHub {
         }
     }
 
-    /// Push the current provider sections onto the settings watches, but
-    /// only when the value actually changed: `watch::Sender::send_replace`
-    /// on an unchanged value still wakes receivers, which would force a
-    /// needless provider reconnect on a no-op reconfigure.
+    /// Push the current provider sections onto the settings watches; each
+    /// slot pushes only a changed value (see `SettingsSlot::apply`).
     fn apply(&self, current: &Config) {
         for slot in &self.slots {
             slot.apply(&current.provider);
