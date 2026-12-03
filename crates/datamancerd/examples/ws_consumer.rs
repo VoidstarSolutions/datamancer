@@ -111,8 +111,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("quote  {sym:<10}  bid ${bid:>12.2}  ask ${ask:>12.2}  seq={seq}");
                 seen += 1;
             }
-            // In-band controls (subscription_changed, gap, session_closing) and
-            // any other frame kind: surface to stderr, keep the data on stdout.
+            // A control, so stderr like the others, but printed with its state:
+            // the state is the point of the frame. Not counted toward `--count`.
+            Some("market_data_state") => {
+                let sym = frame["instrument"]["symbol"].as_str().unwrap_or("?");
+                let kind = match &frame["kind"] {
+                    serde_json::Value::String(kind) => kind.clone(),
+                    other => other.to_string(),
+                };
+                let state = frame["state"].as_str().unwrap_or("?");
+                let seq = frame["seq"].as_u64().unwrap_or(0);
+                eprintln!("[ws_consumer] data state  {sym:<10}  {kind}  {state}  seq={seq}");
+            }
+            // Any other control or frame kind: surface to stderr, keep the data
+            // on stdout.
             Some(other) => eprintln!("[ws_consumer] control frame: {other}"),
             None => {}
         }
