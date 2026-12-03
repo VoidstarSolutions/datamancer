@@ -25,13 +25,7 @@ pub(crate) trait DaemonProvider: 'static {
     /// The id the provider registers via `Provider::id()`.
     const ID: &'static str;
     /// The provider's `[provider.*]` config section.
-    type Section: Clone
-        + PartialEq
-        + serde::Serialize
-        + serde::de::DeserializeOwned
-        + Send
-        + Sync
-        + 'static;
+    type Section: serde::de::DeserializeOwned;
     /// The runtime settings the provider is built from.
     type Settings: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static;
 
