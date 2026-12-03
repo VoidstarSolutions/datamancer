@@ -42,8 +42,11 @@ pub(crate) trait DaemonProvider: 'static {
     fn section_mut(p: &mut ProviderConfig) -> &mut Option<Self::Section>;
 
     /// The account type the legacy `ALPACA_*` env fallback applies to, or
-    /// `None` when that fallback does not apply to this provider.
-    fn env_fallback_account(section: &Self::Section) -> Option<AccountType>;
+    /// `None` (the default) when that fallback does not apply to this
+    /// provider.
+    fn env_fallback_account(_section: &Self::Section) -> Option<AccountType> {
+        None
+    }
 
     /// Provider-specific section validation.
     ///

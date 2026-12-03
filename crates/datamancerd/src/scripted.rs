@@ -37,7 +37,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use datamancer::CredentialsSource;
-use datamancer::providers::{AccountType, SettingsSource};
+use datamancer::providers::SettingsSource;
 
 use crate::config::ProviderConfig;
 use crate::error::DaemonError;
@@ -360,10 +360,6 @@ impl DaemonProvider for ScriptedEntry {
 
     fn section_mut(p: &mut ProviderConfig) -> &mut Option<ScriptedSettings> {
         &mut p.scripted
-    }
-
-    fn env_fallback_account(_section: &ScriptedSettings) -> Option<AccountType> {
-        None
     }
 
     fn validate(section: &ScriptedSettings) -> crate::error::Result<()> {
