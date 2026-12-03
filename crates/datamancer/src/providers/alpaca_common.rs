@@ -11,7 +11,8 @@ use datamancer_core::{
 };
 use oxidized_alpaca::streaming::StreamErrorCode;
 
-use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream, control_event};
+use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream};
+use super::runtime::control_event;
 
 /// The calls an [`AlpacaUpstream`] makes on an `oxidized_alpaca` streaming
 /// client: the stock and crypto clients, and a test's scripted one.

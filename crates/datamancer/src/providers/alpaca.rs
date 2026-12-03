@@ -99,8 +99,8 @@ use tokio::sync::mpsc;
 
 use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
-use super::runtime::{SettingsSource, Watched};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
+use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// Stable provider identifier for the Alpaca-backed provider.

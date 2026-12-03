@@ -885,6 +885,7 @@ dependencies = [
  "fastrand",
  "futures",
  "oxidized_alpaca",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
