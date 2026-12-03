@@ -243,7 +243,7 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
         p: &mut ProviderConfig,
         settings: serde_json::Value,
     ) -> std::result::Result<(), serde_json::Error> {
-        *P::section_mut(p) = Some(serde_json::from_value::<P::Section>(settings)?);
+        *P::section_mut(p) = Some(serde_json::from_value(settings)?);
         Ok(())
     }
 
