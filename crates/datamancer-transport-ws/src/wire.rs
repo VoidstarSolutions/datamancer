@@ -326,6 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn a_futures_contract_round_trips_the_event_frame() {
+        for symbol in ["ESZ6", "CL F7", "6E.Z6"] {
+            let instrument =
+                Instrument::new(ProviderId::from_static("ibkr"), AssetClass::Future, symbol);
+            let ev = MarketEvent::Trade(Trade {
+                instrument: instrument.clone(),
+                source_ts: Timestamp(111),
+                rx_ts: Timestamp(222),
+                seq: Seq(7),
+                price: Price(123_456),
+                size: Quantity::from_raw(1_000_000),
+            });
+            let back = round_trip(&ev);
+            let MarketEvent::Trade(t) = back else {
+                panic!("expected a trade, got {back:?}");
+            };
+            assert_eq!(t.instrument.provider(), instrument.provider());
+            assert_eq!(t.instrument.asset_class(), AssetClass::Future);
+            assert_eq!(t.instrument.symbol(), symbol);
+            assert_eq!(t.instrument, instrument);
+        }
+    }
+
+    #[test]
     fn trade_round_trips() {
         let ev = MarketEvent::Trade(Trade {
             instrument: inst("BTC/USD"),

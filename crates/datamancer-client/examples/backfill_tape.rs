@@ -22,8 +22,8 @@
 //! ```
 //!
 //! Arguments, in order: the control socket path (default: the platform's
-//! well-known endpoint), provider id (`alpaca`), asset class (`equity` or
-//! `crypto`), symbol (`AAPL`), event kind (`trade`, `quote`, `bar1s`,
+//! well-known endpoint), provider id (`alpaca`), asset class (`equity`,
+//! `crypto` or `future`), symbol (`AAPL`), event kind (`trade`, `quote`, `bar1s`,
 //! `bar1m`, `bar5m`, `bar15m`, `bar1h`, `bar1d`), lookback in seconds (`90`)
 //! and run time in seconds (`25`). A lookback past the daemon's
 //! `max_backfill_days` is refused as `backfill_too_old`.
@@ -377,7 +377,7 @@ struct Args {
 
 const USAGE: &str = "usage: backfill_tape [SOCKET [PROVIDER [ASSET_CLASS [SYMBOL [KIND [LOOKBACK_S [RUN_S]]]]]]]\n\
     defaults: <platform control socket> alpaca equity AAPL trade 90 25\n\
-    asset classes: equity, crypto; kinds: trade, quote, bar1s, bar1m, bar5m, bar15m, bar1h, bar1d";
+    asset classes: equity, crypto, future; kinds: trade, quote, bar1s, bar1m, bar5m, bar15m, bar1h, bar1d";
 
 impl Args {
     fn parse() -> Result<Self, Box<dyn std::error::Error>> {

@@ -223,6 +223,7 @@ pub(crate) fn asset_class_tag(asset: AssetClass) -> &'static str {
         AssetClass::Equity => "equity",
         AssetClass::Etf => "etf",
         AssetClass::Crypto => "crypto",
+        AssetClass::Future => "future",
         _ => "unknown",
     }
 }
@@ -234,6 +235,7 @@ pub(crate) fn asset_class_from_tag(tag: &str) -> Option<AssetClass> {
         "equity" => AssetClass::Equity,
         "etf" => AssetClass::Etf,
         "crypto" => AssetClass::Crypto,
+        "future" => AssetClass::Future,
         _ => return None,
     })
 }
@@ -241,11 +243,28 @@ pub(crate) fn asset_class_from_tag(tag: &str) -> Option<AssetClass> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DbLocation, connect, execute_retry, open_database, preflight_user_version, query_rows,
-        stamp_user_version,
+        DbLocation, asset_class_from_tag, asset_class_tag, connect, execute_retry, open_database,
+        preflight_user_version, query_rows, stamp_user_version,
     };
+    use datamancer_core::AssetClass;
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Every asset class round-trips through its stored tag, `Future`
+    /// included, and none is stored as the unknown tag.
+    #[test]
+    fn every_asset_class_round_trips_through_its_tag() {
+        for asset in [
+            AssetClass::Equity,
+            AssetClass::Etf,
+            AssetClass::Crypto,
+            AssetClass::Future,
+        ] {
+            let tag = asset_class_tag(asset);
+            assert_ne!(tag, "unknown", "{asset:?}");
+            assert_eq!(asset_class_from_tag(tag), Some(asset), "{asset:?}");
+        }
+    }
 
     /// The whole design holds handles across `.await` in spawned tasks; if
     /// this stops compiling the single-writer layout needs rethinking, not an

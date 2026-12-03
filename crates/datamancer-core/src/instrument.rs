@@ -60,16 +60,16 @@ impl From<String> for ProviderId {
     }
 }
 
-/// Broad classification of what an instrument trades. v0 covers the three
-/// asset classes currently served by registered providers; the enum is
-/// `#[non_exhaustive]` so adding `Forex`, `Future`, `Option`, etc. later is
-/// a non-breaking extension for downstream `match` arms that opt in.
+/// Broad classification of what an instrument trades.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AssetClass {
     Equity,
     Etf,
     Crypto,
+    /// An exchange-listed futures contract, named explicitly, e.g. `ESZ6`;
+    /// no roll or continuous contract.
+    Future,
 }
 
 impl fmt::Display for AssetClass {
@@ -78,6 +78,7 @@ impl fmt::Display for AssetClass {
             Self::Equity => f.write_str("equity"),
             Self::Etf => f.write_str("etf"),
             Self::Crypto => f.write_str("crypto"),
+            Self::Future => f.write_str("future"),
         }
     }
 }
@@ -224,6 +225,11 @@ impl InstrumentEntry {
 mod tests {
     use super::{AssetClass, Instrument, InstrumentInfo, ProviderId};
     use crate::{BarInterval, EventKind};
+
+    #[test]
+    fn future_displays_as_future() {
+        assert_eq!(AssetClass::Future.to_string(), "future");
+    }
 
     #[test]
     fn instrument_info_serde_round_trips() {

@@ -170,7 +170,7 @@ cache_catalog_cadence_ms = 30000  # slow cadence: cache-catalog swap (/api/cache
 # Boot-time authoritative sessions held as lifecycle anchors.
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"            # equity | crypto
+asset_class = "crypto"            # equity | crypto | future
 symbol = "BTC/USD"
 kind = "trade"                    # trade | quote | bar1s | bar1m | bar5m | bar15m | bar1h | bar1d
 scope = "live"                    # live | live_backfill

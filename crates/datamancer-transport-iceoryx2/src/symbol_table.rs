@@ -101,6 +101,7 @@ fn parse_asset_class(s: &str) -> Result<AssetClass, SymbolDecodeError> {
         "equity" => Ok(AssetClass::Equity),
         "etf" => Ok(AssetClass::Etf),
         "crypto" => Ok(AssetClass::Crypto),
+        "future" => Ok(AssetClass::Future),
         _ => Err(SymbolDecodeError::UnknownAssetClass),
     }
 }
@@ -250,7 +251,10 @@ impl SymbolResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstrumentTooLong, SYMBOL_STRING_CAPACITY, SymbolId, SymbolResolver, SymbolTable};
+    use super::{
+        InstrumentTooLong, SYMBOL_STRING_CAPACITY, SymbolId, SymbolResolver, SymbolTable,
+        decode_instrument, encode_instrument,
+    };
     use datamancer_core::{AssetClass, Instrument, ProviderId};
 
     fn inst(symbol: &str) -> Instrument {
@@ -259,6 +263,14 @@ mod tests {
             AssetClass::Crypto,
             symbol,
         )
+    }
+
+    #[test]
+    fn a_futures_contract_round_trips() {
+        for symbol in ["ESZ6", "CL F7", "6E.Z6"] {
+            let i = Instrument::new(ProviderId::from_static("ibkr"), AssetClass::Future, symbol);
+            assert_eq!(decode_instrument(&encode_instrument(&i)).unwrap(), i);
+        }
     }
 
     #[test]

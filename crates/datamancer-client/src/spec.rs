@@ -23,6 +23,8 @@ pub struct UnsupportedAssetClass(pub AssetClass);
 pub enum AssetClassCfg {
     Equity,
     Crypto,
+    /// [`AssetClass::Future`].
+    Future,
 }
 
 impl From<AssetClassCfg> for AssetClass {
@@ -30,6 +32,7 @@ impl From<AssetClassCfg> for AssetClass {
         match value {
             AssetClassCfg::Equity => AssetClass::Equity,
             AssetClassCfg::Crypto => AssetClass::Crypto,
+            AssetClassCfg::Future => AssetClass::Future,
         }
     }
 }
@@ -43,6 +46,7 @@ impl TryFrom<AssetClass> for AssetClassCfg {
         match value {
             AssetClass::Equity => Ok(AssetClassCfg::Equity),
             AssetClass::Crypto => Ok(AssetClassCfg::Crypto),
+            AssetClass::Future => Ok(AssetClassCfg::Future),
             other => Err(UnsupportedAssetClass(other)),
         }
     }
@@ -284,6 +288,23 @@ impl QuerySpec {
 mod tests {
     use super::{AssetClassCfg, EventKindCfg, PersistenceCfg, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{AssetClass, EventKind, Instrument, LiveScope, ProviderId, Timestamp};
+
+    #[test]
+    fn future_has_a_wire_selector() {
+        assert_eq!(AssetClass::from(AssetClassCfg::Future), AssetClass::Future);
+        assert_eq!(
+            AssetClassCfg::try_from(AssetClass::Future),
+            Ok(AssetClassCfg::Future)
+        );
+        assert_eq!(
+            serde_json::to_string(&AssetClassCfg::Future).unwrap(),
+            "\"future\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AssetClassCfg>("\"future\"").unwrap(),
+            AssetClassCfg::Future
+        );
+    }
 
     /// The Cfg→core→Cfg round trip is the identity over the full kind space:
     /// the wire vocabulary covers exactly `EventKind::enumerate`.

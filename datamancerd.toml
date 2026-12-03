@@ -77,7 +77,7 @@ cache_catalog_cadence_ms = 30000  # slow: cache-catalog swap (/api/cache)
 # churn. Omit [[startup_session]] entirely to bring sessions up on demand.
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"            # equity | crypto
+asset_class = "crypto"            # equity | crypto | future
 symbol = "BTC/USD"
 kind = "trade"                    # trade | quote | bar1s | bar1m | bar5m | bar15m | bar1h | bar1d
 scope = "live"                    # live | live_backfill
