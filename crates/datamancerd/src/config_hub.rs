@@ -625,4 +625,50 @@ always_on = true
             "no placeholder in get-config reply: {text}"
         );
     }
+
+    /// The seed the runtime builds a provider from is the receiving end of
+    /// the watch the hub pushes to, so configure and remove reach the built
+    /// provider itself.
+    #[cfg(feature = "scripted-provider")]
+    #[tokio::test]
+    async fn the_built_provider_follows_the_hub() {
+        let (hub, seeds, _dir) = hub_with("[provider]\n");
+        let seed = seeds
+            .into_iter()
+            .find(|s| s.id() == crate::scripted::PROVIDER_ID)
+            .expect("scripted seed");
+        let provider = seed.build(datamancer::CredentialsSource::default());
+        let instrument = datamancer::Instrument::new(
+            datamancer::ProviderId::from_static(crate::scripted::PROVIDER_ID),
+            datamancer::AssetClass::Equity,
+            "AAPL",
+        );
+        let disabled = provider
+            .latest(&instrument, datamancer::EventKind::Trade)
+            .await;
+        assert!(
+            matches!(disabled, Err(datamancer::Error::ProviderDisabled { .. })),
+            "{disabled:?}"
+        );
+        let reply = hub
+            .configure_provider(crate::scripted::PROVIDER_ID, serde_json::Value::Null)
+            .await;
+        assert!(reply.ok, "{reply:?}");
+        let enabled = provider
+            .latest(&instrument, datamancer::EventKind::Trade)
+            .await;
+        assert!(
+            matches!(enabled, Ok(Some(_))),
+            "configure-provider must reach the built provider: {enabled:?}"
+        );
+        let reply = hub.remove_provider(crate::scripted::PROVIDER_ID).await;
+        assert!(reply.ok, "{reply:?}");
+        let removed = provider
+            .latest(&instrument, datamancer::EventKind::Trade)
+            .await;
+        assert!(
+            matches!(removed, Err(datamancer::Error::ProviderDisabled { .. })),
+            "{removed:?}"
+        );
+    }
 }
