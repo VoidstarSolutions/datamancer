@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 default = ["provider-alpaca", "storage-turso"]
 provider-alpaca = ["dep:oxidized_alpaca", "dep:chrono"]
 storage-turso = ["dep:turso", "dep:serde", "dep:serde_json"]
+provider-yahoo = ["dep:serde", "dep:serde_json"]
 transport-iceoryx2 = ["dep:datamancer-transport-iceoryx2"]
 transport-ws = ["dep:datamancer-transport-ws"]
 client-ws = ["dep:datamancer-client", "datamancer-client/ws"]

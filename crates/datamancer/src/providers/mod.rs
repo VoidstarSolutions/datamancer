@@ -15,6 +15,8 @@ pub mod credentials;
 mod hub;
 #[cfg(feature = "provider-alpaca")]
 pub mod runtime;
+#[cfg(feature = "provider-yahoo")]
+pub mod yahoo;
 
 #[cfg(feature = "provider-alpaca")]
 pub use alpaca::{
