@@ -36,3 +36,5 @@ pub use credentials::{AlpacaCredentials, CredentialsSource};
 pub use oxidized_alpaca::AccountType;
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub use runtime::SettingsSource;
+#[cfg(feature = "provider-yahoo")]
+pub use yahoo::{YahooProvider, YahooProviderConfig, YahooSettings};
