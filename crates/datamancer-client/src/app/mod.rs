@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use datamancer_core::{
-    HealthView, InstrumentEntry, InstrumentInfo, ProviderCredentials, ProviderId, Subscribed,
+    HealthView, InstrumentCatalog, InstrumentEntry, ProviderCredentials, ProviderId, Subscribed,
     SystemSnapshot,
 };
 
@@ -517,7 +517,7 @@ impl AppHandle {
     pub async fn instruments(
         &mut self,
         provider: Option<&ProviderId>,
-    ) -> Result<Vec<InstrumentInfo>, ClientError<DataError>> {
+    ) -> Result<InstrumentCatalog, ClientError<DataError>> {
         self.data_mut().instruments(provider).await
     }
 

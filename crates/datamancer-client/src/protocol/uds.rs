@@ -137,6 +137,10 @@ pub struct Reply {
     /// The instrument catalog (on `instruments`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruments: Option<Vec<datamancer_core::InstrumentInfo>>,
+    /// Each asked provider's data notes, beside the catalog (on
+    /// `instruments`); absent when no provider has something to disclose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<datamancer_core::ProviderNotes>>,
     /// The per-instrument capabilities (on `capabilities`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<datamancer_core::InstrumentEntry>>,
@@ -187,6 +191,7 @@ impl Reply {
             queries: None,
             snapshot: None,
             instruments: None,
+            notes: None,
             capabilities: None,
             version: None,
             credentials: None,
@@ -247,11 +252,14 @@ impl Reply {
         }
     }
 
-    /// Success carrying the instrument catalog.
+    /// Success carrying the instrument catalog: its rows in `instruments`,
+    /// and its notes tables in `notes`, which is absent when no provider has
+    /// something to disclose.
     #[must_use]
-    pub fn instruments(catalog: Vec<datamancer_core::InstrumentInfo>) -> Self {
+    pub fn instruments(catalog: datamancer_core::InstrumentCatalog) -> Self {
         Self {
-            instruments: Some(catalog),
+            instruments: Some(catalog.instruments),
+            notes: (!catalog.notes.is_empty()).then_some(catalog.notes),
             ..Self::ok()
         }
     }
@@ -296,6 +304,7 @@ impl Reply {
             queries: None,
             snapshot: None,
             instruments: None,
+            notes: None,
             capabilities: None,
             version: None,
             credentials: None,
@@ -681,8 +690,11 @@ mod tests {
 
     #[test]
     fn instruments_reply_round_trips() {
-        use datamancer_core::{AssetClass, EventKind, Instrument, InstrumentInfo, ProviderId};
-        let reply = Reply::instruments(vec![InstrumentInfo::new(
+        use datamancer_core::{
+            AssetClass, DataNote, EventKind, Instrument, InstrumentCatalog, InstrumentInfo,
+            ProviderId, ProviderNotes, Surface,
+        };
+        let row = InstrumentInfo::new(
             Instrument::new(
                 ProviderId::from_static("alpaca-crypto"),
                 AssetClass::Crypto,
@@ -690,12 +702,28 @@ mod tests {
             ),
             vec![EventKind::Trade],
             vec![],
-        )]);
-        let line = serde_json::to_string(&reply).unwrap();
+        );
+        let bare = Reply::instruments(InstrumentCatalog::new(vec![row.clone()], Vec::new()));
+        let line = serde_json::to_string(&bare).unwrap();
+        assert!(!line.contains("notes"), "{line}");
         let back: Reply = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply, back);
+        assert_eq!(bare, back);
         assert!(back.ok);
         assert_eq!(back.instruments.unwrap().len(), 1);
+
+        let notes = vec![ProviderNotes::new(
+            ProviderId::from_static("alpaca-crypto"),
+            vec![DataNote::new(
+                AssetClass::Crypto,
+                EventKind::Trade,
+                Surface::Live,
+                "a note",
+            )],
+        )];
+        let with_notes = Reply::instruments(InstrumentCatalog::new(vec![row], notes.clone()));
+        let back: Reply =
+            serde_json::from_str(&serde_json::to_string(&with_notes).unwrap()).unwrap();
+        assert_eq!(back.notes, Some(notes));
     }
 
     #[test]

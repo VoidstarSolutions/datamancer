@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::{
-    InstrumentEntry,
+    DataNote, InstrumentEntry,
     adjustment::Adjustment,
     error::Result,
     event::{EventKind, MarketEvent, Surface, Timestamp},
@@ -133,6 +133,23 @@ pub trait Provider: Send + Sync + 'static {
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
         let _ = instrument;
         Ok(None)
+    }
+
+    /// Short disclosures about how this provider's data differs from the
+    /// shared meaning of a kind, such as a feed that covers only part of the
+    /// market or a test feed, one per asset class, kind and surface that has
+    /// one.
+    ///
+    /// Stated once per provider rather than per instrument, so a note may not
+    /// depend on the symbol. The instrument catalog asks at every call, so a
+    /// note follows the provider's current configuration. A note for a kind
+    /// the provider does not serve is allowed, and then says why it is absent.
+    /// A fact the stream already carries in band, such as a delayed feed's
+    /// [`crate::MarketDataState::Delayed`], needs no note. Of notes repeated
+    /// for one asset class, kind and surface, the catalog keeps the first.
+    /// The default has nothing to disclose.
+    fn data_notes(&self) -> Vec<DataNote> {
+        Vec::new()
     }
 
     /// Optional accounting sink for metrics datamancer cannot observe at the

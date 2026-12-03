@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
-    AssetClass, BarInterval, Datamancer, Error, EventKind, Instrument, InstrumentEntry,
+    AssetClass, BarInterval, DataNote, Datamancer, Error, EventKind, Instrument, InstrumentEntry,
     InstrumentInfo, LiveHandle, MarketEvent, Provider, ProviderId,
 };
 use datamancer_core::HistoryRequest;
@@ -86,6 +86,35 @@ impl Provider for VaryingFake {
         ])
     }
 
+    fn data_notes(&self) -> Vec<DataNote> {
+        if self.id == "noted-twice" {
+            let note =
+                |text| DataNote::new(AssetClass::Crypto, EventKind::Trade, Surface::Live, text);
+            return vec![note("first"), note("second")];
+        }
+        if self.id != "noted" {
+            return Vec::new();
+        }
+        // A note on a kind the rows list (live trade) and on kinds they do
+        // not (live minute bar, history quote): all reach the catalog.
+        let minute = EventKind::Bar(BarInterval::OneMinute);
+        vec![
+            DataNote::new(
+                AssetClass::Crypto,
+                EventKind::Trade,
+                Surface::Live,
+                "live trade",
+            ),
+            DataNote::new(AssetClass::Crypto, minute, Surface::Live, "live minute"),
+            DataNote::new(
+                AssetClass::Crypto,
+                EventKind::Quote,
+                Surface::History,
+                "history quote",
+            ),
+        ]
+    }
+
     async fn capabilities(
         &self,
         instrument: &Instrument,
@@ -124,7 +153,7 @@ async fn catalog_derives_kinds_per_instrument() {
         .await
         .expect("catalog");
     assert_eq!(
-        catalog,
+        catalog.instruments,
         vec![
             InstrumentInfo::new(
                 Instrument::new(
@@ -157,14 +186,16 @@ async fn catalog_derives_kinds_per_instrument() {
 async fn catalog_without_filter_fans_over_all_providers() {
     let catalog = dm().instrument_catalog(None).await.expect("catalog");
     // Two providers x two instruments each.
-    assert_eq!(catalog.len(), 4);
+    assert_eq!(catalog.instruments.len(), 4);
     assert!(
         catalog
+            .instruments
             .iter()
             .any(|i| i.instrument.provider().as_str() == "fake-a")
     );
     assert!(
         catalog
+            .instruments
             .iter()
             .any(|i| i.instrument.provider().as_str() == "fake-b")
     );
@@ -189,11 +220,13 @@ async fn catalog_carries_capabilities_and_enrichment_works() {
 
     let catalog = dm.instrument_catalog(Some(&pid)).await.unwrap();
     let btc = catalog
+        .instruments
         .iter()
         .find(|i| i.instrument.symbol() == "BTC/USD")
         .unwrap();
     assert_eq!(btc.capabilities.as_ref().unwrap().fractionable, Some(true));
     let idx = catalog
+        .instruments
         .iter()
         .find(|i| i.instrument.symbol() == "IDX")
         .unwrap();
@@ -302,9 +335,10 @@ async fn unfiltered_catalog_omits_disabled_providers() {
     .instrument_catalog(None)
     .await
     .expect("catalog");
-    assert_eq!(catalog.len(), 2);
+    assert_eq!(catalog.instruments.len(), 2);
     assert!(
         catalog
+            .instruments
             .iter()
             .all(|i| i.instrument.provider().as_str() == "fake-a")
     );
@@ -337,8 +371,11 @@ async fn filtered_catalog_still_asks_a_disabled_provider() {
     .instrument_catalog(Some(&ProviderId::from_static("parked")))
     .await
     .expect("catalog");
-    assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].instrument.provider().as_str(), "parked");
+    assert_eq!(catalog.instruments.len(), 1);
+    assert_eq!(
+        catalog.instruments[0].instrument.provider().as_str(),
+        "parked"
+    );
 }
 
 #[tokio::test]
@@ -352,4 +389,84 @@ async fn filtered_catalog_propagates_the_named_providers_error() {
     .await
     .expect_err("the caller named the failing provider");
     assert!(matches!(err, Error::Provider { provider, .. } if provider == "broken"));
+}
+
+#[tokio::test]
+async fn a_provider_with_nothing_to_disclose_has_no_notes_table() {
+    let catalog = dm().instrument_catalog(None).await.expect("catalog");
+    assert!(!catalog.instruments.is_empty());
+    assert!(catalog.notes.is_empty());
+}
+
+/// A provider states its notes once, as one table beside the rows; no row
+/// carries them, and a consumer finds one by the row's instrument, a kind and
+/// a surface, whether or not the row lists the kind.
+#[tokio::test]
+async fn a_providers_notes_reach_the_catalog_once_beside_the_rows() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(VaryingFake { id: "noted" }))
+        .provider(Box::new(VaryingFake { id: "fake-a" }))
+        .build()
+        .expect("build");
+    let catalog = dm.instrument_catalog(None).await.expect("catalog");
+    let noted = ProviderId::from_static("noted");
+    assert_eq!(catalog.notes.len(), 1, "fake-a has nothing to disclose");
+    assert_eq!(catalog.notes[0].provider, noted);
+    assert_eq!(catalog.notes[0].notes.len(), 3);
+    for info in &catalog.instruments {
+        let row = serde_json::to_value(info).unwrap();
+        assert!(!row.as_object().unwrap().contains_key("notes"), "{row}");
+    }
+    let btc = catalog
+        .instruments
+        .iter()
+        .find(|i| i.instrument.provider() == &noted && i.instrument.symbol() == "BTC/USD")
+        .unwrap();
+    let minute = EventKind::Bar(BarInterval::OneMinute);
+    assert!(!btc.live_kinds.contains(&minute));
+    assert_eq!(
+        catalog.note(&btc.instrument, minute, Surface::Live),
+        Some("live minute")
+    );
+    assert_eq!(
+        catalog.note(&btc.instrument, EventKind::Quote, Surface::History),
+        Some("history quote")
+    );
+    assert_eq!(
+        catalog.note(&btc.instrument, EventKind::Quote, Surface::Live),
+        None
+    );
+    let other = catalog
+        .instruments
+        .iter()
+        .find(|i| i.instrument.provider().as_str() == "fake-a")
+        .unwrap();
+    assert_eq!(
+        catalog.note(&other.instrument, EventKind::Trade, Surface::Live),
+        None
+    );
+}
+
+/// A provider that lists two notes for one asset class, kind and surface
+/// reaches the catalog with the first only, so a direct reader of the table
+/// and `InstrumentCatalog::note` agree.
+#[tokio::test]
+async fn the_catalog_keeps_the_first_note_for_a_repeated_key() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(VaryingFake { id: "noted-twice" }))
+        .build()
+        .expect("build");
+    let catalog = dm.instrument_catalog(None).await.expect("catalog");
+    assert_eq!(catalog.notes.len(), 1);
+    let texts: Vec<&str> = catalog.notes[0]
+        .notes
+        .iter()
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(texts, ["first"]);
+    let btc = &catalog.instruments[0].instrument;
+    assert_eq!(
+        catalog.note(btc, EventKind::Trade, Surface::Live),
+        Some("first")
+    );
 }

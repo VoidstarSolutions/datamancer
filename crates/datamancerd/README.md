@@ -495,7 +495,7 @@ One JSON object per line; one reply line per request.
 {"op":"list-clients"}  -> {"ok":true,"clients":["exec-1"]}
 {"op":"snapshot"}      -> {"ok":true,"snapshot":{ /* SystemSnapshot */ }}
 {"op":"instruments","provider":"alpaca-crypto"}
-  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
+  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
 {"op":"instruments"}  -> {"ok":true,"instruments":[ /* full catalog across enabled providers */ ]}
 {"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
   -> {"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
@@ -670,6 +670,16 @@ op. Because it awaits a live provider
 REST call, it is dispatched off the single-actor control loop (in the
 per-connection task) so it cannot stall unrelated `open-client`/`subscribe`/
 etc. traffic on other connections.
+
+Beside the rows, the reply may carry `notes`: each asked provider's short
+disclosures, such as a feed that covers only part of the market, stated once
+per provider rather than on every row. A consumer finds a row's note by the
+row's provider and asset class, a kind and a surface. The form is
+`"notes":[{"provider":"alpaca","notes":[{"asset_class":"Equity","kind":"Trade","surface":"Live","text":"..."}]}]`.
+`kind` and `surface` use the same form as `live_kinds`; a bar kind is
+`{"Bar":"OneDay"}` and the history surface is `"History"`. A note may describe
+a kind a row does not list, and then explains why it is absent. A provider with
+nothing to disclose has no table, and the key is absent when none has one.
 
 `capabilities` looks up on-demand, per-instrument order/fractional
 capabilities (`InstrumentCapabilities`: things like fractionable, min order
@@ -1065,7 +1075,7 @@ connection identifies the client):
 {"id":4,"op":"close-client"}
   -> {"id":4,"ok":true}
 {"id":5,"op":"instruments","provider":"alpaca-crypto"}
-  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
+  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
 {"id":6,"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
   -> {"id":6,"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
 ```

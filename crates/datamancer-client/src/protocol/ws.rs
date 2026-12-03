@@ -83,6 +83,10 @@ pub struct WsReply {
     pub snapshot: Option<SystemSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruments: Option<Vec<datamancer_core::InstrumentInfo>>,
+    /// Each asked provider's data notes, beside the catalog (on
+    /// `instruments`); absent when no provider has something to disclose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<datamancer_core::ProviderNotes>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<datamancer_core::InstrumentEntry>>,
     /// What the subscription opened (on `subscribe`).
@@ -113,6 +117,7 @@ impl WsReply {
             message: None,
             snapshot: None,
             instruments: None,
+            notes: None,
             capabilities: None,
             subscribed: SubscribedFields::default(),
         }
@@ -127,6 +132,7 @@ impl WsReply {
             message: Some(message.into()),
             snapshot: None,
             instruments: None,
+            notes: None,
             capabilities: None,
             subscribed: SubscribedFields::default(),
         }
@@ -141,20 +147,30 @@ impl WsReply {
             message: None,
             snapshot: Some(snapshot),
             instruments: None,
+            notes: None,
             capabilities: None,
             subscribed: SubscribedFields::default(),
         }
     }
 
+    /// Success answering request `id` with the instrument catalog: its rows
+    /// in `instruments`, and its notes tables in `notes`, which is absent
+    /// when no provider has something to disclose.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - the request this reply answers.
+    /// * `catalog` - the catalog to carry.
     #[must_use]
-    pub fn instruments(id: u64, catalog: Vec<datamancer_core::InstrumentInfo>) -> Self {
+    pub fn instruments(id: u64, catalog: datamancer_core::InstrumentCatalog) -> Self {
         Self {
             id,
             ok: true,
             code: None,
             message: None,
             snapshot: None,
-            instruments: Some(catalog),
+            instruments: Some(catalog.instruments),
+            notes: (!catalog.notes.is_empty()).then_some(catalog.notes),
             capabilities: None,
             subscribed: SubscribedFields::default(),
         }
@@ -169,6 +185,7 @@ impl WsReply {
             message: None,
             snapshot: None,
             instruments: None,
+            notes: None,
             capabilities: Some(entries),
             subscribed: SubscribedFields::default(),
         }

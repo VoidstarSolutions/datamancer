@@ -65,9 +65,10 @@ use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AuthoritativeSessionSnapshot, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot,
     Control, ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache,
-    HistoryRequest, Instrument, InstrumentEntry, InstrumentInfo, LiveHandle, LiveScope,
-    MarketEvent, Provider, ProviderId, ProviderSnapshot, PublishOutcome, Quote, ReplayRequest,
-    Result, Seq, Subscribed, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveHandle,
+    LiveScope, MarketEvent, Provider, ProviderId, ProviderNotes, ProviderSnapshot, PublishOutcome,
+    Quote, ReplayRequest, Result, Seq, Subscribed, Surface, SurfaceOutcome, SystemSnapshot, TapLog,
+    Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -913,6 +914,13 @@ impl Datamancer {
     /// failing the call. A named `provider` is asked whether or not it is
     /// enabled.
     ///
+    /// Beside the rows, the catalog carries each asked provider's
+    /// [`Provider::data_notes`] as one [`ProviderNotes`] table, omitted for a
+    /// provider with nothing to disclose; look a row's note up with
+    /// [`InstrumentCatalog::note`]. A table holds one note per asset class,
+    /// kind and surface: of notes a provider repeats for one, the first
+    /// stands.
+    ///
     /// Freshness is pass-through: every call hits the provider's
     /// reference-data path live. Requests are startup/operator-time, not
     /// hot-path.
@@ -924,7 +932,7 @@ impl Datamancer {
     pub async fn instrument_catalog(
         &self,
         provider: Option<&ProviderId>,
-    ) -> Result<Vec<InstrumentInfo>> {
+    ) -> Result<InstrumentCatalog> {
         let providers: Vec<&Arc<dyn Provider>> = match provider {
             Some(id) => vec![self.registered(id.as_str())?],
             // Unfiltered: a parked provider is absent, never poisoning.
@@ -935,8 +943,17 @@ impl Datamancer {
                 .filter(|p| p.enabled())
                 .collect(),
         };
-        let mut catalog = Vec::new();
+        let mut catalog = InstrumentCatalog::default();
         for p in providers {
+            let mut notes = p.data_notes();
+            // One note per asset class, kind and surface: the first stands.
+            let mut keys = std::collections::HashSet::new();
+            notes.retain(|n| keys.insert((n.asset_class, n.kind, n.surface)));
+            if !notes.is_empty() {
+                catalog
+                    .notes
+                    .push(ProviderNotes::new(ProviderId::new(p.id()), notes));
+            }
             for entry in p.list_instruments().await? {
                 let live_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::Live))
@@ -946,7 +963,7 @@ impl Datamancer {
                     .collect();
                 let mut info = InstrumentInfo::new(entry.instrument, live_kinds, history_kinds);
                 info.capabilities = entry.capabilities;
-                catalog.push(info);
+                catalog.instruments.push(info);
             }
         }
         Ok(catalog)

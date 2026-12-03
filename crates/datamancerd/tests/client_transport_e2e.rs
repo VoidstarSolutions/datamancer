@@ -193,8 +193,8 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
     // Discover: the real catalog lists the daemon's configured provider's
     // instruments with kinds.
     let catalog = client.instruments(None).await.expect("instruments");
-    assert!(!catalog.is_empty(), "catalog must not be empty");
-    let info = &catalog[0];
+    assert!(!catalog.instruments.is_empty(), "catalog must not be empty");
+    let info = &catalog.instruments[0];
     // Live kinds are the discovery contract this test depends on — it goes on to
     // subscribe. `history_kinds` is deliberately not asserted: it legitimately
     // varies by provider (the crypto provider reports none until the upstream

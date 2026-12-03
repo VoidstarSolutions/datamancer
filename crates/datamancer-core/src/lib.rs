@@ -36,7 +36,10 @@ pub use event::{
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
 };
-pub use instrument::{AssetClass, Instrument, InstrumentEntry, InstrumentInfo, ProviderId};
+pub use instrument::{
+    AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
+    ProviderId, ProviderNotes,
+};
 pub use price::Price;
 pub use quantity::Quantity;
 pub use snapshot::{
