@@ -29,6 +29,7 @@ use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DaemonError, Result};
+use crate::provider_entries::{ProviderSeeds, entries};
 
 /// Top-level daemon configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -692,7 +693,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// enable/disable).
 #[must_use]
 pub fn compiled_provider_ids() -> Vec<&'static str> {
-    crate::provider_entries::entries(&ProviderConfig::default())
+    entries(&ProviderConfig::default())
         .iter()
         .map(|e| e.id())
         .collect()
@@ -786,7 +787,7 @@ impl Config {
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
         }
-        for entry in crate::provider_entries::entries(&self.provider) {
+        for entry in entries(&self.provider) {
             entry.validate(&self.provider)?;
         }
         if self.session.max_backfill_days == 0 {
@@ -854,7 +855,7 @@ impl Config {
     /// the credential hub seeds its per-provider watch channels from.
     #[must_use]
     pub fn configured_providers(&self) -> Vec<(&'static str, AccountType)> {
-        crate::provider_entries::entries(&self.provider)
+        entries(&self.provider)
             .iter()
             .filter_map(|e| {
                 e.env_fallback_account(&self.provider)
@@ -867,7 +868,7 @@ impl Config {
     /// provider entry list (`provider_entries::entries`).
     #[must_use]
     pub fn provider_ids(&self) -> Vec<&'static str> {
-        crate::provider_entries::entries(&self.provider)
+        entries(&self.provider)
             .iter()
             .filter(|e| e.enabled(&self.provider))
             .map(|e| e.id())
@@ -888,7 +889,7 @@ impl Config {
     pub async fn build_runtime(
         self,
         sources: &HashMap<String, CredentialsSource>,
-        seeds: crate::provider_entries::ProviderSeeds,
+        seeds: ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
             .resume_buffer_events(self.session.resume_buffer_events)
