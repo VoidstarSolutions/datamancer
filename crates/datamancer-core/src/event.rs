@@ -53,19 +53,28 @@ use crate::{Instrument, Price, Quantity, SubscriptionRef};
 ///   - a connection control or `SubscriptionChanged` that a detached client's
 ///     resume buffer evicted is gone and its slot stays empty, with no `Gap`
 ///     since no data was lost; the diagnostics plane still carries the
-///     provider's connection and the subscription state;
-///   - a joiner's stream opens with the session's last active
-///     `SubscriptionChanged`, replayed with its original `seq`, and goes on
-///     from the session's current `seq`;
+///     provider's connection and the subscription state. Of the
+///     [`ControlKind::MarketDataState`]s it evicted, the last of each pair is delivered
+///     when the client re-attaches, with its original `seq`, and only the
+///     older ones' slots stay empty; a pair whose subscription ended while
+///     the client was detached is the exception, and its evicted states are
+///     gone with it;
+///   - a joiner's stream opens with the session's last
+///     [`ControlKind::MarketDataState`] and its last active
+///     [`ControlKind::SubscriptionChanged`], each replayed with its
+///     original `seq` and in `seq` order, and goes on from the session's
+///     current `seq`;
 ///   - a `seed: false` joiner that joins while the latest-value seed is
 ///     pending starts after the seed's slot. Of what the session delivers
-///     before the seed settles, it is passed only the last subscription state
-///     and the last `ProviderConnected` or `ProviderDisconnected`, replayed
-///     with their original `seq` when the seed settles;
-///   - a connection control or `SubscriptionChanged` that met a full consumer
-///     channel, and was superseded by a newer one for the same provider or
-///     instrument before the channel had room, is dropped and its slot stays
-///     empty;
+///     before the seed settles, it is passed only the last data state, the
+///     last subscription state and the last
+///     [`ControlKind::ProviderConnected`] or
+///     [`ControlKind::ProviderDisconnected`], replayed with their original `seq` when the
+///     seed settles;
+///   - a connection control, [`ControlKind::SubscriptionChanged`] or
+///     [`ControlKind::MarketDataState`] that met a full consumer channel, and was superseded by a newer one for the
+///     same provider, instrument or pair before the channel had room, is
+///     dropped and its slot stays empty;
 ///   - a subscription error that met a full consumer channel, with 64 newer
 ///     ones owed to it before the channel had room, is dropped and its slot
 ///     stays empty.
@@ -198,8 +207,8 @@ pub enum MarketEvent {
 impl MarketEvent {
     /// The per-`(instrument, kind)` ordering field. A control stamped
     /// [`Seq::SYNTHETIC`] is in no pair's order. Any other control takes a slot
-    /// in one pair's order, but only `SubscriptionChanged` and a subscription
-    /// `ProviderError` name that pair; the rest occupy an unnamed pair's slot.
+    /// in one pair's order, and [`ControlKind::pair`] says which pair it
+    /// names, if any; the rest occupy an unnamed pair's slot.
     /// `None` is reserved for future metadata-only entries; nothing returns it
     /// today.
     #[must_use]
@@ -345,9 +354,117 @@ pub enum ControlKind {
     },
     /// The session is closing in response to an explicit `close()`.
     SessionClosing,
+    /// The state of the data the instrument's provider sends for one
+    /// `(instrument, kind)` pair. It names its pair, so a consumer of a
+    /// multiplexed stream holds the last one per pair; that is all a consumer
+    /// needs, whether or not it hears connection controls.
+    ///
+    /// - **When.** Sent to each subscribed pair when the pair's state is first
+    ///   known on a connection and whenever it changes, including after a
+    ///   reconnect re-subscribes. A late joiner of a shared pair is told the
+    ///   last one.
+    /// - **Lifetime.** A state holds for the connection it was told on and
+    ///   ends with it: when the provider disconnects, each subscribed pair told
+    ///   a state other than [`MarketDataState::Unknown`] is told `Unknown`,
+    ///   after the [`ControlKind::ProviderDisconnected`].
+    /// - **None yet.** A pair told no state has the
+    ///   [default](MarketDataState::default) state, `Unknown`; it is not to be
+    ///   read as real-time.
+    /// - **Order.** Its position relative to the pair's
+    ///   [`ControlKind::SubscriptionChanged`] `{ active: true }` is not
+    ///   promised, and a consumer must not rely on it.
+    /// - **Loss.** A state control left unread in a stream the consumer
+    ///   dropped is lost like any other event and is not told again, so the
+    ///   state held can be out of date until the next one.
+    ///
+    /// # Examples
+    ///
+    /// Hold the last state per pair, and read a pair not yet heard from as
+    /// the default:
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use datamancer_core::{
+    ///     AssetClass, Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
+    ///     ProviderId, Seq, Timestamp,
+    /// };
+    ///
+    /// type States = HashMap<(Instrument, EventKind), MarketDataState>;
+    ///
+    /// fn hold(states: &mut States, event: &MarketEvent) {
+    ///     if let MarketEvent::Control(Control {
+    ///         kind: ControlKind::MarketDataState { instrument, kind, state },
+    ///         ..
+    ///     }) = event
+    ///     {
+    ///         states.insert((instrument.clone(), *kind), *state);
+    ///     }
+    /// }
+    ///
+    /// fn state_of(states: &States, pair: &(Instrument, EventKind)) -> MarketDataState {
+    ///     states.get(pair).copied().unwrap_or_default()
+    /// }
+    ///
+    /// let aapl = Instrument::new(ProviderId::from_static("alpaca"), AssetClass::Equity, "AAPL");
+    /// let pair = (aapl, EventKind::Trade);
+    /// let mut states = States::new();
+    /// assert_eq!(state_of(&states, &pair), MarketDataState::Unknown);
+    ///
+    /// let delayed = MarketEvent::Control(Control {
+    ///     source_ts: Timestamp(0),
+    ///     rx_ts: Timestamp(0),
+    ///     seq: Seq(0),
+    ///     kind: ControlKind::MarketDataState {
+    ///         instrument: pair.0.clone(),
+    ///         kind: pair.1,
+    ///         state: MarketDataState::Delayed,
+    ///     },
+    /// });
+    /// hold(&mut states, &delayed);
+    /// assert_eq!(state_of(&states, &pair), MarketDataState::Delayed);
+    /// ```
+    MarketDataState {
+        /// The instrument whose data this describes; it names the provider.
+        instrument: Instrument,
+        /// The event kind whose data this describes.
+        kind: EventKind,
+        /// The data's state, a [`MarketDataState`].
+        state: MarketDataState,
+    },
 }
 
 impl ControlKind {
+    /// The `(instrument, kind)` pair this control names, if any.
+    ///
+    /// Three controls name one: [`ControlKind::SubscriptionChanged`],
+    /// [`ControlKind::MarketDataState`], and a [`ControlKind::ProviderError`]
+    /// from a subscription ([`ErrorOrigin::Subscription`]) that carries it.
+    /// Every other control names none, including a fan-out error and a
+    /// subscription error from a frame that predates the `subscription`
+    /// field.
+    #[must_use]
+    pub fn pair(&self) -> Option<(&Instrument, EventKind)> {
+        match self {
+            Self::SubscriptionChanged {
+                instrument, kind, ..
+            }
+            | Self::MarketDataState {
+                instrument, kind, ..
+            } => Some((instrument, *kind)),
+            Self::ProviderError {
+                origin: ErrorOrigin::Subscription,
+                subscription: Some(sub),
+                ..
+            } => Some((&sub.instrument, sub.kind)),
+            Self::ProviderConnected { .. }
+            | Self::ProviderDisconnected { .. }
+            | Self::Gap { .. }
+            | Self::ProviderError { .. }
+            | Self::SessionClosing => None,
+        }
+    }
+
     /// Builds a [`ControlKind::ProviderError`] a provider sends to every
     /// subscription, with a fresh [`FanoutId`].
     ///
@@ -494,6 +611,38 @@ impl FanoutId {
     }
 }
 
+/// Whether the data a provider sends for an `(instrument, kind)` pair is
+/// current, carried by [`ControlKind::MarketDataState`].
+///
+/// The set is closed on purpose: a new state is a break every consumer and
+/// every wire encoding must answer, and [`MarketDataState::Unknown`] is what
+/// a peer built before it reads.
+///
+/// The default is [`MarketDataState::Unknown`], the state of a pair told
+/// none, so a consumer holding the last state per pair can read a pair it
+/// has not heard from with `unwrap_or_default`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MarketDataState {
+    /// The data arrives as the market makes it.
+    Realtime,
+    /// The data lags the market by a provider-defined delay and is still
+    /// updating.
+    Delayed,
+    /// The data does not lag the market by design but has stopped updating:
+    /// it is the last values the provider had.
+    Frozen,
+    /// The data lags the market by a provider-defined delay and has stopped
+    /// updating, for example a delayed feed after the close: it is the last
+    /// delayed values the provider had.
+    DelayedFrozen,
+    /// The data's timeliness is unknown: the state the pair was told ended
+    /// with its connection, or the provider's state is not one this build
+    /// can name. An unrecognised wire name deserializes to this.
+    #[serde(other)]
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GapSpan {
     pub from_source_ts: Timestamp,
@@ -503,13 +652,100 @@ pub struct GapSpan {
 #[cfg(test)]
 mod serde_tests {
     use super::{
-        BarInterval, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId, GapSpan, Seq,
-        Timestamp,
+        BarInterval, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId, GapSpan,
+        MarketDataState, Seq, Timestamp,
     };
     use crate::{AssetClass, Instrument, ProviderId, SubscriptionRef};
 
     fn aapl() -> Instrument {
         Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL")
+    }
+
+    /// A fan-out error is about no one subscription, so it names no pair
+    /// even when a peer sends it with a `subscription`.
+    #[test]
+    fn a_fanout_error_names_no_pair() {
+        let mut json = serde_json::to_value(ControlKind::subscription_error(
+            "p",
+            aapl(),
+            EventKind::Trade,
+            "x",
+        ))
+        .unwrap();
+        json["ProviderError"]["origin"] = serde_json::Value::from("fanout");
+        let kind: ControlKind = serde_json::from_value(json.clone()).unwrap();
+        assert!(
+            matches!(
+                kind,
+                ControlKind::ProviderError {
+                    origin: ErrorOrigin::Fanout(_),
+                    ..
+                }
+            ),
+            "{json}"
+        );
+        assert_eq!(kind.pair(), None, "{json}");
+    }
+
+    #[test]
+    fn a_control_names_its_pair_only_when_it_has_one() {
+        let changed = ControlKind::SubscriptionChanged {
+            provider: "p".into(),
+            instrument: aapl(),
+            kind: EventKind::Trade,
+            active: true,
+        };
+        assert_eq!(changed.pair(), Some((&aapl(), EventKind::Trade)));
+        let state = ControlKind::MarketDataState {
+            instrument: aapl(),
+            kind: EventKind::Quote,
+            state: MarketDataState::Delayed,
+        };
+        assert_eq!(state.pair(), Some((&aapl(), EventKind::Quote)));
+        let refused = ControlKind::subscription_error("p", aapl(), EventKind::Trade, "refused");
+        assert_eq!(refused.pair(), Some((&aapl(), EventKind::Trade)));
+        assert_eq!(ControlKind::fanout_error("p", "down").pair(), None);
+        assert_eq!(
+            ControlKind::ProviderConnected {
+                provider: "p".into()
+            }
+            .pair(),
+            None
+        );
+        assert_eq!(ControlKind::SessionClosing.pair(), None);
+    }
+
+    #[test]
+    fn market_data_state_is_named_by_its_variant_on_the_wire() {
+        assert_eq!(
+            serde_json::to_string(&MarketDataState::Delayed).unwrap(),
+            "\"Delayed\""
+        );
+    }
+
+    #[test]
+    fn delayed_frozen_is_named_delayed_frozen_on_the_wire() {
+        assert_eq!(
+            serde_json::to_string(&MarketDataState::DelayedFrozen).unwrap(),
+            "\"DelayedFrozen\""
+        );
+        let state: MarketDataState = serde_json::from_str("\"DelayedFrozen\"").unwrap();
+        assert_eq!(state, MarketDataState::DelayedFrozen);
+    }
+
+    #[test]
+    fn a_pair_told_no_state_reads_as_unknown() {
+        assert_eq!(MarketDataState::default(), MarketDataState::Unknown);
+    }
+
+    #[test]
+    fn an_unknown_market_data_state_is_told_as_unknown() {
+        assert_eq!(
+            serde_json::to_string(&MarketDataState::Unknown).unwrap(),
+            "\"Unknown\""
+        );
+        let state: MarketDataState = serde_json::from_str("\"not_a_state_yet\"").unwrap();
+        assert_eq!(state, MarketDataState::Unknown);
     }
 
     #[test]

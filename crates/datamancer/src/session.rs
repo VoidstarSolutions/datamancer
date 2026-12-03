@@ -65,9 +65,10 @@ use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AuthoritativeSessionSnapshot, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot,
     Control, ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache,
-    HistoryRequest, Instrument, InstrumentEntry, InstrumentInfo, LiveHandle, LiveScope,
-    MarketEvent, Provider, ProviderId, ProviderSnapshot, PublishOutcome, Quote, ReplayRequest,
-    Result, Seq, Subscribed, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveHandle,
+    LiveScope, MarketEvent, Provider, ProviderId, ProviderNotes, ProviderSnapshot, PublishOutcome,
+    Quote, ReplayRequest, Result, Seq, Subscribed, Surface, SurfaceOutcome, SystemSnapshot, TapLog,
+    Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -913,6 +914,13 @@ impl Datamancer {
     /// failing the call. A named `provider` is asked whether or not it is
     /// enabled.
     ///
+    /// Beside the rows, the catalog carries each asked provider's
+    /// [`Provider::data_notes`] as one [`ProviderNotes`] table, omitted for a
+    /// provider with nothing to disclose; look a row's note up with
+    /// [`InstrumentCatalog::note`]. A table holds one note per asset class,
+    /// kind and surface: of notes a provider repeats for one, the first
+    /// stands.
+    ///
     /// Freshness is pass-through: every call hits the provider's
     /// reference-data path live. Requests are startup/operator-time, not
     /// hot-path.
@@ -924,7 +932,7 @@ impl Datamancer {
     pub async fn instrument_catalog(
         &self,
         provider: Option<&ProviderId>,
-    ) -> Result<Vec<InstrumentInfo>> {
+    ) -> Result<InstrumentCatalog> {
         let providers: Vec<&Arc<dyn Provider>> = match provider {
             Some(id) => vec![self.registered(id.as_str())?],
             // Unfiltered: a parked provider is absent, never poisoning.
@@ -935,8 +943,17 @@ impl Datamancer {
                 .filter(|p| p.enabled())
                 .collect(),
         };
-        let mut catalog = Vec::new();
+        let mut catalog = InstrumentCatalog::default();
         for p in providers {
+            let mut notes = p.data_notes();
+            // One note per asset class, kind and surface: the first stands.
+            let mut keys = std::collections::HashSet::new();
+            notes.retain(|n| keys.insert((n.asset_class, n.kind, n.surface)));
+            if !notes.is_empty() {
+                catalog
+                    .notes
+                    .push(ProviderNotes::new(ProviderId::new(p.id()), notes));
+            }
             for entry in p.list_instruments().await? {
                 let live_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::Live))
@@ -946,7 +963,7 @@ impl Datamancer {
                     .collect();
                 let mut info = InstrumentInfo::new(entry.instrument, live_kinds, history_kinds);
                 info.capabilities = entry.capabilities;
-                catalog.push(info);
+                catalog.instruments.push(info);
             }
         }
         Ok(catalog)
@@ -3019,7 +3036,9 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// The pending ring ([`EventRing::seam`]) evicts data and `Gap`s only. The
 /// provider's other controls (connect, subscription state, errors) stay, outside
 /// `capacity`, so an overflow cannot take the session's subscription state from
-/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes.
+/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes, never
+/// a pair's `MarketDataState`. A pair's newer state replaces its older one, so
+/// the ring holds at most one per pair and its consumer still learns it.
 struct EventRing {
     capacity: usize,
     buf: std::collections::VecDeque<MarketEvent>,
@@ -3044,6 +3063,17 @@ struct EventRing {
 
 /// Provider controls a pending ring keeps past its capacity.
 pub(crate) const SEAM_CONTROL_CAP: usize = 64;
+
+/// The pair a `MarketDataState` control names; `None` for any other event.
+fn state_pair(ev: &MarketEvent) -> Option<(&Instrument, EventKind)> {
+    match ev {
+        MarketEvent::Control(Control {
+            kind: kind @ ControlKind::MarketDataState { .. },
+            ..
+        }) => kind.pair(),
+        _ => None,
+    }
+}
 
 impl EventRing {
     fn new(capacity: usize) -> Self {
@@ -3079,10 +3109,19 @@ impl EventRing {
     /// [`SEAM_CONTROL_CAP`], and that does not count.
     fn push(&mut self, ev: MarketEvent) -> bool {
         if self.keeps(&ev) {
+            if let Some(pair) = state_pair(&ev)
+                && let Some(at) = self.buf.iter().position(|e| state_pair(e) == Some(pair))
+            {
+                self.buf.remove(at);
+                self.controls -= 1;
+            }
             self.buf.push_back(ev);
             self.controls += 1;
             if self.controls > SEAM_CONTROL_CAP
-                && let Some(at) = self.buf.iter().position(|e| self.keeps(e))
+                && let Some(at) = self
+                    .buf
+                    .iter()
+                    .position(|e| self.keeps(e) && state_pair(e).is_none())
                 && let Some(old) = self.buf.remove(at)
             {
                 self.controls -= 1;

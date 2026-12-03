@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use datamancer_core::{
-    ControlKind, InstrumentEntry, InstrumentInfo, MarketEvent, ProviderId, Subscribed,
+    ControlKind, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
     SystemSnapshot,
 };
 use datamancer_transport_iceoryx2::{DataServiceName, DataSubscriber, Polled, TransportError};
@@ -587,7 +587,7 @@ impl Client for Iceoryx2Client {
     async fn instruments(
         &mut self,
         provider: Option<&ProviderId>,
-    ) -> Result<Vec<InstrumentInfo>, ClientError<Self::Error>> {
+    ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
         let reply = self
             .control
             .request(&Request::Instruments {
@@ -596,11 +596,15 @@ impl Client for Iceoryx2Client {
             .await
             .map_err(ClientError::Transport)?;
         let reply = check(reply)?;
-        reply.instruments.ok_or_else(|| {
+        let instruments = reply.instruments.ok_or_else(|| {
             ClientError::Transport(Iceoryx2ClientError::Protocol(
                 "ok instruments reply missing instruments payload".to_string(),
             ))
-        })
+        })?;
+        Ok(InstrumentCatalog::new(
+            instruments,
+            reply.notes.unwrap_or_default(),
+        ))
     }
 
     async fn capabilities(
@@ -818,7 +822,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn control_conn_round_trips_a_request() {
-        let path = fake_uds(vec![Reply::service("datamancerd/v3/data/7")]);
+        let path = fake_uds(vec![Reply::service("datamancerd/v4/data/7")]);
         let mut conn = ControlConn::connect(&path).await.unwrap();
         let reply = conn
             .request(&Request::OpenClient {
@@ -828,7 +832,7 @@ mod tests {
             .await
             .unwrap();
         assert!(reply.ok);
-        assert_eq!(reply.service.as_deref(), Some("datamancerd/v3/data/7"));
+        assert_eq!(reply.service.as_deref(), Some("datamancerd/v4/data/7"));
     }
 
     #[cfg(unix)]
@@ -1201,14 +1205,14 @@ mod tests {
     #[test]
     fn attaching_to_a_reaped_query_reports_it_dropped() {
         let reaped = Iceoryx2ClientError::Transport(TransportError::ServiceNotFound(
-            "p/v3/data/7".to_string(),
+            "p/v4/data/7".to_string(),
         ));
         assert!(matches!(
             attach_error(7, reaped),
             ClientError::QueryDropped { query: 7 }
         ));
         let being_removed =
-            Iceoryx2ClientError::Transport(TransportError::StaleService("p/v3/data/7".to_string()));
+            Iceoryx2ClientError::Transport(TransportError::StaleService("p/v4/data/7".to_string()));
         assert!(matches!(
             attach_error(7, being_removed),
             ClientError::QueryDropped { query: 7 }
@@ -1226,7 +1230,7 @@ mod tests {
         let (path, seen) = fake_uds_recording(vec![]);
         let control = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
         let reaped = Iceoryx2ClientError::Transport(TransportError::ServiceNotFound(
-            "p/v3/data/42".to_string(),
+            "p/v4/data/42".to_string(),
         ));
 
         let error = abandon_attach(&control, 42, reaped);

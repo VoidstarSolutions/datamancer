@@ -1,11 +1,148 @@
 //! What the two Alpaca providers share on the streaming side: the one
 //! classifier of `oxidized_alpaca` failures the hub parks or backs off on,
-//! and the symbol lists of an Alpaca subscription list the hub fills.
+//! the symbol lists of an Alpaca subscription list the hub fills, and the
+//! upstream that wraps either streaming client and reports each applied
+//! pair's data state.
 
-use datamancer_core::{BarInterval, EventKind, Instrument};
+use std::future::Future;
+
+use datamancer_core::{
+    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
+};
 use oxidized_alpaca::streaming::StreamErrorCode;
 
-use super::hub::{Classify, StreamFailure};
+use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream, control_event};
+
+/// The calls an [`AlpacaUpstream`] makes on an `oxidized_alpaca` streaming
+/// client: the stock and crypto clients, and a test's scripted one.
+pub(super) trait AlpacaStream: Send {
+    /// The subscription list the client takes.
+    type List: SubscriptionSet;
+    /// Subscribe `list`, waiting for the server's answer.
+    fn subscribe(
+        &mut self,
+        list: &Self::List,
+    ) -> impl Future<Output = std::result::Result<(), oxidized_alpaca::Error>> + Send;
+    /// Unsubscribe `list`, waiting for the server's answer.
+    fn unsubscribe(
+        &mut self,
+        list: &Self::List,
+    ) -> impl Future<Output = std::result::Result<(), oxidized_alpaca::Error>> + Send;
+    /// The next message, translated into 0..N events; dropping it mid-await
+    /// must not lose a message.
+    fn next_events(
+        &mut self,
+    ) -> impl Future<Output = std::result::Result<Vec<MarketEvent>, oxidized_alpaca::Error>> + Send;
+    /// Close the connection.
+    fn close(self) -> impl Future<Output = ()> + Send;
+}
+
+/// The subscription set an [`AlpacaUpstream`] takes: the client's list, and
+/// the pairs it was filled from, so a state report names the very
+/// instrument the hub routes rather than one rebuilt from a symbol.
+#[derive(Debug, Clone)]
+pub(super) struct AlpacaSubs<L> {
+    list: L,
+    pairs: Vec<(Instrument, EventKind)>,
+}
+
+impl<L: SubscriptionSet> SubscriptionSet for AlpacaSubs<L> {
+    fn empty() -> Self {
+        Self {
+            list: L::empty(),
+            pairs: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Add the pair to the list, and to the pairs when the stream carries
+    /// its kind, once.
+    fn insert(&mut self, instrument: &Instrument, kind: EventKind) {
+        self.list.insert(instrument, kind);
+        if SymbolLists::carries(kind)
+            && !self
+                .pairs
+                .iter()
+                .any(|(held, held_kind)| held == instrument && *held_kind == kind)
+        {
+            self.pairs.push((instrument.clone(), kind));
+        }
+    }
+}
+
+/// One connected Alpaca stream as the hub's [`Upstream`]. It knows its data
+/// state when it connects, the same for every pair, and once the server has
+/// applied a set it queues one state report per pair of that set. [`Upstream::next_events`] returns
+/// the queued reports before reading any more data. The queue lives here,
+/// not in a future, and is filled only after the server's answer and
+/// emptied without an await, so a dropped `add` or `next_events` future
+/// neither loses a report nor duplicates one.
+pub(super) struct AlpacaUpstream<S> {
+    stream: S,
+    state: MarketDataState,
+    reports: Vec<MarketEvent>,
+}
+
+impl<S: AlpacaStream> AlpacaUpstream<S> {
+    /// An upstream over `stream`, whose data is `state` for every pair.
+    pub(super) const fn new(stream: S, state: MarketDataState) -> Self {
+        Self {
+            stream,
+            state,
+            reports: Vec::new(),
+        }
+    }
+
+    /// Queue one state report for each pair of `applied`, pairs already
+    /// held included, as [`Upstream::add`] requires.
+    fn report_applied(&mut self, applied: &AlpacaSubs<S::List>) {
+        for (instrument, kind) in &applied.pairs {
+            self.reports
+                .push(control_event(ControlKind::MarketDataState {
+                    instrument: instrument.clone(),
+                    kind: *kind,
+                    state: self.state,
+                }));
+        }
+    }
+}
+
+impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
+    type Subs = AlpacaSubs<S::List>;
+    type Failure = oxidized_alpaca::Error;
+
+    async fn add(
+        &mut self,
+        subs: &AlpacaSubs<S::List>,
+    ) -> std::result::Result<(), oxidized_alpaca::Error> {
+        self.stream.subscribe(&subs.list).await?;
+        self.report_applied(subs);
+        Ok(())
+    }
+
+    async fn remove(
+        &mut self,
+        removal: &AlpacaSubs<S::List>,
+    ) -> std::result::Result<(), oxidized_alpaca::Error> {
+        self.stream.unsubscribe(&removal.list).await
+    }
+
+    async fn next_events(
+        &mut self,
+    ) -> std::result::Result<Vec<MarketEvent>, oxidized_alpaca::Error> {
+        if !self.reports.is_empty() {
+            return Ok(std::mem::take(&mut self.reports));
+        }
+        self.stream.next_events().await
+    }
+
+    async fn shut_down(self) {
+        self.stream.close().await;
+    }
+}
 
 /// Classify a connect-time, subscribe or mid-stream error from
 /// `oxidized_alpaca`.
@@ -101,5 +238,179 @@ impl<'a> SymbolLists<'a> {
             Slot::Bars => self.bars,
             Slot::DailyBars => self.daily_bars,
         })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::collections::VecDeque;
+    use std::marker::PhantomData;
+    use std::time::Duration;
+
+    use datamancer_core::{
+        Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Price, Quantity,
+        Seq, Timestamp, Trade,
+    };
+    use oxidized_alpaca::Error;
+    use oxidized_alpaca::streaming::StreamError;
+
+    use super::{AlpacaStream, AlpacaSubs, AlpacaUpstream};
+    use crate::providers::hub::{SubscriptionSet, Upstream};
+
+    /// A scripted streaming client: it takes every subscribe unless
+    /// `refuse` is set, then refuses it as over the symbol limit, and its
+    /// `next_events` yields `events` in order, then pends.
+    pub(in crate::providers) struct ScriptedStream<L> {
+        events: VecDeque<Vec<MarketEvent>>,
+        refuse: bool,
+        list: PhantomData<fn() -> L>,
+    }
+
+    impl<L> ScriptedStream<L> {
+        /// A client that yields `events`, one message each, then pends.
+        fn yielding(events: Vec<MarketEvent>) -> Self {
+            Self {
+                events: events.into_iter().map(|ev| vec![ev]).collect(),
+                refuse: false,
+                list: PhantomData,
+            }
+        }
+    }
+
+    impl<L: SubscriptionSet> AlpacaStream for ScriptedStream<L> {
+        type List = L;
+
+        async fn subscribe(&mut self, _list: &L) -> std::result::Result<(), Error> {
+            if self.refuse {
+                Err(Error::StreamingSubscribe(envelope(405)))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn unsubscribe(&mut self, _list: &L) -> std::result::Result<(), Error> {
+            Ok(())
+        }
+
+        async fn next_events(&mut self) -> std::result::Result<Vec<MarketEvent>, Error> {
+            match self.events.pop_front() {
+                Some(events) => Ok(events),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn close(self) {}
+    }
+
+    /// A trade of `instrument`.
+    fn trade(instrument: &Instrument) -> MarketEvent {
+        MarketEvent::Trade(Trade {
+            instrument: instrument.clone(),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(0),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })
+    }
+
+    /// The set of `pairs`.
+    fn set_of<L: SubscriptionSet>(pairs: &[(Instrument, EventKind)]) -> AlpacaSubs<L> {
+        let mut subs = AlpacaSubs::<L>::empty();
+        for (instrument, kind) in pairs {
+            subs.insert(instrument, *kind);
+        }
+        subs
+    }
+
+    /// Each event as the state report it is, `None` for any other event.
+    fn reports(events: &[MarketEvent]) -> Vec<Option<(Instrument, EventKind, MarketDataState)>> {
+        events
+            .iter()
+            .map(|ev| match ev {
+                MarketEvent::Control(Control {
+                    kind:
+                        ControlKind::MarketDataState {
+                            instrument,
+                            kind,
+                            state,
+                        },
+                    seq: Seq(0),
+                    ..
+                }) => Some((instrument.clone(), *kind, *state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The reports `upstream` returns at once, without waiting; `None` when
+    /// it has nothing ready and its `next_events` future was dropped.
+    async fn ready_events<S: AlpacaStream>(
+        upstream: &mut AlpacaUpstream<S>,
+    ) -> Option<Vec<MarketEvent>> {
+        tokio::time::timeout(Duration::ZERO, upstream.next_events())
+            .await
+            .ok()
+            .map(|events| events.expect("next_events succeeds"))
+    }
+
+    /// The checks both providers run on an upstream they built, whose data
+    /// for every pair is `state`, over a stream that has `data` waiting: an
+    /// applied set's next events are one report per applied pair, before
+    /// the data; a dropped `next_events` future loses none and repeats
+    /// none; the set applied again reports again; a refused subscribe
+    /// reports nothing.
+    pub(in crate::providers) async fn check_applied_sets_report<L: SubscriptionSet>(
+        build: impl Fn(ScriptedStream<L>) -> AlpacaUpstream<ScriptedStream<L>>,
+        pairs: &[(Instrument, EventKind)],
+        state: MarketDataState,
+    ) {
+        let subs = set_of::<L>(pairs);
+        let want: Vec<_> = pairs
+            .iter()
+            .map(|(instrument, kind)| Some((instrument.clone(), *kind, state)))
+            .collect();
+
+        let data = trade(&pairs[0].0);
+        let mut upstream = build(ScriptedStream::yielding(vec![data]));
+        upstream.add(&subs).await.expect("the set is applied");
+        let first = upstream.next_events().await.expect("next events");
+        assert_eq!(reports(&first), want, "one report per pair, first");
+        let second = upstream.next_events().await.expect("next events");
+        assert!(
+            matches!(second.as_slice(), [MarketEvent::Trade(_)]),
+            "{second:?}"
+        );
+
+        let mut upstream = build(ScriptedStream::yielding(Vec::new()));
+        assert!(
+            ready_events(&mut upstream).await.is_none(),
+            "nothing yet: the future is dropped mid-await"
+        );
+        upstream.add(&subs).await.expect("the set is applied");
+        let ready = ready_events(&mut upstream).await.expect("the reports");
+        assert_eq!(reports(&ready), want, "the dropped future lost none");
+        assert!(
+            ready_events(&mut upstream).await.is_none(),
+            "and repeats none"
+        );
+        upstream.add(&subs).await.expect("the set is applied again");
+        let ready = ready_events(&mut upstream).await.expect("the reports");
+        assert_eq!(reports(&ready), want, "a set applied again reports again");
+
+        let mut refused = build(ScriptedStream {
+            refuse: true,
+            ..ScriptedStream::yielding(Vec::new())
+        });
+        assert!(refused.add(&subs).await.is_err());
+        assert!(
+            ready_events(&mut refused).await.is_none(),
+            "a refused set reports nothing"
+        );
+    }
+
+    fn envelope(code: u16) -> StreamError {
+        serde_json::from_value(serde_json::json!({ "code": code, "msg": "refused" }))
+            .expect("a streaming error envelope")
     }
 }

@@ -80,7 +80,7 @@ function sessionRow(s, i) {
             scope:'live', persistence:'none', always_on:false};
   return `<div class="session-row" data-i="${esc(i)}">`
     + L('provider', TXT(`ss-provider-${i}`, s.provider))
-    + L('asset_class', SEL(`ss-asset-${i}`, ['equity','crypto'], s.asset_class))
+    + L('asset_class', SEL(`ss-asset-${i}`, ['equity','crypto','future'], s.asset_class))
     + L('symbol', TXT(`ss-symbol-${i}`, s.symbol))
     + L('kind', SEL(`ss-kind-${i}`, KINDS, s.kind))
     + L('scope', SEL(`ss-scope-${i}`, ['live','live_backfill'], s.scope))
@@ -234,6 +234,37 @@ fetch('/api/config').then(r => r.json()).then(show).catch(e => fail(String(e)));
 #[cfg(test)]
 mod tests {
     use super::JS;
+    use crate::config::AssetClassCfg;
+
+    /// Every asset class the config accepts is offered by a startup-session
+    /// row, so saving the page never rewrites a class the row could not show
+    /// (a select with no matching option falls back to its first).
+    #[test]
+    fn a_session_row_offers_every_asset_class() {
+        // Exhaustive, so a new class must be listed here before this builds.
+        let listed = |class: AssetClassCfg| match class {
+            AssetClassCfg::Equity | AssetClassCfg::Crypto | AssetClassCfg::Future => class,
+        };
+        let options = JS
+            .split("SEL(`ss-asset-${i}`, [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("the session row's asset_class options");
+        for class in [
+            AssetClassCfg::Equity,
+            AssetClassCfg::Crypto,
+            AssetClassCfg::Future,
+        ]
+        .map(listed)
+        {
+            let name = serde_json::to_value(class).expect("serializes");
+            let name = name.as_str().expect("a string");
+            assert!(
+                options.contains(&format!("'{name}'")),
+                "{name} is not offered: [{options}]"
+            );
+        }
+    }
 
     /// Run the page script under node with a stub DOM whose inputs hold
     /// `values` by name and are otherwise empty, all unchecked, with one row

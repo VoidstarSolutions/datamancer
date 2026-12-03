@@ -2,7 +2,7 @@
 //! transport chosen at compile time.
 
 use datamancer_core::{
-    InstrumentEntry, InstrumentInfo, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
+    InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
 };
 use futures::Stream;
 
@@ -80,13 +80,14 @@ pub trait Client: Sized + Send {
         &mut self,
     ) -> impl Future<Output = Result<SystemSnapshot, ClientError<Self::Error>>> + Send;
 
-    /// The instrument catalog: which instruments each provider serves and
-    /// which event kinds each supports. Pass `provider` to bound the reply
-    /// (a full equities catalog is ~10k rows).
+    /// The instrument catalog: which instruments each provider serves, which
+    /// event kinds each supports, and each provider's data notes (look a
+    /// row's note up with [`InstrumentCatalog::note`]). Pass `provider` to
+    /// bound the reply (a full equities catalog is ~10k rows).
     fn instruments(
         &mut self,
         provider: Option<&ProviderId>,
-    ) -> impl Future<Output = Result<Vec<InstrumentInfo>, ClientError<Self::Error>>> + Send;
+    ) -> impl Future<Output = Result<InstrumentCatalog, ClientError<Self::Error>>> + Send;
 
     /// On-demand per-instrument capabilities for a named provider's symbols.
     fn capabilities(
@@ -160,7 +161,7 @@ mod tests {
     use crate::error::ClientError;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{
-        InstrumentEntry, InstrumentInfo, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
+        InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
     };
     use futures::stream::{self, Empty};
 
@@ -201,8 +202,8 @@ mod tests {
         async fn instruments(
             &mut self,
             _provider: Option<&ProviderId>,
-        ) -> Result<Vec<InstrumentInfo>, ClientError<Self::Error>> {
-            Ok(Vec::new())
+        ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
+            Ok(InstrumentCatalog::default())
         }
         async fn capabilities(
             &mut self,

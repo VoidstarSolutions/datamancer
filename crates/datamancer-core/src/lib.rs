@@ -31,12 +31,15 @@ pub use credentials::ProviderCredentials;
 pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
-    GapSpan, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
+    GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
 };
-pub use instrument::{AssetClass, Instrument, InstrumentEntry, InstrumentInfo, ProviderId};
+pub use instrument::{
+    AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
+    ProviderId, ProviderNotes,
+};
 pub use price::Price;
 pub use quantity::Quantity;
 pub use snapshot::{

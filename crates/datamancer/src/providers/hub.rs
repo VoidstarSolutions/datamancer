@@ -5,7 +5,9 @@
 //! connection: it connects through the provider's [`Connector`], applies the
 //! aggregate subscription set, routes each event to the sink of the session
 //! that owns its `(instrument, kind)`, and handles parking, backoff and
-//! reconnects. Everything provider-specific sits behind [`Connector`],
+//! reconnects. The upstream reports each pair's data state as an event; the
+//! hub forwards it to that pair's route once per change per connection.
+//! Everything provider-specific sits behind [`Connector`],
 //! [`Upstream`] and [`SubscriptionSet`]; the loop itself is generic, so the
 //! per-message path stays monomorphic.
 
@@ -17,8 +19,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Control, ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle, MarketEvent,
-    Result, Seq, Timestamp,
+    Control, ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle,
+    MarketDataState, MarketEvent, Result, Seq, Timestamp,
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -140,12 +142,28 @@ pub(super) trait Classify {
 }
 
 /// One connected upstream: the calls the hub makes on it.
+///
+/// The upstream is the one producer of a pair's data state: it reports a
+/// pair's [`MarketDataState`] among the events [`next_events`] yields, when
+/// it learns it, again whenever it changes, and again after every [`add`]
+/// for each pair of the applied set whose state it knows. It may repeat a
+/// state. It reports nothing for a pair while it does not know, and
+/// [`MarketDataState::Unknown`] only for a state it cannot name.
+///
+/// [`next_events`]: Upstream::next_events
+/// [`add`]: Upstream::add
 pub(super) trait Upstream: Send {
     /// The subscription set this upstream takes.
     type Subs: SubscriptionSet;
     /// What a failed call returns.
     type Failure: std::error::Error + Classify + Send + Sync + 'static;
     /// Apply the aggregate subscription set `subs`.
+    ///
+    /// Once applied, the upstream reports the state of every pair in `subs`
+    /// whose state it knows, pairs it already held included. The hub keeps
+    /// no state of its own, so a route newly installed on a pair already
+    /// live learns its state only from that report; the hub does not tell a
+    /// route the same state twice.
     fn add(
         &mut self,
         subs: &Self::Subs,
@@ -157,9 +175,16 @@ pub(super) trait Upstream: Send {
     ) -> impl Future<Output = std::result::Result<(), Self::Failure>> + Send;
     /// The next message, translated into 0..N events.
     ///
+    /// Among them may be a pair's state, as a [`MarketEvent::Control`] whose
+    /// kind is [`ControlKind::MarketDataState`] for that `(instrument,
+    /// kind)`, stamped `Seq(0)` like the hub's other controls (the session
+    /// stamps the real `seq`), reported as the trait's doc says.
+    /// The hub sends it to that pair's route only, once per change per
+    /// connection, and drops it when no route holds the pair.
+    ///
     /// The hub races this future against its other work and drops it
     /// whenever another branch wins, so dropping it mid-await must not lose
-    /// a message.
+    /// a message or a state report.
     fn next_events(
         &mut self,
     ) -> impl Future<Output = std::result::Result<Vec<MarketEvent>, Self::Failure>> + Send;
@@ -473,11 +498,15 @@ impl LiveHandle for SharedLiveHandle {
 // Hub task
 // ---------------------------------------------------------------------------
 
-/// A live session's route: the handle it belongs to and the sink its
-/// events go to.
+/// A live session's route: the handle it belongs to, the sink its events
+/// go to, and the state it was last told on the current connection.
 pub(super) struct Route {
     owner: HandleId,
     sink: mpsc::Sender<MarketEvent>,
+    /// The last state the upstream reported and this route was told on the
+    /// current connection. Ended and cleared on each disconnect, so a state
+    /// reported on a new connection is told again.
+    state_told: Option<MarketDataState>,
 }
 
 /// The routes of the live sessions, keyed by the pair each owns.
@@ -718,6 +747,26 @@ impl<C: Connector> Hub<C> {
         self.serve(upstream).await
     }
 
+    /// Route one event the upstream yielded: a pair's state to that pair's
+    /// route as [`tell_state`] decides, anything else as [`dispatch_event`]
+    /// does.
+    async fn route_event(&mut self, ev: MarketEvent) {
+        if let MarketEvent::Control(Control {
+            kind:
+                ControlKind::MarketDataState {
+                    instrument,
+                    kind,
+                    state,
+                },
+            ..
+        }) = &ev
+        {
+            tell_state(&mut self.routes, (instrument.clone(), *kind), *state, ev).await;
+        } else {
+            dispatch_event(&self.routes, ev).await;
+        }
+    }
+
     /// Serve the connected `upstream`: its messages, the handles' commands
     /// and the credential and settings watches, until the connection ends.
     async fn serve(&mut self, mut upstream: C::Upstream) -> Next {
@@ -740,7 +789,7 @@ impl<C: Connector> Hub<C> {
                     match next {
                         Ok(events) => {
                             for ev in events {
-                                dispatch_event(&self.routes, ev).await;
+                                self.route_event(ev).await;
                             }
                         }
                         Err(err) => {
@@ -823,7 +872,10 @@ impl<C: Connector> Hub<C> {
     }
 
     /// Tell every route the provider disconnected with `cause`, for
-    /// `reason`.
+    /// `reason`, then end the state each route was told on the connection:
+    /// a route told a state other than `Unknown` is told `Unknown`, in the
+    /// pair's own control, so the end reaches every consumer that holds the
+    /// last state per pair, whether or not it hears connection controls.
     async fn broadcast_disconnected(&mut self, cause: DisconnectCause, reason: String) {
         self.routes_heard = Some(cause);
         broadcast_control(
@@ -835,6 +887,20 @@ impl<C: Connector> Hub<C> {
             },
         )
         .await;
+        for ((instrument, kind), route) in &mut self.routes {
+            if route
+                .state_told
+                .take()
+                .is_some_and(|told| told != MarketDataState::Unknown)
+            {
+                let ended = control_event(ControlKind::MarketDataState {
+                    instrument: instrument.clone(),
+                    kind: *kind,
+                    state: MarketDataState::Unknown,
+                });
+                let _ = route.sink.send(ended).await;
+            }
+        }
     }
 
     /// Wait, with no connection, until what ends `why` or a settings change,
@@ -925,6 +991,26 @@ pub(super) async fn dispatch_event(routes: &Routes, ev: MarketEvent) {
     }
 }
 
+/// Forward `report`, the upstream's report that `key`'s data is `state`, to
+/// the route of exactly that pair, unless that route was told the same
+/// state on this connection; record it as told. A report for a pair no route
+/// holds is dropped.
+async fn tell_state(
+    routes: &mut Routes,
+    key: (Instrument, EventKind),
+    state: MarketDataState,
+    report: MarketEvent,
+) {
+    let Some(route) = routes.get_mut(&key) else {
+        return;
+    };
+    if route.state_told == Some(state) {
+        return;
+    }
+    route.state_told = Some(state);
+    let _ = route.sink.send(report).await;
+}
+
 fn event_route_key(ev: &MarketEvent) -> Option<(Instrument, EventKind)> {
     match ev {
         MarketEvent::Trade(t) => Some((t.instrument.clone(), EventKind::Trade)),
@@ -974,7 +1060,11 @@ async fn handle_route_command<C: Connector>(
             sink,
             ack,
         } => {
-            let route = Route { owner, sink };
+            let route = Route {
+                owner,
+                sink,
+                state_told: None,
+            };
             let res = subscribe_route::<C>(routes, upstream, (instrument, kind), route).await;
             let applied = res.is_ok();
             let _ = ack.send(res);
@@ -1002,9 +1092,16 @@ async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
     upstream: &mut C::Upstream,
     key: (Instrument, EventKind),
-    route: Route,
+    mut route: Route,
 ) -> Result<()> {
     let owner = route.owner;
+    // A handle re-subscribing its own pair keeps the sink, so it keeps what
+    // that sink was told on this connection.
+    if let Some(previous) = routes.get(&key)
+        && previous.owner == owner
+    {
+        route.state_told = previous.state_told;
+    }
     let previous = routes.insert(key.clone(), route);
     let subs = open_set::<C>(routes);
     // `open_set` pruned the route if the session went before its subscribe
@@ -1167,7 +1264,8 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use datamancer_core::{
-        AssetClass, Bar, BarInterval, ErrorOrigin, FanoutId, Price, ProviderId, Quantity, Trade,
+        AssetClass, Bar, BarInterval, ErrorOrigin, FanoutId, MarketDataState, Price, ProviderId,
+        Quantity, Trade,
     };
     use tokio::sync::watch;
 
@@ -1226,6 +1324,10 @@ pub(super) mod tests {
         /// Refuse the first `add` only, with this.
         refuse_first_add: Option<Refused>,
         events: VecDeque<std::result::Result<Vec<MarketEvent>, Refused>>,
+        /// Once `events` runs out, what the test sends here, in order: the
+        /// upstream's reports, a pair's state among them, at a moment the
+        /// test picks. Without it the upstream reports nothing.
+        reports: Option<mpsc::UnboundedReceiver<MarketEvent>>,
         /// Whether `shut_down` yields once before returning, as a real
         /// websocket close, network I/O, does.
         yields_on_shut_down: bool,
@@ -1253,6 +1355,17 @@ pub(super) mod tests {
             }
         }
 
+        /// An idle upstream that yields what the returned sender sends, as
+        /// it is sent.
+        fn reporting() -> (Self, mpsc::UnboundedSender<MarketEvent>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let upstream = Self {
+                reports: Some(rx),
+                ..Self::default()
+            };
+            (upstream, tx)
+        }
+
         /// The counter of `add` calls, to keep after the upstream moves.
         fn add_count(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.adds)
@@ -1277,10 +1390,16 @@ pub(super) mod tests {
         }
 
         async fn next_events(&mut self) -> std::result::Result<Vec<MarketEvent>, Refused> {
-            match self.events.pop_front() {
-                Some(next) => next,
-                None => std::future::pending().await,
+            if let Some(next) = self.events.pop_front() {
+                return next;
             }
+            if let Some(reports) = &mut self.reports {
+                return match reports.recv().await {
+                    Some(ev) => Ok(vec![ev]),
+                    None => std::future::pending().await,
+                };
+            }
+            std::future::pending().await
         }
 
         async fn shut_down(self) {
@@ -2733,6 +2852,7 @@ pub(super) mod tests {
         Route {
             owner: HandleId::next(),
             sink,
+            state_told: None,
         }
     }
 
@@ -2911,5 +3031,323 @@ pub(super) mod tests {
         let (handle, _rx) = hub.handle();
         let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
         assert!(matches!(res, Err(Error::Provider { .. })));
+    }
+
+    /// How long a test waits to show that nothing more arrives.
+    const QUIET_WAIT: Duration = Duration::from_secs(30);
+
+    /// A trade of AAPL.
+    fn aapl_trade() -> MarketEvent {
+        MarketEvent::Trade(Trade {
+            instrument: instrument("AAPL"),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(0),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })
+    }
+
+    /// What `rx` holds, in order: a control as a short label, the state
+    /// control with its pair and state, a data event as `data`.
+    fn labels(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<String> {
+        let mut labels = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            labels.push(match ev {
+                MarketEvent::Control(Control { kind, .. }) => match kind {
+                    ControlKind::MarketDataState {
+                        instrument,
+                        kind,
+                        state,
+                        ..
+                    } => format!("state {} {kind:?} {state:?}", instrument.symbol()),
+                    ControlKind::SubscriptionChanged { active: true, .. } => "active".to_string(),
+                    ControlKind::ProviderConnected { .. } => "connected".to_string(),
+                    ControlKind::ProviderDisconnected { .. } => "disconnected".to_string(),
+                    other => format!("{other:?}"),
+                },
+                _ => "data".to_string(),
+            });
+        }
+        labels
+    }
+
+    /// A hub with watched settings, so a test can force a reconnect, that
+    /// connects on `first` and then on `second`: the settings sender and the
+    /// hub's command sender.
+    fn reconnectable_hub(
+        first: FakeUpstream,
+        second: FakeUpstream,
+    ) -> (
+        JoinHandle<()>,
+        watch::Sender<Option<()>>,
+        mpsc::Sender<HubCommand>,
+    ) {
+        let (_creds_tx, sources) = watched_credentials();
+        let (settings_tx, sources) = with_watched_settings(sources);
+        let connector = FakeConnector::scripted(vec![Ok(first), Ok(second)]);
+        let (hub, cmd_tx) = spawn_hub(connector, sources);
+        (hub, settings_tx, cmd_tx)
+    }
+
+    /// The upstream's report that the data of `symbol`'s `kind` is `state`.
+    fn state_report(symbol: &str, kind: EventKind, state: MarketDataState) -> MarketEvent {
+        control_event(ControlKind::MarketDataState {
+            instrument: instrument(symbol),
+            kind,
+            state,
+        })
+    }
+
+    /// A session on `pair` of the hub `cmd_tx` commands, subscribed: its
+    /// handle and the receiver of its sink.
+    async fn subscribed(
+        cmd_tx: &mpsc::Sender<HubCommand>,
+        (symbol, kind): (&str, EventKind),
+    ) -> (SharedLiveHandle, mpsc::Receiver<MarketEvent>) {
+        let (sink, rx) = mpsc::channel(16);
+        let handle = SharedLiveHandle::new(cmd_tx.clone(), sink);
+        handle
+            .subscribe(instrument(symbol), kind)
+            .await
+            .expect("subscribes");
+        (handle, rx)
+    }
+
+    /// Let the hub serve what the test just sent.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    /// A state the upstream reports for a subscribed pair reaches that
+    /// pair's route once, after its pair went active; the same state
+    /// reported again tells it nothing, and a different one is told.
+    #[tokio::test(start_paused = true)]
+    async fn a_reported_state_reaches_its_pair_once_per_change() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Delayed,
+            ))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            labels(&mut rx),
+            ["connected", "active", "state AAPL Trade Delayed"]
+        );
+
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Delayed,
+            ))
+            .unwrap();
+        reports.send(aapl_trade()).unwrap();
+        settle().await;
+        assert_eq!(labels(&mut rx), ["data"], "a repeated state is dropped");
+
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::DelayedFrozen,
+            ))
+            .unwrap();
+        settle().await;
+        assert_eq!(labels(&mut rx), ["state AAPL Trade DelayedFrozen"]);
+    }
+
+    /// A report for a pair nobody subscribed, or for a subscribed
+    /// instrument's other kind, reaches no route.
+    #[tokio::test(start_paused = true)]
+    async fn a_state_for_an_unrouted_pair_reaches_no_route() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_spy, mut spy_rx) = subscribed(&cmd_tx, ("SPY", EventKind::Quote)).await;
+        control_kinds(&mut aapl_rx);
+        control_kinds(&mut spy_rx);
+        for report in [
+            state_report("SPY", EventKind::Trade, MarketDataState::Delayed),
+            state_report("AAPL", EventKind::Quote, MarketDataState::Delayed),
+            state_report("MSFT", EventKind::Trade, MarketDataState::Delayed),
+        ] {
+            reports.send(report).unwrap();
+        }
+        settle().await;
+        assert_eq!(labels(&mut aapl_rx), Vec::<String>::new());
+        assert_eq!(labels(&mut spy_rx), Vec::<String>::new());
+    }
+
+    /// A new connection forgets what the last one told: the same state
+    /// reported on it is told again, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_tells_the_same_state_again_once() {
+        let (first, first_reports) = FakeUpstream::reporting();
+        let (second, second_reports) = FakeUpstream::reporting();
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, second);
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let delayed = || state_report("AAPL", EventKind::Trade, MarketDataState::Delayed);
+        first_reports.send(delayed()).unwrap();
+        settle().await;
+        assert_eq!(
+            labels(&mut rx),
+            ["connected", "active", "state AAPL Trade Delayed"]
+        );
+
+        settings_tx.send(Some(())).unwrap();
+        settle().await;
+        second_reports.send(delayed()).unwrap();
+        second_reports.send(delayed()).unwrap();
+        settle().await;
+        assert_eq!(
+            labels(&mut rx),
+            [
+                "disconnected",
+                "state AAPL Trade Unknown",
+                "connected",
+                "state AAPL Trade Delayed"
+            ]
+        );
+    }
+
+    /// A pair's state ends with its connection, in the pair's own control:
+    /// a disconnect tells each pair told a state that it is now unknown,
+    /// once, and tells nothing to a pair told none or told `Unknown`.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_ends_each_told_state_with_unknown() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (_told, mut told_rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_untold, mut untold_rx) = subscribed(&cmd_tx, ("SPY", EventKind::Trade)).await;
+        let (_unknown, mut unknown_rx) = subscribed(&cmd_tx, ("MSFT", EventKind::Trade)).await;
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Realtime,
+            ))
+            .unwrap();
+        reports
+            .send(state_report(
+                "MSFT",
+                EventKind::Trade,
+                MarketDataState::Unknown,
+            ))
+            .unwrap();
+        settle().await;
+        labels(&mut told_rx);
+        labels(&mut untold_rx);
+        labels(&mut unknown_rx);
+
+        settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep(QUIET_WAIT).await;
+        assert_eq!(
+            labels(&mut told_rx),
+            ["disconnected", "state AAPL Trade Unknown", "connected"]
+        );
+        assert_eq!(labels(&mut untold_rx), ["disconnected", "connected"]);
+        assert_eq!(labels(&mut unknown_rx), ["disconnected", "connected"]);
+    }
+
+    /// A pair whose upstream reports no state hears none, on the first
+    /// connection or after a reconnect, however long it waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_pair_whose_upstream_reports_nothing_hears_no_state() {
+        let (_hub, settings_tx, cmd_tx) =
+            reconnectable_hub(FakeUpstream::idle(), FakeUpstream::idle());
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        tokio::time::sleep(QUIET_WAIT).await;
+        assert_eq!(labels(&mut rx), ["connected", "active"]);
+
+        settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep(QUIET_WAIT).await;
+        assert_eq!(labels(&mut rx), ["disconnected", "connected"]);
+    }
+
+    /// Two kinds of one instrument each hear only their own pair's report.
+    #[tokio::test(start_paused = true)]
+    async fn every_pair_of_an_instrument_hears_only_its_own_state() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (_trades_handle, mut trades) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_quotes_handle, mut quotes) = subscribed(&cmd_tx, ("AAPL", EventKind::Quote)).await;
+        control_kinds(&mut trades);
+        control_kinds(&mut quotes);
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Delayed,
+            ))
+            .unwrap();
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Quote,
+                MarketDataState::Realtime,
+            ))
+            .unwrap();
+        settle().await;
+        assert_eq!(labels(&mut trades), ["state AAPL Trade Delayed"]);
+        assert_eq!(labels(&mut quotes), ["state AAPL Quote Realtime"]);
+    }
+
+    /// The same handle subscribing its routed pair again keeps the state it
+    /// told that sink: a disconnect still ends it with `Unknown`.
+    #[tokio::test(start_paused = true)]
+    async fn a_resubscribe_keeps_the_told_state_for_the_disconnect() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Realtime,
+            ))
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            labels(&mut rx),
+            ["connected", "active", "state AAPL Trade Realtime"]
+        );
+        handle
+            .subscribe(instrument("AAPL"), EventKind::Trade)
+            .await
+            .expect("re-subscribes");
+        settle().await;
+        labels(&mut rx);
+        settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep(QUIET_WAIT).await;
+        assert_eq!(
+            labels(&mut rx),
+            ["disconnected", "state AAPL Trade Unknown", "connected"]
+        );
+    }
+
+    /// A state reaches a pair's route once per change per connection, a
+    /// re-subscribe by the same handle included.
+    #[tokio::test(start_paused = true)]
+    async fn a_resubscribe_does_not_tell_the_same_state_twice() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let realtime = || state_report("AAPL", EventKind::Trade, MarketDataState::Realtime);
+        reports.send(realtime()).unwrap();
+        settle().await;
+        labels(&mut rx);
+        handle
+            .subscribe(instrument("AAPL"), EventKind::Trade)
+            .await
+            .expect("re-subscribes");
+        reports.send(realtime()).unwrap();
+        settle().await;
+        assert_eq!(labels(&mut rx), ["connected", "active"]);
     }
 }

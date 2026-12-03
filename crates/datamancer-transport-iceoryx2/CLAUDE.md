@@ -41,8 +41,9 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 - **Control routing.** Connection-scoped controls
   (`ProviderConnected`/`Disconnected`/`ProviderError`) are **suppressed** on the
   data plane (`to_pod` returns `None`) — remote consumers read connectivity from
-  the diagnostics `ProviderSnapshot`. Per-symbol `Gap`/`SubscriptionChanged`
-  carry their real `SymbolId`; `SessionClosing` routes to `SymbolId::CONNECTION`.
+  the diagnostics `ProviderSnapshot`. Per-symbol
+  `Gap`/`SubscriptionChanged`/`MarketDataState` carry their real `SymbolId`;
+  `SessionClosing` routes to `SymbolId::CONNECTION`.
 - **Names are typed and versioned (`naming.rs`).** `ServicePrefix`,
   `BootScopedPrefix` and `DataServiceName` carry names across the crate
   boundary; no bare string. Their shapes and `WIRE_VERSION`'s bump rule live

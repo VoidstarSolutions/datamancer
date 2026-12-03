@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use datamancer_core::{
-    HealthView, InstrumentEntry, InstrumentInfo, MarketEvent, ProviderId, Subscribed,
+    HealthView, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
     SystemSnapshot,
 };
 use datamancer_transport_ws::{EventFrame, WS_SUBPROTOCOL, from_wire};
@@ -359,17 +359,21 @@ impl Client for WsClient {
     async fn instruments(
         &mut self,
         provider: Option<&ProviderId>,
-    ) -> Result<Vec<InstrumentInfo>, ClientError<Self::Error>> {
+    ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
         let req = WsRequest::Instruments {
             id: self.next_id(),
             provider: provider.map(|p| p.as_str().to_string()),
         };
         let reply = self.request(&req).await?;
-        reply.instruments.ok_or_else(|| {
+        let instruments = reply.instruments.ok_or_else(|| {
             ClientError::Transport(WsClientError::Protocol(
                 "ok instruments reply missing instruments payload".to_string(),
             ))
-        })
+        })?;
+        Ok(InstrumentCatalog::new(
+            instruments,
+            reply.notes.unwrap_or_default(),
+        ))
     }
 
     async fn capabilities(

@@ -112,17 +112,17 @@ mod tests {
 
     #[test]
     fn a_service_marked_for_destruction_classifies_as_stale() {
-        let stale = TransportError::StaleService("p/v3/data/0".to_string());
+        let stale = TransportError::StaleService("p/v4/data/0".to_string());
         assert_eq!(
             open_or_create_error(
-                "p/v3/data/0",
+                "p/v4/data/0",
                 PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
                     PublishSubscribeOpenError::IsMarkedForDestruction
                 )
             ),
             stale
         );
-        assert!(stale.to_string().contains("p/v3/data/0"));
+        assert!(stale.to_string().contains("p/v4/data/0"));
     }
 
     /// `SystemInFlux` is a transient race (open/create ping-pong), not a
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn system_in_flux_is_not_classified_as_stale() {
         let e = open_or_create_error(
-            "p/v3/data/0",
+            "p/v4/data/0",
             PublishSubscribeOpenOrCreateError::SystemInFlux,
         );
         assert!(matches!(&e, TransportError::Service(m) if m.contains("SystemInFlux")));
@@ -141,12 +141,12 @@ mod tests {
     fn a_service_that_does_not_exist_classifies_as_not_found() {
         assert_eq!(
             open_or_create_error(
-                "p/v3/data/0",
+                "p/v4/data/0",
                 PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
                     PublishSubscribeOpenError::DoesNotExist
                 )
             ),
-            TransportError::ServiceNotFound("p/v3/data/0".to_string())
+            TransportError::ServiceNotFound("p/v4/data/0".to_string())
         );
     }
 
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn other_open_failures_keep_the_debug_text() {
         let e = open_or_create_error(
-            "p/v3/data/0",
+            "p/v4/data/0",
             PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
                 PublishSubscribeOpenError::IncompatibleTypes,
             ),

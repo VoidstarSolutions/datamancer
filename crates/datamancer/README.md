@@ -36,7 +36,7 @@ Datamancer's public output is a stream of `MarketEvent` (`#[non_exhaustive]`):
 - `Trade { instrument, source_ts, rx_ts, seq, price, size }`
 - `Bar { instrument, interval, source_ts, rx_ts, seq, open, high, low, close, volume }`
 - `Quote { instrument, source_ts, rx_ts, seq, bid, ask, … }`
-- `Control(Control)` — connectivity, subscription state, gap notifications, session close
+- `Control(Control)` — connectivity, subscription state, gap notifications, session close, and whether an instrument's data is real-time, delayed, frozen, or delayed and frozen
 
 `EventKind` is the subscription selector and maps 1:1 onto the data variants: `Trade`,
 `Quote`, and `Bar(BarInterval)` over the six intervals (`OneSecond`, `OneMinute`,
@@ -55,6 +55,8 @@ Every data variant carries three timestamp/identifier fields, with distinct role
 - **`rx_ts`** — wall-clock at the moment the bytes were received from the provider, captured pre-parse. **Observability only.** Used for measuring provider-to-engine latency (`rx_ts - source_ts`), correlating engine state with external wall-clock events (logs, traces, debugger sessions), and operational monitoring. **Engine decision logic must never depend on `rx_ts`** — doing so re-introduces wall-clock as a determinism hazard. For replay-from-historical-fetch, where there is no live arrival to record, `rx_ts` collapses to `source_ts`.
 
 `Control` events ride the same stream as data events because connectivity changes are part of the session's truth: a gap can invalidate downstream signals, and forcing consumers to acknowledge it in-band is safer than offering it as a separate stream they may forget to subscribe to.
+
+`ControlKind::MarketDataState { instrument, kind, state }` says whether the data the instrument's provider sends for one `(instrument, kind)` pair is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`. A consumer holds the last one per pair; a pair with none, or whose state ended with its provider's connection (told as `Unknown`), is not to be read as real-time. The full delivery contract (when it is sent, how a state ends, what a late joiner is replayed) is the rustdoc on `ControlKind::MarketDataState` and `MarketDataState` in `datamancer-core`.
 
 ## Sessions
 
@@ -402,8 +404,8 @@ ride one logical client connection:
   `ProviderError` has two origins, one sent to every subscription and one
   about a single subscription (a failed backfill fetch); both are suppressed
   alike, so a remote consumer sees neither in its stream. Per-symbol
-  controls (`Gap`, `SubscriptionChanged`) and `SessionClosing` still ride the
-  data plane.
+  controls (`Gap`, `SubscriptionChanged`, `MarketDataState`) and
+  `SessionClosing` still ride the data plane.
 
 The POD payload preserves the timestamp triple end-to-end — `rx_ts` stays
 **observability-only** and is never reconstructed/synthesized by the subscriber.

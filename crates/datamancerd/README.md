@@ -170,7 +170,7 @@ cache_catalog_cadence_ms = 30000  # slow cadence: cache-catalog swap (/api/cache
 # Boot-time authoritative sessions held as lifecycle anchors.
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"            # equity | crypto
+asset_class = "crypto"            # equity | crypto | future
 symbol = "BTC/USD"
 kind = "trade"                    # trade | quote | bar1s | bar1m | bar5m | bar15m | bar1h | bar1d
 scope = "live"                    # live | live_backfill
@@ -476,7 +476,7 @@ One JSON object per line; one reply line per request.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v3/data/0"}
+  -> {"ok":true,"service":"datamancerd/1729600000-4321/v4/data/0"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
@@ -488,14 +488,14 @@ One JSON object per line; one reply line per request.
 {"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
 {"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v3/data/0"}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v4/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}
 {"op":"list-clients"}  -> {"ok":true,"clients":["exec-1"]}
 {"op":"snapshot"}      -> {"ok":true,"snapshot":{ /* SystemSnapshot */ }}
 {"op":"instruments","provider":"alpaca-crypto"}
-  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
+  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
 {"op":"instruments"}  -> {"ok":true,"instruments":[ /* full catalog across enabled providers */ ]}
 {"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
   -> {"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
@@ -670,6 +670,16 @@ op. Because it awaits a live provider
 REST call, it is dispatched off the single-actor control loop (in the
 per-connection task) so it cannot stall unrelated `open-client`/`subscribe`/
 etc. traffic on other connections.
+
+Beside the rows, the reply may carry `notes`: each asked provider's short
+disclosures, such as a feed that covers only part of the market, stated once
+per provider rather than on every row. A consumer finds a row's note by the
+row's provider and asset class, a kind and a surface. The form is
+`"notes":[{"provider":"alpaca","notes":[{"asset_class":"Equity","kind":"Trade","surface":"Live","text":"..."}]}]`.
+`kind` and `surface` use the same form as `live_kinds`; a bar kind is
+`{"Bar":"OneDay"}` and the history surface is `"History"`. A note may describe
+a kind a row does not list, and then explains why it is absent. A provider with
+nothing to disclose has no table, and the key is absent when none has one.
 
 `capabilities` looks up on-demand, per-instrument order/fractional
 capabilities (`InstrumentCapabilities`: things like fractionable, min order
@@ -1065,7 +1075,7 @@ connection identifies the client):
 {"id":4,"op":"close-client"}
   -> {"id":4,"ok":true}
 {"id":5,"op":"instruments","provider":"alpaca-crypto"}
-  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
+  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
 {"id":6,"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
   -> {"id":6,"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
 ```
@@ -1094,11 +1104,30 @@ silently deserializing as "supports nothing." `datamancer-client` and
 Errors reuse the **same stable `codes` table** as the UDS control surface
 (`{"id":5,"ok":false,"code":"unsupported_event_kind","message":"…"}`). Event
 frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/
-`subscription_changed`/`session_closing`) and control replies share the one
+`subscription_changed`/`market_data_state`/`session_closing`) and control replies share the one
 outbound socket, ordered by a single per-connection writer task — a client
 distinguishes them by the presence of `type` vs. `id`/`ok`. Connection-scoped
 controls (provider connect/disconnect/error) are **not** carried on the event
 stream; read connectivity via the `snapshot` reply instead.
+
+A `market_data_state` frame says whether the data the instrument's provider
+sends for one pair is `Realtime`, `Delayed` (lagging, still updating), `Frozen`
+(not lagging by design, no longer updating), `DelayedFrozen` (lagging and no
+longer updating, for example a delayed feed after the close) or `Unknown`, and names
+the pair by `instrument` and `kind` (in the same form as
+`subscription_changed`'s `kind`):
+`{"type":"market_data_state","instrument":{…},"kind":"Trade","seq":…,"source_ts":…,"rx_ts":…,"state":"Delayed"}`.
+Each subscribed pair gets its own, sent when the pair's state is first known on
+a connection and whenever it changes, including after the provider reconnects
+and re-subscribes; hold the last one per pair. A state holds for the provider
+connection it was reported on and ends with it: when the provider disconnects,
+each pair told a state other than `Unknown` gets a `market_data_state` of
+`Unknown`, so holding the last one per pair is enough. A client must not rely on
+its position relative to the pair's `subscription_changed`. A pair that has
+received no `market_data_state` has an unknown state; it is not to be read as
+real-time, and `Unknown` is the explicit form of the same thing.
+`datamancer-client` reads a `state` string it does not know as `Unknown`. A
+client that joins a pair another client already holds is replayed the last one.
 
 A full outbound channel (`channel_depth`) holds the stream for up to 30 s. A
 remote consumer that has still not read is disconnected. One that keeps reading

@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::EventKind;
+use crate::{EventKind, Surface};
 
 /// Stable identifier for a market-data provider.
 ///
@@ -60,16 +60,16 @@ impl From<String> for ProviderId {
     }
 }
 
-/// Broad classification of what an instrument trades. v0 covers the three
-/// asset classes currently served by registered providers; the enum is
-/// `#[non_exhaustive]` so adding `Forex`, `Future`, `Option`, etc. later is
-/// a non-breaking extension for downstream `match` arms that opt in.
+/// Broad classification of what an instrument trades.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AssetClass {
     Equity,
     Etf,
     Crypto,
+    /// An exchange-listed futures contract, named explicitly, e.g. `ESZ6`;
+    /// no roll or continuous contract.
+    Future,
 }
 
 impl fmt::Display for AssetClass {
@@ -78,6 +78,7 @@ impl fmt::Display for AssetClass {
             Self::Equity => f.write_str("equity"),
             Self::Etf => f.write_str("etf"),
             Self::Crypto => f.write_str("crypto"),
+            Self::Future => f.write_str("future"),
         }
     }
 }
@@ -177,6 +178,127 @@ pub struct InstrumentInfo {
     pub capabilities: Option<crate::InstrumentCapabilities>,
 }
 
+/// How a provider's data for one asset class, kind and surface differs from
+/// the shared meaning of that kind, in words for the person using the product.
+///
+/// A provider states its notes once, in [`ProviderNotes`], rather than on
+/// every catalog row: the note depends on the provider's configuration and on
+/// the asset class, never on the symbol.
+///
+/// `#[non_exhaustive]`: construct via [`DataNote::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataNote {
+    /// The asset class the note describes.
+    pub asset_class: AssetClass,
+    /// The kind the note describes.
+    pub kind: EventKind,
+    /// The surface the note describes.
+    pub surface: Surface,
+    /// The disclosure, as a short sentence.
+    pub text: String,
+}
+
+impl DataNote {
+    /// A note on `kind` for `asset_class` as served on `surface`.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset_class` - the asset class the note describes.
+    /// * `kind` - the event kind the note describes.
+    /// * `surface` - the surface the note describes.
+    /// * `text` - the disclosure, as a short sentence.
+    #[must_use]
+    pub fn new(
+        asset_class: AssetClass,
+        kind: EventKind,
+        surface: Surface,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            asset_class,
+            kind,
+            surface,
+            text: text.into(),
+        }
+    }
+}
+
+/// One provider's [`DataNote`]s: the small table a consumer looks a catalog
+/// row up in, by the row's asset class, a kind and a surface.
+///
+/// `#[non_exhaustive]`: construct via [`ProviderNotes::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderNotes {
+    /// The provider that states the notes.
+    pub provider: ProviderId,
+    /// The notes, in the order the provider lists them.
+    pub notes: Vec<DataNote>,
+}
+
+impl ProviderNotes {
+    /// `provider`'s table of `notes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `provider` - the provider that states the notes.
+    /// * `notes` - its notes, one per asset class, kind and surface.
+    #[must_use]
+    pub fn new(provider: ProviderId, notes: Vec<DataNote>) -> Self {
+        Self { provider, notes }
+    }
+}
+
+/// The instrument catalog: the rows, and each asked provider's notes.
+///
+/// `#[non_exhaustive]`: construct via [`InstrumentCatalog::new`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstrumentCatalog {
+    /// One row per instrument a provider serves.
+    pub instruments: Vec<InstrumentInfo>,
+    /// One table per asked provider that has something to disclose; a
+    /// provider with nothing to disclose has no table. Omitted from the
+    /// serialized catalog when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<ProviderNotes>,
+}
+
+impl InstrumentCatalog {
+    /// A catalog of `instruments` with the providers' `notes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `instruments` - the rows.
+    /// * `notes` - one table per provider with something to disclose.
+    #[must_use]
+    pub fn new(instruments: Vec<InstrumentInfo>, notes: Vec<ProviderNotes>) -> Self {
+        Self { instruments, notes }
+    }
+
+    /// The disclosure for `kind` on `surface` that applies to `instrument`,
+    /// if its provider has one for the instrument's asset class.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrument` - a catalog row's instrument; its provider and asset
+    ///   class choose the note.
+    /// * `kind` - the event kind to look up.
+    /// * `surface` - the surface to look up.
+    #[must_use]
+    pub fn note(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> Option<&str> {
+        self.notes
+            .iter()
+            .filter(|table| table.provider == *instrument.provider())
+            .flat_map(|table| &table.notes)
+            .find(|n| {
+                n.asset_class == instrument.asset_class() && n.kind == kind && n.surface == surface
+            })
+            .map(|n| n.text.as_str())
+    }
+}
+
 impl InstrumentInfo {
     /// A catalog row for `instrument` serving `live_kinds` on the streaming
     /// surface and `history_kinds` on the backfill surface, with no capabilities
@@ -222,8 +344,16 @@ impl InstrumentEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetClass, Instrument, InstrumentInfo, ProviderId};
+    use super::{
+        AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentInfo, ProviderId,
+        ProviderNotes, Surface,
+    };
     use crate::{BarInterval, EventKind};
+
+    #[test]
+    fn future_displays_as_future() {
+        assert_eq!(AssetClass::Future.to_string(), "future");
+    }
 
     #[test]
     fn instrument_info_serde_round_trips() {
@@ -317,5 +447,136 @@ mod tests {
         // InstrumentEntry::bare has no capabilities.
         let entry = InstrumentEntry::bare(inst);
         assert!(entry.capabilities.is_none());
+    }
+
+    fn catalog() -> InstrumentCatalog {
+        let iex = "IEX feed: covers a small share of total US volume.";
+        InstrumentCatalog::new(
+            Vec::new(),
+            vec![
+                ProviderNotes::new(
+                    ProviderId::from_static("other"),
+                    vec![DataNote::new(
+                        AssetClass::Equity,
+                        EventKind::Trade,
+                        Surface::Live,
+                        "another provider's note",
+                    )],
+                ),
+                ProviderNotes::new(
+                    ProviderId::from_static("alpaca"),
+                    vec![
+                        DataNote::new(AssetClass::Equity, EventKind::Trade, Surface::Live, iex),
+                        DataNote::new(AssetClass::Etf, EventKind::Trade, Surface::History, iex),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    fn alpaca(class: AssetClass) -> Instrument {
+        Instrument::new(ProviderId::from_static("alpaca"), class, "AAPL")
+    }
+
+    #[test]
+    fn a_note_is_found_by_asset_class_kind_and_surface() {
+        let catalog = catalog();
+        let equity = alpaca(AssetClass::Equity);
+        assert_eq!(
+            catalog.note(&equity, EventKind::Trade, Surface::Live),
+            Some("IEX feed: covers a small share of total US volume.")
+        );
+        assert_eq!(catalog.note(&equity, EventKind::Quote, Surface::Live), None);
+        assert_eq!(
+            catalog.note(&equity, EventKind::Trade, Surface::History),
+            None
+        );
+        assert_eq!(
+            catalog.note(&alpaca(AssetClass::Etf), EventKind::Trade, Surface::History),
+            Some("IEX feed: covers a small share of total US volume.")
+        );
+        assert_eq!(
+            catalog.note(&alpaca(AssetClass::Etf), EventKind::Trade, Surface::Live),
+            None
+        );
+    }
+
+    #[test]
+    fn a_note_comes_from_the_rows_own_provider() {
+        let catalog = catalog();
+        let other = Instrument::new(ProviderId::from_static("other"), AssetClass::Equity, "AAPL");
+        assert_eq!(
+            catalog.note(&other, EventKind::Trade, Surface::Live),
+            Some("another provider's note")
+        );
+        let unlisted = Instrument::new(
+            ProviderId::from_static("unlisted"),
+            AssetClass::Equity,
+            "AAPL",
+        );
+        assert_eq!(
+            catalog.note(&unlisted, EventKind::Trade, Surface::Live),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_notes_serialize_in_their_wire_form() {
+        let table = ProviderNotes::new(
+            ProviderId::from_static("alpaca"),
+            vec![DataNote::new(
+                AssetClass::Equity,
+                EventKind::Bar(BarInterval::OneDay),
+                Surface::History,
+                "history note",
+            )],
+        );
+        let value = serde_json::to_value(&table).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "provider": "alpaca",
+                "notes": [{
+                    "asset_class": "Equity",
+                    "kind": {"Bar": "OneDay"},
+                    "surface": "History",
+                    "text": "history note",
+                }],
+            })
+        );
+        let back: ProviderNotes = serde_json::from_value(value).unwrap();
+        assert_eq!(table, back);
+    }
+
+    /// The catalog crosses a serde boundary, as the rows it replaced did,
+    /// in the same form the replies use: `instruments`, then `notes` only
+    /// when a provider has something to disclose.
+    #[test]
+    fn the_catalog_serde_round_trips() {
+        let noted = catalog();
+        let back: InstrumentCatalog =
+            serde_json::from_str(&serde_json::to_string(&noted).unwrap()).unwrap();
+        assert_eq!(noted, back);
+        let bare = InstrumentCatalog::new(
+            vec![InstrumentInfo::new(
+                alpaca(AssetClass::Equity),
+                vec![],
+                vec![],
+            )],
+            Vec::new(),
+        );
+        let value = serde_json::to_value(&bare).unwrap();
+        assert!(value.get("notes").is_none(), "{value}");
+        assert_eq!(
+            serde_json::from_value::<InstrumentCatalog>(value).unwrap(),
+            bare
+        );
+    }
+
+    #[test]
+    fn a_row_carries_no_notes() {
+        let info = InstrumentInfo::new(alpaca(AssetClass::Equity), vec![EventKind::Trade], vec![]);
+        let value = serde_json::to_value(&info).unwrap();
+        assert!(value.get("notes").is_none(), "{value}");
     }
 }

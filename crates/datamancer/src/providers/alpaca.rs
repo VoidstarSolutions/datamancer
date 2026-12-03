@@ -74,9 +74,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use datamancer_core::{
-    Adjustment, AssetClass, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketEvent, OrderType, Price,
-    Provider, ProviderId, Quantity, Result, Seq, Surface, TimeInForce, Timestamp, Trade,
+    Adjustment, AssetClass, BarInterval, Control, ControlKind, DataNote, Error, EventKind,
+    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle,
+    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Result, Seq,
+    Surface, TimeInForce, Timestamp, Trade,
 };
 use datamancer_core::{Bar, Quote};
 use oxidized_alpaca::{
@@ -96,9 +97,9 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::SymbolLists;
+use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, Upstream, wall_clock_ts};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
 use super::runtime::{SettingsSource, Watched};
 use crate::session::ReconnectPolicy;
 
@@ -442,6 +443,14 @@ impl AlpacaProvider {
         self.hub.take_task()
     }
 
+    /// The REST feed a historical fetch queries now: the current settings'
+    /// explicit history feed, else the one the stream feed implies (see
+    /// [`history_feed`]).
+    fn resolved_history_feed(&self) -> RestFeed {
+        let explicit = self.cfg.settings.current().and_then(|s| s.history_feed);
+        history_feed(explicit, self.cfg.stream_feed)
+    }
+
     /// Current REST clients, rebuilt first if the credential or settings
     /// source changed since the last call. Cloning out of the mutex keeps
     /// the guard from crossing an await (the clients are cheaply cloneable
@@ -456,6 +465,28 @@ impl AlpacaProvider {
     }
 }
 
+/// Whether Alpaca serves `kind` for `class` on `surface`; the answer never
+/// depends on the symbol.
+fn serves(class: AssetClass, kind: EventKind, surface: Surface) -> bool {
+    if !matches!(class, AssetClass::Equity | AssetClass::Etf) {
+        return false;
+    }
+    match surface {
+        // The equity websocket streams the kinds the subscription list has
+        // a symbol list for, all decoded as equities.
+        Surface::Live => class == AssetClass::Equity && SymbolLists::carries(kind),
+        // The REST bar surface is wider than the streamed one: `stock_bars`
+        // accepts every interval `fetch_history_via` maps except one-second,
+        // which has no endpoint. Keep this in step with that match — an
+        // over-promise here routes a request that then fails at network time.
+        Surface::History => match kind {
+            // No REST second-bar endpoint; every other interval is served.
+            EventKind::Bar(BarInterval::OneSecond) => false,
+            EventKind::Trade | EventKind::Quote | EventKind::Bar(_) => true,
+        },
+    }
+}
+
 #[async_trait]
 impl Provider for AlpacaProvider {
     fn id(&self) -> &str {
@@ -466,29 +497,40 @@ impl Provider for AlpacaProvider {
         self.cfg.settings.current().is_some()
     }
 
-    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        if !matches!(
-            instrument.asset_class(),
-            AssetClass::Equity | AssetClass::Etf
-        ) {
-            return false;
-        }
-        match surface {
-            // The equity websocket streams the kinds the subscription list has
-            // a symbol list for, all decoded as equities.
-            Surface::Live => {
-                instrument.asset_class() == AssetClass::Equity && SymbolLists::carries(kind)
+    fn data_notes(&self) -> Vec<DataNote> {
+        let iex = "IEX feed: covers a small share of total US volume.";
+        let history_iex = self.resolved_history_feed() == RestFeed::IEX;
+        let mut notes = Vec::new();
+        for surface in [Surface::Live, Surface::History] {
+            for class in [AssetClass::Equity, AssetClass::Etf] {
+                for kind in EventKind::enumerate().filter(|k| serves(class, *k, surface)) {
+                    let volume = matches!(kind, EventKind::Trade | EventKind::Bar(_));
+                    let text = match surface {
+                        // History trades and bar volume come from the REST
+                        // feed the fetch queries; on IEX they cover the same
+                        // small share.
+                        Surface::History => (volume && history_iex).then_some(iex),
+                        // A delayed feed needs no note: the stream reports
+                        // `MarketDataState::Delayed` in band.
+                        Surface::Live => match self.cfg.stream_feed {
+                            AlpacaStreamFeed::Iex => volume.then_some(iex),
+                            AlpacaStreamFeed::Test => {
+                                Some("Test feed: synthetic data, not market prices.")
+                            }
+                            AlpacaStreamFeed::DelayedSip | AlpacaStreamFeed::Sip => None,
+                        },
+                    };
+                    if let Some(text) = text {
+                        notes.push(DataNote::new(class, kind, surface, text));
+                    }
+                }
             }
-            // The REST bar surface is wider than the streamed one: `stock_bars`
-            // accepts every interval `fetch_history_via` maps except one-second,
-            // which has no endpoint. Keep this in step with that match — an
-            // over-promise here routes a request that then fails at network time.
-            Surface::History => match kind {
-                // No REST second-bar endpoint; every other interval is served.
-                EventKind::Bar(BarInterval::OneSecond) => false,
-                EventKind::Trade | EventKind::Quote | EventKind::Bar(_) => true,
-            },
         }
+        notes
+    }
+
+    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
+        serves(instrument.asset_class(), kind, surface)
     }
 
     async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
@@ -506,8 +548,7 @@ impl Provider for AlpacaProvider {
         // The REST client above is `None` whenever the settings are, so a
         // missing value here is unreachable; fall back to the default rule
         // rather than fail a fetch the client would otherwise serve.
-        let explicit = self.cfg.settings.current().and_then(|s| s.history_feed);
-        let feed = history_feed(explicit, self.cfg.stream_feed);
+        let feed = self.resolved_history_feed();
         fetch_history_via(&rest, request, sink, feed).await
     }
 
@@ -597,18 +638,31 @@ impl StockConnector {
             stream_feed: cfg.stream_feed,
         }
     }
+
+    /// The hub's upstream over `stream`, a connection on this connector's
+    /// feed, whose data is real-time for every pair on every feed but the
+    /// delayed SIP feed, which is delayed.
+    const fn upstream<S: AlpacaStream>(&self, stream: S) -> AlpacaUpstream<S> {
+        let state = match self.stream_feed {
+            AlpacaStreamFeed::Iex | AlpacaStreamFeed::Sip | AlpacaStreamFeed::Test => {
+                MarketDataState::Realtime
+            }
+            AlpacaStreamFeed::DelayedSip => MarketDataState::Delayed,
+        };
+        AlpacaUpstream::new(stream, state)
+    }
 }
 
 impl Connector for StockConnector {
     const PROVIDER_ID: &'static str = PROVIDER_ID;
     type Settings = AlpacaSettings;
-    type Upstream = StreamingStockClient;
+    type Upstream = AlpacaUpstream<StreamingStockClient>;
 
     async fn connect(
         &self,
         settings: &AlpacaSettings,
         credentials: PresentCredentials,
-    ) -> std::result::Result<StreamingStockClient, oxidized_alpaca::Error> {
+    ) -> std::result::Result<AlpacaUpstream<StreamingStockClient>, oxidized_alpaca::Error> {
         let feed = streaming_feed(self.stream_feed);
         // Every path connects through `new_with_credentials` so the account
         // type it sees is `STREAM_ACCOUNT_TYPE` (the production data host);
@@ -623,31 +677,31 @@ impl Connector for StockConnector {
             PresentCredentials::Env => AlpacaCredentials::from_env(settings.account_type)?,
             PresentCredentials::Creds(c) => c,
         };
-        StreamingStockClient::new_with_credentials(
+        let stream = StreamingStockClient::new_with_credentials(
             STREAM_ACCOUNT_TYPE,
             feed,
             credentials.to_api_key(),
         )
-        .await
+        .await?;
+        Ok(self.upstream(stream))
     }
 }
 
-impl Upstream for StreamingStockClient {
-    type Subs = StockSubscriptionList;
-    type Failure = oxidized_alpaca::Error;
+impl AlpacaStream for StreamingStockClient {
+    type List = StockSubscriptionList;
 
-    async fn add(
+    async fn subscribe(
         &mut self,
-        subs: &StockSubscriptionList,
+        list: &StockSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.add_subscriptions(subs).await.map(|_| ())
+        self.add_subscriptions(list).await.map(|_| ())
     }
 
-    async fn remove(
+    async fn unsubscribe(
         &mut self,
-        removal: &StockSubscriptionList,
+        list: &StockSubscriptionList,
     ) -> std::result::Result<(), oxidized_alpaca::Error> {
-        self.remove_subscriptions(removal).await.map(|_| ())
+        self.remove_subscriptions(list).await.map(|_| ())
     }
 
     async fn next_events(
@@ -656,7 +710,7 @@ impl Upstream for StreamingStockClient {
         self.next_message().await.map(translate_stock_message)
     }
 
-    async fn shut_down(self) {
+    async fn close(self) {
         let _ = StreamingStockClient::shut_down(self).await;
     }
 }
@@ -1045,6 +1099,7 @@ async fn fetch_history_via(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::providers::alpaca_common::tests::check_applied_sets_report;
     use crate::providers::hub::tests::{fanout_ids, two_routes};
     use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
     use datamancer_core::ErrorOrigin;
@@ -1389,6 +1444,151 @@ pub(super) mod tests {
         );
         for surface in [Surface::Live, Surface::History] {
             assert!(!p.supports(&crypto, EventKind::Trade, surface));
+        }
+    }
+
+    /// The note `p` states for `class`, `kind` and `surface`, if any.
+    fn note(
+        p: &AlpacaProvider,
+        class: AssetClass,
+        kind: EventKind,
+        surface: Surface,
+    ) -> Option<String> {
+        let notes: Vec<_> = p
+            .data_notes()
+            .into_iter()
+            .filter(|n| n.asset_class == class && n.kind == kind && n.surface == surface)
+            .collect();
+        assert!(notes.len() <= 1, "one note per class, kind and surface");
+        notes.into_iter().next().map(|n| n.text)
+    }
+
+    fn on_feed(stream_feed: AlpacaStreamFeed) -> AlpacaProvider {
+        AlpacaProvider::new(AlpacaProviderConfig {
+            stream_feed,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn data_notes_disclose_the_live_feed() {
+        let iex = "IEX feed: covers a small share of total US volume.";
+        let live_kinds = [
+            EventKind::Trade,
+            EventKind::Quote,
+            EventKind::Bar(BarInterval::OneMinute),
+            EventKind::Bar(BarInterval::OneDay),
+        ];
+        let equity = AssetClass::Equity;
+        for kind in live_kinds {
+            let want =
+                matches!(kind, EventKind::Trade | EventKind::Bar(_)).then(|| iex.to_string());
+            let live = |feed| note(&on_feed(feed), equity, kind, Surface::Live);
+            assert_eq!(live(AlpacaStreamFeed::Iex), want);
+            assert_eq!(live(AlpacaStreamFeed::Sip), None);
+            // The stream reports `Delayed` in band; no note repeats it.
+            assert_eq!(live(AlpacaStreamFeed::DelayedSip), None);
+            assert_eq!(
+                live(AlpacaStreamFeed::Test).as_deref(),
+                Some("Test feed: synthetic data, not market prices.")
+            );
+        }
+    }
+
+    /// The default IEX feed's whole table: the live trade and streamed bars
+    /// for equities, and history trades and every served bar interval for
+    /// equities and ETFs. A SIP feed discloses nothing.
+    #[test]
+    fn data_notes_hold_one_note_per_class_kind_and_surface_disclosed() {
+        let notes = on_feed(AlpacaStreamFeed::Iex).data_notes();
+        let live: Vec<_> = notes
+            .iter()
+            .filter(|n| n.surface == Surface::Live)
+            .collect();
+        assert!(live.iter().all(|n| n.asset_class == AssetClass::Equity));
+        assert_eq!(
+            live.iter().map(|n| n.kind).collect::<Vec<_>>(),
+            EventKind::enumerate()
+                .filter(|k| SymbolLists::carries(*k) && *k != EventKind::Quote)
+                .collect::<Vec<_>>()
+        );
+        for class in [AssetClass::Equity, AssetClass::Etf] {
+            let history: Vec<_> = notes
+                .iter()
+                .filter(|n| n.surface == Surface::History && n.asset_class == class)
+                .map(|n| n.kind)
+                .collect();
+            assert_eq!(
+                history,
+                EventKind::enumerate()
+                    .filter(|k| !matches!(
+                        k,
+                        EventKind::Quote | EventKind::Bar(BarInterval::OneSecond)
+                    ))
+                    .collect::<Vec<_>>(),
+                "{class:?}"
+            );
+        }
+        assert!(notes.iter().all(|n| n.asset_class != AssetClass::Crypto));
+        assert!(on_feed(AlpacaStreamFeed::Sip).data_notes().is_empty());
+    }
+
+    /// No note lands on a class, kind and surface Alpaca does not serve.
+    #[test]
+    fn data_notes_are_silent_on_what_alpaca_does_not_serve() {
+        for feed in [
+            AlpacaStreamFeed::Iex,
+            AlpacaStreamFeed::Sip,
+            AlpacaStreamFeed::DelayedSip,
+            AlpacaStreamFeed::Test,
+        ] {
+            for n in on_feed(feed).data_notes() {
+                assert!(serves(n.asset_class, n.kind, n.surface), "{feed:?} {n:?}");
+            }
+        }
+    }
+
+    /// History carries the IEX note on trades and every bar kind it serves
+    /// exactly when the history feed the provider resolves is IEX, and never
+    /// on quotes.
+    #[test]
+    fn data_notes_disclose_an_iex_history_feed() {
+        let history_note = |stream_feed, history_feed, kind| {
+            let p = AlpacaProvider::new(AlpacaProviderConfig {
+                settings: SettingsSource::Static(AlpacaSettings {
+                    history_feed,
+                    ..AlpacaSettings::default()
+                }),
+                stream_feed,
+                ..Default::default()
+            });
+            note(&p, AssetClass::Equity, kind, Surface::History)
+        };
+        let iex = "IEX feed: covers a small share of total US volume.";
+        // (stream feed, explicit history feed, resolves to IEX)
+        let configs = [
+            (AlpacaStreamFeed::Iex, None, true),
+            (AlpacaStreamFeed::DelayedSip, None, true),
+            (AlpacaStreamFeed::Test, None, true),
+            (AlpacaStreamFeed::Sip, None, false),
+            (AlpacaStreamFeed::Sip, Some(AlpacaHistoryFeed::Iex), true),
+            (AlpacaStreamFeed::Iex, Some(AlpacaHistoryFeed::Sip), false),
+        ];
+        for (stream_feed, history_feed, on_iex) in configs {
+            for kind in EventKind::enumerate() {
+                // One-second bars have no history endpoint, so no note.
+                let want = (on_iex
+                    && !matches!(
+                        kind,
+                        EventKind::Quote | EventKind::Bar(BarInterval::OneSecond)
+                    ))
+                .then(|| iex.to_string());
+                assert_eq!(
+                    history_note(stream_feed, history_feed, kind),
+                    want,
+                    "{stream_feed:?} {history_feed:?} {kind:?}"
+                );
+            }
         }
     }
 
@@ -1815,6 +2015,36 @@ pub(super) mod tests {
                 StreamFailure::Transient,
                 "code {code:?}"
             );
+        }
+    }
+
+    /// The stock connector's upstream, once a set is applied, reports each
+    /// applied pair's state before any data: real-time on every feed but the
+    /// delayed SIP feed, which is delayed; a dropped `next_events` future
+    /// loses none of the reports.
+    #[tokio::test]
+    async fn the_stock_upstream_reports_its_feeds_state_for_each_applied_pair() {
+        let pairs = [
+            (provider_instrument("AAPL"), EventKind::Trade),
+            (provider_instrument("AAPL"), EventKind::Quote),
+            (
+                Instrument::new(ProviderId::from_static(PROVIDER_ID), AssetClass::Etf, "SPY"),
+                EventKind::Bar(BarInterval::OneMinute),
+            ),
+        ];
+        for (stream_feed, state) in [
+            (AlpacaStreamFeed::Iex, MarketDataState::Realtime),
+            (AlpacaStreamFeed::Sip, MarketDataState::Realtime),
+            (AlpacaStreamFeed::DelayedSip, MarketDataState::Delayed),
+            (AlpacaStreamFeed::Test, MarketDataState::Realtime),
+        ] {
+            let connector = StockConnector { stream_feed };
+            check_applied_sets_report::<StockSubscriptionList>(
+                |stream| connector.upstream(stream),
+                &pairs,
+                state,
+            )
+            .await;
         }
     }
 }
