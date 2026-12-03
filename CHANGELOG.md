@@ -6,6 +6,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.1...v0.12.0) - 2026-12-03
+
+### Added
+
+- [**breaking**] carry data notes once per provider in the instrument catalog
+- *(core)* [**breaking**] say whether a pair's data is real-time, delayed or frozen
+- *(client)* [**breaking**] name futures contracts as an asset class
+
+### Other
+
+- *(providers)* Disconnected owns the whole wait, the backoff too
+- *(providers)* Disconnected owns the wait on its credentials
+- *(providers)* what a credentials change does to a park and to a backoff
+- *(providers)* a park on missing credentials goes on once the sender goes
+- *(providers)* say on Disconnected what a gone credentials sender does
+- *(datamancerd)* one helper for the expected Alpaca settings
+- *(datamancerd)* infer the section type in set_from_json
+- *(datamancerd)* import the provider entry list in config.rs
+- *(datamancerd)* ConfigHub::apply no longer explains send_replace
+- *(datamancerd)* a provider section needs only to deserialize
+- *(datamancerd)* the env fallback account defaults to None
+- *(datamancerd)* the built provider follows the hub's settings watch
+- *(datamancerd)* the config hub and runtime iterate the provider entries
+- *(datamancerd)* one list of provider entries for config validation and ids
+- *(datamancerd)* the ws_consumer example prints a pair's data state
+
 ## [0.11.1](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.0...v0.11.1) - 2026-11-27
 
 ### Fixed
