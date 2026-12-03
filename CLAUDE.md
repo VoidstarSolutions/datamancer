@@ -85,7 +85,7 @@ Because the version is unchanged in every PR, `semver-checks.sh` does not requir
 
 These are load-bearing design rules — violating them breaks downstream consumers in subtle ways. The crate README (`crates/datamancer/README.md`) is the authoritative design doc; read it before changing public API.
 
-- **Source-agnostic output.** All provider-specific concerns stay inside `datamancer`. Once an event leaves the crate it must be indistinguishable across providers.
+- **Source-agnostic output.** All provider-specific concerns stay inside `datamancer`. Once an event leaves the crate it has the same shape and meaning whichever provider it came from; its `Instrument` still names that provider.
 - **Multiplexed stream, per-pair determinism (not global merge).** A `ClientSession` is the primary consumer handle: it holds a mutable `(instrument, kind)` subscription set and presents **one multiplexed stream** over it. The ordering key is `(instrument, kind, seq)` — monotonic *within* each `(instrument, kind)` pair (source-stamped), arrival-order *across* pairs (one instrument's trades and quotes are not ordered against each other). It **interleaves**, it does not merge-sort, and there is no cross-pair/global order (the never-realized global-merge model is an explicit non-goal). Per-instrument demux is a consumer concern. The single-pair `Session` is the one-subscription case (its live path is a referrer onto the same shared authoritative session that backs `ClientSession`). A second live open for a pair **shares** the authoritative session rather than conflicting.
 - **Three timestamp fields, distinct roles** (on every data event):
   - `source_ts` — provider-reported market time. **Only** field engine logic should reason about. Never assigned by datamancer.
@@ -115,12 +115,18 @@ These are load-bearing design rules — violating them breaks downstream consume
 - **`Control` events ride the data stream.** Connectivity changes, gaps, subscription state — all in-band, not a side channel.
 - **No timestamp re-sort.** Events emit in arrival order, not re-sorted by `source_ts`. Consumers needing strict timestamp ordering buffer themselves.
 - **Replay drains as fast as the consumer reads.** No wall-clock pacing. A live session's backfill sends only when every pacing subscriber has room; a subscriber stops pacing after 30 s without freeing a slot, after the waits on it that began with another subscriber already having room reach 30 s, or when it is full as a seam flush loses a whole ring, and gets a `Gap`.
-- **`Instrument` stays opaque.** Newtype around a symbol string; structured fields (asset class, exchange, contract spec) only when a real use case demands them.
+- **`Instrument` is `(provider, asset class, symbol)`.** Further structured fields (exchange, contract spec) only when a real use case demands them.
 - **Trait dispatch boundary.** `Provider`/`LiveHandle` are dyn-dispatched at the cold session boundary; per-message decode loops inside each provider stay monomorphic.
 
 ## Scope reminders
 
-Datamancer produces events; it is **not** an analysis framework, time-series store, or cross-venue reconciler. Persistence is wired: historical read-through cache, live tap-log
+Datamancer receives market data from any provider (a brokerage, or a demo or delayed public feed), gives it one common shape, serves it to consumer applications on request, and displays it. It reads only: it places no orders and controls nothing. It is **not** an analysis framework, time-series store, or cross-venue reconciler. Anything it computes for display must be plain arithmetic on one instrument's own numbers with nothing to tune (spread, mid, change from the prior close, day range, age): no period, window, threshold or model. Indicators, signals, scores, rankings by a formula, cross-instrument ratios and pattern detection belong to consumers. Sorting and filtering by a shown column are display, not processing.
+
+Sources are shown, never reconciled. Providers adjust and standardise price history differently, so every price the UI shows names the provider it came from, and every historical price names its `Adjustment`. Where providers differ for the same instrument, the UI shows the values side by side and marks the difference; it never blends them, corrects one from another, or picks a winner.
+
+The data UI is datamancer's own and lives in this repo. Today it is the daemon's read-only introspection surface plus settings (`datamancerd`'s `web` module). The intended design is views for looking across instruments: any served field can be added to a view, every shown column sorts and filters, and a user's arrangement is kept.
+
+Persistence is wired: historical read-through cache, live tap-log
 write-through, and the resume primitive (multi-shot `take_events`,
 historical→live backfill seam) are implemented. The tap log persists the
 source `seq` verbatim (no longer mints its own; appends are strictly
