@@ -255,7 +255,9 @@ fn unknown_provider(provider: &str) -> Reply {
 mod tests {
     use super::*;
     use crate::config::{AlpacaSection, Config};
-    use datamancer::providers::{AccountType, AlpacaSettings, alpaca, alpaca_crypto};
+    use datamancer::providers::{
+        AccountType, AlpacaHistoryFeed, AlpacaSettings, alpaca, alpaca_crypto,
+    };
 
     fn hub_with(toml: &str) -> (std::sync::Arc<ConfigHub>, ProviderSeeds, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -266,9 +268,15 @@ mod tests {
         (hub, seeds, dir)
     }
 
-    /// The `Debug` the slot observation reports for `settings`.
-    fn shown(settings: &impl std::fmt::Debug) -> String {
-        format!("{settings:?}")
+    /// The `Debug` the slot observation reports for these Alpaca settings.
+    fn alpaca_shown(account_type: AccountType, history_feed: Option<AlpacaHistoryFeed>) -> String {
+        format!(
+            "{:?}",
+            Some(AlpacaSettings {
+                account_type,
+                history_feed,
+            })
+        )
     }
 
     fn alpaca_applied(hub: &ConfigHub) -> String {
@@ -306,13 +314,7 @@ mod tests {
     #[tokio::test]
     async fn boot_seeds_watches_from_sections() {
         let (hub, _seeds, _dir) = hub_with("[provider.alpaca]\naccount_type = \"live\"\n");
-        assert_eq!(
-            alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Live,
-                history_feed: None,
-            }))
-        );
+        assert_eq!(alpaca_applied(&hub), alpaca_shown(AccountType::Live, None));
         // Unconfigured provider: constructed but disabled.
         assert_eq!(
             hub.slot_applied(alpaca_crypto::PROVIDER_ID).as_deref(),
@@ -325,13 +327,7 @@ mod tests {
     #[tokio::test]
     async fn configure_provider_hot_applies_the_history_feed() {
         let (hub, _seeds, _dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
-        assert_eq!(
-            alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Paper,
-                history_feed: None,
-            }))
-        );
+        assert_eq!(alpaca_applied(&hub), alpaca_shown(AccountType::Paper, None));
         let reply = hub
             .configure_provider(
                 "alpaca",
@@ -341,23 +337,14 @@ mod tests {
         assert!(reply.ok, "{reply:?}");
         assert_eq!(
             alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Paper,
-                history_feed: Some(datamancer::providers::AlpacaHistoryFeed::Iex),
-            }))
+            alpaca_shown(AccountType::Paper, Some(AlpacaHistoryFeed::Iex))
         );
         // Omitting it again returns to the default rule.
         let reply = hub
             .configure_provider("alpaca", serde_json::json!({"account_type": "paper"}))
             .await;
         assert!(reply.ok, "{reply:?}");
-        assert_eq!(
-            alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Paper,
-                history_feed: None,
-            }))
-        );
+        assert_eq!(alpaca_applied(&hub), alpaca_shown(AccountType::Paper, None));
     }
 
     #[tokio::test]
@@ -370,13 +357,7 @@ mod tests {
         assert!(reply.ok, "{reply:?}");
         assert_eq!(reply.applied.as_deref(), Some("live"));
         // Applied live on the watch:
-        assert_eq!(
-            alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Live,
-                history_feed: None,
-            }))
-        );
+        assert_eq!(alpaca_applied(&hub), alpaca_shown(AccountType::Live, None));
         // Persisted atomically:
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
         assert!(on_disk.provider.alpaca.is_some());
@@ -553,10 +534,7 @@ always_on = true
         assert!(restart_required, "cold field changed vs boot");
         assert_eq!(
             alpaca_applied(&hub),
-            shown(&Some(AlpacaSettings {
-                account_type: AccountType::Live,
-                history_feed: None,
-            })),
+            alpaca_shown(AccountType::Live, None),
             "hot provider change applied live"
         );
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
