@@ -1,0 +1,27 @@
+[package]
+name = "datamancer-desktop"
+version.workspace = true
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The desktop data board's Tauri shell"
+publish = false
+
+[lib]
+name = "datamancer_desktop"
+
+[[bin]]
+name = "datamancer-desktop"
+path = "src/main.rs"
+
+[dependencies]
+datamancer-board = { path = "../../../crates/datamancer-board" }
+datamancer-core = { path = "../../../crates/datamancer-core" }
+datamancer-desktop-core = { path = "../core" }
+serde = { workspace = true }
+tauri = "~2.12"
+
+[build-dependencies]
+tauri-build = "~2.7"
+
+[lints]
+workspace = true

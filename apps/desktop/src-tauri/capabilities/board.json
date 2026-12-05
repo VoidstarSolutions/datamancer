@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "board",
+  "description": "What the board window may do: the core defaults only.",
+  "windows": ["board"],
+  "permissions": ["core:default"]
+}

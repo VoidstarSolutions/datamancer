@@ -1,0 +1,25 @@
+[package]
+name = "datamancer-desktop-core"
+version.workspace = true
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The desktop data board's logic, with no webview dependency"
+publish = false
+
+[dependencies]
+datamancer-board = { path = "../../../crates/datamancer-board" }
+datamancer-core = { path = "../../../crates/datamancer-core" }
+datamancer-client = { path = "../../../crates/datamancer-client", features = ["app"] }
+directories = "6"
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
+
+[lints]
+workspace = true

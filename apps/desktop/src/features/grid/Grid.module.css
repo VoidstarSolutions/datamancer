@@ -1,0 +1,121 @@
+.grid {
+  --remove-track: 44px;
+
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: 13px;
+}
+
+.header,
+.row {
+  display: grid;
+  grid-template-columns: var(--grid-cols) var(--remove-track);
+  align-items: center;
+}
+
+.header {
+  flex: none;
+  height: var(--row-height);
+  border-bottom: 1px solid var(--color-border-strong);
+  background: var(--color-surface-raised);
+  color: var(--color-text-subtle);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.scroller {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.spacer {
+  position: relative;
+  height: var(--grid-height);
+}
+
+.slice {
+  position: absolute;
+  inset: 0 0 auto;
+  transform: translateY(var(--slice-top));
+}
+
+.row {
+  height: var(--row-height);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text);
+}
+
+.row[data-dimmed="true"] {
+  color: var(--color-text-faint);
+  opacity: 0.6;
+}
+
+.headCell,
+.cell {
+  overflow: hidden;
+  padding: 0 var(--space-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A cell fills its row even when it shows nothing, so a blank cell can
+   still be hovered for its hint. */
+.cell {
+  align-self: stretch;
+  line-height: var(--row-height);
+}
+
+.cell[data-kind="price"],
+.cell[data-kind="size"],
+.cell[data-kind="volume"],
+.cell[data-kind="percent"],
+.cell[data-kind="time"] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.pills {
+  display: inline-flex;
+  gap: var(--space-2);
+  vertical-align: middle;
+  line-height: normal;
+}
+
+.empty {
+  padding: var(--space-6);
+  color: var(--color-text-muted);
+}
+
+.empty p {
+  margin: 0 0 var(--space-3);
+}
+
+.providers {
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  list-style: none;
+}
+
+.removeCell {
+  display: flex;
+  justify-content: center;
+}
+
+.removeCell button {
+  padding: 0 var(--space-3);
+  line-height: 18px;
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

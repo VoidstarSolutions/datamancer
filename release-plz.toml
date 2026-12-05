@@ -23,9 +23,10 @@ git_release_enable = false         # default off; re-enabled only for the single
 # The changelog follows the same shape: one version and one tag deserve one
 # changelog, so this crate owns the root `CHANGELOG.md` (the path is relative
 # to the root Cargo.toml) and `changelog_include` folds in the commits of the
-# other eight crates. Pointing all nine packages at the same file would be the
-# other way to get one changelog, but multiple writers of one path is
-# undocumented in release-plz and risks interleaved or duplicated sections.
+# other eight released crates. Pointing all nine released packages at the same
+# file would be the other way to get one changelog, but multiple writers of one
+# path is undocumented in release-plz and risks interleaved or duplicated
+# sections.
 [[package]]
 name = "datamancer"
 git_tag_enable = true
@@ -58,4 +59,20 @@ changelog_include = [
 # place keeps the crate on the initial-release path on every later run.
 [[package]]
 name = "datamancer-board"
+git_tag_name = "{{ package }}-v{{ version }}"
+
+# The desktop app is run from the build tree and not released; release-plz
+# leaves both of its crates out until it is distributed. Like the board crate
+# above, both need a tag pattern no tag matches: under `git_only` release-plz
+# otherwise checks out the latest `vX.Y.Z` tag, cannot find the crate there and
+# fails the whole run. When the app is released, delete both entries whole:
+# the `release = false` line and the tag pattern go together.
+[[package]]
+name = "datamancer-desktop-core"
+release = false
+git_tag_name = "{{ package }}-v{{ version }}"
+
+[[package]]
+name = "datamancer-desktop"
+release = false
 git_tag_name = "{{ package }}-v{{ version }}"

@@ -51,8 +51,9 @@ release PR — override it there, not in a feature branch.
 
 [`next_version`]: https://docs.rs/next_version/latest/next_version/
 
-All nine crates share one version, so every release re-tags the whole
-workspace together. This keeps `datamancer-client` and `datamancerd` in
+All eleven workspace crates share one version, and the nine published ones
+are released together under it: every release re-tags the whole workspace.
+The two desktop crates carry the version but are not released. This keeps `datamancer-client` and `datamancerd` in
 lockstep for the ping version gate.
 
 **Known gotcha — the Windows `datamancer-winsec` dep requirement.** `datamancer-winsec`
