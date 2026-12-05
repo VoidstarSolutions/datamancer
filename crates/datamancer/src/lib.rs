@@ -51,10 +51,12 @@ pub use datamancer_core::{
     ResumeBufferSnapshot, ScopeMismatch, ScopeName, Seq, StreamConnection, StreamHealth,
     Subscribed, SubscriptionRef, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
+pub use providers::SettingsSource;
+#[cfg(feature = "provider-yahoo")]
+pub use providers::YahooSettings;
 #[cfg(feature = "provider-alpaca")]
-pub use providers::{
-    AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource, SettingsSource,
-};
+pub use providers::{AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource};
 pub use session::{
     Datamancer, DatamancerBuilder, EventStream, LIVE_TURN_LIMIT, PersistenceOptions,
     ReconnectPolicy, Scope, Session,

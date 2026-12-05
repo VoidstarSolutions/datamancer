@@ -15,19 +15,19 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
     Control, ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle,
-    MarketDataState, MarketEvent, Result, Seq, Timestamp,
+    MarketDataState, MarketEvent, Result,
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
-use super::runtime::{SettingsSource, WatchRead, Watched};
+use super::runtime::{SettingsSource, WatchRead, Watched, control_event};
 use crate::session::ReconnectPolicy;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
@@ -1199,17 +1199,6 @@ async fn end_route<C: Connector>(
     Some(sink)
 }
 
-/// A control event stamped with the current wall clock.
-pub(super) fn control_event(kind: ControlKind) -> MarketEvent {
-    let now = wall_clock_ts();
-    MarketEvent::Control(Control {
-        source_ts: now,
-        rx_ts: now,
-        seq: Seq(0),
-        kind,
-    })
-}
-
 /// Fan a control out to every active sink.
 async fn broadcast_control(routes: &Routes, kind: ControlKind) {
     let ev = control_event(kind);
@@ -1229,19 +1218,6 @@ async fn broadcast_control_to(sink: Option<&mpsc::Sender<MarketEvent>>, kind: Co
     if let Some(s) = sink {
         let _ = s.send(control_event(kind)).await;
     }
-}
-
-/// The wall clock as a [`Timestamp`].
-pub(super) fn wall_clock_ts() -> Timestamp {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "i64 nanos since epoch representable until year 2262"
-        )]
-        let n = d.as_nanos() as i64;
-        n
-    });
-    Timestamp(nanos)
 }
 
 /// Walk a `std::error::Error` source chain to a single string, so a wrapped
@@ -1265,7 +1241,7 @@ pub(super) mod tests {
 
     use datamancer_core::{
         AssetClass, Bar, BarInterval, ErrorOrigin, FanoutId, MarketDataState, Price, ProviderId,
-        Quantity, Trade,
+        Quantity, Seq, Timestamp, Trade,
     };
     use tokio::sync::watch;
 
