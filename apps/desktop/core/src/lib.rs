@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+pub mod driver;
 pub mod machine;
 pub mod session;
 pub mod settings;
