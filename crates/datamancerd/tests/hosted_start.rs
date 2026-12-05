@@ -50,14 +50,10 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn hosted_start_is_refused_and_touches_nothing() {
-    let home = tempfile::tempdir().expect("tempdir");
-    let config = home.path().join("absent.toml");
-    let output = run_daemon(
-        home.path(),
-        &["--hosted", "--config", config.to_str().expect("utf-8 path")],
-    );
+/// Run the daemon with `args` under the empty `home` and assert that it
+/// refused and wrote nothing there.
+fn assert_refused(home: &Path, args: &[&str]) {
+    let output = run_daemon(home, args);
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -72,34 +68,22 @@ fn hosted_start_is_refused_and_touches_nothing() {
         text.contains("hosted start is not available yet"),
         "output was: {text}"
     );
-    assert!(
-        entries(home.path()).is_empty(),
-        "a refused start wrote {:?}",
-        entries(home.path())
+    let written = entries(home);
+    assert!(written.is_empty(), "a refused start wrote {written:?}");
+}
+
+#[test]
+fn hosted_start_is_refused_and_touches_nothing() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config = home.path().join("absent.toml");
+    assert_refused(
+        home.path(),
+        &["--hosted", "--config", config.to_str().expect("utf-8 path")],
     );
 }
 
 #[test]
 fn hosted_start_is_refused_without_a_config_argument() {
     let home = tempfile::tempdir().expect("tempdir");
-    let output = run_daemon(home.path(), &["--hosted"]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.status.success(),
-        "exit was {:?}: {text}",
-        output.status
-    );
-    assert!(
-        text.contains("hosted start is not available yet"),
-        "output was: {text}"
-    );
-    assert!(
-        entries(home.path()).is_empty(),
-        "a refused start wrote {:?}",
-        entries(home.path())
-    );
+    assert_refused(home.path(), &["--hosted"]);
 }
