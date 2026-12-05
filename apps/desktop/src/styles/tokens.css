@@ -1,0 +1,59 @@
+/* Design tokens. This is the only file that holds raw colour values. */
+
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-weight: 300 700;
+  font-stretch: 75% 125%;
+  font-display: block;
+  src: url("../assets/fonts/DMSans.ttf") format("truetype-variations");
+}
+
+@font-face {
+  font-family: "DM Sans";
+  font-style: italic;
+  font-weight: 300 700;
+  font-stretch: 75% 125%;
+  font-display: block;
+  src: url("../assets/fonts/DMSans-Italic.ttf") format("truetype-variations");
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: block;
+  src: url("../assets/fonts/JetBrainsMono.ttf") format("truetype-variations");
+}
+
+:root {
+  color-scheme: dark;
+
+  --color-bg: #141210;
+  --color-surface: #1b1816;
+  --color-surface-raised: #191614;
+  --color-border: #23201d;
+  --color-border-strong: #3d362f;
+  --color-text: #ede3d3;
+  --color-text-strong: #f6ecdc;
+  --color-text-muted: #b8ac99;
+  --color-text-subtle: #857a68;
+  --color-text-faint: #5a5247;
+  --color-accent: #fe8019;
+  --color-accent-deep: #d65d0e;
+  --color-ok: #8a9a5b;
+  --color-ok-halo: #242a17;
+  --color-warn: #d4a24a;
+  --font-sans: "DM Sans", -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 20px;
+  --space-7: 32px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-round: 50%;
+}

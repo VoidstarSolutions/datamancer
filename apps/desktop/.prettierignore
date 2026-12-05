@@ -1,0 +1,7 @@
+dist/
+src-tauri/
+core/
+node_modules/
+src/fixtures/
+pnpm-lock.yaml
+src/assets/
