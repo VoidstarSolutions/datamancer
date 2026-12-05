@@ -3,4 +3,5 @@
 #![forbid(unsafe_code)]
 
 pub mod machine;
+pub mod session;
 pub mod settings;
