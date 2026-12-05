@@ -20,6 +20,7 @@ afterEach(() => {
 function install(current: StatusView = status) {
   // The mocks do not provide the event plugin's unregister hook.
   let failing = false;
+  let commandFailure: string | null = null;
   eventInternals().__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: () => undefined,
   };
@@ -37,6 +38,9 @@ function install(current: StatusView = status) {
       return current;
     }
     if (cmd === "rows_state") return [];
+    if (commandFailure !== null && !cmd.startsWith("plugin:")) {
+      throw new Error(commandFailure);
+    }
     return null;
   });
   const emit = (event: string, payload: unknown) => {
@@ -56,6 +60,9 @@ function install(current: StatusView = status) {
     emit,
     setFailing: (value: boolean) => {
       failing = value;
+    },
+    failCommands: (message: string | null) => {
+      commandFailure = message;
     },
   };
 }
@@ -162,6 +169,24 @@ describe("App", () => {
     expect(
       await screen.findByText("AAPL is already on this view"),
     ).toBeInTheDocument();
+  });
+
+  it("a command that fails again shows its dismissed error again", async () => {
+    const { failCommands } = install();
+    render(() => <App />);
+    const clear = await screen.findByRole("button", {
+      name: "Clear notices from alpaca",
+    });
+    failCommands("daemon down");
+    fireEvent.click(clear);
+    expect(await screen.findByText("daemon down")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss this message" }),
+    );
+    expect(screen.queryByText("daemon down")).toBeNull();
+
+    fireEvent.click(clear);
+    expect(await screen.findByText("daemon down")).toBeInTheDocument();
   });
 
   it("a failed start shows only the failure and Retry starts again", async () => {

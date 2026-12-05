@@ -12,7 +12,14 @@ import { ConnectionBanner } from "./features/status/ConnectionBanner";
 import { Notices } from "./features/status/Notices";
 import { Grid } from "./features/grid/Grid";
 import { StatusBar } from "./features/status/StatusBar";
-import { clearNotices, removeSymbol, retryConnection, startBoard } from "./ipc";
+import { AddSymbol } from "./features/symbols/AddSymbol";
+import {
+  addSymbol,
+  clearNotices,
+  removeSymbol,
+  retryConnection,
+  startBoard,
+} from "./ipc";
 import { createRowStore } from "./state/rows";
 import type { ConnectionView, StatusView } from "./wire";
 import styles from "./App.module.css";
@@ -38,6 +45,7 @@ const App: Component = () => {
   const rowStore = createRowStore();
 
   let stop: (() => void) | null = null;
+  let symbolField: HTMLInputElement | undefined;
   let gone = false;
   onCleanup(() => {
     gone = true;
@@ -152,8 +160,16 @@ const App: Component = () => {
             send(() => clearNotices(provider));
           }}
         />
-        {/* Task 13 puts the add-symbol control here. */}
-        <div data-place="add-symbol" />
+        <AddSymbol
+          providers={status()?.providers ?? []}
+          connected={status()?.connection.state === "connected"}
+          fieldRef={(field) => {
+            symbolField = field;
+          }}
+          onAdd={(instrument) => {
+            send(() => addSymbol(instrument));
+          }}
+        />
         <main class={styles.content}>
           <Show when={status()}>
             {(s) => (
@@ -165,6 +181,8 @@ const App: Component = () => {
                 providers={s().providers}
                 onRemove={(key) => {
                   send(() => removeSymbol(key));
+                  // The row and its button go; keep the keyboard in place.
+                  symbolField?.focus();
                 }}
               />
             )}
