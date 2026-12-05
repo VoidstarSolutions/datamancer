@@ -107,6 +107,20 @@ unchanged. Config-file writes (scaffolding and UI saves) are atomic: the new
 contents land in a sibling `<path>.tmp` file that is fsynced then renamed over
 the target, so a reader never observes a torn file.
 
+### Hosted start (not available yet)
+
+`--hosted` asks for a daemon whose credentials and live/paper mode come from
+the program that launched it. That is not built yet, so the daemon refuses:
+
+```
+hosted start is not available yet
+```
+
+It exits non-zero before it takes the single-instance lock, so a refused start
+never blocks a standalone daemon and writes nothing. A launch without
+`--hosted`, with or without `--config`, is a standalone start as described
+above.
+
 ## Config (TOML)
 
 ```toml

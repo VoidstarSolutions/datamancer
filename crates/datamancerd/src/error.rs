@@ -55,6 +55,10 @@ pub enum DaemonError {
         pid.map_or_else(String::new, |p| format!(" (pid {p})"))
     )]
     AlreadyRunning { pid: Option<u32>, path: PathBuf },
+
+    /// `--hosted` was given; a hosted start is not built yet.
+    #[error("hosted start is not available yet")]
+    HostedUnavailable,
 }
 
 /// Daemon result alias.

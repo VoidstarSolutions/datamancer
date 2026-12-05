@@ -52,7 +52,7 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{DaemonError, Result};
 
 /// Command-line arguments.
 #[derive(Debug, Parser)]
@@ -65,6 +65,12 @@ struct Args {
     /// directory (scaffolded with a commented default on first run).
     #[arg(long, short)]
     config: Option<std::path::PathBuf>,
+
+    /// Start as a daemon whose credentials and live/paper mode come from the
+    /// program that launched it. Not available yet: the daemon refuses to
+    /// start.
+    #[arg(long)]
+    hosted: bool,
 }
 
 /// Best-effort read of just the `[log]` section, before the lock/scaffold
@@ -129,6 +135,11 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(args: Args) -> Result<()> {
+    // Refused before the lock, so a refused start never holds the lock
+    // against a standalone daemon or touches the data directory.
+    if args.hosted {
+        return Err(DaemonError::HostedUnavailable);
+    }
     // Acquire the global single-instance lock before touching any shared
     // resource (config scaffold, tap-log/cache DBs, iceoryx2 node). Held for
     // the whole process; released by the kernel on exit. A second launch —
