@@ -1,0 +1,26 @@
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  color: var(--color-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ok {
+  border-color: var(--color-ok);
+  background: var(--color-ok-halo);
+  color: var(--color-ok);
+}
+
+.warn {
+  border-color: var(--color-warn);
+  color: var(--color-warn);
+}
+
+.muted {
+  color: var(--color-text-subtle);
+}

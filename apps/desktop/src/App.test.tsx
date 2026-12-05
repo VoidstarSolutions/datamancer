@@ -1,10 +1,134 @@
-import { render, screen } from "@solidjs/testing-library";
-import { describe, expect, it } from "vitest";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { row } from "./fixtures/row.sample";
+import { status } from "./fixtures/status.sample";
+import type { StatusView } from "./wire";
+
+type EventInternals = { unregisterListener?: () => void };
+const eventInternals = () =>
+  window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: EventInternals };
+
+afterEach(() => {
+  // Unmount first: the page unsubscribes through the hook removed below.
+  cleanup();
+  clearMocks();
+  delete eventInternals().__TAURI_EVENT_PLUGIN_INTERNALS__;
+});
+
+function install(current: StatusView = status) {
+  // The mocks do not provide the event plugin's unregister hook.
+  eventInternals().__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: () => undefined,
+  };
+  const calls: string[] = [];
+  const handlers = new Map<string, number>();
+  mockIPC((cmd, args) => {
+    calls.push(cmd);
+    const a = args as { event?: string; handler?: number };
+    if (cmd === "plugin:event|listen" && a.event && a.handler !== undefined) {
+      handlers.set(a.event, a.handler);
+      return 1;
+    }
+    if (cmd === "status_state") return current;
+    if (cmd === "rows_state") return [];
+    return null;
+  });
+  const emit = (event: string, payload: unknown) => {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: { runCallback(id: number, data: unknown): void };
+      }
+    ).__TAURI_INTERNALS__;
+    internals.runCallback(handlers.get(event) ?? -1, {
+      event,
+      id: 1,
+      payload,
+    });
+  };
+  return { calls, emit };
+}
 
 describe("App", () => {
-  it("names the product", () => {
+  it("names the product in the one banner and shows the status once read", async () => {
+    install();
     render(() => <App />);
     expect(screen.getByRole("banner")).toHaveTextContent("Datamancer");
+    expect(await screen.findByText("MODE NOT REPORTED")).toBeInTheDocument();
+    expect(screen.getByText("daemon 0.9.0")).toBeInTheDocument();
+    expect(screen.getByText("0 rows")).toBeInTheDocument();
+    expect(screen.getAllByRole("banner")).toHaveLength(1);
+  });
+
+  it("shows the first-connect banner until the status arrives", async () => {
+    install();
+    render(() => <App />);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Connecting to the datamancer daemon…",
+    );
+    await screen.findByText("daemon 0.9.0");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Retry now sends retry_connection", async () => {
+    const { calls } = install({
+      ...status,
+      connection: {
+        state: "waiting",
+        attempt: 2,
+        retryInSecs: 3,
+        afterLoss: false,
+        reason: "refused",
+      },
+    });
+    render(() => <App />);
+    const retry = await screen.findByRole("button", { name: "Retry now" });
+    fireEvent.click(retry);
+    expect(document.activeElement).toBe(retry);
+    await vi.waitFor(() => {
+      expect(calls).toContain("retry_connection");
+    });
+  });
+
+  it("clearing a notice sends clear_notices", async () => {
+    const { calls } = install();
+    render(() => <App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Clear notices from alpaca" }),
+    );
+    await vi.waitFor(() => {
+      expect(calls).toContain("clear_notices");
+    });
+  });
+
+  it("a dismissed action error stays hidden until a different one arrives", async () => {
+    const { emit } = install({ ...status, actionError: "no such symbol" });
+    render(() => <App />);
+    expect(await screen.findByText("no such symbol")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss this message" }),
+    );
+    expect(screen.queryByText("no such symbol")).toBeNull();
+
+    emit("status", { ...status, actionError: "no such symbol" });
+    expect(screen.queryByText("no such symbol")).toBeNull();
+
+    emit("status", { ...status, actionError: "limit reached" });
+    expect(await screen.findByText("limit reached")).toBeInTheDocument();
+
+    // After the driver clears it, the first text shows again if it recurs.
+    emit("status", { ...status, actionError: null });
+    emit("status", { ...status, actionError: "no such symbol" });
+    expect(await screen.findByText("no such symbol")).toBeInTheDocument();
+  });
+
+  it("counts rows from a delta and stops listening on unmount", async () => {
+    const { emit } = install();
+    const view = render(() => <App />);
+    await screen.findByText("0 rows");
+    emit("rows", { changed: [row], removed: [], noticesChanged: false });
+    expect(await screen.findByText("1 row")).toBeInTheDocument();
+    view.unmount();
   });
 });

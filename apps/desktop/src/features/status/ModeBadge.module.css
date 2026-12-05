@@ -1,0 +1,24 @@
+.badge {
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.paper {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+.live {
+  border-color: var(--color-accent);
+  background: var(--color-accent-deep);
+  color: var(--color-text-strong);
+}
+
+.notReported {
+  border-style: dashed;
+  color: var(--color-warn);
+}
