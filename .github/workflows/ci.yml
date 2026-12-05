@@ -79,10 +79,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt
         run: cargo fmt --check
+      # The desktop glue needs a macOS webview; the desktop job builds it.
       - name: clippy (pedantic, all targets, all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --exclude datamancer-desktop --all-targets --all-features -- -D warnings
+      # The desktop glue needs a macOS webview; the desktop job builds it.
       - name: tests (all features)
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --exclude datamancer-desktop --all-features
       # The hermetic daemon e2e suite.
       - name: scripted e2e
         timeout-minutes: 10
@@ -127,8 +129,106 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
+      # The desktop glue needs a macOS webview; the desktop job builds it.
       - name: check each feature in isolation
-        run: cargo hack check --each-feature --no-dev-deps --workspace
+        run: cargo hack check --each-feature --no-dev-deps --workspace --exclude datamancer-desktop
+
+  changes:
+    # Decides whether the macOS desktop job is worth its minutes: a pull
+    # request that touches neither the app nor what it builds on skips it.
+    name: desktop changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The base branch name is attacker-influenced, so it goes through `env`
+      # and is quoted at use.
+      - name: does the change touch the desktop app or what it builds on
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The list is taken first so a failing `git diff` fails the step
+          # instead of reading as "no desktop change".
+          files=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          if printf '%s\n' "$files" | grep -qE '^(apps/desktop/|crates/datamancer-board/|crates/datamancer-client/|crates/datamancer-core/|crates/datamancer-transport-iceoryx2/|crates/datamancer-transport-ws/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/)'; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desktop=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  frontend:
+    name: desktop page (format, lint, types, tests, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Reads the version from `packageManager` in package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  desktop:
+    name: desktop shell (macOS)
+    needs: changes
+    # Runs unless the filter said no: a failed `changes` job does not skip it.
+    if: ${{ !cancelled() && needs.changes.outputs.desktop != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      # The glue embeds the built page, so the page is built first.
+      - name: build the page
+        run: pnpm --dir apps/desktop install --frozen-lockfile && pnpm --dir apps/desktop build
+      - name: clippy (pedantic, all targets)
+        run: cargo clippy -p datamancer-desktop --all-targets -- -D warnings
+      # A credentials file path keeps every test off the macOS keychain.
+      - name: tests
+        env:
+          DATAMANCER_CREDENTIALS_FILE: ${{ runner.temp }}/test-credentials.json
+        run: |
+          cargo test -p datamancer-desktop-core
+          cargo test -p datamancer-desktop
 
   gates:
     name: licenses + advisories + semver
