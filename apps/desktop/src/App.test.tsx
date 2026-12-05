@@ -19,6 +19,7 @@ afterEach(() => {
 
 function install(current: StatusView = status) {
   // The mocks do not provide the event plugin's unregister hook.
+  let failing = false;
   eventInternals().__TAURI_EVENT_PLUGIN_INTERNALS__ = {
     unregisterListener: () => undefined,
   };
@@ -31,7 +32,10 @@ function install(current: StatusView = status) {
       handlers.set(a.event, a.handler);
       return 1;
     }
-    if (cmd === "status_state") return current;
+    if (cmd === "status_state") {
+      if (failing) throw new Error("daemon down");
+      return current;
+    }
     if (cmd === "rows_state") return [];
     return null;
   });
@@ -47,7 +51,13 @@ function install(current: StatusView = status) {
       payload,
     });
   };
-  return { calls, emit };
+  return {
+    calls,
+    emit,
+    setFailing: (value: boolean) => {
+      failing = value;
+    },
+  };
 }
 
 describe("App", () => {
@@ -130,5 +140,52 @@ describe("App", () => {
     emit("rows", { changed: [row], removed: [], noticesChanged: false });
     expect(await screen.findByText("1 row")).toBeInTheDocument();
     view.unmount();
+  });
+
+  it("sending a command shows a dismissed error again when it repeats", async () => {
+    const { emit } = install({
+      ...status,
+      actionError: "AAPL is already on this view",
+    });
+    render(() => <App />);
+    await screen.findByText("AAPL is already on this view");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Dismiss this message" }),
+    );
+    expect(screen.queryByText("AAPL is already on this view")).toBeNull();
+
+    // The driver sets the same text again without clearing it first.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear notices from alpaca" }),
+    );
+    emit("status", { ...status, actionError: "AAPL is already on this view" });
+    expect(
+      await screen.findByText("AAPL is already on this view"),
+    ).toBeInTheDocument();
+  });
+
+  it("a failed start shows only the failure and Retry starts again", async () => {
+    const { setFailing, calls } = install();
+    setFailing(true);
+    render(() => <App />);
+    expect(
+      await screen.findByText(
+        "The page could not read the daemon's state: daemon down",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Connecting to the datamancer daemon/),
+    ).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await vi.waitFor(() => {
+      expect(calls.filter((c) => c === "plugin:event|unlisten")).toHaveLength(
+        2,
+      );
+    });
+
+    setFailing(false);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("daemon 0.9.0")).toBeInTheDocument();
+    expect(screen.queryByText(/could not read the daemon/)).toBeNull();
   });
 });

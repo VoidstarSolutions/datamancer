@@ -10,8 +10,9 @@ import mark from "./assets/logo-mark.svg";
 import { Button } from "./ui/Button";
 import { ConnectionBanner } from "./features/status/ConnectionBanner";
 import { Notices } from "./features/status/Notices";
+import { Grid } from "./features/grid/Grid";
 import { StatusBar } from "./features/status/StatusBar";
-import { clearNotices, retryConnection, startBoard } from "./ipc";
+import { clearNotices, removeSymbol, retryConnection, startBoard } from "./ipc";
 import { createRowStore } from "./state/rows";
 import type { ConnectionView, StatusView } from "./wire";
 import styles from "./App.module.css";
@@ -36,13 +37,17 @@ const App: Component = () => {
   const [dismissed, setDismissed] = createSignal<string | null>(null);
   const rowStore = createRowStore();
 
-  onMount(() => {
-    let stop: (() => void) | null = null;
-    let gone = false;
-    onCleanup(() => {
-      gone = true;
-      stop?.();
-    });
+  let stop: (() => void) | null = null;
+  let gone = false;
+  onCleanup(() => {
+    gone = true;
+    stop?.();
+  });
+
+  // startBoard unsubscribes both listeners itself when it fails, so a retry
+  // leaves nothing from the failed attempt behind.
+  const start = () => {
+    setStartError(null);
     startBoard({
       status: setStatus,
       snapshot: (rows) => {
@@ -62,7 +67,8 @@ const App: Component = () => {
         setStartError(describe(error));
       },
     );
-  });
+  };
+  onMount(start);
 
   const actionError = (): string | null =>
     status()?.actionError ?? commandError();
@@ -73,8 +79,11 @@ const App: Component = () => {
     if (actionError() === null) setDismissed(null);
   });
 
-  const run = (command: Promise<void>) => {
-    command.then(
+  // Every command the page sends goes through here: sending one shows the
+  // action-error line again, so a repeat of a dismissed error is visible.
+  const send = (command: () => Promise<void>) => {
+    setDismissed(null);
+    command().then(
       () => {
         setCommandError(null);
       },
@@ -102,16 +111,21 @@ const App: Component = () => {
             )}
           </Show>
         </header>
-        <ConnectionBanner
-          connection={status()?.connection ?? FIRST_CONNECT}
-          onRetry={() => {
-            run(retryConnection());
-          }}
-        />
-        <Show when={startError()}>
+        <Show
+          when={startError()}
+          fallback={
+            <ConnectionBanner
+              connection={status()?.connection ?? FIRST_CONNECT}
+              onRetry={() => {
+                send(retryConnection);
+              }}
+            />
+          }
+        >
           {(error) => (
             <p role="status" class={styles.line}>
-              {`The page could not read the daemon's state: ${error()}`}
+              <span>{`The page could not read the daemon's state: ${error()}`}</span>
+              <Button onClick={start}>Retry</Button>
             </p>
           )}
         </Show>
@@ -135,13 +149,27 @@ const App: Component = () => {
         <Notices
           notices={status()?.notices ?? []}
           onClear={(provider) => {
-            run(clearNotices(provider));
+            send(() => clearNotices(provider));
           }}
         />
         {/* Task 13 puts the add-symbol control here. */}
         <div data-place="add-symbol" />
-        {/* Task 12 puts the grid here, fed by rowStore.rows(). */}
-        <main class={styles.content} data-place="grid" />
+        <main class={styles.content}>
+          <Show when={status()}>
+            {(s) => (
+              <Grid
+                rows={rowStore.rows()}
+                columns={s().views.arrangement.columns}
+                unserved={s().unserved}
+                connected={s().connection.state === "connected"}
+                providers={s().providers}
+                onRemove={(key) => {
+                  send(() => removeSymbol(key));
+                }}
+              />
+            )}
+          </Show>
+        </main>
       </div>
     </div>
   );
