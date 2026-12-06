@@ -10,10 +10,10 @@
 //! # Stream host
 //!
 //! Alpaca's market-data websocket is account-type independent: paper and
-//! live keys both authenticate on `stream.data.alpaca.markets`. The
-//! `stream.data.sandbox.alpaca.markets` host that `oxidized_alpaca` selects
-//! for [`AccountType::Paper`] is the Broker-API sandbox, which rejects
-//! ordinary paper keys with `402 auth failed`. The streaming client
+//! live keys both authenticate on `stream.data.alpaca.markets`, while the
+//! `stream.data.sandbox.alpaca.markets` host is the Broker-API sandbox, which
+//! rejects ordinary paper keys with `402 auth failed`. `oxidized_alpaca`
+//! before 0.0.12 sent [`AccountType::Paper`] there. The streaming client
 //! therefore always connects to the production market-data host;
 //! `account_type` selects only the trading/REST host and, for the env
 //! credential source, which key pair is loaded.
@@ -72,7 +72,6 @@
 //! connect.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use datamancer_core::{
     Adjustment, AssetClass, BarInterval, Control, ControlKind, DataNote, Error, EventKind,
     HistoryRequest, Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle,
@@ -80,6 +79,7 @@ use datamancer_core::{
     Surface, TimeInForce, Timestamp, Trade,
 };
 use datamancer_core::{Bar, Quote};
+use oxidized_alpaca::jiff;
 use oxidized_alpaca::{
     AccountType, MarketDataClient, RestFeed, StreamingFeed, TradingClient,
     restful::{
@@ -97,7 +97,7 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
+use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, to_alpaca_ts};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
 use super::runtime::{SettingsSource, Watched};
@@ -201,9 +201,10 @@ pub enum AlpacaStreamFeed {
 }
 
 /// The account type handed to `oxidized_alpaca`'s streaming constructors.
-/// There it is a **URL selector only**: `StreamingFeed::url(Paper)` is the
-/// Broker-API sandbox host, which rejects ordinary paper keys, while the
-/// production data host authenticates paper and live keys alike. The
+/// There it is a **URL selector only**. Since 0.0.12 upstream gives the
+/// production data host for both account types, but before that
+/// `StreamingFeed::url(Paper)` was the Broker-API sandbox host, which rejects
+/// ordinary paper keys. Pinning `Live` keeps the host our choice. The
 /// configured [`AlpacaSettings::account_type`] still selects the trading/REST
 /// host and the env key pair; it never reaches the stream URL choice.
 const STREAM_ACCOUNT_TYPE: AccountType = AccountType::Live;
@@ -788,7 +789,7 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
 fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Trade {
     Trade {
         instrument: provider_instrument(&t.symbol),
-        source_ts: chrono_to_ts(t.timestamp),
+        source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         price: Price::from_f64_round(t.price),
@@ -799,7 +800,7 @@ fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Trade {
 fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Quote {
     Quote {
         instrument: provider_instrument(&q.symbol),
-        source_ts: chrono_to_ts(q.timestamp),
+        source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
@@ -818,7 +819,7 @@ fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Quote {
 fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -> Quote {
     Quote {
         instrument: instrument.clone(),
-        source_ts: chrono_to_ts(q.timestamp),
+        source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
@@ -832,7 +833,7 @@ fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Bar {
     Bar {
         instrument: provider_instrument(&b.symbol),
         interval,
-        source_ts: chrono_to_ts(b.timestamp),
+        source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         open: Price::from_f64_round(b.open),
@@ -888,7 +889,7 @@ fn snapshot_to_event(
         EventKind::Trade => snap.latest_trade.as_ref().map(|t| {
             MarketEvent::Trade(Trade {
                 instrument: instrument.clone(),
-                source_ts: chrono_to_ts(t.timestamp),
+                source_ts: alpaca_ts(t.timestamp),
                 rx_ts: rx,
                 seq: Seq(0),
                 price: Price::from_f64_round(t.price),
@@ -898,7 +899,7 @@ fn snapshot_to_event(
         EventKind::Quote => snap.latest_quote.as_ref().map(|q| {
             MarketEvent::Quote(Quote {
                 instrument: instrument.clone(),
-                source_ts: chrono_to_ts(q.timestamp),
+                source_ts: alpaca_ts(q.timestamp),
                 rx_ts: rx,
                 seq: Seq(0),
                 bid: Price::from_f64_round(q.bid_price),
@@ -916,7 +917,7 @@ fn snapshot_to_event(
             Some(MarketEvent::Bar(Bar {
                 instrument: instrument.clone(),
                 interval,
-                source_ts: chrono_to_ts(bar.time),
+                source_ts: alpaca_ts(bar.time),
                 rx_ts: rx,
                 seq: Seq(0),
                 open: Price::from_f64_round(bar.open),
@@ -927,14 +928,6 @@ fn snapshot_to_event(
             }))
         }
     }
-}
-
-fn chrono_to_ts(dt: DateTime<Utc>) -> Timestamp {
-    Timestamp(dt.timestamp_nanos_opt().unwrap_or(0))
-}
-
-fn ts_to_chrono(ts: Timestamp) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp_nanos(ts.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -961,8 +954,8 @@ fn map_adjustment(adjustment: Adjustment) -> AlpacaAdjustment {
 fn trades_request<'a>(
     rest: &'a MarketDataClient,
     symbol: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
     feed: RestFeed,
 ) -> StockTradesRequest<'a> {
     rest.stock_trades(symbol).start(from).end(to).feed(feed)
@@ -972,8 +965,8 @@ fn trades_request<'a>(
 fn quotes_request<'a>(
     rest: &'a MarketDataClient,
     symbol: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
     feed: RestFeed,
 ) -> StockQuotesRequest<'a> {
     rest.stock_quotes(symbol).start(from).end(to).feed(feed)
@@ -984,8 +977,8 @@ fn bars_request<'a>(
     rest: &'a MarketDataClient,
     symbol: &str,
     timeframe: TimeFrame,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
     adjustment: AlpacaAdjustment,
     feed: RestFeed,
 ) -> StockBarsRequest<'a> {
@@ -1003,8 +996,8 @@ async fn fetch_history_via(
     feed: RestFeed,
 ) -> Result<()> {
     let symbol = request.instrument.symbol();
-    let from = ts_to_chrono(request.from);
-    let to = ts_to_chrono(request.to);
+    let from = to_alpaca_ts(request.from);
+    let to = to_alpaca_ts(request.to);
     let rx = wall_clock_ts();
     match request.kind {
         EventKind::Trade => {
@@ -1018,7 +1011,7 @@ async fn fetch_history_via(
             for t in trades {
                 let trade = Trade {
                     instrument: request.instrument.clone(),
-                    source_ts: chrono_to_ts(t.timestamp),
+                    source_ts: alpaca_ts(t.timestamp),
                     rx_ts: rx,
                     seq: Seq(0),
                     price: Price::from_f64_round(t.price),
@@ -1078,7 +1071,7 @@ async fn fetch_history_via(
                 let bar = Bar {
                     instrument: request.instrument.clone(),
                     interval,
-                    source_ts: chrono_to_ts(b.time),
+                    source_ts: alpaca_ts(b.time),
                     rx_ts: rx,
                     seq: Seq(0),
                     open: Price::from_f64_round(b.open),
@@ -1114,9 +1107,9 @@ pub(super) mod tests {
     ];
 
     /// The equities stream must connect to the production market-data host
-    /// for every feed, whatever the account type: the sandbox host that
-    /// `oxidized_alpaca` picks for `Paper` only accepts Broker-API sandbox
-    /// keys and answers ordinary paper keys with `402 auth failed`.
+    /// for every feed, whatever the account type: the sandbox host only
+    /// accepts Broker-API sandbox keys and answers ordinary paper keys with
+    /// `402 auth failed`.
     #[test]
     fn stream_url_never_targets_the_sandbox_host() {
         for feed in ALL_STREAM_FEEDS {
@@ -1129,21 +1122,15 @@ pub(super) mod tests {
         }
     }
 
-    /// Pin the premise the fix rests on: upstream's `Paper` URL *is* the
-    /// sandbox host for the real feeds (Test has no sandbox variant), so
-    /// `STREAM_ACCOUNT_TYPE` must stay `Live` until `oxidized_alpaca` stops
-    /// routing paper accounts there. If this fails, upstream changed and the
-    /// override can be revisited.
+    /// Since `oxidized_alpaca` 0.0.12 upstream's `Paper` URL is the
+    /// production host too, so `STREAM_ACCOUNT_TYPE` and upstream agree. If
+    /// this fails, upstream changed its host choice again; the override still
+    /// holds the stream on production, but find out why.
     #[test]
-    fn upstream_paper_url_is_the_sandbox_host() {
-        for feed in [
-            AlpacaStreamFeed::Iex,
-            AlpacaStreamFeed::Sip,
-            AlpacaStreamFeed::DelayedSip,
-        ] {
+    fn upstream_paper_url_is_the_production_host() {
+        for feed in ALL_STREAM_FEEDS {
             let paper = streaming_feed(feed).url(AccountType::Paper);
-            assert!(paper.contains("sandbox"), "{feed:?} -> {paper}");
-            assert_ne!(paper, stream_url(feed));
+            assert_eq!(paper, stream_url(feed), "{feed:?}");
         }
         assert_eq!(STREAM_ACCOUNT_TYPE, AccountType::Live);
     }
@@ -1740,8 +1727,8 @@ pub(super) mod tests {
     #[test]
     fn history_requests_always_name_a_feed() {
         let rest = offline_rest_client();
-        let from = DateTime::<Utc>::from_timestamp(1_704_200_000, 0).unwrap();
-        let to = DateTime::<Utc>::from_timestamp(1_704_300_000, 0).unwrap();
+        let from = jiff::Timestamp::from_second(1_704_200_000).unwrap();
+        let to = jiff::Timestamp::from_second(1_704_300_000).unwrap();
 
         let bars = serde_json::to_value(bars_request(
             &rest,

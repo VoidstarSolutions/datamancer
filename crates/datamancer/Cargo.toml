@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["provider-alpaca", "storage-turso"]
-provider-alpaca = ["dep:oxidized_alpaca", "dep:chrono"]
+provider-alpaca = ["dep:oxidized_alpaca"]
 storage-turso = ["dep:turso", "dep:serde", "dep:serde_json"]
 transport-iceoryx2 = ["dep:datamancer-transport-iceoryx2"]
 transport-ws = ["dep:datamancer-transport-ws"]
@@ -23,8 +23,7 @@ tokio-stream = { workspace = true }
 tracing = "0.1"
 
 # provider-alpaca
-oxidized_alpaca = { version = "0.0.10", optional = true }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"], optional = true }
+oxidized_alpaca = { version = "0.0.12", optional = true }
 
 # storage-turso
 turso = { version = "0.6", optional = true, default-features = false }
@@ -41,6 +40,7 @@ datamancer-transport-ws = { path = "../datamancer-transport-ws", version = "0.11
 datamancer-client = { path = "../datamancer-client", version = "0.11.1", optional = true, default-features = false }
 
 [dev-dependencies]
+jiff = "1.1"
 serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "signal"] }
