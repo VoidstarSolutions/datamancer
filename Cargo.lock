@@ -939,6 +939,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "datamancer-board"
+version = "0.11.1"
+dependencies = [
+ "datamancer-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "datamancer-client"
 version = "0.11.1"
 dependencies = [

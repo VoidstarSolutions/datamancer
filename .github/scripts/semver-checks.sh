@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Semver gate for the five library crates (datamancerd is a binary).
+# Semver gate for the library crates gated here (datamancerd is a binary).
 # Pre-publication baseline is a git rev (normally the PR base); once crates
 # are on crates.io, SP3's release tooling takes over the authoritative check.
 # A crate that does not exist at the baseline rev is new - nothing to break.
@@ -26,6 +26,7 @@ CRATES=(
   datamancer-transport-iceoryx2
   datamancer-client
   datamancer
+  datamancer-board
 )
 
 breaking=()
