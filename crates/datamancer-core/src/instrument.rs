@@ -184,13 +184,13 @@ impl FromStr for AssetClass {
 pub struct Instrument(Arc<shared::Instrument>);
 
 /// The shared tuple. It carries the public type's name because serde's
-/// derived error messages name the struct they read.
+/// derived error messages and the derived `Debug` name the struct.
 mod shared {
     use serde::{Deserialize, Serialize};
 
     use super::{AssetClass, ProviderId};
 
-    #[derive(PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
     pub(super) struct Instrument {
         pub(super) provider: ProviderId,
         pub(super) asset_class: AssetClass,
@@ -234,11 +234,7 @@ impl Instrument {
 
 impl fmt::Debug for Instrument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Instrument")
-            .field("provider", self.provider())
-            .field("asset_class", &self.asset_class())
-            .field("symbol", &self.symbol())
-            .finish()
+        self.0.fmt(f)
     }
 }
 
