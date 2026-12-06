@@ -106,6 +106,10 @@ enum StreamEnd {
     Closed,
     /// Receiving from the service failed.
     Failed(TransportError),
+    /// The control connection closed, and everything published before the
+    /// first empty poll begun after that was received. What a daemon still
+    /// alive publishes after closing the connection is not read.
+    ControlClosed,
 }
 
 /// What a service's subscriber thread forwards: an event, or last how the
@@ -117,18 +121,32 @@ type Forwarded = Result<MarketEvent, StreamEnd>;
 /// drops its receiver, or the service's stream ends. How it ended is forwarded
 /// last; whatever `wrap` maps to `None` is not forwarded. Every `poll` error
 /// ends the stream, [`TransportError::Interning`] included.
+///
+/// A killed daemon never ends its service, so the stream also ends once
+/// `control_closed` is set and a poll begun after that comes back empty,
+/// having forwarded what was published before that poll. A daemon that
+/// closed the connection in a drain that ran to its end, or died, publishes
+/// nothing later. A drain cut off at the exit deadline keeps no such order:
+/// what it publishes after the connection closes is not read, and neither is
+/// what a daemon still alive publishes after closing the connection for
+/// another reason (a read error on its side, say).
 fn forward_events<T>(
     mut poll: impl FnMut() -> Result<Polled, TransportError>,
     items: &mpsc::Sender<T>,
     wrap: fn(Forwarded) -> Option<T>,
     stop: &AtomicBool,
+    control_closed: &AtomicBool,
     poll_interval: Duration,
 ) {
     let end = loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        let closed_before_this_poll = control_closed.load(Ordering::Relaxed);
         match poll() {
+            Ok(Polled::Events(polled)) if polled.is_empty() && closed_before_this_poll => {
+                break StreamEnd::ControlClosed;
+            }
             Ok(Polled::Events(polled)) if polled.is_empty() => {
                 // With no events flowing `blocking_send`'s error can never
                 // fire, so an idle pass checks for a consumer that vanished
@@ -242,6 +260,9 @@ enum ControlCmd {
 #[derive(Clone)]
 struct ControlHandle {
     tx: tokio::sync::mpsc::UnboundedSender<ControlCmd>,
+    /// Set once the connection is seen closed or broken: the daemon hung up,
+    /// died, or a round trip failed. Never set by this side letting go.
+    closed: Arc<AtomicBool>,
 }
 
 /// Whether a failed round trip leaves the control connection unusable. A
@@ -251,35 +272,70 @@ fn breaks_the_connection(error: &Iceoryx2ClientError) -> bool {
 }
 
 impl ControlHandle {
-    /// Spawn the task that owns `conn` and returns a handle to it.
-    fn spawn(mut conn: ControlConn) -> Self {
+    /// Spawn the task that owns `conn` and returns a handle to it. The task
+    /// sets `closed` once it sees the connection closed or broken; the caller
+    /// gives the flag so that a reader of it can start before the task.
+    ///
+    /// The task reads the connection while no request is in flight, so it
+    /// sees the daemon hang up or die at once rather than at the next
+    /// request. A line the daemon sends unasked, received whole while no
+    /// request is in flight, is skipped. One still arriving when a request
+    /// is written is read as that request's reply.
+    fn spawn_with(mut conn: ControlConn, closed: Arc<AtomicBool>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlCmd>();
+        let seen_closed = Arc::clone(&closed);
         tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
+            loop {
+                let cmd = tokio::select! {
+                    // The connection first: a line received whole while no
+                    // request is in flight is skipped before the next request
+                    // goes out, or it would be read as that request's reply.
+                    biased;
+                    line = conn.lines.next_line() => {
+                        if matches!(line, Ok(Some(_))) {
+                            // Unasked: nothing waits for it.
+                            continue;
+                        }
+                        break;
+                    }
+                    cmd = rx.recv() => cmd,
+                };
+                // Every handle is gone: this side let go, the connection did
+                // not close.
+                let Some(cmd) = cmd else { return };
+                let broken = match cmd {
                     ControlCmd::Request { request, reply } => {
                         let result = conn.request(&request).await;
-                        let failed = result.as_ref().is_err_and(breaks_the_connection);
+                        let broken = result.as_ref().is_err_and(breaks_the_connection);
                         let _ = reply.send(result);
-                        if failed {
-                            // The connection is unusable; every later caller
-                            // gets `Protocol` from the closed-channel arm.
-                            break;
-                        }
+                        broken
                     }
-                    ControlCmd::Fire(request) => {
-                        if conn
-                            .request(&request)
-                            .await
-                            .is_err_and(|e| breaks_the_connection(&e))
-                        {
-                            break;
-                        }
-                    }
+                    ControlCmd::Fire(request) => conn
+                        .request(&request)
+                        .await
+                        .is_err_and(|e| breaks_the_connection(&e)),
+                };
+                if broken {
+                    break;
                 }
             }
+            seen_closed.store(true, Ordering::Relaxed);
+            // The connection is unusable, so every caller gets `Protocol`:
+            // a later one from the closed channel, one already queued from
+            // its dropped reply sender. Closing and then receiving to the
+            // end reaches a command sent while the channel closed; dropping
+            // the receiver alone could leave one unanswered, its caller
+            // waiting for good.
+            rx.close();
+            while rx.recv().await.is_some() {}
         });
-        Self { tx }
+        Self { tx, closed }
+    }
+
+    /// `spawn_with` a flag of the task's own.
+    #[cfg(all(test, unix))]
+    fn spawn(conn: ControlConn) -> Self {
+        Self::spawn_with(conn, Arc::new(AtomicBool::new(false)))
     }
 
     /// Send `request` to the control task and await its reply.
@@ -317,6 +373,7 @@ async fn spawn_subscriber<T: Send + 'static>(
     poll_interval: Duration,
     event_buffer: usize,
     stop: Arc<AtomicBool>,
+    control_closed: Arc<AtomicBool>,
     wrap: fn(Forwarded) -> Option<T>,
 ) -> Result<ReceiverStream<T>, Iceoryx2ClientError> {
     let (ev_tx, ev_rx) = mpsc::channel(event_buffer.max(1));
@@ -344,7 +401,14 @@ async fn spawn_subscriber<T: Send + 'static>(
             // polling. `subscriber`/`node` drop here, releasing the attach.
             return;
         }
-        forward_events(|| subscriber.poll(), &ev_tx, wrap, &stop, poll_interval);
+        forward_events(
+            || subscriber.poll(),
+            &ev_tx,
+            wrap,
+            &stop,
+            &control_closed,
+            poll_interval,
+        );
     });
 
     match attach_rx.await {
@@ -374,7 +438,10 @@ enum QueryState {
 /// [`ControlKind::SessionClosing`]. If the query does not get that far, the
 /// last item is the error that ended it: [`ClientError::QueryDropped`], or
 /// [`ClientError::Transport`] when receiving failed or an announcement was
-/// malformed ([`TransportError::Interning`]).
+/// malformed ([`TransportError::Interning`]). A query whose control
+/// connection closes, a killed daemon's included, first yields what was
+/// already published and then ends the same way: cleanly if that held its
+/// terminal event, with [`ClientError::QueryDropped`] if not.
 ///
 /// **Dropping this stream cancels the query** — an abandoned backtest must not
 /// keep the daemon fetching. Cancellation is a fire-and-forget `cancel-query`
@@ -408,7 +475,7 @@ impl Stream for QueryStream {
                 Some(Ok(ev))
             }
             Some(Err(_)) if self.state == QueryState::Delivered => None,
-            Some(Err(StreamEnd::Closed)) => {
+            Some(Err(StreamEnd::Closed | StreamEnd::ControlClosed)) => {
                 self.state = QueryState::Dropped;
                 Some(Err(ClientError::QueryDropped { query: self.id }))
             }
@@ -431,8 +498,13 @@ impl Drop for QueryStream {
 /// contract; iceoryx2-specific behavior: loss surfaces **in-band** as
 /// `Control::Gap` (the daemon's resume buffer numbers evictions), and the
 /// event stream ends when the daemon drops the per-client services, or, with
-/// no item saying why, on a receive failure or a malformed announcement. A
-/// killed daemon drops nothing: its stream may stay silent instead of ending.
+/// no item saying why, on a receive failure or a malformed announcement. It
+/// also ends, again with no item saying why, once the control connection has
+/// closed and what the daemon had published is delivered, so a killed
+/// daemon's stream ends too. The close is seen by a task on the runtime
+/// [`connect`](Client::connect) was called on: while that runtime is not
+/// being driven (a current-thread runtime between two `block_on` calls),
+/// the close is not seen and the streams stay open.
 /// A [`snapshot`](Client::snapshot) asked while another snapshot request on
 /// the daemon's control socket is still being answered gets that request's
 /// answer.
@@ -500,6 +572,11 @@ impl Client for Iceoryx2Client {
             .map_err(|e| ClientError::Transport(Iceoryx2ClientError::Transport(e)))?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        // The live stream ends when the control task sees the connection
+        // close. The task starts only after the attach, so a failed attach
+        // drops `control` here and the connection closes before `connect`
+        // returns; the flag is made first for the forwarder to read.
+        let control_closed = Arc::new(AtomicBool::new(false));
         // Shm attach (node create + subscriber open) must surface as a
         // `connect` failure, not an eprintln plus a silently-ended stream —
         // the spec's error contract treats it as a `ClientError::Transport`.
@@ -508,6 +585,7 @@ impl Client for Iceoryx2Client {
             cfg.poll_interval,
             cfg.event_buffer,
             Arc::clone(&stop),
+            Arc::clone(&control_closed),
             Result::ok,
         )
         .await
@@ -515,7 +593,7 @@ impl Client for Iceoryx2Client {
 
         Ok((
             Iceoryx2Client {
-                control: ControlHandle::spawn(control),
+                control: ControlHandle::spawn_with(control, control_closed),
                 client_name: cfg.client_name,
                 stop,
                 poll_interval: cfg.poll_interval,
@@ -665,9 +743,9 @@ impl Client for Iceoryx2Client {
     /// query for a bounded grace period. Attaching within it delivers the
     /// whole query. Otherwise the daemon has given up on the query and nothing
     /// is delivered: this call fails, or, when the attach coincides with the
-    /// daemon giving up, the stream's only item is the same error. If the
-    /// daemon is killed, the stream may stay silent instead of ending, so a
-    /// consumer that must notice bounds its wait for the next item.
+    /// daemon giving up, the stream's only item is the same error.
+    /// [`QueryStream`] says how the stream ends when the control connection
+    /// closes, a killed daemon's included.
     ///
     /// # Errors
     ///
@@ -711,6 +789,7 @@ impl Client for Iceoryx2Client {
             self.poll_interval,
             self.event_buffer,
             Arc::clone(&stop),
+            Arc::clone(&self.control.closed),
             Some,
         )
         .await
@@ -789,7 +868,7 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Mutex;
     #[cfg(unix)]
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     #[cfg(unix)]
@@ -887,7 +966,6 @@ mod tests {
     async fn close_sets_the_stop_flag_even_when_the_transport_fails() {
         use super::Iceoryx2Client;
         use crate::client::Client as _;
-        use std::sync::atomic::Ordering;
 
         // A fake daemon that accepts and immediately hangs up: the
         // close-client round-trip fails at the transport layer (connection
@@ -1090,13 +1168,29 @@ mod tests {
         polls: Vec<Result<Polled, TransportError>>,
         wrap: fn(Forwarded) -> Option<T>,
     ) -> Vec<T> {
+        forward_while(polls, wrap, &AtomicBool::new(false), || ())
+    }
+
+    /// [`forward`], with the control connection's closed flag given and
+    /// `during_poll` run while each poll is under way.
+    #[cfg(unix)]
+    fn forward_while<T>(
+        polls: Vec<Result<Polled, TransportError>>,
+        wrap: fn(Forwarded) -> Option<T>,
+        control_closed: &AtomicBool,
+        mut during_poll: impl FnMut(),
+    ) -> Vec<T> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let mut polls = polls.into_iter();
         forward_events(
-            || polls.next().expect("the forwarding ends within the script"),
+            || {
+                during_poll();
+                polls.next().expect("the forwarding ends within the script")
+            },
             &tx,
             wrap,
             &AtomicBool::new(false),
+            control_closed,
             std::time::Duration::ZERO,
         );
         drop(tx);
@@ -1325,8 +1419,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_a_client_without_close_tears_the_session_down() {
-        use std::sync::atomic::Ordering;
-
         let (path, seen) = fake_uds_recording(vec![]);
         let control = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1379,5 +1471,544 @@ mod tests {
             1,
             "expected exactly one close-client: {lines:?}"
         );
+    }
+
+    /// Once the control connection has closed, what is already in shared
+    /// memory is forwarded, and the first empty poll ends the stream.
+    #[cfg(unix)]
+    #[test]
+    fn forwarding_ends_at_the_first_empty_poll_once_the_control_connection_closed() {
+        let received = forward_while(
+            vec![
+                Ok(Polled::Events(vec![session_closing_event()])),
+                Ok(Polled::Events(Vec::new())),
+            ],
+            Some,
+            &AtomicBool::new(true),
+            || (),
+        );
+        assert_eq!(
+            received,
+            vec![Ok(session_closing_event()), Err(StreamEnd::ControlClosed)]
+        );
+    }
+
+    /// A poll that began before the connection closed does not end the
+    /// stream by coming back empty: what was published between that poll and
+    /// the close is still forwarded.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_poll_begun_before_the_close_does_not_end_the_stream() {
+        let closed = AtomicBool::new(false);
+        let received = forward_while(
+            vec![
+                Ok(Polled::Events(Vec::new())),
+                Ok(Polled::Events(vec![session_closing_event()])),
+                Ok(Polled::Events(Vec::new())),
+            ],
+            Some,
+            &closed,
+            // The connection closes while the first poll is under way.
+            || closed.store(true, Ordering::Relaxed),
+        );
+        assert_eq!(
+            received,
+            vec![Ok(session_closing_event()), Err(StreamEnd::ControlClosed)]
+        );
+    }
+
+    /// Whether `handle`'s control connection is seen closed within a second.
+    #[cfg(unix)]
+    async fn seen_closed(handle: &ControlHandle) -> bool {
+        for _ in 0..100 {
+            if handle.closed.load(Ordering::Relaxed) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_control_task_sees_the_daemon_hang_up_while_no_request_is_in_flight() {
+        // No replies scripted: the fake accepts and hangs up.
+        let path = fake_uds(vec![]);
+        let handle = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
+        assert!(seen_closed(&handle).await);
+        let err = handle.request(&Request::ListQueries).await.unwrap_err();
+        assert!(matches!(err, Iceoryx2ClientError::Protocol(_)), "{err:?}");
+    }
+
+    /// A fake daemon that accepts, writes `unasked` at once, then answers
+    /// every request line with `ok` until the returned sender drops.
+    #[cfg(unix)]
+    fn fake_uds_held(
+        unasked: &'static str,
+    ) -> (std::path::PathBuf, tokio::sync::oneshot::Sender<()>) {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (hold, mut released) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(unasked.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            loop {
+                tokio::select! {
+                    _ = &mut released => return,
+                    line = lines.next_line() => {
+                        if !matches!(line, Ok(Some(_))) {
+                            return;
+                        }
+                        let mut buf = serde_json::to_vec(&Reply::ok()).unwrap();
+                        buf.push(b'\n');
+                        write.write_all(&buf).await.unwrap();
+                    }
+                }
+            }
+        });
+        (path, hold)
+    }
+
+    /// An unasked line that arrived before a request is skipped even when the
+    /// request is already waiting, so no reply is paired with the wrong
+    /// request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unasked_line_already_received_is_not_taken_for_a_reply() {
+        // Without the rule each round is a coin flip.
+        for round in 0..20 {
+            let dir = tempfile::tempdir().unwrap().keep();
+            let path = dir.join("control.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut unasked = serde_json::to_vec(&Reply::error("unasked", "unasked")).unwrap();
+                unasked.push(b'\n');
+                write.write_all(&unasked).await.unwrap();
+                let mut lines = BufReader::new(read).lines();
+                for answer in ["first", "second"] {
+                    let _ = lines.next_line().await.unwrap();
+                    let mut buf = serde_json::to_vec(&Reply::service(answer)).unwrap();
+                    buf.push(b'\n');
+                    write.write_all(&buf).await.unwrap();
+                }
+            });
+            let conn = ControlConn::connect(&path).await.unwrap();
+            // The unasked line is in the socket before any request.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let handle = ControlHandle::spawn(conn);
+            let (first, second) = tokio::join!(
+                handle.request(&Request::ListQueries),
+                handle.request(&Request::ListQueries),
+            );
+            let (first, second) = (first.unwrap(), second.unwrap());
+            assert_eq!(
+                (first.service.as_deref(), second.service.as_deref()),
+                (Some("first"), Some("second")),
+                "round {round}: first got {first:?}, second got {second:?}"
+            );
+        }
+    }
+
+    /// A daemon that dies while a request is in flight is seen closed, as one
+    /// that dies between requests is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_dies_mid_request_is_seen_closed() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Take the request, then hang up without answering.
+            let _ = BufReader::new(stream).lines().next_line().await.unwrap();
+        });
+        let handle = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
+        let err = handle.request(&Request::ListQueries).await.unwrap_err();
+        assert!(matches!(err, Iceoryx2ClientError::Protocol(_)), "{err:?}");
+        assert!(seen_closed(&handle).await);
+    }
+
+    /// A request already queued when the control task sees the daemon gone
+    /// is answered with an error, not left waiting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_queued_when_the_daemon_is_seen_gone_gets_an_error() {
+        // No replies scripted: the fake accepts and hangs up.
+        let path = fake_uds(vec![]);
+        let conn = ControlConn::connect(&path).await.unwrap();
+        // The hang-up is in the socket before the control task first runs.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let handle = ControlHandle::spawn(conn);
+        // Queued at this call's first poll, before the task has run.
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle.request(&Request::ListQueries),
+        )
+        .await
+        .expect("the queued request is answered");
+        let err = answered.unwrap_err();
+        assert!(matches!(err, Iceoryx2ClientError::Protocol(_)), "{err:?}");
+        assert!(handle.closed.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_is_silent_but_connected_is_not_seen_as_closed() {
+        let (path, _hold) = fake_uds_held("");
+        let handle = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!handle.closed.load(Ordering::Relaxed));
+        assert!(handle.request(&Request::ListQueries).await.unwrap().ok);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_the_daemon_sends_unasked_is_skipped() {
+        let (path, _hold) = fake_uds_held("{\"unasked\":true}\n");
+        let handle = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!handle.closed.load(Ordering::Relaxed));
+        assert!(handle.request(&Request::ListQueries).await.unwrap().ok);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_ended_by_the_control_connection_closing_is_dropped_and_sends_no_cancel() {
+        let (yielded, stream, seen) = query_stream_fed(vec![Err(StreamEnd::ControlClosed)]).await;
+        assert!(
+            matches!(yielded.as_slice(), [Err(ClientError::QueryDropped { .. })]),
+            "{yielded:?}"
+        );
+        drop(stream);
+        assert_eq!(first_request(&seen).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_whose_terminal_event_arrived_ends_cleanly_when_the_control_connection_closes()
+    {
+        let (yielded, _stream, _seen) = query_stream_fed(vec![
+            Ok(session_closing_event()),
+            Err(StreamEnd::ControlClosed),
+        ])
+        .await;
+        assert!(matches!(yielded.as_slice(), [Ok(_)]), "{yielded:?}");
+    }
+
+    /// A `connect` whose attach fails closes the control connection before
+    /// it returns, so the daemon sees the just-opened client's connection end
+    /// even if the caller never drives its runtime again.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn a_failed_attach_closes_the_control_connection_before_connect_returns() {
+        use super::{Iceoryx2Client, Iceoryx2Config};
+        use crate::client::Client as _;
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        let dir = tempfile::tempdir().unwrap().keep();
+        let path = dir.join("control.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Well-formed, and served by no publisher.
+        let service = format!(
+            "datamancerd/v4/data/{}",
+            u64::from(std::process::id()) << 20
+        );
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let fake = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut buf = serde_json::to_vec(&Reply::service(service)).unwrap();
+            buf.push(b'\n');
+            (&stream).write_all(&buf).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut rest = [0u8; 64];
+            seen_tx.send(reader.read(&mut rest)).unwrap();
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connected = runtime.block_on(Iceoryx2Client::connect(Iceoryx2Config {
+            control_socket: path,
+            client_name: "unserved".to_string(),
+            poll_interval: std::time::Duration::from_millis(1),
+            event_buffer: 4,
+        }));
+        assert!(connected.is_err(), "no publisher serves the service");
+
+        // The runtime is alive and not driven again.
+        let seen = seen_rx.recv().unwrap();
+        fake.join().unwrap();
+        drop(runtime);
+        assert!(
+            matches!(seen, Ok(0)),
+            "the fake daemon saw no end-of-file: {seen:?}"
+        );
+    }
+
+    /// Requests sent from other tasks while the control task sees the
+    /// hang-up are every one of them answered with an error; none waits.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn requests_racing_the_daemons_hang_up_are_all_answered() {
+        for round in 0..3000u32 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("control.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let fake = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                for _ in 0..(round % 5) {
+                    tokio::task::yield_now().await;
+                }
+                drop(stream);
+            });
+            let handle = ControlHandle::spawn(ControlConn::connect(&path).await.unwrap());
+            let mut tasks = Vec::new();
+            for i in 0..12u32 {
+                let handle = handle.clone();
+                tasks.push(tokio::spawn(async move {
+                    for _ in 0..(i % 4) {
+                        tokio::task::yield_now().await;
+                    }
+                    let mut errors = 0;
+                    for _ in 0..4 {
+                        if handle.request(&Request::ListQueries).await.is_err() {
+                            errors += 1;
+                        }
+                    }
+                    errors
+                }));
+            }
+            for task in tasks {
+                let errors = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                    .await
+                    .unwrap_or_else(|_| panic!("round {round}: a request was left waiting"))
+                    .unwrap();
+                assert_eq!(errors, 4, "round {round}");
+            }
+            fake.await.unwrap();
+            assert!(handle.closed.load(Ordering::Relaxed), "round {round}");
+        }
+    }
+
+    /// The one instrument the fake daemon of `closed_connection_run` trades.
+    #[cfg(unix)]
+    fn fake_instrument() -> datamancer_core::Instrument {
+        datamancer_core::Instrument::new(
+            datamancer_core::ProviderId::from_static("fake"),
+            datamancer_core::AssetClass::Equity,
+            "AAPL",
+        )
+    }
+
+    /// The fake daemon of `closed_connection_run`: answers the open-client
+    /// with `live`'s service and the query with `query`'s, publishes `count`
+    /// trades on each, and hangs up. The publishers live on with the caller.
+    #[cfg(unix)]
+    async fn open_publish_then_hang_up(
+        listener: UnixListener,
+        live: Arc<datamancer_transport_iceoryx2::Iceoryx2DataSink>,
+        query: Arc<datamancer_transport_iceoryx2::Iceoryx2DataSink>,
+        count: u64,
+    ) {
+        use datamancer_core::{EventSink as _, Price, PublishOutcome, Quantity, Trade};
+
+        fn trade(seq: u64) -> MarketEvent {
+            let ts = i64::try_from(seq).unwrap();
+            MarketEvent::Trade(Trade {
+                instrument: fake_instrument(),
+                source_ts: Timestamp(ts),
+                rx_ts: Timestamp(ts),
+                seq: Seq(seq),
+                price: Price(100),
+                size: Quantity::from_raw(1),
+            })
+        }
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap();
+        let mut buf =
+            serde_json::to_vec(&Reply::service(live.data_service_name().to_string())).unwrap();
+        buf.push(b'\n');
+        write.write_all(&buf).await.unwrap();
+        let _ = lines.next_line().await.unwrap();
+        let mut buf =
+            serde_json::to_vec(&Reply::query(7, query.data_service_name().to_string())).unwrap();
+        buf.push(b'\n');
+        write.write_all(&buf).await.unwrap();
+        assert!(
+            query
+                .wait_for_subscriber(std::time::Duration::from_secs(5))
+                .await
+        );
+        for seq in 0..count {
+            assert!(matches!(
+                live.publish(trade(seq)).await,
+                PublishOutcome::Delivered
+            ));
+            assert!(matches!(
+                query.publish(trade(seq)).await,
+                PublishOutcome::Delivered
+            ));
+        }
+    }
+
+    /// On the real transport: a fake daemon opens a client and a query,
+    /// publishes `count` trades on each and hangs up with both publishers
+    /// still alive (a killed daemon's stay counted the same way). Returns the
+    /// live seqs, the query's items, and the next request's outcome.
+    #[cfg(unix)]
+    async fn closed_connection_run(
+        tag: &str,
+        count: u64,
+        event_buffer: usize,
+        read_after: std::time::Duration,
+    ) -> (
+        Vec<u64>,
+        Vec<Result<u64, String>>,
+        Result<(), ClientError<Iceoryx2ClientError>>,
+    ) {
+        use super::{Iceoryx2Client, Iceoryx2Config};
+        use crate::client::Client as _;
+        use datamancer_core::EventKind;
+        use datamancer_transport_iceoryx2::{DataServiceName, Iceoryx2DataSink, ServicePrefix};
+        use futures::StreamExt as _;
+        use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
+
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .unwrap();
+        let prefix = ServicePrefix::new(tag)
+            .unwrap()
+            .boot_scoped(0, std::process::id())
+            .unwrap();
+        let live =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 1)).unwrap());
+        let query =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 2)).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let fake = tokio::spawn(open_publish_then_hang_up(
+            listener,
+            Arc::clone(&live),
+            Arc::clone(&query),
+            count,
+        ));
+
+        let (mut client, mut events) = Iceoryx2Client::connect(Iceoryx2Config {
+            control_socket: path,
+            client_name: "reader".to_string(),
+            poll_interval: std::time::Duration::from_millis(1),
+            event_buffer,
+        })
+        .await
+        .expect("connect");
+        let spec = crate::spec::QuerySpec::new(
+            &fake_instrument(),
+            EventKind::Trade,
+            Timestamp(0),
+            Timestamp(1_000),
+        )
+        .unwrap();
+        let (_id, mut queried) = client.query(&spec).await.expect("query");
+
+        let reading = async {
+            let mut live_seqs = Vec::new();
+            let mut query_items = Vec::new();
+            let (mut live_done, mut query_done) = (false, false);
+            while !(live_done && query_done) {
+                tokio::select! {
+                    ev = events.next(), if !live_done => match ev {
+                        Some(MarketEvent::Trade(t)) => live_seqs.push(t.seq.0),
+                        Some(_) => {}
+                        None => live_done = true,
+                    },
+                    item = queried.next(), if !query_done => match item {
+                        Some(Ok(MarketEvent::Trade(t))) => query_items.push(Ok(t.seq.0)),
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => query_items.push(Err(e.to_string())),
+                        None => query_done = true,
+                    },
+                }
+            }
+            (live_seqs, query_items)
+        };
+        let (live_seqs, query_items) = if read_after.is_zero() {
+            let (read, faked) = tokio::join!(
+                tokio::time::timeout(std::time::Duration::from_secs(20), reading),
+                fake
+            );
+            faked.unwrap();
+            read.expect("both streams end once the connection has closed")
+        } else {
+            fake.await.unwrap();
+            tokio::time::sleep(read_after).await;
+            tokio::time::timeout(std::time::Duration::from_secs(20), reading)
+                .await
+                .expect("both streams end once the connection has closed")
+        };
+        let next = client.snapshot().await.map(|_| ());
+        drop((live, query, node));
+        (live_seqs, query_items, next)
+    }
+
+    /// When the control connection closes, the event stream and a query
+    /// stream both deliver all that was published and then end, the query
+    /// with `QueryDropped`; the next request fails.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_closed_connection_delivers_all_then_ends_both_streams() {
+        for (round, (count, buffer, wait_ms)) in [
+            (500u64, 4usize, 0u64),
+            (500, 1, 0),
+            (20, 1, 300),
+            (20, 256, 300),
+            (1, 1, 0),
+            (0, 1, 0),
+            (31, 1, 100),
+        ]
+        .into_iter()
+        .cycle()
+        .take(28)
+        .enumerate()
+        {
+            let (live, query, next) = closed_connection_run(
+                &format!("closed-{round}"),
+                count,
+                buffer,
+                std::time::Duration::from_millis(wait_ms),
+            )
+            .await;
+            let all: Vec<u64> = (0..count).collect();
+            assert_eq!(
+                live, all,
+                "round {round}: the live stream lost or repeated events"
+            );
+            let mut expected: Vec<Result<u64, String>> = all.iter().copied().map(Ok).collect();
+            expected.push(Err(
+                "the daemon dropped query 7 before delivering all of it".to_string(),
+            ));
+            assert_eq!(query, expected, "round {round}: the query stream");
+            assert!(
+                matches!(next, Err(ClientError::Transport(_))),
+                "round {round}: the next request: {next:?}"
+            );
+        }
     }
 }

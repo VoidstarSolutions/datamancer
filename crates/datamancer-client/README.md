@@ -27,7 +27,12 @@ Every implementation upholds the same contract (from the doc comment on
   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
   consumer is disconnected — the stream ends. A stream that ends after a
   `SessionClosing` control closed gracefully; one that ends without it lost
-  its connection. Reconnect policy is the consumer's choice.
+  its connection. On iceoryx2 the event stream and every query stream also
+  end when the control connection closes, a killed daemon included, after
+  delivering what was already published; a query that had not reached its
+  terminal event then yields `ClientError::QueryDropped`. The close is seen by
+  a task on the runtime `connect` was called on, so it is seen only while
+  that runtime is being driven. Reconnect policy is the consumer's choice.
 - Connection-scoped provider controls are suppressed from the stream; read
   connectivity from `Client::snapshot`.
 
@@ -302,6 +307,8 @@ states what each surface records.
 call above: it never touches the control connection, so it takes `&self`
 and is infallible — a setup failure just ends the returned stream
 immediately rather than surfacing an error.
+On Unix the stream does not end with the daemon: it goes quiet. On Windows
+it rides the daemon's socket and ends with it.
 
 ### Credential methods
 
