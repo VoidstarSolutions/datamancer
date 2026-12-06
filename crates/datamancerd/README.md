@@ -1174,6 +1174,19 @@ limit cut off, keeps its sessions until the provider's connect returns; what
 those sessions write to the tap log after the second flush is not flushed.
 A client `close-client` was still tearing down is drained with the
 rest, so its sink flush and service drop also come after the tap-log flush.
+The drain closes the control connection that opened each client only after
+that client's sink is flushed and its service dropped, so a client that sees
+its connection close has been sent everything it will get. A connection
+that opened more than one client is closed for the last one it opened: a
+drain that ends an earlier one leaves that connection to close as the
+process exits. A drain that
+runs past `server.shutdown_timeout_secs` is cut off and keeps no such order:
+the connections close as the process exits, with no promise that
+`SessionClosing` was sent, nor that it was not. The closes publish it early
+and the cut-off usually lands later (in a stalled tap-log flush, say), so a
+client may hold its `SessionClosing` before its connection closes: one that
+received it reads a graceful close, one that did not reads a lost connection.
+A client closed by `close-client` leaves the connection that opened it open.
 The tap log flushes **before** the best-effort per-client sink flushes (the
 load-bearing tap-log-before-sink-flush contract). `server.shutdown_timeout_secs`
 (at least 1) bounds the whole exit, counted from the signal: the web and WS

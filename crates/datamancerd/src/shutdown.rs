@@ -20,7 +20,15 @@
 //!    provider's connect returns: what they tee after this flush is not
 //!    flushed,
 //! 7. per client: flush the sink (deliver buffered events, incl. `SessionClosing`),
-//! 8. drop the clients/sinks (service drop, last).
+//! 8. drop the clients/sinks (service drop),
+//! 9. let go of each client's control connection, last, so a client that sees
+//!    its connection close has been sent everything it will get. A drain the
+//!    caller's timeout cuts off keeps no such order: the connections close as
+//!    the process exits, with no promise that `SessionClosing` was sent, nor
+//!    that it was not. Step 3 publishes it and the cut-off usually lands
+//!    later (a stalled flush in step 5, say), so a client may already hold
+//!    it: one that received it reads a graceful close, one that did not
+//!    reads a lost connection.
 //!
 //! Steps 4 and 5 wait only for the clients that cannot wait on a provider: a
 //! client with a subscribe in flight closes alongside them, under the same
@@ -76,9 +84,17 @@ pub trait DrainClient: Send {
     /// Whether [`close`](Self::close) may wait on a provider: the drain then
     /// flushes the tap log without waiting for it.
     fn waits_on_provider(&self) -> bool;
-    /// Stop whatever a close cut off by the time limit left running.
-    fn abort(&mut self);
+    /// Stop whatever a close cut off by the time limit left running, and
+    /// wait until it has let go of the client's sink.
+    async fn abort(&mut self);
+    /// Hand over what keeps open the control connection that opened this
+    /// client, if anything does. The drain drops it after the client itself.
+    fn take_connection(&mut self) -> Option<ConnectionHold>;
 }
+
+/// What keeps a client's control connection open. Dropping it lets the
+/// connection close.
+pub type ConnectionHold = Box<dyn Send>;
 
 /// Run the ordered drain. `stop_accept` and `stop_diagnostics` are run first
 /// (closing the listener and halting the ticker); then every client is
@@ -147,7 +163,7 @@ pub async fn drain<A: Send>(
     let mut clients = ready;
     clients.append(&mut waiting);
     for client in &mut clients {
-        client.abort();
+        client.abort().await;
     }
     // What closed behind the first flush released its refcounts after it. A
     // client still waiting on its provider has not released its own yet.
@@ -159,7 +175,14 @@ pub async fn drain<A: Send>(
         recorder.record(format!("client-flush:{}", client.name()));
         client.flush_sink().await;
     }
+    let connections: Vec<ConnectionHold> = clients
+        .iter_mut()
+        .filter_map(|client| client.take_connection())
+        .collect();
+    recorder.record("service-drop");
     drop(clients);
+    recorder.record("connection-close");
+    drop(connections);
 }
 
 /// Flush `tap_log`, if there is one, logging a failure.
@@ -226,8 +249,33 @@ mod tests {
         fn waits_on_provider(&self) -> bool {
             self.waits
         }
-        fn abort(&mut self) {
+        async fn abort(&mut self) {
             self.recorder.record(format!("aborted:{}", self.name));
+        }
+        fn take_connection(&mut self) -> Option<ConnectionHold> {
+            Some(Box::new(Recorded {
+                recorder: self.recorder.clone(),
+                label: format!("connection-closed:{}", self.name),
+            }))
+        }
+    }
+
+    impl Drop for FakeClient {
+        fn drop(&mut self) {
+            self.recorder
+                .record(format!("service-dropped:{}", self.name));
+        }
+    }
+
+    /// Records `label` when dropped.
+    struct Recorded {
+        recorder: DrainRecorder,
+        label: String,
+    }
+
+    impl Drop for Recorded {
+        fn drop(&mut self) {
+            self.recorder.record(self.label.clone());
         }
     }
 
@@ -310,11 +358,18 @@ mod tests {
                 // The second flush covers what closed behind the first.
                 "tap-log-flush",
                 "taplog-flushed",
-                // Best-effort per-client sink flushes last, then service drop.
+                // Best-effort per-client sink flushes, then service drop,
+                // and only then the clients' connections.
                 "client-flush:a",
                 "sink-flushed:a",
                 "client-flush:b",
                 "sink-flushed:b",
+                "service-drop",
+                "service-dropped:a",
+                "service-dropped:b",
+                "connection-close",
+                "connection-closed:a",
+                "connection-closed:b",
             ]
         );
     }

@@ -5,7 +5,9 @@
 //! ops a hand-rolled client could issue. Spawn is detached and unsupervised:
 //! the daemon is a shared host service that outlives the app that spawned it;
 //! if it dies, the event stream ends and the app calls [`AppHandle::ensure`]
-//! again (reconnect-by-recreate).
+//! again (reconnect-by-recreate). On Unix the health stream is a host-wide
+//! service and does not end with the daemon: it goes quiet. On Windows it
+//! rides the daemon's socket and ends with it.
 
 mod error;
 mod lifecycle;
@@ -577,6 +579,11 @@ impl AppHandle {
     /// control connection: it does not consume `self.client` and cannot fail
     /// synchronously — a setup failure (node/service open) ends the returned
     /// stream immediately instead. Drop the stream to stop the poll task.
+    ///
+    /// On Unix the stream does not end when the daemon dies; it stops
+    /// yielding. A watcher learns the daemon is gone from the event stream
+    /// ending, or from views that stop arriving on the daemon's diagnostics
+    /// cadence.
     #[cfg(not(windows))]
     #[must_use]
     pub fn watch_health(&self) -> HealthStream {
