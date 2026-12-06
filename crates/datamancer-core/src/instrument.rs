@@ -179,7 +179,8 @@ impl FromStr for AssetClass {
 /// Clones share one copy of the tuple, so cloning is cheap and never
 /// allocates. Equality, ordering and hashing compare the tuple, field by
 /// field in the order above, never whether two values share it.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Instrument(Arc<shared::Instrument>);
 
 /// The shared tuple. It carries the public type's name because serde's
@@ -238,18 +239,6 @@ impl fmt::Debug for Instrument {
             .field("asset_class", &self.asset_class())
             .field("symbol", &self.symbol())
             .finish()
-    }
-}
-
-impl Serialize for Instrument {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Instrument {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        shared::Instrument::deserialize(deserializer).map(|inner| Self(Arc::new(inner)))
     }
 }
 
