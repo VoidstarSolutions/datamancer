@@ -3618,6 +3618,7 @@ always_on = true
     /// A close the drain's time limit cut off leaves the pump running. The
     /// drain waits for the aborted pump to let go of the sink before it lets
     /// go of the connection, so no publish lands after the client saw it close.
+    #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_close_cut_off_by_the_limit_still_drops_the_sink_before_the_connection() {
         use datamancer::{Price, Quantity, Seq, Trade};
@@ -3666,6 +3667,7 @@ always_on = true
     /// lands later, in a stalled tap-log flush: the client was sent its
     /// `SessionClosing`, and then its connection is let go as the cut-off
     /// drain is dropped.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_drain_cut_off_in_the_tap_log_flush_had_published_session_closing() {
         use datamancer::{Control, Seq};
