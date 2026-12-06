@@ -21,7 +21,6 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, TimeZone, Utc};
 use datamancer::{
     AssetClass, ControlKind, Datamancer, EventKind, Instrument, MarketEvent, PersistenceOptions,
     Price, ProviderId, Scope, Session, Timestamp,
@@ -243,12 +242,11 @@ fn latest_ts(t: &Ticker) -> Option<Timestamp> {
 }
 
 fn format_local_time(ts: Timestamp) -> String {
-    let secs = ts.0 / 1_000_000_000;
-    // rem_euclid guarantees the result is in [0, 1_000_000_000), which fits u32.
-    let nanos = u32::try_from(ts.0.rem_euclid(1_000_000_000)).unwrap_or(0);
-    let dt: DateTime<Utc> = match Utc.timestamp_opt(secs, nanos) {
-        chrono::LocalResult::Single(d) => d,
-        _ => return "-".into(),
-    };
-    dt.with_timezone(&Local).format("%H:%M:%S").to_string()
+    match jiff::Timestamp::from_nanosecond(i128::from(ts.0)) {
+        Ok(t) => t
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%H:%M:%S")
+            .to_string(),
+        Err(_) => "-".into(),
+    }
 }

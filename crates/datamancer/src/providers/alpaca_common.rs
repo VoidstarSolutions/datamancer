@@ -7,11 +7,24 @@
 use std::future::Future;
 
 use datamancer_core::{
-    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
+    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Timestamp,
 };
+use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::StreamErrorCode;
 
 use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream, control_event};
+
+/// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
+/// (before 1677 or after 2262) reads as the epoch, as it did under chrono.
+pub(super) fn alpaca_ts(t: jiff::Timestamp) -> Timestamp {
+    Timestamp(i64::try_from(t.as_nanosecond()).unwrap_or(0))
+}
+
+/// A [`Timestamp`] as the time an Alpaca request takes.
+pub(super) fn to_alpaca_ts(ts: Timestamp) -> jiff::Timestamp {
+    jiff::Timestamp::from_nanosecond(i128::from(ts.0))
+        .expect("every i64 nanosecond count is within jiff's range")
+}
 
 /// The calls an [`AlpacaUpstream`] makes on an `oxidized_alpaca` streaming
 /// client: the stock and crypto clients, and a test's scripted one.

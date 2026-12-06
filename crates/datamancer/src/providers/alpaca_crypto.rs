@@ -34,7 +34,6 @@
 //! `alpaca_common`.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use datamancer_core::{
     AssetClass, Bar, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
     Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent,
@@ -53,7 +52,7 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists};
+use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, wall_clock_ts};
 use super::runtime::{SettingsSource, Watched};
@@ -566,7 +565,7 @@ pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEv
 fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Trade {
     Trade {
         instrument: provider_instrument(&t.symbol),
-        source_ts: chrono_to_ts(t.timestamp),
+        source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         price: Price::from_f64_round(t.price),
@@ -577,7 +576,7 @@ fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Trade {
 fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Quote {
     Quote {
         instrument: provider_instrument(&q.symbol),
-        source_ts: chrono_to_ts(q.timestamp),
+        source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
@@ -591,7 +590,7 @@ fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Ba
     Bar {
         instrument: provider_instrument(&b.symbol),
         interval,
-        source_ts: chrono_to_ts(b.timestamp),
+        source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         open: Price::from_f64_round(b.open),
@@ -600,10 +599,6 @@ fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Ba
         close: Price::from_f64_round(b.close),
         volume: Quantity::from_f64_round(b.volume),
     }
-}
-
-fn chrono_to_ts(dt: DateTime<Utc>) -> Timestamp {
-    Timestamp(dt.timestamp_nanos_opt().unwrap_or(0))
 }
 
 /// Map a crypto snapshot onto the canonical event for `kind`, or `None` when the
@@ -618,7 +613,7 @@ fn crypto_snapshot_to_event(
         EventKind::Trade => snap.latest_trade.as_ref().map(|t| {
             MarketEvent::Trade(Trade {
                 instrument: instrument.clone(),
-                source_ts: chrono_to_ts(t.timestamp),
+                source_ts: alpaca_ts(t.timestamp),
                 rx_ts: rx,
                 seq: Seq(0),
                 price: Price::from_f64_round(t.price),
@@ -628,7 +623,7 @@ fn crypto_snapshot_to_event(
         EventKind::Quote => snap.latest_quote.as_ref().map(|q| {
             MarketEvent::Quote(Quote {
                 instrument: instrument.clone(),
-                source_ts: chrono_to_ts(q.timestamp),
+                source_ts: alpaca_ts(q.timestamp),
                 rx_ts: rx,
                 seq: Seq(0),
                 bid: Price::from_f64_round(q.bid_price),
@@ -646,7 +641,7 @@ fn crypto_snapshot_to_event(
             Some(MarketEvent::Bar(Bar {
                 instrument: instrument.clone(),
                 interval,
-                source_ts: chrono_to_ts(bar.timestamp),
+                source_ts: alpaca_ts(bar.timestamp),
                 rx_ts: rx,
                 seq: Seq(0),
                 open: Price::from_f64_round(bar.open),
