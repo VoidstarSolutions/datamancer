@@ -180,14 +180,21 @@ impl FromStr for AssetClass {
 /// allocates. Equality, ordering and hashing compare the tuple, field by
 /// field in the order above, never whether two values share it.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Instrument(Arc<InstrumentInner>);
+pub struct Instrument(Arc<shared::Instrument>);
 
-#[derive(PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename = "Instrument")]
-struct InstrumentInner {
-    provider: ProviderId,
-    asset_class: AssetClass,
-    symbol: String,
+/// The shared tuple. It carries the public type's name because serde's
+/// derived error messages name the struct they read.
+mod shared {
+    use serde::{Deserialize, Serialize};
+
+    use super::{AssetClass, ProviderId};
+
+    #[derive(PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    pub(super) struct Instrument {
+        pub(super) provider: ProviderId,
+        pub(super) asset_class: AssetClass,
+        pub(super) symbol: String,
+    }
 }
 
 impl Instrument {
@@ -197,7 +204,7 @@ impl Instrument {
         asset_class: AssetClass,
         symbol: impl Into<String>,
     ) -> Self {
-        Self(Arc::new(InstrumentInner {
+        Self(Arc::new(shared::Instrument {
             provider: provider.into(),
             asset_class,
             symbol: symbol.into(),
@@ -242,7 +249,7 @@ impl Serialize for Instrument {
 
 impl<'de> Deserialize<'de> for Instrument {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        InstrumentInner::deserialize(deserializer).map(|inner| Self(Arc::new(inner)))
+        shared::Instrument::deserialize(deserializer).map(|inner| Self(Arc::new(inner)))
     }
 }
 
@@ -486,6 +493,25 @@ mod tests {
         let json = r#"{"provider":"alpaca","asset_class":"Equity","symbol":"AAPL"}"#;
         assert_eq!(serde_json::to_string(&aapl).unwrap(), json);
         assert_eq!(serde_json::from_str::<Instrument>(json).unwrap(), aapl);
+    }
+
+    #[test]
+    fn a_malformed_instrument_is_refused_under_its_own_name() {
+        for (input, want) in [
+            (
+                "null",
+                "invalid type: null, expected struct Instrument at line 1 column 4",
+            ),
+            (
+                r#"["alpaca","Equity"]"#,
+                "invalid length 2, expected struct Instrument with 3 elements at line 1 column 19",
+            ),
+        ] {
+            let error = serde_json::from_str::<Instrument>(input)
+                .expect_err("malformed")
+                .to_string();
+            assert_eq!(error, want, "{input}");
+        }
     }
 
     #[test]
