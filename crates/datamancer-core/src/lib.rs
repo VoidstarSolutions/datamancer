@@ -15,6 +15,7 @@
 mod adjustment;
 mod capabilities;
 mod credentials;
+mod decimal;
 mod error;
 mod event;
 mod health;
@@ -28,6 +29,7 @@ pub mod traits;
 pub use adjustment::Adjustment;
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use credentials::ProviderCredentials;
+pub use decimal::ParseDecimalError;
 pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
