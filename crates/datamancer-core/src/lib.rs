@@ -41,7 +41,7 @@ pub use health::{
 };
 pub use instrument::{
     AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
-    ProviderId, ProviderNotes, UnknownAssetClass,
+    InvalidProviderId, ProviderId, ProviderNotes, UnknownAssetClass,
 };
 pub use price::Price;
 pub use quantity::Quantity;

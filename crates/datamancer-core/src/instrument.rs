@@ -19,11 +19,22 @@ use crate::{EventKind, Surface};
 /// representation keeps the common case — a static provider constant such as
 /// `"alpaca"` — zero-allocation while still supporting runtime-constructed
 /// ids for multi-tenant deployments and test fakes.
+///
+/// A provider id is meant to be 1 to 32 lowercase ASCII letters, ASCII digits
+/// or `-`, neither starting nor ending with `-`, and [`FromStr`] is the way
+/// in that checks it. [`ProviderId::new`],
+/// [`ProviderId::from_static`], the `From` conversions and deserializing
+/// still accept any text, so a value of this type is not yet proof of the
+/// form: code that depends on it parses, or checks again. The open ways in
+/// are to become checked too; new code should parse.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderId(Cow<'static, str>);
 
 impl ProviderId {
+    /// The most bytes a checked provider id has.
+    const MAX_CHECKED_LEN: usize = 32;
+
     /// Construct from a `'static` string. `const`-callable for top-level
     /// provider constants.
     #[must_use]
@@ -43,9 +54,48 @@ impl ProviderId {
     }
 }
 
+/// Writes the id's text. Format flags apply as they do to a `str`.
 impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.pad(&self.0)
+    }
+}
+
+/// The text is not a well-formed provider id: see [`ProviderId`]'s
+/// [`FromStr`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a provider id is 1 to 32 lowercase ASCII letters, digits or '-', \
+     and neither starts nor ends with '-'"
+)]
+pub struct InvalidProviderId;
+
+/// Reads a provider id, checking its form.
+///
+/// The text must fit the form [`ProviderId`] states. This is the checked way
+/// in; [`ProviderId::new`] and [`ProviderId::from_static`] accept any text.
+/// The id holds its own copy of the text.
+///
+/// # Errors
+///
+/// [`InvalidProviderId`] if the text does not fit that form.
+impl FromStr for ProviderId {
+    type Err = InvalidProviderId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let well_formed = (1..=Self::MAX_CHECKED_LEN).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !s.starts_with('-')
+            && !s.ends_with('-');
+        if well_formed {
+            Ok(Self::new(s))
+        } else {
+            Err(InvalidProviderId)
+        }
     }
 }
 
@@ -382,7 +432,16 @@ mod tests {
         AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentInfo, ProviderId,
         ProviderNotes, Surface,
     };
-    use crate::{BarInterval, EventKind, UnknownAssetClass};
+    use crate::{BarInterval, EventKind, InvalidProviderId, UnknownAssetClass};
+
+    #[test]
+    fn an_asset_class_and_a_provider_id_pad_to_a_format_width() {
+        assert_eq!(format!("[{:>8}]", AssetClass::Crypto), "[  crypto]");
+        assert_eq!(
+            format!("[{:<8}]", ProviderId::from_static("alpaca")),
+            "[alpaca  ]"
+        );
+    }
 
     #[test]
     fn future_displays_as_future() {
@@ -639,5 +698,61 @@ mod tests {
             );
         }
         assert_eq!(UnknownAssetClass.to_string(), "unknown asset class");
+    }
+
+    #[test]
+    fn a_well_formed_provider_id_parses() {
+        let longest = "a".repeat(32);
+        for text in [
+            "alpaca",
+            "alpaca-crypto",
+            "a",
+            "0",
+            "a--b",
+            "ib-2",
+            &longest,
+        ] {
+            let id: ProviderId = text.parse().unwrap();
+            assert_eq!(id.as_str(), text);
+            assert_eq!(id, ProviderId::new(text));
+        }
+    }
+
+    #[test]
+    fn an_ill_formed_provider_id_is_refused() {
+        let too_long = "a".repeat(33);
+        for text in [
+            "",
+            "Alpaca",
+            "alpaca_crypto",
+            "alpaca crypto",
+            " alpaca",
+            "alpaca/equity",
+            "alpaca.crypto",
+            "é",
+            "ａ",
+            "-",
+            "--",
+            "-alpaca",
+            "alpaca-",
+            &too_long,
+        ] {
+            assert_eq!(
+                text.parse::<ProviderId>(),
+                Err(InvalidProviderId),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            InvalidProviderId.to_string(),
+            "a provider id is 1 to 32 lowercase ASCII letters, digits or '-', \
+             and neither starts nor ends with '-'"
+        );
+    }
+
+    #[test]
+    fn the_open_constructors_accept_any_text() {
+        assert_eq!(ProviderId::new("Not Checked").as_str(), "Not Checked");
+        assert_eq!(ProviderId::from_static("").as_str(), "");
     }
 }
