@@ -71,7 +71,7 @@ use crate::credentials::CredentialHub;
 #[cfg(unix)]
 use crate::credentials::privileged_op_permitted;
 use crate::error::{DaemonError, Result};
-use crate::shutdown::{DrainClient, DrainRecorder, drain};
+use crate::shutdown::{ConnectionHold, DrainClient, DrainRecorder, drain};
 
 #[cfg(not(windows))]
 type Node = iceoryx2::prelude::Node<ipc_threadsafe::Service>;
@@ -121,6 +121,12 @@ struct ClientEntry {
     /// Whether the shutdown drain took this client back from a teardown,
     /// which may have been waiting on a provider behind a subscribe.
     reclaimed: bool,
+    /// How the connection that opened this client learns that it is gone.
+    /// Dropped unsent, the daemon ended the client itself and the
+    /// connection closes: the shutdown drain takes it and drops it after
+    /// the entry. Sent, a `close-client` or the connection's own EOF ended
+    /// the client and the connection stays as it is.
+    ended: Option<oneshot::Sender<()>>,
 }
 
 impl ClientEntry {
@@ -277,6 +283,8 @@ impl DrainClient for ClientEntry {
             .is_err()
         {
             self.pump.abort();
+            // The pump holds the sink; wait until it has let go.
+            let _ = (&mut self.pump).await;
         }
     }
 
@@ -284,8 +292,18 @@ impl DrainClient for ClientEntry {
         self.reclaimed || self.commands_in_flight() > 0
     }
 
-    fn abort(&mut self) {
-        self.pump.abort();
+    async fn abort(&mut self) {
+        // A pump that finished has let go of the sink already, and `close`
+        // may have awaited it to its end.
+        if !self.pump.is_finished() {
+            self.pump.abort();
+            let _ = (&mut self.pump).await;
+        }
+    }
+
+    fn take_connection(&mut self) -> Option<ConnectionHold> {
+        let ended = self.ended.take()?;
+        Some(Box::new(ended))
     }
 }
 
@@ -380,6 +398,9 @@ enum ServerCommand {
     Request {
         request: Request,
         reply: oneshot::Sender<Reply>,
+        /// With an `open-client`: what the entry of the client it opens
+        /// holds as [`ClientEntry::ended`]. Dropped at once if none is opened.
+        ended: Option<oneshot::Sender<()>>,
     },
     /// Tear down the client this key names, if that opening of it is still
     /// the one open: its control connection hit EOF (emergency teardown) or
@@ -1140,7 +1161,11 @@ impl Server {
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) -> std::ops::ControlFlow<()> {
         match cmd {
-            ServerCommand::Request { request, reply } => {
+            ServerCommand::Request {
+                request,
+                reply,
+                ended,
+            } => {
                 if matches!(request, Request::Shutdown) && !self.draining {
                     tracing::info!("shutdown requested via control op");
                     // Best-effort: this reply is delivered via the oneshot
@@ -1152,7 +1177,7 @@ impl Server {
                     let _ = reply.send(Reply::ok());
                     return std::ops::ControlFlow::Break(());
                 }
-                self.dispatch(request, reply, cmd_tx).await;
+                self.dispatch(request, reply, ended, cmd_tx).await;
             }
             ServerCommand::Disconnect(key) => {
                 if self
@@ -1184,6 +1209,7 @@ impl Server {
         &mut self,
         request: Request,
         reply: oneshot::Sender<Reply>,
+        ended: Option<oneshot::Sender<()>>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.draining {
@@ -1201,7 +1227,9 @@ impl Server {
                 client,
                 subscriptions,
             } => {
-                return self.open_client(client, subscriptions, reply, cmd_tx).await;
+                return self
+                    .open_client(client, subscriptions, reply, ended, cmd_tx)
+                    .await;
             }
             Request::Subscribe { client, spec } => return self.subscribe(&client, &spec, reply),
             Request::Unsubscribe { client, spec } => {
@@ -1282,6 +1310,7 @@ impl Server {
         _client: String,
         _subscriptions: Vec<SubscriptionSpec>,
         reply: oneshot::Sender<Reply>,
+        _ended: Option<oneshot::Sender<()>>,
         _cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         // On Windows the control plane is the admin surface only; data rides the
@@ -1302,6 +1331,7 @@ impl Server {
         client: String,
         subscriptions: Vec<SubscriptionSpec>,
         reply: oneshot::Sender<Reply>,
+        ended: Option<oneshot::Sender<()>>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.clients.contains_key(&client) {
@@ -1355,6 +1385,7 @@ impl Server {
             closing,
             opened: Arc::clone(&opened),
             reclaimed: false,
+            ended,
         };
         let initial = match entry.queue_initial(&session, &subscriptions) {
             Ok(initial) => initial,
@@ -1609,9 +1640,14 @@ impl Server {
     /// in flight answers `session_closed`; the session takes the close once a
     /// subscribe it is running has returned.
     fn teardown_client(&mut self, client: &str) {
-        if let Some(entry) = self.clients.remove(client) {
+        if let Some(mut entry) = self.clients.remove(client) {
             tracing::info!(client, service = %entry.service, "tearing down client");
             entry.closing.send_replace(true);
+            // Asked for, so the opening connection stays open: it may hold
+            // queries, or open another client.
+            if let Some(ended) = entry.ended.take() {
+                let _ = ended.send(());
+            }
             self.closing.push(ClosingClient::start(entry));
         }
     }
@@ -2213,6 +2249,7 @@ async fn dispatch_config_op(
                 .send(ServerCommand::Request {
                     request: Request::Shutdown,
                     reply: tx,
+                    ended: None,
                 })
                 .await
                 .is_err()
@@ -2256,39 +2293,62 @@ async fn handle_connection(
 /// The EOF-teardown state one request/reply pair may arm or disarm, captured
 /// from the request before it is forwarded to the actor (which consumes it).
 struct TeardownArm {
-    open_client: Option<String>,
+    /// For an `open-client`: the client's name, and what resolves once the
+    /// client it opened is gone.
+    open_client: Option<(String, oneshot::Receiver<()>)>,
     is_open_query: bool,
     cancelled_query: Option<QueryId>,
 }
 
+/// The client a connection opened, and what resolves once it is gone.
+///
+/// A connection keeps only the last client it opened: the daemon ending an
+/// earlier one does not close the connection, and its EOF tears down only
+/// the last.
+struct OpenedClient {
+    key: ClientKey,
+    ended: oneshot::Receiver<()>,
+}
+
 impl TeardownArm {
-    fn of(request: &Request) -> Self {
-        Self {
-            open_client: match request {
-                Request::OpenClient { client, .. } => Some(client.clone()),
-                _ => None,
-            },
+    /// The arm for `request`, and for an `open-client` the sender its
+    /// client's entry holds until it is dropped.
+    fn of(request: &Request) -> (Self, Option<oneshot::Sender<()>>) {
+        let (ended, open_client) = match request {
+            Request::OpenClient { client, .. } => {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some((client.clone(), rx)))
+            }
+            _ => (None, None),
+        };
+        let arm = Self {
+            open_client,
             is_open_query: matches!(request, Request::OpenQuery { .. }),
             cancelled_query: match request {
                 Request::CancelQuery { query } => Some(*query),
                 _ => None,
             },
-        }
+        };
+        (arm, ended)
     }
 
     /// Fold this pair's outcome into the connection's teardown state.
     fn apply(
         self,
         reply: &Reply,
-        opened_client: &mut Option<ClientKey>,
+        opened_client: &mut Option<OpenedClient>,
         opened_queries: &mut Vec<QueryId>,
     ) {
         // Arm teardown only after a *successful* open, so a rejected open
         // (e.g. duplicate-name) never causes the EOF path to tear down the
         // existing client/query it did not actually create.
         if reply.ok {
-            if let (Some(name), Some(service)) = (self.open_client, reply.service.clone()) {
-                *opened_client = Some(ClientKey { name, service });
+            if let (Some((name, ended)), Some(service)) = (self.open_client, reply.service.clone())
+            {
+                *opened_client = Some(OpenedClient {
+                    key: ClientKey { name, service },
+                    ended,
+                });
             }
             if self.is_open_query
                 && let Some(id) = reply.query
@@ -2344,11 +2404,27 @@ async fn serve_connection<R, W>(
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut lines = BufReader::new(read).lines();
-    let mut opened_client: Option<ClientKey> = None;
+    let mut opened_client: Option<OpenedClient> = None;
     let mut opened_queries: Vec<QueryId> = Vec::new();
 
     loop {
-        let Ok(Some(line)) = lines.next_line().await else {
+        let line = tokio::select! {
+            // A request line already received is read before the end signal.
+            biased;
+            line = lines.next_line() => line,
+            by_the_daemon = ended(&mut opened_client) => {
+                if by_the_daemon {
+                    // In a drain that ran to its end its sink is flushed and
+                    // dropped: nothing more reaches the peer, so the close
+                    // tells it the stream is whole. A drain cut off at the
+                    // exit deadline keeps no such order: a pump in
+                    // mid-publish can still publish after this close.
+                    break;
+                }
+                continue;
+            }
+        };
+        let Ok(Some(line)) = line else {
             break;
         };
         if line.trim().is_empty() {
@@ -2400,24 +2476,14 @@ async fn serve_connection<R, W>(
                         )
                     }
                 } else {
-                    let teardown = TeardownArm::of(&request);
-                    let (tx, rx) = oneshot::channel();
-                    if cmd_tx
-                        .send(ServerCommand::Request { request, reply: tx })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
                     // The next line is read only once this reply is in, so a
                     // connection's requests are answered in the order sent.
-                    match rx.await {
-                        Ok(reply) => {
-                            teardown.apply(&reply, &mut opened_client, &mut opened_queries);
-                            reply
-                        }
-                        Err(_) => break,
-                    }
+                    let Some(reply) =
+                        ask_actor(request, &cmd_tx, &mut opened_client, &mut opened_queries).await
+                    else {
+                        break;
+                    };
+                    reply
                 }
             }
             Err(e) => Reply::error(codes::BAD_REQUEST, format!("invalid request: {e}")),
@@ -2431,7 +2497,45 @@ async fn serve_connection<R, W>(
         }
     }
 
+    let opened_client = opened_client.map(|opened| opened.key);
     emergency_teardown(&cmd_tx, opened_client, opened_queries).await;
+}
+
+/// Put `request` to the actor and wait for its reply, folding the outcome
+/// into the connection's teardown state. `None` once the actor is gone.
+async fn ask_actor(
+    request: Request,
+    cmd_tx: &mpsc::Sender<ServerCommand>,
+    opened_client: &mut Option<OpenedClient>,
+    opened_queries: &mut Vec<QueryId>,
+) -> Option<Reply> {
+    let (teardown, ended) = TeardownArm::of(&request);
+    let (tx, rx) = oneshot::channel();
+    cmd_tx
+        .send(ServerCommand::Request {
+            request,
+            reply: tx,
+            ended,
+        })
+        .await
+        .ok()?;
+    let reply = rx.await.ok()?;
+    teardown.apply(&reply, opened_client, opened_queries);
+    Some(reply)
+}
+
+/// Wait until the client a connection opened is gone, forget it, and answer
+/// whether the daemon ended it itself (see [`ClientEntry::ended`]). Pends
+/// forever while the connection has no client open.
+async fn ended(opened_client: &mut Option<OpenedClient>) -> bool {
+    match opened_client {
+        Some(opened) => {
+            let by_the_daemon = (&mut opened.ended).await.is_err();
+            *opened_client = None;
+            by_the_daemon
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// EOF emergency teardown for one control connection: abort whatever this
@@ -2727,7 +2831,33 @@ mod tests {
             closing: watch::channel(false).0,
             opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
+            ended: None,
         }
+    }
+
+    /// [`closing_entry`] opened by a connection, and what that connection
+    /// waits on to learn the client is gone.
+    fn connected_entry(sink: Arc<dyn EventSink>) -> (ClientEntry, oneshot::Receiver<()>) {
+        let (ended, gone) = oneshot::channel();
+        let mut entry = closing_entry(sink);
+        entry.ended = Some(ended);
+        (entry, gone)
+    }
+
+    /// Run the shutdown drain over `entry` alone, its closes under `close_limit`.
+    fn spawn_drain_of(entry: ClientEntry, close_limit: Duration) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            drain(
+                &DrainRecorder::default(),
+                || {},
+                || {},
+                vec![Box::new(entry) as Box<dyn DrainClient>],
+                close_limit,
+                Vec::<()>::new(),
+                None,
+            )
+            .await;
+        })
     }
 
     /// A teardown the shutdown drain cuts short hands its entry back, sink
@@ -2804,6 +2934,7 @@ mod tests {
             closing: watch::channel(false).0,
             opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
+            ended: None,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
@@ -3091,6 +3222,7 @@ mod tests {
                 ServerCommand::Request {
                     request: Request::Snapshot,
                     reply: snapshot_tx,
+                    ended: None,
                 },
                 &cmd_tx,
             ),
@@ -3104,6 +3236,7 @@ mod tests {
                 ServerCommand::Request {
                     request: Request::Ping,
                     reply: ping_tx,
+                    ended: None,
                 },
                 &cmd_tx,
             )
@@ -3145,6 +3278,7 @@ mod tests {
                     ServerCommand::Request {
                         request: Request::Snapshot,
                         reply: tx,
+                        ended: None,
                     },
                     &cmd_tx,
                 )
@@ -3262,23 +3396,8 @@ always_on = true
         let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
-
-        c_write
-            .write_all(b"{\"op\":\"open-client\",\"client\":\"exec-1\"}\n")
-            .await
-            .expect("write request");
-        let Some(ServerCommand::Request { request, reply }) = cmd_rx.recv().await else {
-            panic!("open-client reaches the actor");
-        };
-        assert!(matches!(request, Request::OpenClient { .. }));
-        reply
-            .send(Reply::service("svc-1".to_string()))
-            .expect("connection waits for the reply");
-        replies
-            .next_line()
-            .await
-            .expect("read reply")
-            .expect("reply line present");
+        // Held as the client's entry would hold it: the client stays open.
+        let _entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
 
         drop(c_write);
         drop(replies);
@@ -3293,6 +3412,356 @@ always_on = true
             }
             _ => panic!("EOF sends no Disconnect"),
         }
+    }
+
+    /// Open client `exec-1` over `c_write`, answering as the actor would,
+    /// and hand back the sender its entry would hold.
+    async fn open_exec_1(
+        c_write: &mut (impl tokio::io::AsyncWrite + Unpin),
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) -> oneshot::Sender<()> {
+        c_write
+            .write_all(b"{\"op\":\"open-client\",\"client\":\"exec-1\"}\n")
+            .await
+            .expect("write request");
+        let Some(ServerCommand::Request {
+            request,
+            reply,
+            ended,
+        }) = cmd_rx.recv().await
+        else {
+            panic!("open-client reaches the actor");
+        };
+        assert!(matches!(request, Request::OpenClient { .. }));
+        reply
+            .send(Reply::service("svc-1".to_string()))
+            .expect("connection waits for the reply");
+        replies
+            .next_line()
+            .await
+            .expect("read reply")
+            .expect("reply line present");
+        ended.expect("an open-client carries the sender for its entry")
+    }
+
+    /// Once the entry of the client a connection opened is dropped, the
+    /// daemon closes that connection, with the peer still connected.
+    #[tokio::test]
+    async fn serve_connection_closes_once_its_clients_entry_is_dropped() {
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
+
+        let still_open = tokio::time::timeout(Duration::from_millis(50), replies.next_line()).await;
+        assert!(still_open.is_err(), "closed while the client was open");
+
+        drop(entry_holds);
+
+        let closed = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the daemon closes the connection")
+            .expect("a clean close");
+        assert_eq!(closed, None);
+        task.await.expect("serve_connection task joins");
+        assert!(
+            cmd_rx.recv().await.is_none(),
+            "a teardown was asked for a client already gone"
+        );
+    }
+
+    /// A connection whose client was closed because someone asked stays
+    /// open: it may hold queries, or open another client.
+    #[tokio::test]
+    async fn a_connection_stays_open_when_its_client_was_closed_by_request() {
+        let (client, _task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
+
+        // As `teardown_client` does it.
+        entry_holds.send(()).expect("the connection waits to hear");
+        // Let the connection hear it while no request waits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        c_write
+            .write_all(b"{\"op\":\"ping\"}\n")
+            .await
+            .expect("the connection still takes requests");
+        let Some(ServerCommand::Request { request, .. }) = cmd_rx.recv().await else {
+            panic!("the ping reaches the actor");
+        };
+        assert!(matches!(request, Request::Ping));
+    }
+
+    /// Opens client `name` over `c_write`, the actor answering with
+    /// `service`; hands back the sender the client's entry would hold.
+    async fn open_client_named(
+        name: &str,
+        service: &str,
+        c_write: &mut (impl tokio::io::AsyncWrite + Unpin),
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) -> oneshot::Sender<()> {
+        c_write
+            .write_all(format!("{{\"op\":\"open-client\",\"client\":\"{name}\"}}\n").as_bytes())
+            .await
+            .expect("write request");
+        let Some(ServerCommand::Request { reply, ended, .. }) = cmd_rx.recv().await else {
+            panic!("open-client reaches the actor");
+        };
+        reply
+            .send(Reply::service(service.to_string()))
+            .expect("connection waits for the reply");
+        replies
+            .next_line()
+            .await
+            .expect("read reply")
+            .expect("reply line present");
+        ended.expect("an open-client carries the sender for its entry")
+    }
+
+    /// A connection that opened two clients stays open when the daemon ends
+    /// the earlier one, closes for the later one, and asks for no teardown.
+    #[tokio::test]
+    async fn a_connection_with_two_clients_closes_for_the_last_one_only() {
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let first = open_client_named("a", "svc-a", &mut c_write, &mut replies, &mut cmd_rx).await;
+        let second = open_client_named("b", "svc-b", &mut c_write, &mut replies, &mut cmd_rx).await;
+
+        drop(first);
+        let still_open =
+            tokio::time::timeout(Duration::from_millis(100), replies.next_line()).await;
+        assert!(still_open.is_err(), "closed for the earlier client");
+
+        drop(second);
+        let closed = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the daemon closes the connection for its last client")
+            .expect("a clean close");
+        assert_eq!(closed, None);
+        task.await.expect("serve_connection task joins");
+        assert!(
+            cmd_rx.recv().await.is_none(),
+            "a teardown was asked for a client already gone"
+        );
+    }
+
+    /// A sink whose flush waits to be let through.
+    struct GatedSink(tokio::sync::Notify);
+
+    #[async_trait]
+    impl EventSink for GatedSink {
+        async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            datamancer::traits::PublishOutcome::Delivered
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            self.0.notified().await;
+            Ok(())
+        }
+    }
+
+    /// The shutdown drain lets a client's connection close only after the
+    /// client's sink is flushed. That the sink is dropped first as well is
+    /// `shutdown_drain_order`'s to show: here the two drops have nothing
+    /// between them for this test to see.
+    #[tokio::test]
+    async fn the_drain_closes_a_clients_connection_only_after_its_sink_is_flushed() {
+        let gated = Arc::new(GatedSink(tokio::sync::Notify::new()));
+        let sink: Arc<dyn EventSink> = gated.clone();
+        let released = Arc::downgrade(&sink);
+        let (entry, mut gone) = connected_entry(sink);
+
+        let draining = spawn_drain_of(entry, Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            matches!(gone.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the connection was let go before the flush ended"
+        );
+
+        gated.0.notify_one();
+        drop(gated);
+        assert!(
+            (&mut gone).await.is_err(),
+            "the drain ends a client itself, so its connection closes"
+        );
+        assert!(
+            released.upgrade().is_none(),
+            "the connection was let go while the sink was still held"
+        );
+        draining.await.expect("the drain ends");
+    }
+
+    /// A sink whose publish holds its thread for a while, as a publish does
+    /// that is on-CPU when its pump is aborted.
+    struct SlowPublishSink {
+        published: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl EventSink for SlowPublishSink {
+        async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            std::thread::sleep(Duration::from_millis(400));
+            self.published.store(true, Ordering::SeqCst);
+            datamancer::traits::PublishOutcome::Delivered
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A close the drain's time limit cut off leaves the pump running. The
+    /// drain waits for the aborted pump to let go of the sink before it lets
+    /// go of the connection, so no publish lands after the client saw it close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_cut_off_by_the_limit_still_drops_the_sink_before_the_connection() {
+        use datamancer::{Price, Quantity, Seq, Trade};
+
+        let published = Arc::new(AtomicBool::new(false));
+        let sink: Arc<dyn EventSink> = Arc::new(SlowPublishSink {
+            published: Arc::clone(&published),
+        });
+        let released = Arc::downgrade(&sink);
+        let (mut entry, gone) = connected_entry(Arc::clone(&sink));
+        // One event, then the stream stays open: the pump is mid-publish
+        // when the drain's limit cuts the close off.
+        let events = futures::stream::iter([datamancer::MarketEvent::Trade(Trade {
+            instrument: Instrument::new(
+                ProviderId::from_static("fake"),
+                AssetClass::Equity,
+                "AAPL",
+            ),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(1),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })])
+        .chain(futures::stream::pending());
+        entry.pump = spawn_pump(events, sink);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let draining = spawn_drain_of(entry, Duration::from_millis(100));
+
+        assert!(gone.await.is_err(), "the drain ends the client itself");
+        let sink_held = released.upgrade().is_some();
+        let published_at_close = published.load(Ordering::SeqCst);
+        draining.await.expect("the drain ends");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let published_later = published.load(Ordering::SeqCst);
+        assert!(
+            !sink_held && (published_at_close || !published_later),
+            "connection let go with sink still held: {sink_held}; published at close: \
+             {published_at_close}; published after close: {published_later}"
+        );
+    }
+
+    /// A drain cut off at the exit deadline promises nothing about
+    /// `SessionClosing`. The closes publish it early, and the cut-off here
+    /// lands later, in a stalled tap-log flush: the client was sent its
+    /// `SessionClosing`, and then its connection is let go as the cut-off
+    /// drain is dropped.
+    #[tokio::test]
+    async fn a_drain_cut_off_in_the_tap_log_flush_had_published_session_closing() {
+        use datamancer::{Control, Seq};
+
+        struct StalledTapLog;
+
+        #[async_trait]
+        impl TapLog for StalledTapLog {
+            async fn append(&self, _: &datamancer::MarketEvent) -> datamancer::Result<()> {
+                Ok(())
+            }
+            async fn flush(&self) -> datamancer::Result<()> {
+                std::future::pending().await
+            }
+            fn as_replay_source(&self) -> Box<dyn datamancer::ReplaySource> {
+                unreachable!("not used")
+            }
+        }
+
+        struct ClosingSeen(Arc<AtomicBool>);
+
+        #[async_trait]
+        impl EventSink for ClosingSeen {
+            async fn publish(
+                &self,
+                ev: datamancer::MarketEvent,
+            ) -> datamancer::traits::PublishOutcome {
+                if matches!(&ev, datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing)
+                {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+                datamancer::traits::PublishOutcome::Delivered
+            }
+            async fn flush(&self) -> datamancer::Result<()> {
+                Ok(())
+            }
+        }
+
+        let closing_published = Arc::new(AtomicBool::new(false));
+        let sink: Arc<dyn EventSink> = Arc::new(ClosingSeen(Arc::clone(&closing_published)));
+        let (mut entry, gone) = connected_entry(Arc::clone(&sink));
+        // What a session close emits: the terminal event, then the stream ends.
+        entry.pump = spawn_pump(
+            futures::stream::iter([datamancer::MarketEvent::Control(Control {
+                source_ts: Timestamp(1),
+                rx_ts: Timestamp(2),
+                seq: Seq::SYNTHETIC,
+                kind: ControlKind::SessionClosing,
+            })]),
+            sink,
+        );
+
+        let recorder = DrainRecorder::default();
+        let drain_fut = drain(
+            &recorder,
+            || {},
+            || {},
+            vec![Box::new(entry) as Box<dyn DrainClient>],
+            Duration::from_secs(5),
+            Vec::<()>::new(),
+            Some(Arc::new(StalledTapLog) as Arc<dyn TapLog>),
+        );
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel::<ServerCommand>(1);
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        assert!(
+            !drain_servicing_late_requests(drain_fut, &mut cmd_rx, exit_deadline).await,
+            "the drain is cut off at the exit deadline"
+        );
+        assert_eq!(
+            recorder.entries().last().map(String::as_str),
+            Some("tap-log-flush"),
+            "the cut-off lands in the stalled tap-log flush"
+        );
+        assert!(
+            gone.await.is_err(),
+            "the cut-off drain lets go of the connection"
+        );
+        assert!(
+            closing_published.load(Ordering::SeqCst),
+            "the closes had published SessionClosing before the cut-off"
+        );
+    }
+
+    /// A `close-client` tells the opening connection to stay open.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_close_client_leaves_the_opening_connection_open() {
+        let dm = Datamancer::builder().build().expect("build");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dm, dir.path());
+        let (entry, gone) = connected_entry(Arc::new(ReadySink));
+        server.clients.insert("closing".to_string(), entry);
+
+        server.teardown_client("closing");
+
+        assert_eq!(gone.await, Ok(()));
     }
 
     /// The `privileged == false` denial **wiring** (not just the predicate).

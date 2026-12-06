@@ -5,7 +5,8 @@
 //! stalled consumer, a third client backfill waiting under
 //! `max_concurrent_backfills`, a stalled query's slot and the daemon
 //! answering behind it, the daemon answering while a subscribe waits for a
-//! cold provider, and, with feature `ws`, the backfill seam over WS. The
+//! cold provider, a client's stream ending when its daemon is killed or shut
+//! down, and, with feature `ws`, the backfill seam over WS. The
 //! daemon runs with `[provider.scripted]` as its only provider, a credential
 //! store in the test's tempdir, and no `ALPACA_*` variables, so the suite
 //! needs no network and no credentials.
@@ -2300,4 +2301,89 @@ fn closing_a_client_mid_subscribe_does_not_fail_other_clients_subscribes() {
         "{} healthy subscribes were refused: {failures:#?}",
         failures.len()
     );
+}
+
+/// Connect the iceoryx2 client as `name`, subscribed pure-live to scripted
+/// `AAPL` trades, once the first trade has arrived.
+async fn streaming_client(
+    daemon: &Daemon,
+    name: &str,
+) -> (
+    datamancer_client::iceoryx2::Iceoryx2Client,
+    <datamancer_client::iceoryx2::Iceoryx2Client as datamancer_client::Client>::Events,
+) {
+    use datamancer_client::Client as _;
+    use futures::StreamExt as _;
+
+    let (mut client, mut events) = datamancer_client::iceoryx2::Iceoryx2Client::connect(
+        datamancer_client::iceoryx2::Iceoryx2Config {
+            control_socket: daemon.socket().to_path_buf(),
+            client_name: name.to_string(),
+            poll_interval: Duration::from_millis(1),
+            event_buffer: 256,
+        },
+    )
+    .await
+    .expect("connect");
+    let spec: datamancer_client::spec::SubscriptionSpec = serde_json::from_str(
+        r#"{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
+    )
+    .expect("spec");
+    client.subscribe(&spec).await.expect("subscribe");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("a trade arrives")
+            .expect("the stream is open");
+        if matches!(event, MarketEvent::Trade(_)) {
+            return (client, events);
+        }
+    }
+}
+
+/// A killed daemon ends its client's event stream: the client sees the
+/// control connection close, delivers what was published, and ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_killed_daemon_ends_the_client_event_stream() {
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon =
+        spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let (_client, mut events) = streaming_client(&daemon, "killed").await;
+
+    daemon.kill_abruptly();
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while events.next().await.is_some() {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream outlived its killed daemon");
+}
+
+/// A shutdown closes a client's control connection only after its sink is
+/// flushed: the stream delivers the terminal `SessionClosing` and then ends.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn shutdown_ends_a_clients_stream_after_its_session_closing() {
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let (_client, mut events) = streaming_client(&daemon, "drained").await;
+
+    let stopped = Conn::connect(daemon.socket()).request(r#"{"op":"shutdown"}"#);
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    let mut saw_closing = false;
+    let ended = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(event) = events.next().await {
+            if let MarketEvent::Control(control) = &event {
+                saw_closing |= matches!(control.kind, ControlKind::SessionClosing);
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream outlived the shutdown");
+    assert!(saw_closing, "the stream ended without its SessionClosing");
 }
