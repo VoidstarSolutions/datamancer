@@ -2341,8 +2341,10 @@ async fn streaming_client(
     }
 }
 
-/// A killed daemon ends its client's event stream: the client sees the
-/// control connection close, delivers what was published, and ends.
+/// A killed daemon ends its client's event stream instead of leaving it open
+/// forever. That the tail published before the close is delivered first is
+/// shown by the client's own test,
+/// `a_closed_connection_delivers_all_then_ends_both_streams`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_killed_daemon_ends_the_client_event_stream() {
@@ -2362,8 +2364,9 @@ async fn a_killed_daemon_ends_the_client_event_stream() {
     assert!(ended.is_ok(), "the stream outlived its killed daemon");
 }
 
-/// A shutdown closes a client's control connection only after its sink is
-/// flushed: the stream delivers the terminal `SessionClosing` and then ends.
+/// A shutdown ends a client's stream, and the stream carries the terminal
+/// `SessionClosing` first. The order of the sink's drop and the connection's
+/// close inside the drain is checked by the daemon's unit tests.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn shutdown_ends_a_clients_stream_after_its_session_closing() {
