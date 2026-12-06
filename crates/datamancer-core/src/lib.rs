@@ -34,13 +34,14 @@ pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
     GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
+    UnknownBarInterval, UnknownEventKind,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
 };
 pub use instrument::{
     AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
-    ProviderId, ProviderNotes,
+    ProviderId, ProviderNotes, UnknownAssetClass,
 };
 pub use price::Price;
 pub use quantity::Quantity;

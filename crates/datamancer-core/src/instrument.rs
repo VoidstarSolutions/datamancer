@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +62,10 @@ impl From<String> for ProviderId {
 }
 
 /// Broad classification of what an instrument trades.
+///
+/// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
+/// is `equity`, `etf`, `crypto` or `future`. The serde form is separate and
+/// keeps the variant names (`"Equity"`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AssetClass {
@@ -72,13 +77,42 @@ pub enum AssetClass {
     Future,
 }
 
+/// Writes the class's text. Format flags apply as they do to a `str`.
 impl fmt::Display for AssetClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Equity => f.write_str("equity"),
-            Self::Etf => f.write_str("etf"),
-            Self::Crypto => f.write_str("crypto"),
-            Self::Future => f.write_str("future"),
+        f.pad(match self {
+            Self::Equity => "equity",
+            Self::Etf => "etf",
+            Self::Crypto => "crypto",
+            Self::Future => "future",
+        })
+    }
+}
+
+/// The text names no [`AssetClass`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown asset class")]
+pub struct UnknownAssetClass;
+
+/// Reads an asset class from its text; see [`AssetClass`]. The match is
+/// exact: case matters and nothing is trimmed.
+///
+/// # Errors
+///
+/// [`UnknownAssetClass`] for any other text.
+impl FromStr for AssetClass {
+    type Err = UnknownAssetClass;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "equity" => Ok(Self::Equity),
+            "etf" => Ok(Self::Etf),
+            "crypto" => Ok(Self::Crypto),
+            "future" => Ok(Self::Future),
+            _ => Err(UnknownAssetClass),
         }
     }
 }
@@ -348,7 +382,7 @@ mod tests {
         AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentInfo, ProviderId,
         ProviderNotes, Surface,
     };
-    use crate::{BarInterval, EventKind};
+    use crate::{BarInterval, EventKind, UnknownAssetClass};
 
     #[test]
     fn future_displays_as_future() {
@@ -578,5 +612,32 @@ mod tests {
         let info = InstrumentInfo::new(alpaca(AssetClass::Equity), vec![EventKind::Trade], vec![]);
         let value = serde_json::to_value(&info).unwrap();
         assert!(value.get("notes").is_none(), "{value}");
+    }
+
+    #[test]
+    fn an_asset_class_parses_from_its_display_text() {
+        for (class, text) in [
+            (AssetClass::Equity, "equity"),
+            (AssetClass::Etf, "etf"),
+            (AssetClass::Crypto, "crypto"),
+            (AssetClass::Future, "future"),
+        ] {
+            assert_eq!(class.to_string().parse(), Ok(class));
+            assert_eq!(text.parse(), Ok(class));
+        }
+    }
+
+    #[test]
+    fn other_text_is_an_unknown_asset_class() {
+        for text in [
+            "", "Equity", "EQUITY", " equity", "equity ", "equities", "stock",
+        ] {
+            assert_eq!(
+                text.parse::<AssetClass>(),
+                Err(UnknownAssetClass),
+                "{text:?}"
+            );
+        }
+        assert_eq!(UnknownAssetClass.to_string(), "unknown asset class");
     }
 }
