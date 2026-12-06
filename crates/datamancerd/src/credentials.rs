@@ -170,21 +170,14 @@ impl CredentialHub {
                 format!("provider {provider:?} takes an api_key_pair credential"),
             );
         };
-        // Serialize persist+apply per provider: without this, concurrent
-        // set/set (or set/clear) could leave the store on one value and the
-        // live watch on another.
-        let _op_guard = self.locks[provider].lock().await;
-        let store = Arc::clone(&self.store);
-        let id = provider.to_string();
-        match tokio::task::spawn_blocking(move || store.set(&id, &creds)).await {
-            Ok(Ok(())) => {
-                sender.send_replace(Some(alpaca));
-                tracing::info!(provider, "credentials stored and hot-applied");
-                Reply::ok()
-            }
-            Ok(Err(e)) => backend_error(&e),
-            Err(e) => Reply::error(codes::INTERNAL, format!("credential task failed: {e}")),
-        }
+        self.persist_then_apply(
+            provider,
+            sender,
+            move |store, id| store.set(id, &creds),
+            Some(alpaca),
+            "credentials stored and hot-applied",
+        )
+        .await
     }
 
     /// Read the stored credentials for `provider` (from the store — the
@@ -208,25 +201,47 @@ impl CredentialHub {
         }
     }
 
-    /// Remove stored credentials for `provider`. Deliberately does **not**
-    /// touch the watch: a running provider keeps its last applied credentials
-    /// until restart (there is no un-apply).
+    /// Remove stored credentials for `provider`, then withdraw them from the
+    /// running provider by sending `None` on its watch: its stream ends as
+    /// unauthenticated and parks until `set-credentials` delivers a pair.
+    /// Persist-then-apply, as `set`: a store failure leaves the running
+    /// provider untouched.
     pub(crate) async fn clear(&self, provider: &str) -> Reply {
-        if !self.senders.contains_key(provider) {
+        let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
-        }
-        // Same per-provider serialization as `set`: a clear racing a set must
-        // not interleave with its persist+apply pair.
+        };
+        self.persist_then_apply(
+            provider,
+            sender,
+            CredentialStore::clear,
+            None,
+            "stored credentials cleared and withdrawn from the running provider",
+        )
+        .await
+    }
+
+    /// The persist-then-apply step `set` and `clear` share: under the
+    /// provider's lock, run `persist` on the store off-actor and, only once
+    /// it succeeds, send `apply` on the provider's watch. The lock spans both
+    /// halves so concurrent mutations for one provider cannot leave the store
+    /// on one value and the live watch on another.
+    async fn persist_then_apply(
+        &self,
+        provider: &str,
+        sender: &watch::Sender<Option<AlpacaCredentials>>,
+        persist: impl FnOnce(&CredentialStore, &str) -> std::result::Result<(), CredentialError>
+        + Send
+        + 'static,
+        apply: Option<AlpacaCredentials>,
+        applied: &'static str,
+    ) -> Reply {
         let _op_guard = self.locks[provider].lock().await;
         let store = Arc::clone(&self.store);
         let id = provider.to_string();
-        match tokio::task::spawn_blocking(move || store.clear(&id)).await {
+        match tokio::task::spawn_blocking(move || persist(&store, &id)).await {
             Ok(Ok(())) => {
-                tracing::info!(
-                    provider,
-                    "stored credentials cleared (running provider keeps its last applied \
-                     credentials until restart)"
-                );
+                sender.send_replace(apply);
+                tracing::info!(provider, "{applied}");
                 Reply::ok()
             }
             Ok(Err(e)) => backend_error(&e),
@@ -265,7 +280,7 @@ mod tests {
         let (hub, sources) = CredentialHub::with_store(store, &["alpaca"]);
         // Watch seeded None (no stored creds; `with_store` never reads env).
         let src = sources.get("alpaca").unwrap().clone();
-        let rx = match &src {
+        let mut rx = match &src {
             datamancer::CredentialsSource::Watch(rx) => rx.clone(),
             other => panic!("expected Watch source, got {other:?}"),
         };
@@ -285,15 +300,82 @@ mod tests {
         // get round-trips from the STORE (single source of truth).
         let got = hub.get("alpaca").await;
         assert_eq!(got.credentials, Some(creds));
-        // clear: store emptied, running provider unaffected (watch unchanged).
+        // clear: store emptied, and the running provider's watch withdrawn.
+        rx.mark_unchanged();
         assert!(hub.clear("alpaca").await.ok);
         assert_eq!(
             hub.get("alpaca").await.code.as_deref(),
             Some("credentials_missing")
         );
         assert!(
-            rx.borrow().is_some(),
-            "clear must not un-apply live credentials"
+            rx.has_changed().expect("watch open"),
+            "clear must notify the running provider"
+        );
+        assert!(
+            rx.borrow().is_none(),
+            "clear must withdraw the live credentials"
+        );
+    }
+
+    /// A store that accepts a pair and cannot clear it.
+    struct ClearFails;
+
+    impl datamancer_credentials::CredentialBackend for ClearFails {
+        fn name(&self) -> &'static str {
+            "clear-fails"
+        }
+
+        fn get(
+            &self,
+            _provider: &str,
+        ) -> std::result::Result<Option<ProviderCredentials>, datamancer_credentials::CredentialError>
+        {
+            Ok(None)
+        }
+
+        fn set(
+            &self,
+            _provider: &str,
+            _creds: &ProviderCredentials,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            Ok(())
+        }
+
+        fn clear(
+            &self,
+            _provider: &str,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            Err(datamancer_credentials::CredentialError::Backend(
+                "cannot clear".to_string(),
+            ))
+        }
+    }
+
+    /// Persist-then-apply holds for clear too: a store that cannot clear
+    /// leaves the running provider on its credentials.
+    #[tokio::test]
+    async fn hub_clear_that_fails_to_persist_leaves_the_watch_alone() {
+        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(ClearFails));
+        let (hub, sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let datamancer::CredentialsSource::Watch(mut rx) = sources["alpaca"].clone() else {
+            panic!("expected a Watch source");
+        };
+        let creds = ProviderCredentials::ApiKeyPair {
+            key_id: "AKID".to_string(),
+            secret: "s".to_string(),
+        };
+        assert!(hub.set("alpaca", creds).await.ok);
+        rx.mark_unchanged();
+        let reply = hub.clear("alpaca").await;
+        assert_eq!(
+            reply.code.as_deref(),
+            Some("credential_backend_unavailable"),
+            "clear should fail: {reply:?}"
+        );
+        assert!(!rx.has_changed().expect("watch open"));
+        assert_eq!(
+            rx.borrow().as_ref().map(|c| c.key_id.clone()),
+            Some("AKID".to_string())
         );
     }
 

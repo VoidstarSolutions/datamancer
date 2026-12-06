@@ -380,9 +380,11 @@ impl AppHandle {
         })
     }
 
-    /// Remove stored credentials for `provider`. Does **not** unapply a
-    /// running provider's already-live credentials — those persist until the
-    /// provider restarts.
+    /// Remove stored credentials for `provider` and withdraw them from the
+    /// running provider, which parks until
+    /// [`set_credentials`](Self::set_credentials) delivers a pair. The reply
+    /// does not wait for the key to be out of use; the full contract is on
+    /// [`Request::ClearCredentials`].
     ///
     /// # Errors
     ///

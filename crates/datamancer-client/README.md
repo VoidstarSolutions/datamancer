@@ -335,9 +335,10 @@ handle.clear_credentials("alpaca").await?;
   with the new credentials immediately, no daemon restart.
 - **`get_credentials`** reads back the stored credentials; a provider with
   none stored rejects with the `credentials_missing` code.
-- **`clear_credentials`** removes the stored credentials but does **not**
-  unapply them from an already-running provider — that provider keeps its
-  last-applied credentials until it restarts.
+- **`clear_credentials`** removes the stored credentials and withdraws them
+  from a running provider, which parks until `set_credentials` delivers new
+  ones. The reply does not wait for the key to be out of use; the full
+  contract is `clear-credentials` in `datamancerd/README.md`.
 - All three are **same-host/UDS-only** (they round-trip over the same
   control socket as `ping`/`snapshot`/…) and **peer-cred gated** on the
   daemon side — an unprivileged caller's request is rejected with
