@@ -153,6 +153,147 @@ pub(crate) fn fmt_plain_decimal(
 #[cfg(test)]
 mod tests {
     use super::ParseDecimalError;
+    use crate::{Price, Quantity};
+
+    /// What a text reads as: its sign and its value in units of `1e-9`, or
+    /// `None` past `i128`.
+    fn reference(text: &str) -> Result<(bool, Option<i128>), ParseDecimalError> {
+        let (negative, rest) = text
+            .strip_prefix('-')
+            .map_or((false, text), |rest| (true, rest));
+        let (whole, fraction) = match rest.split_once('.') {
+            Some((whole, fraction)) => (whole, Some(fraction)),
+            None => (rest, None),
+        };
+        let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+        if !digits(whole) || fraction.is_some_and(|fraction| !digits(fraction)) {
+            return Err(ParseDecimalError::Malformed);
+        }
+        let fraction = fraction.unwrap_or("");
+        if fraction.len() > 9 {
+            return Err(ParseDecimalError::TooPrecise);
+        }
+        let padded = format!("{whole}{fraction:0<9}");
+        let value = padded.chars().try_fold(0_i128, |value, digit| {
+            value
+                .checked_mul(10)?
+                .checked_add(i128::from(digit.to_digit(10)?))
+        });
+        Ok((negative, value))
+    }
+
+    fn reference_price(text: &str) -> Result<Price, ParseDecimalError> {
+        let (negative, value) = reference(text)?;
+        value
+            .map(|value| if negative { -value } else { value })
+            .and_then(|value| i64::try_from(value).ok())
+            .map(Price)
+            .ok_or(ParseDecimalError::OutOfRange)
+    }
+
+    fn reference_quantity(text: &str) -> Result<Quantity, ParseDecimalError> {
+        let (negative, value) = reference(text)?;
+        if negative {
+            return Err(ParseDecimalError::Negative);
+        }
+        value
+            .and_then(|value| u64::try_from(value).ok())
+            .map(Quantity)
+            .ok_or(ParseDecimalError::OutOfRange)
+    }
+
+    /// Texts built from the characters a decimal is made of, plus a few that
+    /// it is not, in lengths that reach past both raw ranges.
+    fn texts() -> impl Iterator<Item = String> {
+        const ALPHABET: &[u8] = b"0123456789000999-.+e ";
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        std::iter::repeat_with(move || {
+            let len = usize::try_from(next() % 32).unwrap();
+            (0..len)
+                .map(|_| {
+                    let pick = usize::try_from(next()).unwrap() % ALPHABET.len();
+                    char::from(ALPHABET[pick])
+                })
+                .collect()
+        })
+        .take(200_000)
+    }
+
+    #[test]
+    fn parsing_agrees_with_a_reference_reading() {
+        let edges = [
+            "0",
+            "-0",
+            "-0.000000000",
+            "00000000000000000000000000000000000001.5",
+            "-00000000000000000000000000000000000009223372036.854775808",
+            "9223372036.854775807",
+            "9223372036.854775808",
+            "-9223372036.854775808",
+            "-9223372036.854775809",
+            "18446744073.709551615",
+            "18446744073.709551616",
+            "18446744073709551615",
+            "-18446744073.709551616",
+            "1.000000000",
+            "1.0000000000",
+            "5.",
+            ".5",
+            "+5",
+            "1e-9",
+        ];
+        for text in edges.into_iter().map(str::to_owned).chain(texts()) {
+            assert_eq!(text.parse::<Price>(), reference_price(&text), "{text:?}");
+            assert_eq!(
+                text.parse::<Quantity>(),
+                reference_quantity(&text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_parsed_value_writes_back_to_its_canonical_text() {
+        /// The text with leading whole zeros, trailing fractional zeros, a
+        /// bare point and the sign of zero removed.
+        fn canonical(text: &str) -> String {
+            let (negative, rest) = text
+                .strip_prefix('-')
+                .map_or((false, text), |rest| (true, rest));
+            let (whole, fraction) = rest.split_once('.').unwrap_or((rest, ""));
+            let whole = whole.trim_start_matches('0');
+            let whole = if whole.is_empty() { "0" } else { whole };
+            let fraction = fraction.trim_end_matches('0');
+            let sign = if negative && (whole != "0" || !fraction.is_empty()) {
+                "-"
+            } else {
+                ""
+            };
+            if fraction.is_empty() {
+                format!("{sign}{whole}")
+            } else {
+                format!("{sign}{whole}.{fraction}")
+            }
+        }
+
+        let mut parsed = 0_u32;
+        for text in texts() {
+            if let Ok(price) = text.parse::<Price>() {
+                parsed += 1;
+                assert_eq!(price.to_string(), canonical(&text), "{text:?}");
+            }
+            if let Ok(quantity) = text.parse::<Quantity>() {
+                assert_eq!(quantity.to_string(), canonical(&text), "{text:?}");
+            }
+        }
+        assert!(parsed > 1_000, "only {parsed} texts parsed");
+    }
 
     #[test]
     fn parse_errors_have_their_messages() {
