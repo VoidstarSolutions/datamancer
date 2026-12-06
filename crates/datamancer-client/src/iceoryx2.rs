@@ -142,7 +142,9 @@ fn forward_events<T>(
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let closed_before_this_poll = control_closed.load(Ordering::Relaxed);
+        // Acquire pairs with the control task's Release store, so a poll
+        // begun after the close was seen also sees what the close followed.
+        let closed_before_this_poll = control_closed.load(Ordering::Acquire);
         match poll() {
             Ok(Polled::Events(polled)) if polled.is_empty() && closed_before_this_poll => {
                 break StreamEnd::ControlClosed;
@@ -319,7 +321,7 @@ impl ControlHandle {
                     break;
                 }
             }
-            seen_closed.store(true, Ordering::Relaxed);
+            seen_closed.store(true, Ordering::Release);
             // The connection is unusable, so every caller gets `Protocol`:
             // a later one from the closed channel, one already queued from
             // its dropped reply sender. Closing and then receiving to the
