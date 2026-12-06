@@ -5,6 +5,8 @@
 //! cover live and historical market data plus in-band [`Control`] entries for
 //! connectivity, subscription state, and gap reporting.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,10 @@ impl Seq {
 pub struct Timestamp(pub i64);
 
 /// Bar interval. Skeletal — extended as additional intervals become first-class.
+///
+/// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
+/// is `1s`, `1m`, `5m`, `15m`, `1h` or `1d`. The serde form is separate and
+/// keeps the variant names (`"OneMinute"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BarInterval {
     OneSecond,
@@ -130,10 +136,60 @@ impl BarInterval {
         BarInterval::OneHour,
         BarInterval::OneDay,
     ];
+
+    /// The interval's text, as the type's doc gives it.
+    const fn text(self) -> &'static str {
+        match self {
+            Self::OneSecond => "1s",
+            Self::OneMinute => "1m",
+            Self::FiveMinute => "5m",
+            Self::FifteenMinute => "15m",
+            Self::OneHour => "1h",
+            Self::OneDay => "1d",
+        }
+    }
+}
+
+/// Writes the interval's text; see [`BarInterval`]. Format flags apply as
+/// they do to a `str`.
+impl fmt::Display for BarInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.text())
+    }
+}
+
+/// The text names no [`BarInterval`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown bar interval")]
+pub struct UnknownBarInterval;
+
+/// Reads an interval from its text; see [`BarInterval`]. The match is exact:
+/// case matters and nothing is trimmed.
+///
+/// # Errors
+///
+/// [`UnknownBarInterval`] for any other text.
+impl FromStr for BarInterval {
+    type Err = UnknownBarInterval;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|interval| interval.text() == s)
+            .ok_or(UnknownBarInterval)
+    }
 }
 
 /// Selector used in subscriptions. Each variant maps 1:1 with a [`MarketEvent`]
 /// data variant.
+///
+/// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
+/// is `trade`, `quote`, or `bar` followed by the [`BarInterval`]'s text, such
+/// as `bar1m`. The serde form is separate and keeps the variant names
+/// (`"Trade"`, `{"Bar":"OneMinute"}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EventKind {
     Trade,
@@ -150,6 +206,53 @@ impl EventKind {
         [EventKind::Trade, EventKind::Quote]
             .into_iter()
             .chain(BarInterval::ALL.into_iter().map(EventKind::Bar))
+    }
+}
+
+/// Writes the kind's text; see [`EventKind`]. Format flags apply as they do
+/// to a `str`.
+impl fmt::Display for EventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Trade => "trade",
+            Self::Quote => "quote",
+            Self::Bar(BarInterval::OneSecond) => "bar1s",
+            Self::Bar(BarInterval::OneMinute) => "bar1m",
+            Self::Bar(BarInterval::FiveMinute) => "bar5m",
+            Self::Bar(BarInterval::FifteenMinute) => "bar15m",
+            Self::Bar(BarInterval::OneHour) => "bar1h",
+            Self::Bar(BarInterval::OneDay) => "bar1d",
+        })
+    }
+}
+
+/// The text names no [`EventKind`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown event kind")]
+pub struct UnknownEventKind;
+
+/// Reads a kind from its text; see [`EventKind`]. The match is exact: case
+/// matters and nothing is trimmed.
+///
+/// # Errors
+///
+/// [`UnknownEventKind`] for any other text.
+impl FromStr for EventKind {
+    type Err = UnknownEventKind;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "trade" => Ok(Self::Trade),
+            "quote" => Ok(Self::Quote),
+            _ => s
+                .strip_prefix("bar")
+                .and_then(|interval| interval.parse().ok())
+                .map(Self::Bar)
+                .ok_or(UnknownEventKind),
+        }
     }
 }
 
@@ -909,5 +1012,84 @@ mod serde_tests {
         dedup.sort_unstable();
         dedup.dedup();
         assert_eq!(dedup.len(), kinds.len());
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::{BarInterval, EventKind, UnknownBarInterval, UnknownEventKind};
+
+    #[test]
+    fn a_bar_interval_has_its_text() {
+        let texts = ["1s", "1m", "5m", "15m", "1h", "1d"];
+        for (interval, text) in BarInterval::ALL.into_iter().zip(texts) {
+            assert_eq!(interval.to_string(), text);
+            assert_eq!(text.parse(), Ok(interval));
+        }
+    }
+
+    #[test]
+    fn an_event_kind_has_its_text() {
+        assert_eq!(EventKind::Trade.to_string(), "trade");
+        assert_eq!(EventKind::Quote.to_string(), "quote");
+        assert_eq!(EventKind::Bar(BarInterval::OneMinute).to_string(), "bar1m");
+        assert_eq!(EventKind::Bar(BarInterval::OneDay).to_string(), "bar1d");
+        assert_eq!(
+            "bar15m".parse(),
+            Ok(EventKind::Bar(BarInterval::FifteenMinute))
+        );
+    }
+
+    #[test]
+    fn every_kind_and_interval_round_trips_through_text() {
+        for interval in BarInterval::ALL {
+            assert_eq!(interval.to_string().parse(), Ok(interval));
+        }
+        for kind in EventKind::enumerate() {
+            assert_eq!(kind.to_string().parse(), Ok(kind));
+        }
+    }
+
+    #[test]
+    fn a_bar_kinds_text_is_bar_then_its_intervals() {
+        for interval in BarInterval::ALL {
+            assert_eq!(
+                EventKind::Bar(interval).to_string(),
+                format!("bar{interval}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_and_an_interval_pad_to_a_format_width() {
+        assert_eq!(format!("[{:>7}]", EventKind::Trade), "[  trade]");
+        assert_eq!(
+            format!("[{:<7}]", EventKind::Bar(BarInterval::OneDay)),
+            "[bar1d  ]"
+        );
+        assert_eq!(format!("[{:^5}]", BarInterval::FifteenMinute), "[ 15m ]");
+    }
+
+    #[test]
+    fn other_text_is_an_unknown_bar_interval() {
+        for text in ["", "1M", "1min", "2m", " 1m", "1m ", "01m", "m", "1"] {
+            assert_eq!(
+                text.parse::<BarInterval>(),
+                Err(UnknownBarInterval),
+                "{text:?}"
+            );
+        }
+        assert_eq!(UnknownBarInterval.to_string(), "unknown bar interval");
+    }
+
+    #[test]
+    fn other_text_is_an_unknown_event_kind() {
+        for text in [
+            "", "Trade", "trades", " trade", "quote ", "bar", "bar2m", "bar 1m", "Bar1m", "1m",
+            "bar1m1m",
+        ] {
+            assert_eq!(text.parse::<EventKind>(), Err(UnknownEventKind), "{text:?}");
+        }
+        assert_eq!(UnknownEventKind.to_string(), "unknown event kind");
     }
 }

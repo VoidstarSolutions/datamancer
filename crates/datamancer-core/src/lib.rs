@@ -15,6 +15,7 @@
 mod adjustment;
 mod capabilities;
 mod credentials;
+mod decimal;
 mod error;
 mod event;
 mod health;
@@ -28,17 +29,19 @@ pub mod traits;
 pub use adjustment::Adjustment;
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use credentials::ProviderCredentials;
+pub use decimal::ParseDecimalError;
 pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
     GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
+    UnknownBarInterval, UnknownEventKind,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
 };
 pub use instrument::{
     AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
-    ProviderId, ProviderNotes,
+    InvalidProviderId, ProviderId, ProviderNotes, UnknownAssetClass,
 };
 pub use price::Price;
 pub use quantity::Quantity;
