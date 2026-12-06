@@ -4,12 +4,41 @@
 //! parks), `Some(settings)` = enabled with those settings. `Static` is the
 //! embedder default: always enabled, settings fixed at construction.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "provider-alpaca")]
 use datamancer_core::Error;
+use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
 use tokio::sync::watch;
+
+/// A control event stamped with the current wall clock.
+pub(crate) fn control_event(kind: ControlKind) -> MarketEvent {
+    let now = wall_clock_ts();
+    MarketEvent::Control(Control {
+        source_ts: now,
+        rx_ts: now,
+        seq: Seq(0),
+        kind,
+    })
+}
+
+/// The wall clock as a [`Timestamp`].
+pub(crate) fn wall_clock_ts() -> Timestamp {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "i64 nanos since epoch representable until year 2262"
+        )]
+        let n = d.as_nanos() as i64;
+        n
+    });
+    Timestamp(nanos)
+}
 
 /// The error for a REST call with no client, decided from the settings read
 /// that left it unbuilt: [`Error::ProviderDisabled`] when that read found the
 /// provider disabled, else [`Error::Unauthenticated`].
+#[cfg(feature = "provider-alpaca")]
 pub(super) fn no_rest_client(provider: &str, enabled: bool) -> Error {
     let provider = provider.to_string();
     if enabled {
@@ -30,7 +59,7 @@ pub enum SettingsSource<T> {
     Static(T),
     /// Live-updatable source (the daemon's config service). `None` =
     /// disabled: the streaming task parks and REST calls fail with
-    /// [`Error::ProviderDisabled`].
+    /// [`Error::ProviderDisabled`](datamancer_core::Error::ProviderDisabled).
     Watch(watch::Receiver<Option<T>>),
 }
 
@@ -45,6 +74,10 @@ impl<T> Watched<T> {
     /// Whether a change can still arrive, or one has arrived unseen: there is
     /// a receiver, and its sender is still there or left it a value this
     /// watch has not yet handed back.
+    #[cfg_attr(
+        not(feature = "provider-alpaca"),
+        expect(dead_code, reason = "only the Alpaca providers read this")
+    )]
     pub(crate) fn may_change(&self) -> bool {
         self.0
             .as_ref()
@@ -87,6 +120,10 @@ impl<T> Watched<T> {
     /// since the last call, marking it seen. A sender that has gone is
     /// asked once more for a value it left unseen, and the receiver goes
     /// with it, so every later call is `false`.
+    #[cfg_attr(
+        not(any(test, feature = "provider-alpaca")),
+        expect(dead_code, reason = "only the Alpaca providers read this")
+    )]
     pub(crate) fn take_change(&mut self) -> bool {
         let Some(rx) = &mut self.0 else {
             return false;
@@ -115,7 +152,14 @@ impl<T> Watched<T> {
 pub(crate) enum WatchRead<V, W = V> {
     /// A value; the watch has a receiver while the sender can still change
     /// it, and none for a static source.
-    Value { value: V, rx: Watched<Option<W>> },
+    Value {
+        #[cfg_attr(
+            not(any(test, feature = "provider-alpaca")),
+            expect(dead_code, reason = "only the Alpaca providers read this")
+        )]
+        value: V,
+        rx: Watched<Option<W>>,
+    },
     /// No value yet, and the watch that delivers one.
     Empty(Watched<Option<W>>),
 }

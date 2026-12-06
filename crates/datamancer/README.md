@@ -212,6 +212,45 @@ Keeping these on the provider rather than on the builder is deliberate: the orch
 never gains a credential-source API, and a provider crate stays depending on
 `datamancer-core` alone.
 
+## Yahoo (demo)
+
+`YahooProvider` (provider id `yahoo`, cargo feature `provider-yahoo`, off by default) is a
+demo source for trying datamancer before a brokerage is connected. It needs no account and
+no key.
+
+- **What it serves:** daily bars only (`EventKind::Bar(BarInterval::OneDay)`), live and
+  history, split-adjusted. Stock and ETF history accepts only `Adjustment::Split`, so a
+  request at the default adjustment (`All`) is refused for them; crypto history accepts any
+  adjustment. Trades and quotes are not served. Crypto daily bars carry no volume
+  (`Quantity::ZERO`): Yahoo reports it in US dollars, not coins.
+- **How it gets them:** from Yahoo Finance's unofficial, keyless chart endpoint. Nothing is
+  pushed: one poller per provider fetches each subscribed symbol once per poll interval and
+  sends a symbol's last daily bar when Yahoo's market time for it advances, never a bar older
+  than one already sent nor the same bar twice. When an answer also holds the day last sent
+  with other values, or a day between it and the last, those are sent first, oldest first,
+  so a finished day's last change is not lost when the next day begins. For some minutes after a
+  day begins Yahoo shows the day before as an empty row with its values under the new day.
+  Within the first half hour of its day, a last row that follows an empty row is left out,
+  so a new day's bar can start up to half an hour late rather than with another day's
+  values; it is sent then even if Yahoo's market time has not moved. A clock that runs fast
+  shortens the half hour by as much as it is ahead. A history range that begins at the new day holds no row before it to tell by, and
+  is served the row as Yahoo gives it.
+- **Poll interval:** set with `YahooSettings::new`, 10 s by default, never below 5 s.
+  Requests to Yahoo start at least 100 ms apart, so a large watch list stretches the round.
+  Any rate-limit answer, to the poller or to a direct call, doubles the interval, up to five
+  minutes, and holds every request back for that long: meanwhile every call fails at once
+  with the rate-limit error, without asking Yahoo. Only a poll round with no rate limit and a
+  success restores the interval.
+- **Freshness:** the data is polled and delayed, and the provider never reports real time.
+  A crypto pair is told `MarketDataState::Delayed`; any other pair is told `Delayed` while
+  its regular session is open and Yahoo's latest time is from that session, and
+  `DelayedFrozen` otherwise.
+- **Failures:** a symbol whose fetch fails while Yahoo answers the others gets a subscription
+  error, once per distinct failure, and reads `MarketDataState::Unknown` until it recovers.
+
+This is a demo source, not a market-data feed. The endpoint is unofficial and can change or
+stop without notice. Do not use it for trading decisions.
+
 ## Instrument Identity
 
 `Instrument` is the qualifying tuple `(provider, asset_class, symbol)`. The triple is what
