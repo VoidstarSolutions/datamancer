@@ -49,6 +49,23 @@ fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBu
     cfg
 }
 
+/// Poll the snapshot until `provider` is in `state`, for up to 20 s.
+async fn reaches_state(handle: &mut AppHandle, provider: &str, state: ConnectionState) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let snapshot = handle.snapshot().await.expect("snapshot");
+        if snapshot
+            .providers
+            .iter()
+            .any(|p| p.provider.as_str() == provider && p.connection_state == state)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    false
+}
+
 /// Kill the daemon we spawned: recover the pid from the single-instance
 /// lockfile (documented as the holder's pid) and TERM it. Same helper as
 /// `app_facade_e2e.rs`.
@@ -157,28 +174,14 @@ async fn broker_provisions_credentials_and_provider_connects() {
         .expect("crypto is on the wire");
     handle.subscribe(&spec).await.expect("subscribe");
 
-    let connect_deadline = Instant::now() + Duration::from_secs(20);
-    let mut connected = false;
-    while Instant::now() < connect_deadline {
-        let snapshot = handle.snapshot().await.expect("snapshot");
-        if snapshot
-            .providers
-            .iter()
-            .any(|p| p.connection_state == ConnectionState::Connected)
-        {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
     assert!(
-        connected,
+        reaches_state(&mut handle, "alpaca-crypto", ConnectionState::Connected).await,
         "provider never reached Connected within the bounded wait after set_credentials"
     );
 
     // 6. get_credentials round-trips the pair; clear_credentials ok; a
-    //    second get is credentials_missing again while the stream stays up
-    //    (clear does not un-apply — a recorded deviation from the spec).
+    //    second get is credentials_missing again, and the running provider
+    //    has the key withdrawn: it ends unauthenticated and parks.
     let got = handle
         .get_credentials("alpaca-crypto")
         .await
@@ -197,14 +200,16 @@ async fn broker_provisions_credentials_and_provider_connects() {
         other => panic!("expected credentials_missing after clear, got {other:?}"),
     }
 
-    // The stream must still be up: clear does not un-apply the live provider.
-    let snapshot = handle.snapshot().await.expect("snapshot after clear");
+    // Clear withdraws the key from the running provider: it leaves Connected
+    // for Unauthenticated within a bounded wait.
     assert!(
-        snapshot
-            .providers
-            .iter()
-            .any(|p| p.connection_state == ConnectionState::Connected),
-        "provider must remain Connected after clear-credentials (clear does not un-apply)"
+        reaches_state(
+            &mut handle,
+            "alpaca-crypto",
+            ConnectionState::Unauthenticated
+        )
+        .await,
+        "provider never reached Unauthenticated within the bounded wait after clear_credentials"
     );
 
     // 7. close + stop_daemon.

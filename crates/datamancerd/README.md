@@ -863,9 +863,23 @@ Nothing credential-shaped lives in the config file.
   subscribe that opens a new pair answers `provider`. The exact rules,
   including the cases that do not park, are in the `datamancer` crate's
   `providers::alpaca` docs ("Rejected credentials").
-- **Clear does not un-apply.** `clear-credentials` empties the store only. A
-  running provider keeps its last applied credentials until the daemon
-  restarts — there is deliberately no live revocation half-state.
+- **Clear withdraws the key.** `clear-credentials` empties the store, then
+  withdraws the credentials from the running provider: a live stream ends
+  with a disconnect whose cause is unauthenticated ("credentials cleared"),
+  and the provider parks until `set-credentials` delivers new ones. A
+  provider with no stream up gives no such disconnect: one waiting out a
+  reconnect backoff parks as "credentials missing" when the wait ends, and
+  one already parked on a rejected key stays parked. A `set-credentials`
+  that arrives before the provider has seen the clear shows as one rotation
+  ("credentials rotated"). The withdrawal is
+  asynchronous: the reply does not wait for the stream to end, and a connect
+  or a request already under way can still finish on the old key. The
+  provider stays enabled; disabling it is `remove-provider`. If
+  the store cannot be cleared, the reply is an error and the running provider
+  keeps its credentials. If the deprecated `ALPACA_*` environment pair for
+  the provider's account type is set, a provider that is still configured
+  takes it at the next start, because the store is then empty: unset those
+  too.
 - **Why `get-credentials` exists.** Consuming apps (e.g. a trading process)
   reuse the same keys for their own provider connections; the daemon's store
   is the single copy they read instead of keeping a second one. It returns

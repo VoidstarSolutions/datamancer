@@ -84,8 +84,21 @@ pub enum Request {
     /// Read the stored credentials (the trade app reuses the same keys for
     /// its own trading connections — the daemon is the one copy).
     GetCredentials { provider: String },
-    /// Remove stored credentials. The running provider keeps its last
-    /// applied credentials until restart (there is no un-apply).
+    /// Remove stored credentials and withdraw the running provider's
+    /// credentials, whether they came from the store or from the
+    /// environment: its stream ends as unauthenticated and it parks until
+    /// [`set-credentials`](Self::SetCredentials) delivers new ones. The
+    /// provider stays enabled.
+    ///
+    /// The reply does not wait for the provider's stream to end, and a
+    /// connect or a request already under way can still finish on the old
+    /// key. If the store cannot be cleared, the reply is an error and the
+    /// running provider keeps its credentials.
+    ///
+    /// If the deprecated `ALPACA_*` environment pair for the provider's
+    /// account type is set, a provider that is still configured takes it
+    /// at the daemon's next start, since the store is then empty; unset
+    /// those too.
     ClearCredentials { provider: String },
     /// Return the daemon's current config (TOML as JSON) plus whether it
     /// takes a restart to fully apply: a cold-classified field differs from
