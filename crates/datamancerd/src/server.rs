@@ -3598,10 +3598,12 @@ always_on = true
 
     /// A sink whose publish holds its thread for a while, as a publish does
     /// that is on-CPU when its pump is aborted.
+    #[cfg(not(windows))]
     struct SlowPublishSink {
         published: Arc<AtomicBool>,
     }
 
+    #[cfg(not(windows))]
     #[async_trait]
     impl EventSink for SlowPublishSink {
         async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
