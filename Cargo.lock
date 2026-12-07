@@ -928,6 +928,7 @@ dependencies = [
  "futures",
  "jiff",
  "oxidized_alpaca",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

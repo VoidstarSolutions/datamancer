@@ -11,7 +11,9 @@
 //!
 //! See `README.md` in this crate for the design rationale and intended scope.
 //! The bundled provider and storage implementations live in this crate behind
-//! cargo features (`provider-alpaca`, `storage-turso`). Storage depends only
+//! cargo features (`provider-alpaca` and `storage-turso`, on by default, and
+//! `provider-yahoo`, a keyless demo provider of delayed daily bars, off by
+//! default). Storage depends only
 //! on [`datamancer-core`](datamancer_core), the types and trait surface this
 //! crate re-exports; the Alpaca providers also take [`ReconnectPolicy`] from
 //! this crate's session orchestrator.
@@ -53,10 +55,12 @@ pub use datamancer_core::{
     SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade, UnknownAssetClass,
     UnknownBarInterval, UnknownEventKind,
 };
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
+pub use providers::SettingsSource;
+#[cfg(feature = "provider-yahoo")]
+pub use providers::YahooSettings;
 #[cfg(feature = "provider-alpaca")]
-pub use providers::{
-    AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource, SettingsSource,
-};
+pub use providers::{AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource};
 pub use session::{
     Datamancer, DatamancerBuilder, EventStream, LIVE_TURN_LIMIT, PersistenceOptions,
     ReconnectPolicy, Scope, Session,

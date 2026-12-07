@@ -13,8 +13,10 @@ pub mod alpaca_crypto;
 pub mod credentials;
 #[cfg(feature = "provider-alpaca")]
 mod hub;
-#[cfg(feature = "provider-alpaca")]
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub mod runtime;
+#[cfg(feature = "provider-yahoo")]
+pub mod yahoo;
 
 #[cfg(feature = "provider-alpaca")]
 pub use alpaca::{
@@ -32,5 +34,7 @@ pub use credentials::{AlpacaCredentials, CredentialsSource};
 /// without depending on `oxidized_alpaca` directly.
 #[cfg(feature = "provider-alpaca")]
 pub use oxidized_alpaca::AccountType;
-#[cfg(feature = "provider-alpaca")]
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub use runtime::SettingsSource;
+#[cfg(feature = "provider-yahoo")]
+pub use yahoo::{YahooProvider, YahooProviderConfig, YahooSettings};
