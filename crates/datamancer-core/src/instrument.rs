@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -174,11 +175,27 @@ impl FromStr for AssetClass {
 /// that share a ticker; the same crypto pair on multiple venues), and engine
 /// code that holds an `Instrument` should be able to round-trip back to the
 /// right provider without an external lookup.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Instrument {
-    provider: ProviderId,
-    asset_class: AssetClass,
-    symbol: String,
+///
+/// Clones share one copy of the tuple, so cloning is cheap and never
+/// allocates. Equality, ordering and hashing compare the tuple, field by
+/// field in the order above, never whether two values share it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Instrument(Arc<shared::Instrument>);
+
+/// The shared tuple. It carries the public type's name because serde's
+/// derived error messages and the derived `Debug` name the struct.
+mod shared {
+    use serde::{Deserialize, Serialize};
+
+    use super::{AssetClass, ProviderId};
+
+    #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    pub(super) struct Instrument {
+        pub(super) provider: ProviderId,
+        pub(super) asset_class: AssetClass,
+        pub(super) symbol: String,
+    }
 }
 
 impl Instrument {
@@ -188,30 +205,36 @@ impl Instrument {
         asset_class: AssetClass,
         symbol: impl Into<String>,
     ) -> Self {
-        Self {
+        Self(Arc::new(shared::Instrument {
             provider: provider.into(),
             asset_class,
             symbol: symbol.into(),
-        }
+        }))
     }
 
     /// The provider that serves this instrument. Stable for the lifetime of
     /// the value; matches the `id()` of some registered [`crate::Provider`].
     #[must_use]
     pub fn provider(&self) -> &ProviderId {
-        &self.provider
+        &self.0.provider
     }
 
     /// The instrument's broad asset class.
     #[must_use]
     pub fn asset_class(&self) -> AssetClass {
-        self.asset_class
+        self.0.asset_class
     }
 
     /// The provider-specific symbol string.
     #[must_use]
     pub fn symbol(&self) -> &str {
-        &self.symbol
+        &self.0.symbol
+    }
+}
+
+impl fmt::Debug for Instrument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -222,7 +245,9 @@ impl fmt::Display for Instrument {
         write!(
             f,
             "{} ({}/{})",
-            self.symbol, self.provider, self.asset_class
+            self.symbol(),
+            self.provider(),
+            self.asset_class()
         )
     }
 }
@@ -441,6 +466,84 @@ mod tests {
             format!("[{:<8}]", ProviderId::from_static("alpaca")),
             "[alpaca  ]"
         );
+    }
+
+    #[test]
+    fn an_instrument_serializes_in_its_wire_form() {
+        let aapl = Instrument::new(
+            ProviderId::from_static("alpaca"),
+            AssetClass::Equity,
+            "AAPL",
+        );
+        let json = r#"{"provider":"alpaca","asset_class":"Equity","symbol":"AAPL"}"#;
+        assert_eq!(serde_json::to_string(&aapl).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Instrument>(json).unwrap(), aapl);
+    }
+
+    #[test]
+    fn a_malformed_instrument_is_refused_under_its_own_name() {
+        for (input, want) in [
+            (
+                "null",
+                "invalid type: null, expected struct Instrument at line 1 column 4",
+            ),
+            (
+                r#"["alpaca","Equity"]"#,
+                "invalid length 2, expected struct Instrument with 3 elements at line 1 column 19",
+            ),
+        ] {
+            let error = serde_json::from_str::<Instrument>(input)
+                .expect_err("malformed")
+                .to_string();
+            assert_eq!(error, want, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_tuple() {
+        let aapl = alpaca(AssetClass::Equity);
+        let clone = aapl.clone();
+        assert!(std::ptr::eq(aapl.symbol(), clone.symbol()));
+    }
+
+    #[test]
+    fn instruments_compare_by_provider_then_asset_class_then_symbol() {
+        let id =
+            |p: &'static str, c, s: &'static str| Instrument::new(ProviderId::from_static(p), c, s);
+        let mut sorted = vec![
+            id("b", AssetClass::Equity, "A"),
+            id("a", AssetClass::Crypto, "A"),
+            id("a", AssetClass::Equity, "B"),
+            id("a", AssetClass::Equity, "A"),
+        ];
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                id("a", AssetClass::Equity, "A"),
+                id("a", AssetClass::Equity, "B"),
+                id("a", AssetClass::Crypto, "A"),
+                id("b", AssetClass::Equity, "A"),
+            ]
+        );
+        assert_eq!(
+            id("a", AssetClass::Equity, "A"),
+            id("a", AssetClass::Equity, "A")
+        );
+    }
+
+    #[test]
+    fn an_instrument_debugs_as_its_fields() {
+        assert_eq!(
+            format!("{:?}", alpaca(AssetClass::Equity)),
+            r#"Instrument { provider: ProviderId("alpaca"), asset_class: Equity, symbol: "AAPL" }"#
+        );
+    }
+
+    #[test]
+    fn an_instrument_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Instrument>();
     }
 
     #[test]
