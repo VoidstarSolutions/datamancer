@@ -3,10 +3,13 @@
 
 use std::time::Duration;
 
+use datamancer_core::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+use super::chart::NANOS_PER_SECOND;
 
 pub(super) const AAPL: &[u8] = include_bytes!("../../../tests/fixtures/yahoo/aapl_5d.json");
 pub(super) const SPY: &[u8] = include_bytes!("../../../tests/fixtures/yahoo/spy_5d.json");
@@ -16,6 +19,16 @@ pub(super) const NOT_FOUND: &[u8] = include_bytes!("../../../tests/fixtures/yaho
 /// the new day's row from the finished day's.
 pub(super) const ROLLOVER: &[u8] =
     include_bytes!("../../../tests/fixtures/yahoo/btc_usd_rollover.json");
+
+/// The time every test's provider clock reads, unless the test sets its
+/// own: 12:00 UTC on 2026-12-05, a day and more after the market time of
+/// every recorded answer.
+pub(super) const PINNED_NOW: Timestamp = Timestamp(1_796_472_000 * NANOS_PER_SECOND);
+
+/// A provider clock that reads [`PINNED_NOW`].
+pub(super) fn pinned_clock() -> Timestamp {
+    PINNED_NOW
+}
 
 /// Read one request head from `stream`.
 pub(super) async fn read_head(stream: &mut TcpStream) -> String {

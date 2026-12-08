@@ -401,7 +401,7 @@ async fn three_failed_rounds_disconnect_then_recover() {
         (500, b"".into()),
         (500, b"".into()),
         (200, b"<html>".into()),
-        (200, at_market_time(closed(AAPL), AAPL_TIME + 86_400)),
+        (200, at_market_time(closed(AAPL), AAPL_TIME + SECS_PER_DAY)),
     ])
     .await;
     let provider = provider_at(&script.base, 10);

@@ -12,9 +12,10 @@ use datamancer_core::{
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use super::chart::NANOS_PER_SECOND;
+use super::chart::{NANOS_PER_SECOND, SECS_PER_DAY};
 use super::test_support::{
-    AAPL, BTC, NOT_FOUND, ROLLOVER, SPY, Script, Served, serve_script, serve_slow_script,
+    AAPL, BTC, NOT_FOUND, PINNED_NOW, ROLLOVER, SPY, Script, Served, pinned_clock, serve_script,
+    serve_slow_script,
 };
 use super::throttle::MIN_REQUEST_GAP;
 use super::*;
@@ -39,10 +40,10 @@ fn btc() -> Instrument {
     yahoo_instrument(AssetClass::Crypto, "BTC-USD")
 }
 
-/// `body` decoded, its bars as live polling sends them now.
+/// `body` decoded, its bars as live polling sends them at [`PINNED_NOW`].
 fn decoded(body: &[u8]) -> chart::Chart {
     let mut chart = chart::parse_chart(body).unwrap();
-    chart.bars = chart.live_bars(wall_clock_ts());
+    chart.bars = chart.live_bars(PINNED_NOW);
     chart
 }
 
@@ -53,8 +54,14 @@ fn provider_at(base: &str, poll_secs: u64) -> YahooProvider {
     )
 }
 
+/// A provider asking `base`, with `settings`, whose clock reads
+/// [`PINNED_NOW`].
 fn watched_at(base: &str, settings: SettingsSource<YahooSettings>) -> YahooProvider {
-    YahooProvider::at(YahooProviderConfig { settings }, Url::parse(base).unwrap())
+    YahooProvider::clocked(
+        YahooProviderConfig { settings },
+        Url::parse(base).unwrap(),
+        pinned_clock,
+    )
 }
 
 /// A provider asking `base` whose clock stands five minutes after the start

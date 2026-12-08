@@ -1,5 +1,6 @@
 //! The provider behind a real [`Datamancer`]: what a session's consumer
-//! receives. These run on the real clock.
+//! receives. The provider reads the clock each test names; the session
+//! layer around it reads the real one.
 
 use futures::StreamExt;
 
@@ -215,7 +216,7 @@ async fn a_backfilled_live_open_gives_the_day_in_progress_twice_in_order() {
     let datamancer = instance(&script.base, |builder| builder);
     let whole = decoded(BTC).bars;
     let today = whole.last().unwrap().start;
-    let from = Timestamp(today.0 - 4 * 86_400 * NANOS_PER_SECOND);
+    let from = Timestamp(today.0 - 4 * SECS_PER_DAY * NANOS_PER_SECOND);
     let session = datamancer
         .session(
             btc(),
@@ -340,13 +341,13 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
 /// row out as live polling does, so no older day follows a newer one.
 #[tokio::test]
 async fn a_backfilled_stock_open_after_an_empty_day_gets_its_bars_in_order() {
-    const DAY: i64 = 1_796_308_200; // AAPL fixture's last row
-    let body = with_market_time(with_day_before_null(AAPL), DAY + 600);
+    const AAPL_LAST_ROW: i64 = 1_796_308_200;
+    let body = with_market_time(with_day_before_null(AAPL), AAPL_LAST_ROW + 600);
     let script = serve_script(vec![(200, body)]).await;
     let provider = YahooProvider::clocked(
         YahooProviderConfig::default(),
         Url::parse(&script.base).unwrap(),
-        || Timestamp((DAY + 600) * NANOS_PER_SECOND),
+        || Timestamp((AAPL_LAST_ROW + 600) * NANOS_PER_SECOND),
     );
     let datamancer = Datamancer::builder()
         .provider(Box::new(provider))
@@ -434,8 +435,6 @@ mod cached {
     use super::*;
     use crate::storage::{TursoCache, TursoCacheConfig};
 
-    const DAY: i64 = 86_400;
-
     /// A [`Datamancer`] with an in-memory historical cache whose one
     /// provider asks `base` and reads `clock`.
     async fn cached_instance(base: &str, clock: fn() -> Timestamp) -> Datamancer {
@@ -502,7 +501,7 @@ mod cached {
             Timestamp(ROLLOVER_CLOCK.load(Ordering::SeqCst) * NANOS_PER_SECOND)
         })
         .await;
-        let (from, to) = (stamps[0], new_day + DAY);
+        let (from, to) = (stamps[0], new_day + SECS_PER_DAY);
 
         // Five minutes into the new day: the rollover answer, inside the hold.
         ROLLOVER_CLOCK.store(new_day + 300, Ordering::SeqCst);
@@ -545,7 +544,7 @@ mod cached {
     async fn a_cached_range_keeps_the_day_in_progress_as_it_was_when_first_asked() {
         let last_start = *row_starts(BTC).last().unwrap();
         let finished = edited(BTC, |result| {
-            result["meta"]["regularMarketTime"] = (last_start + DAY - 1).into();
+            result["meta"]["regularMarketTime"] = (last_start + SECS_PER_DAY - 1).into();
             let close = result["indicators"]["quote"][0]["close"]
                 .as_array_mut()
                 .unwrap();
@@ -557,8 +556,8 @@ mod cached {
             "Yahoo's second answer has the day at another close"
         );
         let mut script = serve_script(vec![(200, BTC.to_vec()), (200, finished)]).await;
-        let datamancer = cached_instance(&script.base, wall_clock_ts).await;
-        let (from, to) = (last_start - 4 * DAY, last_start + DAY);
+        let datamancer = cached_instance(&script.base, pinned_clock).await;
+        let (from, to) = (last_start - 4 * SECS_PER_DAY, last_start + SECS_PER_DAY);
 
         let forming = cached_history(&datamancer, from, to).await;
         served(&mut script).await;
@@ -637,7 +636,7 @@ mod cached {
             Timestamp(MIDDAY_CLOCK.load(Ordering::SeqCst) * NANOS_PER_SECOND)
         })
         .await;
-        let (from, to) = (stamps[0], finished_day + DAY / 2);
+        let (from, to) = (stamps[0], finished_day + SECS_PER_DAY / 2);
 
         MIDDAY_CLOCK.store(new_day + 300, Ordering::SeqCst);
         let during = cached_events(&datamancer, from, to).await;

@@ -331,15 +331,11 @@ impl YahooProvider {
     #[must_use]
     pub fn new(config: YahooProviderConfig) -> Self {
         let production = Url::parse(PRODUCTION_BASE_URL).expect("Yahoo's base URL parses");
-        Self::at(config, production)
+        Self::clocked(config, production, wall_clock_ts)
     }
 
-    /// [`YahooProvider::new`], asking the chart endpoint at `base` instead.
-    pub(crate) fn at(config: YahooProviderConfig, base: Url) -> Self {
-        Self::clocked(config, base, wall_clock_ts)
-    }
-
-    /// [`YahooProvider::at`], reading the time of asking from `clock`.
+    /// [`YahooProvider::new`], asking the chart endpoint at `base` and
+    /// reading the time of asking from `clock`.
     pub(crate) fn clocked(
         config: YahooProviderConfig,
         base: Url,

@@ -416,6 +416,32 @@ async fn crypto_history_under_the_equity_placeholder_takes_any_adjustment() {
     assert!(!bars(&drain(&mut rx)).is_empty());
 }
 
+/// [`pinned_clock`] stands outside the provider's hold on crypto history at
+/// the start of each UTC day.
+#[test]
+fn the_pinned_clock_stands_outside_the_hold() {
+    assert!(chart::unsettled_days(pinned_clock()).is_none());
+}
+
+/// [`pinned_clock`] reads at least a day after the market time of every
+/// recorded answer, so each recorded session is over by the tests' clock.
+#[test]
+fn the_pinned_clock_stands_a_day_after_every_recording() {
+    let now = pinned_clock();
+    for (name, body) in [
+        ("AAPL", AAPL),
+        ("SPY", SPY),
+        ("BTC", BTC),
+        ("ROLLOVER", ROLLOVER),
+    ] {
+        let answered = chart::parse_chart(body).unwrap().market_time;
+        assert!(
+            answered.0 + SECS_PER_DAY * NANOS_PER_SECOND <= now.0,
+            "{name} was answered at {answered:?}, less than a day before {now:?}"
+        );
+    }
+}
+
 /// Whether `err` is the refusal of a symbol whose Yahoo instrument type is
 /// `kind`, a type the provider does not serve.
 fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {

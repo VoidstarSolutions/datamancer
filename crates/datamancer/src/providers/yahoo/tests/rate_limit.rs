@@ -608,7 +608,7 @@ async fn rounds_yahoo_answers_only_with_rate_limits_tell_the_pair_once_and_never
         (429, limited.into()),
         (429, limited.into()),
         (429, limited.into()),
-        (200, at_market_time(closed(AAPL), AAPL_TIME + 86_400)),
+        (200, at_market_time(closed(AAPL), AAPL_TIME + SECS_PER_DAY)),
     ])
     .await;
     let provider = provider_at(&script.base, 10);

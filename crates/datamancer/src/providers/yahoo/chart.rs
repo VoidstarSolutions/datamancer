@@ -75,7 +75,7 @@ fn hold_back(bars: &mut Vec<DailyBar>, unsplit: Timestamp, market_time: Timestam
     }
 }
 
-const SECS_PER_DAY: i64 = 86_400;
+pub(super) const SECS_PER_DAY: i64 = 86_400;
 
 /// The two days of a crypto symbol's daily history not yet settled at
 /// Yahoo, by their starts.

@@ -51,16 +51,15 @@ pub(super) fn after_the_split() -> Vec<u8> {
 /// produces for the pair from now on reaches the sink".
 #[tokio::test(start_paused = true)]
 async fn a_days_last_change_is_not_lost_when_the_next_days_row_appears() {
-    const DAY: i64 = 86_400;
     // The fixture's last row is the day in progress. The next answer has
     // that day finished at another close, and a first row for the day after.
     let last_start = *row_starts(BTC).last().unwrap();
     let rolled = edited(BTC, |result| {
-        result["meta"]["regularMarketTime"] = (last_start + DAY + 5).into();
+        result["meta"]["regularMarketTime"] = (last_start + SECS_PER_DAY + 5).into();
         result["timestamp"]
             .as_array_mut()
             .unwrap()
-            .push((last_start + DAY).into());
+            .push((last_start + SECS_PER_DAY).into());
         for (name, column) in columns(result) {
             if name == "close" {
                 *column.last_mut().unwrap() = 53000.5.into();
@@ -283,7 +282,7 @@ async fn todays_bar_is_sent_when_the_day_before_has_no_values_for_good() {
 /// and history serves it.
 #[tokio::test]
 async fn history_serves_the_last_day_of_a_past_range_after_a_day_without_values() {
-    let past = with_day_before_null(with_market_time(AAPL, AAPL_TIME + 30 * 86_400));
+    let past = with_day_before_null(with_market_time(AAPL, AAPL_TIME + 30 * SECS_PER_DAY));
     let whole = decoded(AAPL).bars;
     let (missing_day, last_day) = (whole[3].start, whole[4].start);
 
@@ -499,7 +498,7 @@ async fn history_reaching_a_held_day_sends_the_settled_days_and_then_fails() {
     let stamps = row_starts(ROLLOVER);
     let (_, new_day) = rollover_days();
 
-    let (days, returned) = history_inside_the_hold(stamps[0], new_day + 86_400).await;
+    let (days, returned) = history_inside_the_hold(stamps[0], new_day + SECS_PER_DAY).await;
 
     assert_eq!(days, stamps[..3], "the settled days, in order");
     assert_eq!(provider_message(returned.unwrap_err()), NOT_SETTLED);
@@ -555,7 +554,7 @@ async fn history_ending_before_both_unsettled_days_is_served_inside_the_hold() {
 async fn history_beginning_after_a_held_days_start_is_not_failed_inside_the_hold() {
     let (_, new_day) = rollover_days();
 
-    let (days, returned) = history_inside_the_hold(new_day + 1, new_day + 86_400).await;
+    let (days, returned) = history_inside_the_hold(new_day + 1, new_day + SECS_PER_DAY).await;
 
     returned.unwrap();
     assert!(days.is_empty(), "{days:?}");
@@ -694,7 +693,7 @@ async fn history_reaching_the_finished_day_fails_though_the_unsplit_row_is_half_
     });
 
     let (days, returned) =
-        history_inside_the_hold_answered(half_built, stamps[0], new_day + 86_400).await;
+        history_inside_the_hold_answered(half_built, stamps[0], new_day + SECS_PER_DAY).await;
 
     assert_eq!(days, stamps[..3], "the settled days, in order");
     assert!(
@@ -727,7 +726,8 @@ async fn history_inside_the_hold_fails_though_the_answer_is_already_split() {
     let (_, new_day) = rollover_days();
 
     let (days, returned) =
-        history_inside_the_hold_answered(after_the_split(), stamps[0], new_day + 86_400).await;
+        history_inside_the_hold_answered(after_the_split(), stamps[0], new_day + SECS_PER_DAY)
+            .await;
 
     assert_eq!(days, stamps[..3], "the settled days, in order");
     assert_eq!(provider_message(returned.unwrap_err()), NOT_SETTLED);
@@ -770,7 +770,7 @@ async fn crypto_history_outside_the_clocks_half_hour_leaves_out_the_row_live_pol
     let (tx, mut rx) = mpsc::channel(64);
     let request = HistoryRequest {
         from: Timestamp(stamps[0] * NANOS_PER_SECOND),
-        to: Timestamp((new_day + 86_400) * NANOS_PER_SECOND),
+        to: Timestamp((new_day + SECS_PER_DAY) * NANOS_PER_SECOND),
         ..history(btc(), DAILY, Adjustment::All)
     };
 

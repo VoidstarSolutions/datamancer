@@ -297,7 +297,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::super::YahooSettings;
-    use super::super::test_support::{AAPL, NOT_FOUND, hold_the_clock, serve, serve_unsized};
+    use super::super::test_support::{
+        AAPL, NOT_FOUND, hold_the_clock, pinned_clock, serve, serve_unsized,
+    };
     use super::*;
     use crate::providers::runtime::SettingsSource;
 
@@ -332,7 +334,7 @@ mod tests {
         YahooClient::new(
             Url::parse(base).unwrap(),
             Throttle::new(SettingsSource::Static(YahooSettings::default())),
-            crate::providers::runtime::wall_clock_ts,
+            pinned_clock,
         )
     }
 

@@ -20,6 +20,14 @@ use datamancer::{
 };
 
 const DAILY: EventKind = EventKind::Bar(BarInterval::OneDay);
+const DAY: i64 = 24 * 60 * 60 * 1_000_000_000;
+
+/// The start of the UTC day before the one `now` falls in, in nanoseconds.
+/// A history range ending here takes in no day the provider holds back as
+/// not yet settled at Yahoo, whatever the time of day.
+fn start_of_yesterday_utc(now: i64) -> i64 {
+    now - now.rem_euclid(DAY) - DAY
+}
 
 #[tokio::test]
 #[ignore = "hits real Yahoo Finance"]
@@ -32,7 +40,7 @@ async fn yahoo_serves_the_floor() {
             .as_nanos(),
     )
     .unwrap();
-    let ten_days = 10 * 24 * 60 * 60 * 1_000_000_000_i64;
+    let to = start_of_yesterday_utc(now_nanos);
 
     for (class, symbol) in [
         (AssetClass::Equity, "AAPL"),
@@ -69,8 +77,8 @@ async fn yahoo_serves_the_floor() {
         let request = HistoryRequest {
             instrument: instrument.clone(),
             kind: DAILY,
-            from: Timestamp(now_nanos - ten_days),
-            to: Timestamp(now_nanos),
+            from: Timestamp(to - 10 * DAY),
+            to: Timestamp(to),
             adjustment: Adjustment::Split,
         };
         let (sink, mut events) = tokio::sync::mpsc::channel(256);
@@ -107,4 +115,20 @@ async fn yahoo_serves_the_floor() {
             "{symbol}: history bars must have distinct, increasing source times: {starts:?}"
         );
     }
+}
+
+#[test]
+fn a_range_ends_at_the_start_of_the_day_before_today() {
+    let day_k = 20_000 * DAY;
+    assert_eq!(start_of_yesterday_utc(day_k), day_k - DAY, "at midnight");
+    assert_eq!(
+        start_of_yesterday_utc(day_k + DAY - 1),
+        day_k - DAY,
+        "a nanosecond before the next"
+    );
+    assert_eq!(
+        start_of_yesterday_utc(day_k - 1),
+        day_k - 2 * DAY,
+        "a nanosecond before midnight"
+    );
 }
