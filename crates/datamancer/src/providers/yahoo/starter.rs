@@ -3,9 +3,7 @@
 //! subscribed, and Yahoo answers for it.
 
 use datamancer_core::AssetClass::{self, Crypto, Equity, Etf};
-use datamancer_core::{InstrumentEntry, InstrumentMetadata};
-
-use super::yahoo_instrument;
+use datamancer_core::InstrumentMetadata;
 
 /// The starter list: each symbol once, with the class Yahoo gives it.
 #[rustfmt::skip]
@@ -369,13 +367,13 @@ const STARTER_SYMBOLS: &[(&str, AssetClass)] = &[
     ("NEAR-USD", Crypto),
 ];
 
-/// The starter list as catalog entries under the `yahoo` provider.
-pub(super) fn starter_entries() -> Vec<InstrumentEntry> {
+/// The starter list as listing rows: each symbol with its asset class.
+pub(super) fn starter_rows() -> Vec<(String, InstrumentMetadata)> {
     STARTER_SYMBOLS
         .iter()
         .map(|&(symbol, class)| {
-            InstrumentEntry::new(
-                yahoo_instrument(symbol),
+            (
+                symbol.to_owned(),
                 InstrumentMetadata::default().with_asset_class(class),
             )
         })
@@ -399,7 +397,10 @@ mod tests {
     fn no_symbol_repeats_or_is_empty() {
         let mut seen = BTreeSet::new();
         for &(symbol, _) in STARTER_SYMBOLS {
-            assert!(!symbol.is_empty() && symbol.trim() == symbol, "{symbol:?}");
+            assert!(
+                datamancer_core::Instrument::new(super::super::PROVIDER_ID, symbol).is_ok(),
+                "{symbol:?}"
+            );
             assert!(seen.insert(symbol), "{symbol} is listed twice");
         }
         assert!(seen.len() >= 200, "a few hundred rows, got {}", seen.len());

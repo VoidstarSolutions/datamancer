@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::{
-    DataNote, InstrumentEntry, InstrumentMetadata,
+    DataNote, InstrumentMetadata,
     adjustment::Adjustment,
     error::Result,
     event::{EventKind, MarketEvent, Surface, Timestamp},
@@ -82,33 +82,34 @@ pub trait Provider: Send + Sync + 'static {
         sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()>;
 
-    /// Enumerate the instruments this provider can serve.
+    /// Enumerate the instruments this provider can serve, as one row per
+    /// instrument: the provider's symbol and what the provider knows about it.
     ///
     /// Powers the consumer-facing instrument catalog: the UI's instrument
     /// picker, automated tests that need a real symbol list without
     /// hard-coding one, and the multi-provider routing layer that wants to
     /// know what's reachable before opening a session.
     ///
+    /// A row carries the symbol only, never an instrument: datamancer builds
+    /// each row's [`Instrument`] from this provider's [`Self::id`], so a
+    /// listing cannot name another provider. A symbol [`Instrument::new`]
+    /// refuses is skipped with a warning, and the rest of the listing stands.
+    ///
     /// Implementations should return only **tradable, currently active**
     /// instruments — surfacing delisted, halted, or otherwise unavailable
     /// rows would put symbols in the picker that fail at subscribe time.
-    /// Each returned [`Instrument`] must carry this provider's
-    /// [`crate::ProviderId`] in its `provider` field so the result is
-    /// safe to feed back into [`Self::supports`] or `Session` construction
-    /// without ambiguity.
     ///
     /// Default implementation returns an empty list — providers without a
     /// reference-data surface (test fakes, replay-only sources) can leave
     /// this alone. Network-backed providers should override it; the cold
     /// boundary already pays for dynamic dispatch, so per-call overhead is
     /// not a concern.
-    async fn list_instruments(&self) -> Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
         Ok(Vec::new())
     }
 
     /// On-demand per-instrument capability lookup — the expensive counterpart to
-    /// the inline capabilities on [`Self::list_instruments`]'s [`InstrumentEntry`]
-    /// rows.
+    /// the inline capabilities on [`Self::list_instruments`]'s rows.
     ///
     /// One call maps to one native per-contract lookup (e.g. Alpaca
     /// `/v2/assets/{symbol}`, IBKR `reqContractDetails`). Callers loop the

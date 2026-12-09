@@ -118,20 +118,15 @@ async fn the_starter_list_holds_well_known_symbols_of_each_class_once_each() {
         assert!(
             entries
                 .iter()
-                .any(|e| e.instrument.symbol() == symbol && e.metadata.asset_class == Some(class)),
+                .any(|(listed, metadata)| listed == symbol && metadata.asset_class == Some(class)),
             "{symbol} as {class:?}"
         );
     }
-    let mut symbols: Vec<_> = entries.iter().map(|e| e.instrument.symbol()).collect();
+    let mut symbols: Vec<_> = entries.iter().map(|(symbol, _)| symbol.as_str()).collect();
     symbols.sort_unstable();
     let total = symbols.len();
     symbols.dedup();
     assert_eq!(symbols.len(), total, "no symbol repeats");
-    assert!(
-        entries
-            .iter()
-            .all(|e| e.instrument.provider() == &PROVIDER_ID)
-    );
 }
 
 #[tokio::test]

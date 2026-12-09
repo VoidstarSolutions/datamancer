@@ -184,8 +184,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AssetClass, Bar, BarInterval, DataNote, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentEntry, InstrumentMetadata, LiveHandle, MarketDataState, MarketEvent,
-    Provider, ProviderId, ProviderMetrics, Result, Seq, Surface, Timestamp,
+    Instrument, InstrumentMetadata, LiveHandle, MarketDataState, MarketEvent, Provider, ProviderId,
+    ProviderMetrics, Result, Seq, Surface, Timestamp,
 };
 use reqwest::Url;
 use tokio::sync::mpsc;
@@ -542,9 +542,9 @@ impl Provider for YahooProvider {
         }
     }
 
-    async fn list_instruments(&self) -> Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
         require_enabled(&self.settings)?;
-        Ok(starter::starter_entries())
+        Ok(starter::starter_rows())
     }
 
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
@@ -577,12 +577,6 @@ impl Provider for YahooProvider {
             .last()
             .map(|bar| bar_event(instrument, bar, wall_clock_ts())))
     }
-}
-
-/// A `yahoo` instrument from a compile-time symbol: the starter list's, or a
-/// test's.
-fn yahoo_instrument(symbol: &'static str) -> Instrument {
-    Instrument::from_static(PROVIDER_ID, symbol)
 }
 
 /// One daily bar as a [`MarketEvent`], stamped at the bar's start.

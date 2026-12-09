@@ -898,7 +898,10 @@ impl Datamancer {
     /// Kinds are derived by probing [`Provider::supports`] over
     /// [`EventKind::enumerate`] once per [`Surface`] for every instrument
     /// returned by [`Provider::list_instruments`] — the kind space is finite and
-    /// closed, so no provider-side enumeration surface is needed. The live and
+    /// closed, so no provider-side enumeration surface is needed. Each row's
+    /// instrument is built from the listing provider's id and the row's
+    /// symbol, so a row always names the provider that listed it; a symbol
+    /// [`Instrument::new`] refuses is skipped with a warning. The live and
     /// history lists are reported separately because they genuinely differ;
     /// there is no combined field. Pass `provider` to
     /// restrict the catalog (a full equities list is ~10k rows).
@@ -955,7 +958,17 @@ impl Datamancer {
             if !notes.is_empty() {
                 catalog.notes.push(ProviderNotes::new(p.id(), notes));
             }
-            for entry in p.list_instruments().await? {
+            let id = p.id();
+            for (symbol, metadata) in p.list_instruments().await? {
+                let instrument = match Instrument::new(id.clone(), symbol.as_str()) {
+                    Ok(instrument) => instrument,
+                    Err(e) => {
+                        tracing::warn!(provider = %id, symbol = ?symbol, error = %e,
+                            "skipping a listing row whose symbol is refused");
+                        continue;
+                    }
+                };
+                let entry = InstrumentEntry::new(instrument, metadata);
                 let live_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::Live))
                     .collect();

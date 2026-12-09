@@ -74,9 +74,9 @@
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AssetClass, BarInterval, Control, ControlKind, DataNote, Error, EventKind,
-    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentEntry, InstrumentMetadata,
-    LiveHandle, MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity,
-    Result, Seq, Surface, TimeInForce, Timestamp, Trade,
+    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentMetadata, LiveHandle,
+    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Result, Seq,
+    Surface, TimeInForce, Timestamp, Trade,
 };
 use datamancer_core::{Bar, Quote};
 use oxidized_alpaca::jiff;
@@ -188,20 +188,18 @@ fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentM
     asset_metadata(asset)
 }
 
-/// The catalog entry for one Alpaca `Asset`: the instrument Alpaca's row
-/// names, with its metadata, when the asset is eligible
-/// ([`asset_metadata`]) and its symbol is well formed.
-fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
-    let metadata = asset_metadata(asset)?;
-    let instrument = instrument_from_text(&PROVIDER_ID, &asset.symbol)?;
-    Some(InstrumentEntry::new(instrument, metadata))
+/// The listing row for one Alpaca `Asset`: Alpaca's symbol with its
+/// metadata, when the asset is eligible ([`asset_metadata`]). The catalog
+/// checks the symbol when it names the instrument.
+fn asset_to_row(asset: &Asset) -> Option<(String, InstrumentMetadata)> {
+    Some((asset.symbol.clone(), asset_metadata(asset)?))
 }
 
-/// Translate Alpaca's `/v2/assets` rows into the datamancer instrument catalog.
+/// Translate Alpaca's `/v2/assets` rows into listing rows.
 /// Pure function — no client, no I/O — so it can be exercised against canned
-/// JSON fixtures without credentials. Eligibility is per [`asset_to_entry`].
-fn assets_to_entries(assets: &[Asset]) -> Vec<InstrumentEntry> {
-    assets.iter().filter_map(asset_to_entry).collect()
+/// JSON fixtures without credentials. Eligibility is per [`asset_to_row`].
+fn assets_to_rows(assets: &[Asset]) -> Vec<(String, InstrumentMetadata)> {
+    assets.iter().filter_map(asset_to_row).collect()
 }
 
 /// Which Alpaca streaming endpoint to use for live data.
@@ -606,7 +604,7 @@ impl Provider for AlpacaProvider {
         Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts()))
     }
 
-    async fn list_instruments(&self) -> Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
         let trading = self.rest_clients().trading()?;
         // Filter at the API edge: status=Active + class=UsEquity is what
         // Alpaca's `/v2/assets` understands; we still re-filter on
@@ -622,7 +620,7 @@ impl Provider for AlpacaProvider {
                 provider: PROVIDER_ID,
                 message: format!("list_assets: {e}"),
             })?;
-        Ok(assets_to_entries(&assets))
+        Ok(assets_to_rows(&assets))
     }
 
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
@@ -1852,41 +1850,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_listing_row_with_a_malformed_symbol_is_skipped_and_the_rest_listed() {
-        let json = format!(
-            "[{},{},{}]",
-            r#"            {
-                "id":"1","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-            r#"            {
-                "id":"2","class":"us_equity","exchange":"NASDAQ","symbol":"MSFT ",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-            r#"            {
-                "id":"3","class":"us_equity","exchange":"NASDAQ","symbol":"SPY",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-        );
-        let assets: Vec<Asset> = serde_json::from_str(&json).expect("parse fixture");
-        let symbols: Vec<String> = assets_to_entries(&assets)
-            .iter()
-            .map(|e| e.instrument.symbol().to_owned())
-            .collect();
-        assert_eq!(symbols, vec!["AAPL", "SPY"]);
-        assert!(
-            asset_metadata(&assets[1]).is_some(),
-            "eligibility does not read the symbol"
-        );
-    }
-
-    #[test]
     fn a_feed_message_with_a_malformed_symbol_is_skipped() {
         for json in [
             r#"{"T":"t","S":"MSFT ","i":1,"x":"V","p":1.0,"s":1,"c":["@"],"t":"2024-01-02T15:30:00Z","z":"C"}"#,
@@ -1899,7 +1862,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn assets_to_entries_filters_and_maps() {
+    fn assets_to_rows_filters_and_maps() {
         // Fixture mirrors Alpaca's `/v2/assets` JSON, including a row that
         // must be filtered (non-tradable) and an asset class outside v0.
         let json = r#"[
@@ -1929,18 +1892,17 @@ pub(super) mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        let entries = assets_to_entries(&assets);
+        let entries = assets_to_rows(&assets);
         // AAPL and SPY pass; GE filtered (not tradable); option skipped.
-        let symbols: Vec<&str> = entries.iter().map(|e| e.instrument.symbol()).collect();
+        let symbols: Vec<&str> = entries.iter().map(|(symbol, _)| symbol.as_str()).collect();
         assert_eq!(symbols, vec!["AAPL", "SPY"]);
-        for e in &entries {
-            assert_eq!(e.instrument.provider(), &PROVIDER_ID);
-            assert_eq!(e.metadata.asset_class, Some(AssetClass::Equity));
+        for (_, metadata) in &entries {
+            assert_eq!(metadata.asset_class, Some(AssetClass::Equity));
         }
     }
 
     #[test]
-    fn assets_to_entries_maps_fractional_flag_and_policy() {
+    fn assets_to_rows_maps_fractional_flag_and_policy() {
         let json = r#"[
             {
                 "id":"1","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL",
@@ -1956,12 +1918,9 @@ pub(super) mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        let entries = assets_to_entries(&assets);
-        let frac = entries
-            .iter()
-            .find(|e| e.instrument.symbol() == "AAPL")
-            .unwrap();
-        let caps = frac.metadata.capabilities.as_ref().unwrap();
+        let entries = assets_to_rows(&assets);
+        let frac = entries.iter().find(|(symbol, _)| symbol == "AAPL").unwrap();
+        let caps = frac.1.capabilities.as_ref().unwrap();
         assert_eq!(caps.fractionable, Some(true));
         assert_eq!(caps.supports_notional_orders, Some(true));
         assert_eq!(
@@ -1971,11 +1930,8 @@ pub(super) mod tests {
         assert_eq!(caps.allowed_tif.as_deref(), Some(&[TimeInForce::Day][..]));
         assert!(caps.min_qty.is_none()); // not advertised
 
-        let non_frac = entries
-            .iter()
-            .find(|e| e.instrument.symbol() == "GE")
-            .unwrap();
-        let non_frac_caps = non_frac.metadata.capabilities.as_ref().unwrap();
+        let non_frac = entries.iter().find(|(symbol, _)| symbol == "GE").unwrap();
+        let non_frac_caps = non_frac.1.capabilities.as_ref().unwrap();
         assert_eq!(non_frac_caps.fractionable, Some(false));
         // Non-fractionable: no notional support, and the fractional-only
         // order-type/TIF vocabulary is left unset (unknown, not asserted).
@@ -1985,7 +1941,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn asset_to_entry_rejects_ineligible_assets() {
+    fn asset_to_row_rejects_ineligible_assets() {
         // A crypto, option, or non-tradable asset resolved through the equities
         // provider must NOT become an authoritative equity entry — the on-demand
         // `capabilities` lookup relies on this gate to avoid mislabeling.
@@ -2016,15 +1972,12 @@ pub(super) mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        assert!(asset_to_entry(&assets[0]).is_none(), "crypto rejected");
-        assert!(asset_to_entry(&assets[1]).is_none(), "option rejected");
-        assert!(
-            asset_to_entry(&assets[2]).is_none(),
-            "non-tradable rejected"
-        );
-        let ok = asset_to_entry(&assets[3]).expect("eligible equity");
-        assert_eq!(ok.instrument.symbol(), "AAPL");
-        assert_eq!(ok.metadata.asset_class, Some(AssetClass::Equity));
+        assert!(asset_to_row(&assets[0]).is_none(), "crypto rejected");
+        assert!(asset_to_row(&assets[1]).is_none(), "option rejected");
+        assert!(asset_to_row(&assets[2]).is_none(), "non-tradable rejected");
+        let ok = asset_to_row(&assets[3]).expect("eligible equity");
+        assert_eq!(ok.0, "AAPL");
+        assert_eq!(ok.1.asset_class, Some(AssetClass::Equity));
     }
 
     /// Two live sessions on one provider share one hub (and so one socket):

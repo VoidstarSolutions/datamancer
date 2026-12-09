@@ -28,6 +28,11 @@ mod sessions;
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// A `yahoo` instrument from a test's literal symbol.
+fn yahoo_instrument(symbol: &'static str) -> Instrument {
+    Instrument::from_static(PROVIDER_ID, symbol)
+}
+
 fn aapl() -> Instrument {
     yahoo_instrument("AAPL")
 }

@@ -65,22 +65,16 @@ impl Provider for VaryingFake {
         Ok(())
     }
 
-    async fn list_instruments(&self) -> datamancer::Result<Vec<InstrumentEntry>> {
-        let mut btc = InstrumentEntry::new(
-            Instrument::from_static(ProviderId::from_static(self.id), "BTC/USD"),
-            InstrumentMetadata::default().with_asset_class(AssetClass::Crypto),
-        );
+    async fn list_instruments(&self) -> datamancer::Result<Vec<(String, InstrumentMetadata)>> {
+        let mut btc = InstrumentMetadata::default().with_asset_class(AssetClass::Crypto);
         if self.id == "fake" {
             let mut caps = datamancer::InstrumentCapabilities::default();
             caps.fractionable = Some(true);
-            btc.metadata.capabilities = Some(caps);
+            btc = btc.with_capabilities(caps);
         }
         Ok(vec![
-            btc,
-            InstrumentEntry::bare(Instrument::from_static(
-                ProviderId::from_static(self.id),
-                "IDX",
-            )),
+            ("BTC/USD".to_string(), btc),
+            ("IDX".to_string(), InstrumentMetadata::default()),
         ])
     }
 
@@ -336,17 +330,14 @@ impl Provider for GatedFake {
         Ok(())
     }
 
-    async fn list_instruments(&self) -> datamancer::Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> datamancer::Result<Vec<(String, InstrumentMetadata)>> {
         if self.fails {
             return Err(Error::Provider {
                 provider: ProviderId::from_static(self.id),
                 message: "Trading client not initialized".to_string(),
             });
         }
-        Ok(vec![InstrumentEntry::bare(Instrument::from_static(
-            ProviderId::from_static(self.id),
-            "GATED",
-        ))])
+        Ok(vec![("GATED".to_string(), InstrumentMetadata::default())])
     }
     async fn capabilities(
         &self,
@@ -665,5 +656,72 @@ async fn a_capabilities_lookup_error_names_the_instrument_and_keeps_the_provider
     assert_eq!(
         source.to_string(),
         "provider broken: Trading client not initialized"
+    );
+}
+
+/// Fake that lists bare symbols, one of them malformed: the library, not the
+/// provider, names each row's instrument.
+struct ListsSymbols;
+
+#[async_trait]
+impl Provider for ListsSymbols {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("lister")
+    }
+
+    fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
+        false
+    }
+
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<MarketEvent>,
+    ) -> datamancer::Result<Box<dyn LiveHandle>> {
+        Err(Error::Provider {
+            provider: self.id(),
+            message: "not live-capable".to_string(),
+        })
+    }
+
+    async fn fetch_history(
+        &self,
+        _request: HistoryRequest,
+        _sink: mpsc::Sender<MarketEvent>,
+    ) -> datamancer::Result<()> {
+        Ok(())
+    }
+
+    async fn list_instruments(&self) -> datamancer::Result<Vec<(String, InstrumentMetadata)>> {
+        Ok(vec![
+            (
+                "AAPL".to_string(),
+                InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
+            ),
+            ("MSFT ".to_string(), InstrumentMetadata::default()),
+            ("SPY".to_string(), InstrumentMetadata::default()),
+        ])
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_row_names_the_listing_provider_and_a_malformed_symbol_is_skipped() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(ListsSymbols))
+        .provider(Box::new(VaryingFake { id: "fake-a" }))
+        .build()
+        .expect("build");
+    let catalog = dm.instrument_catalog(None).await.expect("catalog");
+    let keys: Vec<String> = catalog
+        .instruments
+        .iter()
+        .map(|row| row.entry.instrument.key())
+        .collect();
+    assert_eq!(
+        keys,
+        ["lister:AAPL", "lister:SPY", "fake-a:BTC/USD", "fake-a:IDX"]
+    );
+    assert_eq!(
+        catalog.instruments[0].entry.metadata.asset_class,
+        Some(AssetClass::Equity)
     );
 }

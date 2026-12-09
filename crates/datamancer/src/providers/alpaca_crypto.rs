@@ -36,9 +36,9 @@
 use async_trait::async_trait;
 use datamancer_core::{
     AssetClass, Bar, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentEntry, InstrumentMetadata, LiveHandle,
-    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Quote, Result,
-    Seq, Surface, TimeInForce, Timestamp, Trade,
+    Instrument, InstrumentCapabilities, InstrumentMetadata, LiveHandle, MarketDataState,
+    MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Quote, Result, Seq, Surface,
+    TimeInForce, Timestamp, Trade,
 };
 use oxidized_alpaca::{
     AccountType, CryptoFeed, MarketDataClient, TradingClient,
@@ -135,20 +135,18 @@ fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentM
     asset_metadata(asset)
 }
 
-/// The catalog entry for one Alpaca `Asset`: the instrument Alpaca's row
-/// names, with its metadata, when the asset is eligible
-/// ([`asset_metadata`]) and its symbol is well formed.
-fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
-    let metadata = asset_metadata(asset)?;
-    let instrument = instrument_from_text(&PROVIDER_ID, &asset.symbol)?;
-    Some(InstrumentEntry::new(instrument, metadata))
+/// The listing row for one Alpaca `Asset`: Alpaca's symbol with its
+/// metadata, when the asset is eligible ([`asset_metadata`]). The catalog
+/// checks the symbol when it names the instrument.
+fn asset_to_row(asset: &Asset) -> Option<(String, InstrumentMetadata)> {
+    Some((asset.symbol.clone(), asset_metadata(asset)?))
 }
 
-/// Translate Alpaca's `/v2/assets` crypto rows into the datamancer catalog.
+/// Translate Alpaca's `/v2/assets` crypto rows into listing rows.
 /// Pure function — no client, no I/O — so it can be exercised against canned
-/// JSON fixtures without credentials. Eligibility is per [`asset_to_entry`].
-fn assets_to_entries(assets: &[Asset]) -> Vec<InstrumentEntry> {
-    assets.iter().filter_map(asset_to_entry).collect()
+/// JSON fixtures without credentials. Eligibility is per [`asset_to_row`].
+fn assets_to_rows(assets: &[Asset]) -> Vec<(String, InstrumentMetadata)> {
+    assets.iter().filter_map(asset_to_row).collect()
 }
 
 /// Which Alpaca crypto venue to stream from.
@@ -407,7 +405,7 @@ impl Provider for AlpacaCryptoProvider {
         ))
     }
 
-    async fn list_instruments(&self) -> Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
         let trading = self.refresh_rest().trading()?;
         let assets = trading
             .list_assets()
@@ -419,7 +417,7 @@ impl Provider for AlpacaCryptoProvider {
                 provider: PROVIDER_ID,
                 message: format!("list_assets: {e}"),
             })?;
-        Ok(assets_to_entries(&assets))
+        Ok(assets_to_rows(&assets))
     }
 
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
@@ -951,41 +949,6 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_row_with_a_malformed_symbol_is_skipped_and_the_rest_listed() {
-        let json = format!(
-            "[{},{},{}]",
-            r#"            {
-                "id":"1","class":"crypto","exchange":"CRYPTO","symbol":"BTC/USD",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-            r#"            {
-                "id":"2","class":"crypto","exchange":"CRYPTO","symbol":"DOGE/USD\u0007",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-            r#"            {
-                "id":"3","class":"crypto","exchange":"CRYPTO","symbol":"ETH/USD",
-                "name":"n","status":"active","tradable":true,
-                "marginable":false,"shortable":false,"easy_to_borrow":false,
-                "fractionable":true,"attributes":[]
-            }"#,
-        );
-        let assets: Vec<Asset> = serde_json::from_str(&json).expect("parse fixture");
-        let symbols: Vec<String> = assets_to_entries(&assets)
-            .iter()
-            .map(|e| e.instrument.symbol().to_owned())
-            .collect();
-        assert_eq!(symbols, vec!["BTC/USD", "ETH/USD"]);
-        assert!(
-            asset_metadata(&assets[1]).is_some(),
-            "eligibility does not read the symbol"
-        );
-    }
-
-    #[test]
     fn a_feed_message_with_a_malformed_symbol_is_skipped() {
         for json in [
             r#"{"T":"t","S":"BTC/USD ","i":1,"p":1.0,"s":1.0,"tks":"B","t":"2024-01-02T15:30:00Z"}"#,
@@ -998,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn assets_to_entries_filters_and_maps() {
+    fn assets_to_rows_filters_and_maps() {
         let json = r#"[
             {
                 "id":"1","class":"crypto","exchange":"CRYPTO","symbol":"BTC/USD",
@@ -1020,19 +983,18 @@ mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        let entries = assets_to_entries(&assets);
+        let entries = assets_to_rows(&assets);
         // BTC/USD passes; DOGE/USD filtered (not tradable); AAPL filtered
         // (wrong class — guards against API drift).
-        let symbols: Vec<&str> = entries.iter().map(|e| e.instrument.symbol()).collect();
+        let symbols: Vec<&str> = entries.iter().map(|(symbol, _)| symbol.as_str()).collect();
         assert_eq!(symbols, vec!["BTC/USD"]);
-        for e in &entries {
-            assert_eq!(e.instrument.provider(), &PROVIDER_ID);
-            assert_eq!(e.metadata.asset_class, Some(AssetClass::Crypto));
+        for (_, metadata) in &entries {
+            assert_eq!(metadata.asset_class, Some(AssetClass::Crypto));
         }
     }
 
     #[test]
-    fn assets_to_entries_maps_fractional_flag_and_policy() {
+    fn assets_to_rows_maps_fractional_flag_and_policy() {
         let json = r#"[
             {
                 "id":"1","class":"crypto","exchange":"CRYPTO","symbol":"BTC/USD",
@@ -1042,13 +1004,13 @@ mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        let entries = assets_to_entries(&assets);
+        let entries = assets_to_rows(&assets);
         let frac = entries
             .iter()
-            .find(|e| e.instrument.symbol() == "BTC/USD")
+            .find(|(symbol, _)| symbol == "BTC/USD")
             .unwrap();
-        assert_eq!(frac.metadata.asset_class, Some(AssetClass::Crypto));
-        let caps = frac.metadata.capabilities.as_ref().unwrap();
+        assert_eq!(frac.1.asset_class, Some(AssetClass::Crypto));
+        let caps = frac.1.capabilities.as_ref().unwrap();
         assert_eq!(caps.fractionable, Some(true));
         assert_eq!(caps.supports_notional_orders, Some(true));
         // Crypto policy, NOT the equity fractional policy: market/limit/stop-limit
@@ -1065,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn asset_to_entry_rejects_ineligible_assets() {
+    fn asset_to_row_rejects_ineligible_assets() {
         // An equity or non-tradable asset resolved through the crypto provider
         // must NOT become an authoritative crypto entry — the on-demand
         // `capabilities` lookup relies on this gate to avoid mislabeling.
@@ -1090,14 +1052,11 @@ mod tests {
             }
         ]"#;
         let assets: Vec<Asset> = serde_json::from_str(json).expect("parse fixture");
-        assert!(asset_to_entry(&assets[0]).is_none(), "equity rejected");
-        assert!(
-            asset_to_entry(&assets[1]).is_none(),
-            "non-tradable rejected"
-        );
-        let ok = asset_to_entry(&assets[2]).expect("eligible crypto");
-        assert_eq!(ok.instrument.symbol(), "BTC/USD");
-        assert_eq!(ok.metadata.asset_class, Some(AssetClass::Crypto));
+        assert!(asset_to_row(&assets[0]).is_none(), "equity rejected");
+        assert!(asset_to_row(&assets[1]).is_none(), "non-tradable rejected");
+        let ok = asset_to_row(&assets[2]).expect("eligible crypto");
+        assert_eq!(ok.0, "BTC/USD");
+        assert_eq!(ok.1.asset_class, Some(AssetClass::Crypto));
     }
 
     #[test]

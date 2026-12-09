@@ -644,7 +644,8 @@ impl InstrumentInfo {
 /// the instrument it asked about ([`InstrumentEntry::new`]), so a provider's
 /// reply cannot name a different instrument than the one asked.
 ///
-/// The on-demand result of `Provider::capabilities`. Absence of a field means
+/// The on-demand result of `Provider::capabilities`, and the metadata of each
+/// symbol `Provider::list_instruments` lists. Absence of a field means
 /// unknown, never unsupported.
 ///
 /// An [`InstrumentEntry`] holds it flattened, so its keys sit beside the
@@ -689,11 +690,12 @@ impl InstrumentMetadata {
     }
 }
 
-/// One instrument and its metadata: a row of a provider's bulk instrument
-/// listing (with any capabilities the provider could populate *cheaply*
-/// during the listing), the on-demand enrichment result the library builds
-/// from the asked instrument and the provider's [`InstrumentMetadata`], and
-/// the `capabilities` control-op reply element.
+/// One instrument and its metadata, built by the library from a provider's
+/// [`InstrumentMetadata`]: a catalog row's entry, built from the listing
+/// provider's id and a symbol of its bulk listing (with any capabilities the
+/// provider could populate *cheaply* during the listing); the on-demand
+/// enrichment result, built from the asked instrument; and the
+/// `capabilities` control-op reply element.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentEntry {
