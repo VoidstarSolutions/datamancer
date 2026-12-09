@@ -132,18 +132,9 @@ async fn gaps_reports_uncovered_subranges() {
     let probe = key(EventKind::Bar(BarInterval::OneMinute), 50, 500);
     let gaps = cache.gaps(&probe).await.unwrap();
     let want = vec![
-        GapSpan {
-            from_source_ts: Timestamp(50),
-            to_source_ts: Timestamp(100),
-        },
-        GapSpan {
-            from_source_ts: Timestamp(200),
-            to_source_ts: Timestamp(300),
-        },
-        GapSpan {
-            from_source_ts: Timestamp(400),
-            to_source_ts: Timestamp(500),
-        },
+        GapSpan::new(Timestamp(50), Timestamp(100)),
+        GapSpan::new(Timestamp(200), Timestamp(300)),
+        GapSpan::new(Timestamp(400), Timestamp(500)),
     ];
     assert_eq!(gaps, want);
 
@@ -154,14 +145,8 @@ async fn gaps_reports_uncovered_subranges() {
     assert_eq!(
         gaps,
         vec![
-            GapSpan {
-                from_source_ts: Timestamp(50),
-                to_source_ts: Timestamp(100),
-            },
-            GapSpan {
-                from_source_ts: Timestamp(400),
-                to_source_ts: Timestamp(500),
-            },
+            GapSpan::new(Timestamp(50), Timestamp(100)),
+            GapSpan::new(Timestamp(400), Timestamp(500)),
         ],
     );
 }
@@ -235,13 +220,7 @@ async fn store_claims_exactly_the_key_range_not_the_event_span() {
     // coverage past 200).
     let probe = key(EventKind::Trade, 200, 300);
     let gaps = cache.gaps(&probe).await.unwrap();
-    assert_eq!(
-        gaps,
-        vec![GapSpan {
-            from_source_ts: Timestamp(200),
-            to_source_ts: Timestamp(300),
-        }]
-    );
+    assert_eq!(gaps, vec![GapSpan::new(Timestamp(200), Timestamp(300))]);
 }
 
 #[tokio::test]
@@ -429,10 +408,7 @@ async fn catalog_roundtrips_stored_ranges() {
     assert_eq!(t.event_count, 2);
     assert_eq!(
         t.segments,
-        vec![GapSpan {
-            from_source_ts: Timestamp(100),
-            to_source_ts: Timestamp(400),
-        }]
+        vec![GapSpan::new(Timestamp(100), Timestamp(400))]
     );
     assert!(t.est_bytes.is_some_and(|b| b > 0));
 

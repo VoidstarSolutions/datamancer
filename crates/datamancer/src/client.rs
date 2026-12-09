@@ -924,10 +924,7 @@ fn absorb_drop(pending: &mut Option<PendingGap>, ev: &MarketEvent) {
                 instrument,
                 provider,
                 first_seq: seq,
-                span: GapSpan {
-                    from_source_ts: from,
-                    to_source_ts: to,
-                },
+                span: GapSpan::new(from, to),
             });
         }
     }
@@ -1480,10 +1477,7 @@ impl ClientRing {
                 self.dropped.insert(
                     instrument,
                     DroppedSpan {
-                        span: GapSpan {
-                            from_source_ts: from,
-                            to_source_ts: to,
-                        },
+                        span: GapSpan::new(from, to),
                         first_seq: seq,
                         provider: gap_provider,
                     },
@@ -2529,10 +2523,7 @@ mod live_stats_tests {
             kind: ControlKind::Gap {
                 provider: "t".to_string(),
                 instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(1),
-                    to_source_ts: Timestamp(2),
-                },
+                span: GapSpan::new(Timestamp(1), Timestamp(2)),
             },
         })
     }
@@ -2587,10 +2578,7 @@ mod live_stats_tests {
                         AssetClass::Equity,
                         "X",
                     ),
-                    span: GapSpan {
-                        from_source_ts: Timestamp(i),
-                        to_source_ts: Timestamp(i + 1),
-                    },
+                    span: GapSpan::new(Timestamp(i), Timestamp(i + 1)),
                 },
             }));
         }
@@ -2643,10 +2631,7 @@ mod client_ring_tests {
             kind: ControlKind::Gap {
                 provider: "p".to_string(),
                 instrument: inst(symbol),
-                span: GapSpan {
-                    from_source_ts: Timestamp(from),
-                    to_source_ts: Timestamp(to),
-                },
+                span: GapSpan::new(Timestamp(from), Timestamp(to)),
             },
         })
     }

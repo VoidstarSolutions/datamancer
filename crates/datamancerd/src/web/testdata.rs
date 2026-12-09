@@ -58,10 +58,7 @@ pub(crate) fn snapshot() -> SystemSnapshot {
                 "AAPL".to_string(),
                 EventKind::Bar(BarInterval::OneMinute),
                 Adjustment::All,
-                vec![GapSpan {
-                    from_source_ts: Timestamp(0),
-                    to_source_ts: Timestamp(100),
-                }],
+                vec![GapSpan::new(Timestamp(0), Timestamp(100))],
                 42,
             )
             .with_asset_class(Some(AssetClass::Equity))

@@ -29,6 +29,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`WsClient`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WsConfig {
     /// `ws://host:port` (TLS terminates at a reverse proxy; see the daemon's
     /// security posture).
@@ -50,8 +51,25 @@ pub struct WsConfig {
     pub event_buffer: usize,
 }
 
+impl WsConfig {
+    /// The event buffer bound a new config starts with.
+    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+
+    /// A config for `url` with no auth token and a
+    /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            auth_token: None,
+            event_buffer: Self::DEFAULT_EVENT_BUFFER,
+        }
+    }
+}
+
 /// Transport-layer failures for [`WsClient`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WsClientError {
     #[error("websocket error: {0}")]
     Socket(#[from] tokio_tungstenite::tungstenite::Error),
@@ -426,6 +444,14 @@ impl Client for WsClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ws_config_new_sets_defaults() {
+        let cfg = super::WsConfig::new("ws://127.0.0.1:9001");
+        assert_eq!(cfg.url, "ws://127.0.0.1:9001");
+        assert_eq!(cfg.auth_token, None);
+        assert_eq!(cfg.event_buffer, 8192);
+    }
+
     use super::{WsClient, WsClientError, WsConfig};
     use crate::client::Client;
     use crate::error::ClientError;

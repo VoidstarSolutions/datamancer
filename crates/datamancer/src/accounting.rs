@@ -588,10 +588,7 @@ mod tests {
             &control(ControlKind::Gap {
                 provider: "p".to_string(),
                 instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(1),
-                    to_source_ts: Timestamp(2),
-                },
+                span: GapSpan::new(Timestamp(1), Timestamp(2)),
             }),
             true,
         );

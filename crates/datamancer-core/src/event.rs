@@ -747,13 +747,32 @@ pub enum MarketDataState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GapSpan {
     pub from_source_ts: Timestamp,
     pub to_source_ts: Timestamp,
 }
 
+impl GapSpan {
+    /// The span from `from_source_ts` to `to_source_ts`.
+    #[must_use]
+    pub const fn new(from_source_ts: Timestamp, to_source_ts: Timestamp) -> Self {
+        Self {
+            from_source_ts,
+            to_source_ts,
+        }
+    }
+}
+
 #[cfg(test)]
 mod serde_tests {
+    #[test]
+    fn gap_span_new_holds_both_ends() {
+        let span = GapSpan::new(Timestamp(1), Timestamp(2));
+        assert_eq!(span.from_source_ts, Timestamp(1));
+        assert_eq!(span.to_source_ts, Timestamp(2));
+    }
+
     use super::{
         BarInterval, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId, GapSpan,
         MarketDataState, Seq, Timestamp,

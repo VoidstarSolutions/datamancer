@@ -119,6 +119,7 @@ fn check_version(daemon: &str) -> Result<(), EnsureError> {
 
 /// Parameters for `AppHandle::ensure` (`AppHandle` lands with the facade).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EnsureConfig {
     /// The datamancerd binary to spawn if none is running. Explicit — no
     /// `PATH` search (a bundling app knows its sidecar's location; guessing
@@ -161,8 +162,8 @@ impl EnsureConfig {
             client_name: client_name.into(),
             ready_timeout: Duration::from_secs(10),
             log_path: None,
-            poll_interval: Duration::from_millis(1),
-            event_buffer: 8192,
+            poll_interval: crate::iceoryx2::Iceoryx2Config::DEFAULT_POLL_INTERVAL,
+            event_buffer: crate::DEFAULT_EVENT_BUFFER,
             #[cfg(windows)]
             ws_data_url: None,
         }
@@ -225,13 +226,10 @@ impl AppHandle {
 
         #[cfg(not(windows))]
         {
-            let (client, events) = Iceoryx2Client::connect(Iceoryx2Config {
-                control_socket: socket,
-                client_name: cfg.client_name.clone(),
-                poll_interval: cfg.poll_interval,
-                event_buffer: cfg.event_buffer,
-            })
-            .await?;
+            let mut shm = Iceoryx2Config::new(socket, cfg.client_name.clone());
+            shm.poll_interval = cfg.poll_interval;
+            shm.event_buffer = cfg.event_buffer;
+            let (client, events) = Iceoryx2Client::connect(shm).await?;
             Ok((
                 Self {
                     client,
@@ -253,12 +251,9 @@ impl AppHandle {
                 .ws_data_url
                 .clone()
                 .unwrap_or_else(|| DEFAULT_WS_DATA_ENDPOINT.to_string());
-            let (mut data, events) = WsClient::connect(WsConfig {
-                url,
-                auth_token: None,
-                event_buffer: cfg.event_buffer,
-            })
-            .await?;
+            let mut ws = WsConfig::new(url);
+            ws.event_buffer = cfg.event_buffer;
+            let (mut data, events) = WsClient::connect(ws).await?;
             // Eagerly subscribe to the health push so `watch_health` keeps its
             // `&self`, infallible signature. A subscribe failure degrades to no
             // health (unix contract: a setup failure just ends the stream), it

@@ -1862,10 +1862,7 @@ impl Controller {
             kind: ControlKind::Gap {
                 provider: self.provider.id().to_string(),
                 instrument: self.inner.instrument.clone(),
-                span: GapSpan {
-                    from_source_ts: from,
-                    to_source_ts: to,
-                },
+                span: GapSpan::new(from, to),
             },
         }))
         .await;
@@ -2256,12 +2253,7 @@ impl Controller {
         // concurrent sessions over *overlapping but non-identical* ranges take
         // different slots and may each fetch the overlap — range-precise
         // coalescing is a deliberate non-goal (coverage dedups it next time).
-        let whole_range = || {
-            vec![GapSpan {
-                from_source_ts: from,
-                to_source_ts: to,
-            }]
-        };
+        let whole_range = || vec![GapSpan::new(from, to)];
         let mut fetch_guard = None;
         let mut planned = None;
         let gaps = if options.read_cache {
@@ -2355,10 +2347,7 @@ impl Controller {
             .lock()
             .expect("persistence mutex poisoned");
 
-        let whole = vec![GapSpan {
-            from_source_ts: from,
-            to_source_ts: edge,
-        }];
+        let whole = vec![GapSpan::new(from, edge)];
         let mut pending = EventRing::seam(self.ring_capacity);
         // The live lifecycle anchor is the subscriber refcount. Thread the real
         // removal channel through so a referrer that leaves mid-backfill is
@@ -3212,10 +3201,7 @@ impl EventRing {
                 span.to_source_ts = span.to_source_ts.max(to);
             }
             None => {
-                self.dropped = Some(GapSpan {
-                    from_source_ts: from,
-                    to_source_ts: to,
-                });
+                self.dropped = Some(GapSpan::new(from, to));
             }
         }
     }
@@ -3424,10 +3410,7 @@ mod tile_tests {
     use datamancer_core::{GapSpan, Timestamp};
 
     fn gap(a: i64, b: i64) -> GapSpan {
-        GapSpan {
-            from_source_ts: Timestamp(a),
-            to_source_ts: Timestamp(b),
-        }
+        GapSpan::new(Timestamp(a), Timestamp(b))
     }
 
     fn segs(v: &[Segment]) -> Vec<(char, i64, i64)> {
@@ -3527,10 +3510,7 @@ mod event_ring_tests {
             kind: ControlKind::Gap {
                 provider: "t".to_string(),
                 instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(from),
-                    to_source_ts: Timestamp(to),
-                },
+                span: GapSpan::new(Timestamp(from), Timestamp(to)),
             },
         })
     }

@@ -424,10 +424,7 @@ fn control_from_pod(
             ControlKind::Gap {
                 provider,
                 instrument,
-                span: GapSpan {
-                    from_source_ts: Timestamp(p.a),
-                    to_source_ts: Timestamp(p.b),
-                },
+                span: GapSpan::new(Timestamp(p.a), Timestamp(p.b)),
             }
         }
         x if x == ControlTag::SubscriptionChanged as u8 => {
@@ -564,10 +561,7 @@ mod tests {
             kind: ControlKind::Gap {
                 provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(100),
-                    to_source_ts: Timestamp(200),
-                },
+                span: GapSpan::new(Timestamp(100), Timestamp(200)),
             },
         });
         assert_eq!(round_trip(&ev), ev);
@@ -755,10 +749,7 @@ mod tests {
             kind: ControlKind::Gap {
                 provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(0),
-                    to_source_ts: Timestamp(1),
-                },
+                span: GapSpan::new(Timestamp(0), Timestamp(1)),
             },
         });
         let mut table = SymbolTable::new();

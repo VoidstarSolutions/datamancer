@@ -296,10 +296,7 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
             kind: ControlKind::Gap {
                 provider: provider.clone(),
                 instrument: instrument.clone(),
-                span: GapSpan {
-                    from_source_ts: *from_source_ts,
-                    to_source_ts: *to_source_ts,
-                },
+                span: GapSpan::new(*from_source_ts, *to_source_ts),
             },
         }),
         EventFrame::SubscriptionChanged {
@@ -490,10 +487,7 @@ mod tests {
             kind: ControlKind::Gap {
                 provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(100),
-                    to_source_ts: Timestamp(200),
-                },
+                span: GapSpan::new(Timestamp(100), Timestamp(200)),
             },
         });
         assert_eq!(round_trip(&ev), ev);

@@ -437,10 +437,7 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
     let remaining = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
         remaining,
-        vec![GapSpan {
-            from_source_ts: Timestamp(901),
-            to_source_ts: Timestamp(1000),
-        }]
+        vec![GapSpan::new(Timestamp(901), Timestamp(1000))]
     );
     let _ = session.close().await;
 }
@@ -538,10 +535,7 @@ async fn failed_backfill_gaps_to_the_live_edge_and_live_continues() {
     let remaining = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
         remaining,
-        vec![GapSpan {
-            from_source_ts: Timestamp(601),
-            to_source_ts: Timestamp(1000),
-        }]
+        vec![GapSpan::new(Timestamp(601), Timestamp(1000))]
     );
     let _ = session.close().await;
 }

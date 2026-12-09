@@ -479,10 +479,7 @@ fn gap(symbol: &str) -> MarketEvent {
         kind: ControlKind::Gap {
             provider: "fake".to_string(),
             instrument: inst(symbol),
-            span: GapSpan {
-                from_source_ts: Timestamp(1),
-                to_source_ts: Timestamp(4),
-            },
+            span: GapSpan::new(Timestamp(1), Timestamp(4)),
         },
     })
 }

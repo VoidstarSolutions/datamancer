@@ -80,13 +80,13 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse()?;
 
-    let (mut client, mut events) = Iceoryx2Client::connect(Iceoryx2Config {
-        control_socket: args.socket.clone(),
-        client_name: format!("backfill-tape-{}", std::process::id()),
-        poll_interval: Duration::from_millis(5),
-        event_buffer: 65_536,
-    })
-    .await?;
+    let mut config = Iceoryx2Config::new(
+        args.socket.clone(),
+        format!("backfill-tape-{}", std::process::id()),
+    );
+    config.poll_interval = Duration::from_millis(5);
+    config.event_buffer = 65_536;
+    let (mut client, mut events) = Iceoryx2Client::connect(config).await?;
 
     let requested_at = wall_clock_ns();
     let from = args

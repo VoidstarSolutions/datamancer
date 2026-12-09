@@ -309,10 +309,10 @@ async fn ws_client_passes_the_exercise() {
     let daemon = spawn_daemon(dir.path(), 19021).await;
 
     exercise::<datamancer_client::ws::WsClient>(
-        datamancer_client::ws::WsConfig {
-            url: daemon.ws_url(),
-            auth_token: None,
-            event_buffer: 256,
+        {
+            let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url());
+            config.event_buffer = 256;
+            config
         },
         false,
     )
@@ -327,11 +327,14 @@ async fn iceoryx2_client_passes_the_exercise() {
     let daemon = spawn_daemon(dir.path(), 19022).await;
 
     exercise::<datamancer_client::iceoryx2::Iceoryx2Client>(
-        datamancer_client::iceoryx2::Iceoryx2Config {
-            control_socket: daemon.uds_path(),
-            client_name: "exercise-iceoryx2".to_string(),
-            poll_interval: Duration::from_millis(5),
-            event_buffer: 256,
+        {
+            let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(
+                daemon.uds_path(),
+                "exercise-iceoryx2",
+            );
+            config.poll_interval = Duration::from_millis(5);
+            config.event_buffer = 256;
+            config
         },
         true,
     )

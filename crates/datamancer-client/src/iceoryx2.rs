@@ -39,6 +39,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`Iceoryx2Client`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Iceoryx2Config {
     /// Path to datamancerd's UDS control socket.
     pub control_socket: PathBuf,
@@ -51,8 +52,30 @@ pub struct Iceoryx2Config {
     pub event_buffer: usize,
 }
 
+impl Iceoryx2Config {
+    /// The sleep between empty shm polls a new config starts with.
+    pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+    /// The event buffer bound a new config starts with.
+    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+
+    /// A config for `client_name` on `control_socket`, polling every
+    /// [`Self::DEFAULT_POLL_INTERVAL`] with a
+    /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    #[must_use]
+    pub fn new(control_socket: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
+        Self {
+            control_socket: control_socket.into(),
+            client_name: client_name.into(),
+            poll_interval: Self::DEFAULT_POLL_INTERVAL,
+            event_buffer: Self::DEFAULT_EVENT_BUFFER,
+        }
+    }
+}
+
 /// Transport-layer failures for [`Iceoryx2Client`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Iceoryx2ClientError {
     /// Control socket I/O failure.
     #[error("control socket i/o: {0}")]
@@ -848,6 +871,15 @@ impl Iceoryx2Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iceoryx2_config_new_sets_defaults() {
+        let cfg = super::Iceoryx2Config::new("/tmp/d.sock", "me");
+        assert_eq!(cfg.control_socket, std::path::PathBuf::from("/tmp/d.sock"));
+        assert_eq!(cfg.client_name, "me");
+        assert_eq!(cfg.poll_interval, std::time::Duration::from_millis(1));
+        assert_eq!(cfg.event_buffer, 8192);
+    }
+
     #[cfg(unix)]
     use super::Iceoryx2ClientError;
     #[cfg(unix)]

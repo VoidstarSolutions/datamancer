@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 
 mod client;
+
+/// The local event buffer bound every client config starts with.
+#[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
+pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
 
 #[cfg(feature = "app")]

@@ -974,11 +974,8 @@ async fn connect_ws(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let config = WsConfig {
-            url: format!("ws://127.0.0.1:{port}/"),
-            auth_token: None,
-            event_buffer: 256,
-        };
+        let mut config = WsConfig::new(format!("ws://127.0.0.1:{port}/"));
+        config.event_buffer = 256;
         match WsClient::connect(config).await {
             Ok(connected) => return connected,
             Err(_) if Instant::now() < deadline => {
@@ -2315,14 +2312,11 @@ async fn streaming_client(
     use datamancer_client::Client as _;
     use futures::StreamExt as _;
 
-    let (mut client, mut events) = datamancer_client::iceoryx2::Iceoryx2Client::connect(
-        datamancer_client::iceoryx2::Iceoryx2Config {
-            control_socket: daemon.socket().to_path_buf(),
-            client_name: name.to_string(),
-            poll_interval: Duration::from_millis(1),
-            event_buffer: 256,
-        },
-    )
+    let (mut client, mut events) = datamancer_client::iceoryx2::Iceoryx2Client::connect({
+        let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(daemon.socket(), name);
+        config.event_buffer = 256;
+        config
+    })
     .await
     .expect("connect");
     let spec: datamancer_client::spec::SubscriptionSpec = serde_json::from_str(

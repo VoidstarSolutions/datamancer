@@ -300,10 +300,7 @@ impl HistoricalCache for TursoCache {
         Ok(doc
             .gaps_within(key.from.0, key.to.0)
             .into_iter()
-            .map(|(a, b)| GapSpan {
-                from_source_ts: Timestamp(a),
-                to_source_ts: Timestamp(b),
-            })
+            .map(|(a, b)| GapSpan::new(Timestamp(a), Timestamp(b)))
             .collect())
     }
 
@@ -367,10 +364,7 @@ impl HistoricalCache for TursoCache {
                     adjustment,
                     segments
                         .into_iter()
-                        .map(|(a, b)| GapSpan {
-                            from_source_ts: Timestamp(a),
-                            to_source_ts: Timestamp(b),
-                        })
+                        .map(|(a, b)| GapSpan::new(Timestamp(a), Timestamp(b)))
                         .collect(),
                     event_count,
                 )
