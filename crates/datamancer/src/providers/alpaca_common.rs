@@ -34,9 +34,11 @@ pub(super) fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Optio
 /// A symbol with the shape of an Alpaca symbol: a stock symbol (`AAPL`,
 /// `BRK.B`) is one segment, a crypto pair (`BTC/USD`) two segments joined by
 /// one `/`, and every segment is non-empty, neither `.` nor `..`, and only
-/// ASCII letters, digits, `.` and `-`. Each feed takes only its own shape,
-/// so a pair is never sent to the stock feed nor a stock symbol to the
-/// crypto feed.
+/// ASCII capital letters, digits, `.` and `-`. Each feed takes only its own
+/// shape, so a pair is never sent to the stock feed nor a stock symbol to the
+/// crypto feed. Alpaca names every symbol in capitals and its stream answers
+/// in capitals, so a lowercase symbol would subscribe and then hear nothing;
+/// it is refused instead.
 ///
 /// Every Alpaca request takes its symbol as this type, so none reaches a
 /// request unchecked. Alpaca's REST client puts some symbols into a URL path
@@ -70,14 +72,14 @@ impl<'a> AlpacaSymbol<'a> {
 }
 
 /// Whether `segment` is one segment of an Alpaca symbol: non-empty, neither
-/// `.` nor `..`, and only ASCII letters, digits, `.` and `-`.
+/// `.` nor `..`, and only ASCII capital letters, digits, `.` and `-`.
 fn is_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment != "."
         && segment != ".."
         && segment
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
 /// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
@@ -445,7 +447,7 @@ pub(super) mod tests {
             .provider_arc(provider)
             .build()
             .expect("build");
-        for symbol in ["*", "../v2", "A B"] {
+        for symbol in ["*", "../v2", "A B", "aapl", "btc/usd"] {
             let err = dm
                 .client_session()
                 .subscribe(
@@ -527,6 +529,18 @@ pub(super) mod tests {
     fn envelope(code: u16) -> StreamError {
         serde_json::from_value(serde_json::json!({ "code": code, "msg": "refused" }))
             .expect("a streaming error envelope")
+    }
+
+    /// Alpaca names every symbol in capitals and its stream answers in
+    /// capitals, so a lowercase symbol would subscribe and then hear nothing.
+    #[test]
+    fn a_symbol_with_a_lowercase_letter_is_refused() {
+        for bad in ["aapl", "Aapl", "brk.b"] {
+            assert_eq!(AlpacaSymbol::stock(bad), None, "{bad} passed as a stock");
+        }
+        for bad in ["btc/usd", "BTC/usd", "btc/USD"] {
+            assert_eq!(AlpacaSymbol::pair(bad), None, "{bad} passed as a pair");
+        }
     }
 
     #[test]
