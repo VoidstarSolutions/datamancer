@@ -37,12 +37,12 @@ pub enum WsRequest {
     Instruments {
         id: u64,
         #[serde(default)]
-        provider: Option<String>,
+        provider: Option<datamancer_core::ProviderId>,
     },
     /// On-demand per-instrument capabilities for a named provider's symbols.
     Capabilities {
         id: u64,
-        provider: String,
+        provider: datamancer_core::ProviderId,
         #[serde(default)]
         symbols: Vec<String>,
     },
@@ -310,7 +310,7 @@ mod tests {
             serde_json::from_str(r#"{"id":4,"op":"instruments","provider":"alpaca-crypto"}"#)
                 .unwrap();
         assert!(
-            matches!(&req, WsRequest::Instruments { id: 4, provider: Some(p) } if p == "alpaca-crypto")
+            matches!(&req, WsRequest::Instruments { id: 4, provider: Some(p) } if p.as_str() == "alpaca-crypto")
         );
         let all: WsRequest = serde_json::from_str(r#"{"id":5,"op":"instruments"}"#).unwrap();
         assert!(matches!(
@@ -331,7 +331,7 @@ mod tests {
         assert!(matches!(
             &req,
             WsRequest::Capabilities { id: 9, provider, symbols }
-                if provider == "alpaca" && symbols == &["AAPL", "MSFT"]
+                if provider.as_str() == "alpaca" && symbols == &["AAPL", "MSFT"]
         ));
         assert_eq!(req.id(), 9);
     }

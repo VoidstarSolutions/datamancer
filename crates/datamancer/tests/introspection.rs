@@ -80,14 +80,14 @@ fn auth_snap(snap: &datamancer_core::SystemSnapshot, symbol: &str) -> Authoritat
 // ---------------------------------------------------------------------------
 
 struct ServingProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
 }
 
 #[async_trait]
 impl Provider for ServingProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -150,7 +150,7 @@ impl LiveHandle for NoopLive {
 #[tokio::test]
 async fn provider_accounting_counts_fetches() {
     let provider = ServingProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         data: vec![bar("AAPL", 100, 1.0)],
     };
     let dm = Datamancer::builder()
@@ -184,7 +184,7 @@ async fn provider_accounting_counts_fetches() {
 // ---------------------------------------------------------------------------
 
 struct GatedProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
@@ -192,8 +192,8 @@ struct GatedProvider {
 
 #[async_trait]
 impl Provider for GatedProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -233,7 +233,7 @@ async fn provider_accounting_counts_coalesced_fetches() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (release_tx, release_rx) = watch::channel(false);
     let provider = GatedProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         data: vec![bar("AAPL", 100, 1.0), bar("AAPL", 200, 2.0)],
         started: started.clone(),
         release: release_rx,
@@ -304,7 +304,7 @@ struct Shared {
 }
 
 struct LiveProvider {
-    id: String,
+    id: ProviderId,
     shared: Arc<Mutex<Shared>>,
     live_starts: Arc<AtomicUsize>,
     /// When set, `fetch_history` parks until released, so a creation-time
@@ -339,11 +339,11 @@ impl LiveCtrl {
 }
 
 impl LiveProvider {
-    fn new(id: &str) -> (Arc<Self>, LiveCtrl) {
+    fn new(id: &'static str) -> (Arc<Self>, LiveCtrl) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         (
             Arc::new(Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 shared: shared.clone(),
                 live_starts: Arc::new(AtomicUsize::new(0)),
                 fetch_gate: None,
@@ -355,13 +355,13 @@ impl LiveProvider {
 
     /// A provider whose backfill fetch parks until `FetchGate::release` sends
     /// `true`; `FetchGate::started` fires once the fetch is parked.
-    fn gated(id: &str) -> (Arc<Self>, LiveCtrl, FetchGate) {
+    fn gated(id: &'static str) -> (Arc<Self>, LiveCtrl, FetchGate) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let started = Arc::new(tokio::sync::Notify::new());
         let (release, gate) = watch::channel(false);
         (
             Arc::new(Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 shared: shared.clone(),
                 live_starts: Arc::new(AtomicUsize::new(0)),
                 fetch_gate: Some(gate),
@@ -375,8 +375,8 @@ impl LiveProvider {
 
 #[async_trait]
 impl Provider for LiveProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -389,7 +389,7 @@ impl Provider for LiveProvider {
                 rx_ts: Timestamp(0),
                 seq: Seq(0),
                 kind: ControlKind::ProviderConnected {
-                    provider: self.id.clone(),
+                    provider: self.id.to_string(),
                 },
             }))
             .await;
@@ -952,8 +952,8 @@ struct RefusingLive {
 
 #[async_trait]
 impl Provider for RefusingProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1070,8 +1070,8 @@ struct RefusesUnsubscribe {
 
 #[async_trait]
 impl Provider for RefusesUnsubscribe {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1354,13 +1354,13 @@ async fn snapshot_does_not_block_under_load() {
 // ---------------------------------------------------------------------------
 
 struct DisabledProvider {
-    id: String,
+    id: ProviderId,
 }
 
 #[async_trait]
 impl Provider for DisabledProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn enabled(&self) -> bool {
         false
@@ -1384,7 +1384,7 @@ impl Provider for DisabledProvider {
 async fn snapshot_reflects_provider_enabled_false() {
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(DisabledProvider {
-            id: "fake".to_string(),
+            id: ProviderId::from_static("fake"),
         }))
         .build()
         .unwrap();
@@ -1413,15 +1413,15 @@ async fn snapshot_reflects_provider_enabled_true_by_default() {
 // ---------------------------------------------------------------------------
 
 struct GatedBackfillProvider {
-    id: String,
+    id: ProviderId,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
 }
 
 #[async_trait]
 impl Provider for GatedBackfillProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1448,7 +1448,7 @@ async fn snapshot_reflects_backfilling_flag_while_seam_pending() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (release_tx, release_rx) = watch::channel(false);
     let provider = GatedBackfillProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         started: started.clone(),
         release: release_rx,
     };
@@ -1524,8 +1524,8 @@ struct FlakyHistoryProvider {
 
 #[async_trait]
 impl Provider for FlakyHistoryProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1744,8 +1744,8 @@ impl LiveHandle for PickyLive {
 
 #[async_trait]
 impl Provider for PickyLiveProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true

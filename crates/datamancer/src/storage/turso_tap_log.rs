@@ -187,7 +187,12 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
                 "skipping streams row whose shard_table is not a generated tap_N name");
             continue;
         }
-        let instrument = Instrument::new(ProviderId::new(provider), asset, &symbol);
+        let Ok(provider_id) = provider.parse::<ProviderId>() else {
+            tracing::warn!(provider = %provider, symbol = %symbol,
+                "skipping streams row whose provider is not a well-formed id");
+            continue;
+        };
+        let instrument = Instrument::new(provider_id, asset, &symbol);
         registry.push((instrument, kind, shard_table));
     }
     Ok(registry)

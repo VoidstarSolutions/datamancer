@@ -48,8 +48,8 @@ impl LiveHandle for NoopHandle {
 
 #[async_trait]
 impl Provider for SurfaceFake {
-    fn id(&self) -> &str {
-        self.id
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(self.id)
     }
 
     fn enabled(&self) -> bool {
@@ -287,8 +287,8 @@ struct RecordingFake {
 
 #[async_trait]
 impl Provider for RecordingFake {
-    fn id(&self) -> &str {
-        self.id
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(self.id)
     }
 
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, surface: Surface) -> bool {
@@ -655,8 +655,8 @@ impl GatedFake {
 
 #[async_trait]
 impl Provider for GatedFake {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
 
     fn enabled(&self) -> bool {

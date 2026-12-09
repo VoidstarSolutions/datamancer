@@ -32,7 +32,7 @@ struct FakeState {
 /// tests can push live events mid-backfill); `fail_at` aborts the fetch upon
 /// reaching the first event with `source_ts >= fail_at`.
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     state: Arc<Mutex<FakeState>>,
     fetched: Arc<StdMutex<Vec<(i64, i64)>>>,
     gate: Option<Arc<Notify>>,
@@ -51,13 +51,13 @@ struct FakeHandles {
 }
 
 impl FakeProvider {
-    fn new(id: &str) -> (Self, FakeHandles) {
+    fn new(id: &'static str) -> (Self, FakeHandles) {
         let state = Arc::new(Mutex::new(FakeState::default()));
         let fetched = Arc::new(StdMutex::new(Vec::new()));
         let acked_at = Arc::new(StdMutex::new(None));
         (
             Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 state: state.clone(),
                 fetched: fetched.clone(),
                 gate: None,
@@ -118,8 +118,8 @@ impl FakeHandles {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -155,7 +155,7 @@ impl Provider for FakeProvider {
                 && ts >= fail
             {
                 return Err(datamancer::Error::Provider {
-                    provider: self.id.clone(),
+                    provider: self.id.to_string(),
                     message: "synthetic mid-fetch failure".to_string(),
                 });
             }

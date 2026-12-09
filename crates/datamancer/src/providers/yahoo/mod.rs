@@ -430,8 +430,8 @@ impl From<FetchError> for Error {
 
 #[async_trait]
 impl Provider for YahooProvider {
-    fn id(&self) -> &str {
-        PROVIDER_ID
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER_ID)
     }
 
     fn supports(&self, _instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {

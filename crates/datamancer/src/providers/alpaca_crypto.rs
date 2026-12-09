@@ -318,8 +318,8 @@ impl AlpacaCryptoProvider {
 
 #[async_trait]
 impl Provider for AlpacaCryptoProvider {
-    fn id(&self) -> &str {
-        PROVIDER_ID
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER_ID)
     }
 
     fn enabled(&self) -> bool {

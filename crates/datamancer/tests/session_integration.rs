@@ -41,17 +41,17 @@ struct FakeProviderState {
 }
 
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     state: Arc<Mutex<FakeProviderState>>,
     closed: Arc<AtomicBool>,
 }
 
 impl FakeProvider {
-    fn new(id: &str) -> (Arc<Self>, FakeController) {
+    fn new(id: &'static str) -> (Arc<Self>, FakeController) {
         let state = Arc::new(Mutex::new(FakeProviderState::default()));
         let closed = Arc::new(AtomicBool::new(false));
         let provider = Arc::new(Self {
-            id: id.to_string(),
+            id: ProviderId::from_static(id),
             state: state.clone(),
             closed: closed.clone(),
         });
@@ -100,8 +100,8 @@ impl FakeController {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -130,7 +130,7 @@ impl Provider for FakeProvider {
         }
         if let Some(message) = history_error {
             return Err(datamancer::Error::Provider {
-                provider: self.id.clone(),
+                provider: self.id.to_string(),
                 message,
             });
         }
@@ -214,6 +214,23 @@ fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn the_builder_refuses_two_providers_with_one_id() {
+    let (first, _first_ctrl) = FakeProvider::new("fake");
+    let (second, _second_ctrl) = FakeProvider::new("fake");
+    let Err(err) = Datamancer::builder()
+        .provider_arc(first)
+        .provider_arc(second)
+        .build()
+    else {
+        panic!("two providers sharing an id must be refused");
+    };
+    assert!(
+        matches!(&err, datamancer::Error::Config(why) if why.contains("duplicate provider id: fake")),
+        "{err}"
+    );
+}
 
 #[tokio::test]
 async fn live_session_assigns_monotonic_seq_and_passes_events_through() {

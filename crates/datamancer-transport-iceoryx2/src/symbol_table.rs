@@ -45,11 +45,14 @@ impl SymbolId {
 
 /// Error decoding an announcement's encoded instrument tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymbolDecodeError {
     /// The encoded tuple did not have exactly three `\x1f`-separated fields.
     MalformedTuple,
     /// The asset-class field was not a recognized variant.
     UnknownAssetClass,
+    /// The provider field was not a well-formed provider id.
+    InvalidProvider,
     /// The encoded bytes were not valid UTF-8.
     InvalidUtf8,
 }
@@ -59,6 +62,7 @@ impl std::fmt::Display for SymbolDecodeError {
         match self {
             Self::MalformedTuple => f.write_str("malformed instrument tuple"),
             Self::UnknownAssetClass => f.write_str("unknown asset class"),
+            Self::InvalidProvider => f.write_str("invalid provider id in instrument tuple"),
             Self::InvalidUtf8 => f.write_str("invalid utf-8 in instrument tuple"),
         }
     }
@@ -106,7 +110,9 @@ fn decode_instrument(bytes: &[u8]) -> Result<Instrument, SymbolDecodeError> {
         return Err(SymbolDecodeError::MalformedTuple);
     }
     Ok(Instrument::new(
-        ProviderId::new(provider),
+        provider
+            .parse::<ProviderId>()
+            .map_err(|_| SymbolDecodeError::InvalidProvider)?,
         asset_class
             .parse()
             .map_err(|_| SymbolDecodeError::UnknownAssetClass)?,
@@ -248,6 +254,14 @@ mod tests {
         decode_instrument, encode_instrument,
     };
     use datamancer_core::{AssetClass, Instrument, ProviderId};
+
+    #[test]
+    fn an_announcement_with_an_invalid_provider_is_refused() {
+        assert_eq!(
+            decode_instrument(b"Alpaca\x1fequity\x1fAAPL"),
+            Err(super::SymbolDecodeError::InvalidProvider)
+        );
+    }
 
     fn inst(symbol: &str) -> Instrument {
         Instrument::new(

@@ -64,11 +64,11 @@ pub enum Request {
     /// prefer the filter).
     Instruments {
         #[serde(default)]
-        provider: Option<String>,
+        provider: Option<datamancer_core::ProviderId>,
     },
     /// On-demand per-instrument capabilities for a named provider's symbols.
     Capabilities {
-        provider: String,
+        provider: datamancer_core::ProviderId,
         #[serde(default)]
         symbols: Vec<String>,
     },
@@ -619,7 +619,7 @@ mod tests {
         let filtered: Request =
             serde_json::from_str(r#"{"op":"instruments","provider":"alpaca-crypto"}"#).unwrap();
         assert!(
-            matches!(filtered, Request::Instruments { provider: Some(p) } if p == "alpaca-crypto")
+            matches!(filtered, Request::Instruments { provider: Some(p) } if p.as_str() == "alpaca-crypto")
         );
         let all: Request = serde_json::from_str(r#"{"op":"instruments"}"#).unwrap();
         assert!(matches!(all, Request::Instruments { provider: None }));
@@ -752,7 +752,7 @@ mod tests {
         assert!(matches!(
             &req,
             Request::Capabilities { provider, symbols }
-                if provider == "alpaca" && symbols == &["AAPL", "MSFT"]
+                if provider.as_str() == "alpaca" && symbols == &["AAPL", "MSFT"]
         ));
     }
 

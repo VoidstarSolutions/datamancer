@@ -331,11 +331,16 @@ impl HistoricalCache for TursoCache {
                     continue;
                 }
             };
+            let Ok(provider_id) = provider.parse::<ProviderId>() else {
+                tracing::warn!(provider = %provider, symbol = %symbol,
+                    "skipping coverage row whose provider is not a well-formed id");
+                continue;
+            };
             let event_count = event_count.cast_unsigned();
             let est_bytes = Some(event_count.saturating_mul(Self::bytes_per_row(kind)));
             entries.push(
                 CacheCatalogEntry::new(
-                    ProviderId::new(provider),
+                    provider_id,
                     symbol,
                     kind,
                     adjustment,

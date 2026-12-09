@@ -39,8 +39,8 @@ struct FloodingHub {
 
 #[async_trait]
 impl Provider for FloodingHub {
-    fn id(&self) -> &'static str {
-        "hub"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("hub")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true

@@ -57,8 +57,8 @@ struct SyntheticProvider {
 
 #[async_trait]
 impl Provider for SyntheticProvider {
-    fn id(&self) -> &str {
-        PROVIDER
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER)
     }
     fn supports(&self, _instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {
         kind == EventKind::Trade

@@ -52,7 +52,7 @@ struct Shared {
 }
 
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     shared: Arc<Mutex<Shared>>,
     /// When false, suppress `ProviderConnected` / `SubscriptionChanged` so a
     /// test can reason about a data-only stream.
@@ -70,13 +70,13 @@ struct Ctrl {
 }
 
 impl FakeProvider {
-    fn new(id: &str, chatty: bool) -> (Arc<Self>, Ctrl) {
+    fn new(id: &'static str, chatty: bool) -> (Arc<Self>, Ctrl) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let live_starts = Arc::new(AtomicUsize::new(0));
         let unsubscribes = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(Self {
-            id: id.to_string(),
+            id: ProviderId::from_static(id),
             shared: shared.clone(),
             chatty,
             live_starts: live_starts.clone(),
@@ -141,8 +141,8 @@ impl Ctrl {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -156,13 +156,13 @@ impl Provider for FakeProvider {
                     rx_ts: Timestamp(0),
                     seq: Seq(0),
                     kind: ControlKind::ProviderConnected {
-                        provider: self.id.clone(),
+                        provider: self.id.to_string(),
                     },
                 }))
                 .await;
         }
         Ok(Box::new(FakeLiveHandle {
-            id: self.id.clone(),
+            id: self.id.to_string(),
             shared: self.shared.clone(),
             sink,
             chatty: self.chatty,
@@ -181,7 +181,7 @@ impl Provider for FakeProvider {
             shared.fetches += 1;
             if let Some(message) = shared.history_error.clone() {
                 return Err(datamancer::Error::Provider {
-                    provider: self.id.clone(),
+                    provider: self.id.to_string(),
                     message,
                 });
             }

@@ -24,7 +24,7 @@ use crate::{
     adjustment::Adjustment,
     error::Result,
     event::{EventKind, MarketEvent, Surface, Timestamp},
-    instrument::Instrument,
+    instrument::{Instrument, ProviderId},
 };
 
 /// One configured upstream source of market data.
@@ -35,9 +35,12 @@ use crate::{
 /// [`ControlKind::subscription_error`](crate::ControlKind::subscription_error).
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
-    /// Stable identifier for this provider (e.g. `"alpaca"`). Used in
-    /// configuration, control events, and storage keys.
-    fn id(&self) -> &str;
+    /// Stable identifier for this provider (e.g. `"alpaca"`). It names the
+    /// provider in every [`Instrument`] and key: configuration, control
+    /// events, and storage keys. See [`ProviderId`] for its form; a provider
+    /// with a constant id returns [`ProviderId::from_static`], which costs
+    /// nothing.
+    fn id(&self) -> ProviderId;
 
     /// Whether this provider can serve `kind` for `instrument` on `surface`.
     /// Datamancer asks the provider an instrument names; a provider that
@@ -294,7 +297,7 @@ mod tests {
     use crate::{
         error::Result,
         event::{EventKind, MarketEvent, Surface},
-        instrument::Instrument,
+        instrument::{Instrument, ProviderId},
     };
     use async_trait::async_trait;
     use tokio::sync::mpsc;
@@ -303,12 +306,8 @@ mod tests {
 
     #[async_trait]
     impl Provider for BareProvider {
-        #[allow(
-            clippy::unnecessary_literal_bound,
-            reason = "trait signature fixes the return type to &str"
-        )]
-        fn id(&self) -> &str {
-            "bare"
+        fn id(&self) -> ProviderId {
+            ProviderId::from_static("bare")
         }
         fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
             false

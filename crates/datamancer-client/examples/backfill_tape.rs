@@ -67,7 +67,8 @@ use datamancer_client::Client;
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 use datamancer_client::spec::SubscriptionSpec;
 use datamancer_core::{
-    AssetClass, ControlKind, EventKind, Instrument, MarketEvent, Seq, Subscribed, Timestamp,
+    AssetClass, ControlKind, EventKind, Instrument, MarketEvent, ProviderId, Seq, Subscribed,
+    Timestamp,
 };
 use futures::StreamExt as _;
 
@@ -98,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(Timestamp)
         .ok_or_else(|| format!("lookback of {} s is out of range\n{USAGE}", args.lookback_s))?;
     let instrument = Instrument::new(
-        args.provider.clone(),
+        args.provider.parse::<ProviderId>()?,
         args.asset_class,
         args.symbol.as_str(),
     );

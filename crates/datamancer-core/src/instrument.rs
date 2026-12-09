@@ -18,35 +18,56 @@ use crate::{EventKind, Surface};
 ///
 /// Matches the value returned by [`crate::Provider::id`]. The `Cow`
 /// representation keeps the common case — a static provider constant such as
-/// `"alpaca"` — zero-allocation while still supporting runtime-constructed
-/// ids for multi-tenant deployments and test fakes.
+/// `"alpaca"` — zero-allocation while still supporting runtime-read ids.
 ///
-/// A provider id is meant to be 1 to 32 lowercase ASCII letters, ASCII digits
-/// or `-`, neither starting nor ending with `-`, and [`FromStr`] is the way
-/// in that checks it. [`ProviderId::new`],
-/// [`ProviderId::from_static`], the `From` conversions and deserializing
-/// still accept any text, so a value of this type is not yet proof of the
-/// form: code that depends on it parses, or checks again. The open ways in
-/// are to become checked too; new code should parse.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// A provider id is 1 to 32 lowercase ASCII letters, ASCII digits or `-`,
+/// neither starting nor ending with `-`. Every way in checks that form:
+/// [`FromStr`] and [`TryFrom<String>`] return an error, deserializing fails,
+/// and [`ProviderId::from_static`] (and `From<&'static str>`, which calls it)
+/// panics, at compile time when called in a `const`. So a value of this type
+/// is proof of the form, and its text never holds a `:`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct ProviderId(Cow<'static, str>);
 
 impl ProviderId {
-    /// The most bytes a checked provider id has.
-    const MAX_CHECKED_LEN: usize = 32;
+    /// The most bytes a provider id has.
+    const MAX_LEN: usize = 32;
 
-    /// Construct from a `'static` string. `const`-callable for top-level
-    /// provider constants.
-    #[must_use]
-    pub const fn from_static(id: &'static str) -> Self {
-        Self(Cow::Borrowed(id))
+    /// Whether `id` has the form every provider id has.
+    const fn well_formed(id: &str) -> bool {
+        let bytes = id.as_bytes();
+        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
+            return false;
+        }
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
-    /// Construct from an owned string. Use this for ids produced at runtime
-    /// (e.g. parsed configuration).
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(Cow::Owned(id.into()))
+    /// Construct from a `'static` string, such as a provider's constant.
+    ///
+    /// # Panics
+    ///
+    /// When `id` does not have the form [`ProviderId`] states; in a `const`
+    /// that is a compile error.
+    #[must_use]
+    pub const fn from_static(id: &'static str) -> Self {
+        assert!(
+            Self::well_formed(id),
+            "a provider id is 1 to 32 lowercase ASCII letters, digits or '-', \
+             and neither starts nor ends with '-'"
+        );
+        Self(Cow::Borrowed(id))
     }
 
     #[must_use]
@@ -62,8 +83,7 @@ impl fmt::Display for ProviderId {
     }
 }
 
-/// The text is not a well-formed provider id: see [`ProviderId`]'s
-/// [`FromStr`].
+/// The text is not a well-formed provider id: see [`ProviderId`].
 /// It does not carry the text it refused, as [`std::num::ParseIntError`] does
 /// not: report it beside the input.
 #[non_exhaustive]
@@ -74,41 +94,57 @@ impl fmt::Display for ProviderId {
 )]
 pub struct InvalidProviderId;
 
-/// Reads a provider id, checking its form.
-///
-/// The text must fit the form [`ProviderId`] states. This is the checked way
-/// in; [`ProviderId::new`] and [`ProviderId::from_static`] accept any text.
-/// The id holds its own copy of the text.
+/// Reads a provider id, checking its form. The id holds its own copy of the
+/// text.
 ///
 /// # Errors
 ///
-/// [`InvalidProviderId`] if the text does not fit that form.
+/// [`InvalidProviderId`] if the text does not have the form [`ProviderId`]
+/// states.
 impl FromStr for ProviderId {
     type Err = InvalidProviderId;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let well_formed = (1..=Self::MAX_CHECKED_LEN).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !s.starts_with('-')
-            && !s.ends_with('-');
-        if well_formed {
-            Ok(Self::new(s))
+        s.to_owned().try_into()
+    }
+}
+
+/// Takes the text as the id, checking its form.
+///
+/// # Errors
+///
+/// [`InvalidProviderId`] if the text does not have the form [`ProviderId`]
+/// states.
+impl TryFrom<String> for ProviderId {
+    type Error = InvalidProviderId;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        if Self::well_formed(&s) {
+            Ok(Self(Cow::Owned(s)))
         } else {
             Err(InvalidProviderId)
         }
     }
 }
 
+/// Calls [`ProviderId::from_static`].
+///
+/// # Panics
+///
+/// When the text does not have the form [`ProviderId`] states.
 impl From<&'static str> for ProviderId {
     fn from(s: &'static str) -> Self {
         Self::from_static(s)
     }
 }
 
-impl From<String> for ProviderId {
-    fn from(s: String) -> Self {
-        Self::new(s)
+/// Reads the text and checks its form; a malformed id fails to deserialize.
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::try_from(text.clone()).map_err(|e| {
+            serde::de::Error::custom(format_args!("invalid provider id `{text}`: {e}"))
+        })
     }
 }
 
@@ -455,6 +491,22 @@ impl InstrumentEntry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_id_with_uppercase_fails_to_deserialize() {
+        use super::ProviderId;
+        assert!(serde_json::from_str::<ProviderId>("\"Alpaca\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<ProviderId>("\"alpaca\"").unwrap(),
+            ProviderId::from_static("alpaca")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "provider id")]
+    fn from_static_refuses_a_malformed_id() {
+        let _ = super::ProviderId::from_static("Alpaca");
+    }
+
     #[test]
     fn asset_class_serializes_as_its_text() {
         use super::AssetClass;
@@ -830,7 +882,7 @@ mod tests {
         ] {
             let id: ProviderId = text.parse().unwrap();
             assert_eq!(id.as_str(), text);
-            assert_eq!(id, ProviderId::new(text));
+            assert_eq!(id, ProviderId::try_from(text.to_string()).unwrap());
         }
     }
 
@@ -864,11 +916,5 @@ mod tests {
             "a provider id is 1 to 32 lowercase ASCII letters, digits or '-', \
              and neither starts nor ends with '-'"
         );
-    }
-
-    #[test]
-    fn the_open_constructors_accept_any_text() {
-        assert_eq!(ProviderId::new("Not Checked").as_str(), "Not Checked");
-        assert_eq!(ProviderId::from_static("").as_str(), "");
     }
 }

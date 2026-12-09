@@ -30,7 +30,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Control, ControlKind, DisconnectCause, Error, EventKind, HistoryRequest, Instrument,
-    LiveHandle, MarketEvent, Price, Provider, Quantity, Result, Seq, Surface, Timestamp, Trade,
+    LiveHandle, MarketEvent, Price, Provider, ProviderId, Quantity, Result, Seq, Surface,
+    Timestamp, Trade,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -130,8 +131,8 @@ fn wall_clock() -> Timestamp {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn id(&self) -> &str {
-        PROVIDER_ID
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER_ID)
     }
 
     fn enabled(&self) -> bool {

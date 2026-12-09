@@ -694,7 +694,7 @@ impl Client for Iceoryx2Client {
         let reply = self
             .control
             .request(&Request::Instruments {
-                provider: provider.map(|p| p.as_str().to_string()),
+                provider: provider.cloned(),
             })
             .await
             .map_err(ClientError::Transport)?;
@@ -718,7 +718,7 @@ impl Client for Iceoryx2Client {
         let reply = self
             .control
             .request(&Request::Capabilities {
-                provider: provider.as_str().to_string(),
+                provider: provider.clone(),
                 symbols: symbols.to_vec(),
             })
             .await

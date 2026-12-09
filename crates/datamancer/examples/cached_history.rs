@@ -64,8 +64,8 @@ impl SyntheticProvider {
 
 #[async_trait]
 impl Provider for SyntheticProvider {
-    fn id(&self) -> &str {
-        PROVIDER
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER)
     }
 
     // History only: `start_live` below rejects outright, so advertising the live

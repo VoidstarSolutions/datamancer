@@ -23,8 +23,8 @@ struct VaryingFake {
 
 #[async_trait]
 impl Provider for VaryingFake {
-    fn id(&self) -> &str {
-        self.id
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(self.id)
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
@@ -272,8 +272,8 @@ struct GatedFake {
 
 #[async_trait]
 impl Provider for GatedFake {
-    fn id(&self) -> &str {
-        self.id
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(self.id)
     }
 
     fn enabled(&self) -> bool {

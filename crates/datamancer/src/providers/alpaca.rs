@@ -490,8 +490,8 @@ fn serves(class: AssetClass, kind: EventKind, surface: Surface) -> bool {
 
 #[async_trait]
 impl Provider for AlpacaProvider {
-    fn id(&self) -> &str {
-        PROVIDER_ID
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER_ID)
     }
 
     fn enabled(&self) -> bool {

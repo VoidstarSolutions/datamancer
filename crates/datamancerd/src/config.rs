@@ -490,7 +490,7 @@ const fn default_ws_keepalive() -> u64 {
 pub struct StartupSession {
     // Not a flattened `Instrument`: serde's `deny_unknown_fields` does not
     // work with `flatten`, and an unknown key here must stay an error.
-    pub provider: String,
+    pub provider: ProviderId,
     pub asset_class: AssetClass,
     pub symbol: String,
     pub kind: EventKind,
@@ -550,11 +550,7 @@ impl StartupSession {
     /// The resolved [`Instrument`] for this anchor.
     #[must_use]
     pub fn instrument(&self) -> Instrument {
-        Instrument::new(
-            ProviderId::new(self.provider.clone()),
-            self.asset_class,
-            self.symbol.clone(),
-        )
+        Instrument::new(self.provider.clone(), self.asset_class, self.symbol.clone())
     }
 
     /// Resolve the [`LiveScope`], rejecting `live_backfill` without
@@ -733,7 +729,8 @@ impl Config {
             if !compiled.contains(&s.provider.as_str()) {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} names provider {:?}, which is not one of {compiled:?}",
-                    s.symbol, s.provider
+                    s.symbol,
+                    s.provider.as_str()
                 )));
             }
             let options = persistence_options(s.persistence);
@@ -1425,14 +1422,14 @@ backfill_from = "2200-01-01T00:00:00Z"
     fn config_rejects_a_startup_session_naming_an_unknown_provider() {
         let text = r#"
 [[startup_session]]
-provider = "alpaca_crypto"
+provider = "nosuch"
 asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
         let config = Config::parse(text).expect("parse");
         match config.validate().expect_err("must reject") {
-            DaemonError::ConfigInvalid(m) => assert!(m.contains("alpaca_crypto"), "{m}"),
+            DaemonError::ConfigInvalid(m) => assert!(m.contains("nosuch"), "{m}"),
             other => panic!("wrong error: {other:?}"),
         }
     }
@@ -1446,6 +1443,20 @@ kind = "trade"
         assert!(err.to_string().contains("spin_off"), "{err}");
     }
 
+    #[test]
+    fn config_refuses_a_startup_session_with_a_malformed_provider_id() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca_crypto"
+asset_class = "crypto"
+symbol = "BTC/USD"
+kind = "trade"
+"#;
+        let err = Config::parse(text).expect_err("a malformed provider id fails to parse");
+        assert!(err.to_string().contains("alpaca_crypto"), "{err}");
+    }
+
+    #[test]
     fn config_rejects_a_backfill_from_under_scope_live() {
         let text = r#"
 [provider.alpaca_crypto]

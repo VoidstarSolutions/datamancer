@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use datamancer::traits::{EventSink, PublishOutcome};
 use datamancer::transport_ws::{WS_SUBPROTOCOL, WsDataSink, run_writer};
-use datamancer::{AssetClass, ClientSession, Datamancer, Instrument, ProviderId};
+use datamancer::{AssetClass, ClientSession, Datamancer, Instrument};
 use futures::StreamExt as _;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -336,8 +336,7 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
         // / start the health push).
         WsRequest::CloseClient { .. } | WsRequest::WatchHealth { .. } => WsReply::ok(id),
         WsRequest::Instruments { provider, .. } => {
-            let filter = provider.map(ProviderId::new);
-            match dm.instrument_catalog(filter.as_ref()).await {
+            match dm.instrument_catalog(provider.as_ref()).await {
                 Ok(catalog) => WsReply::instruments(id, catalog),
                 Err(e) => ws_reply_from_library_error(id, &e),
             }
@@ -345,7 +344,7 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
         WsRequest::Capabilities {
             provider, symbols, ..
         } => {
-            let pid = ProviderId::new(provider);
+            let pid = provider;
             // Placeholder asset class — the provider overwrites it with the
             // authoritative class on the returned entry (see
             // `Provider::capabilities`); `capabilities` is keyed on symbol.

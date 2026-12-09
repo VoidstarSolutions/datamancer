@@ -288,14 +288,10 @@ impl DatamancerInner {
     /// registered provider gets a handle at build time, so an unknown id
     /// (only test fakes routed outside the registry) falls back to a detached
     /// handle whose counters are never read.
-    fn accounting_for(&self, provider_id: &str) -> Arc<ProviderAccounting> {
+    fn accounting_for(&self, provider_id: &ProviderId) -> Arc<ProviderAccounting> {
         self.provider_accounting
-            .iter()
-            .find(|(id, _)| id.as_str() == provider_id)
-            .map_or_else(
-                || Arc::new(ProviderAccounting::default()),
-                |(_, a)| a.clone(),
-            )
+            .get(provider_id)
+            .map_or_else(|| Arc::new(ProviderAccounting::default()), Arc::clone)
     }
 }
 
@@ -364,7 +360,7 @@ impl Datamancer {
                     Door::Create,
                     Caller::Operator,
                 )?;
-                let accounting = self.inner.accounting_for(provider.id());
+                let accounting = self.inner.accounting_for(&provider.id());
                 let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(8);
                 let (events_tx, events_rx) = mpsc::channel::<MarketEvent>(default_buffer());
                 let inner = Arc::new(SessionInner {
@@ -478,7 +474,7 @@ impl Datamancer {
 
             // Another opener claimed the slot while this one waited for the
             // pair's turn: look again, and join it.
-            let Some(turn) = self.live_turn(&key, provider.id()).await? else {
+            let Some(turn) = self.live_turn(&key, provider.id().as_str()).await? else {
                 continue;
             };
             match self
@@ -686,7 +682,7 @@ impl Datamancer {
         live_turn: OwnedMutexGuard<()>,
     ) -> Result<Attached> {
         let (instrument, kind) = key.clone();
-        let accounting = self.inner.accounting_for(provider.id());
+        let accounting = self.inner.accounting_for(&provider.id());
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(default_buffer());
         let (remove_tx, remove_rx) = mpsc::unbounded_channel::<SubscriberId>();
         let stats = Arc::new(LiveStats::new());
@@ -950,9 +946,7 @@ impl Datamancer {
             let mut keys = std::collections::HashSet::new();
             notes.retain(|n| keys.insert((n.asset_class, n.kind, n.surface)));
             if !notes.is_empty() {
-                catalog
-                    .notes
-                    .push(ProviderNotes::new(ProviderId::new(p.id()), notes));
+                catalog.notes.push(ProviderNotes::new(p.id(), notes));
             }
             for entry in p.list_instruments().await? {
                 let live_kinds: Vec<EventKind> = EventKind::enumerate()
@@ -1151,7 +1145,7 @@ impl Datamancer {
         self.inner
             .providers
             .iter()
-            .find(|p| p.id() == id)
+            .find(|p| p.id().as_str() == id)
             .ok_or_else(|| Error::UnknownProvider(id.to_string()))
     }
 }
@@ -1275,24 +1269,19 @@ impl DatamancerBuilder {
     ///
     /// Returns `Error::Config` if two registered providers share an id.
     pub fn build(self) -> Result<Datamancer> {
-        let mut ids: Vec<&str> = self.providers.iter().map(|p| p.id()).collect();
-        ids.sort_unstable();
-        for window in ids.windows(2) {
+        let ids: Vec<ProviderId> = self.providers.iter().map(|p| p.id()).collect();
+        let mut sorted: Vec<&ProviderId> = ids.iter().collect();
+        sorted.sort_unstable();
+        for window in sorted.windows(2) {
             if let [a, b] = window
                 && a == b
             {
                 return Err(Error::Config(format!("duplicate provider id: {a}")));
             }
         }
-        let provider_accounting = self
-            .providers
-            .iter()
-            .map(|p| {
-                (
-                    datamancer_core::ProviderId::new(p.id().to_string()),
-                    Arc::new(ProviderAccounting::default()),
-                )
-            })
+        let provider_accounting = ids
+            .into_iter()
+            .map(|id| (id, Arc::new(ProviderAccounting::default())))
             .collect();
         Ok(Datamancer {
             inner: Arc::new(DatamancerInner {
@@ -1883,7 +1872,7 @@ impl Controller {
             rx_ts: source_ts,
             seq: Seq(0),
             kind: ControlKind::subscription_error(
-                self.provider.id(),
+                self.provider.id().to_string(),
                 self.inner.instrument.clone(),
                 self.inner.kind,
                 message,

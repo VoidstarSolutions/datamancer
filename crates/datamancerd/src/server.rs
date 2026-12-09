@@ -1246,8 +1246,7 @@ impl Server {
             // arm only exists for match exhaustiveness / defense in depth —
             // it should be unreachable in normal operation.
             Request::Instruments { provider } => {
-                let filter = provider.map(ProviderId::new);
-                match self.dm.instrument_catalog(filter.as_ref()).await {
+                match self.dm.instrument_catalog(provider.as_ref()).await {
                     Ok(catalog) => Reply::instruments(catalog),
                     Err(e) => reply_from_library_error(&e),
                 }
@@ -2049,8 +2048,7 @@ async fn accept_loop(
 /// Look up per-instrument capabilities for a provider's symbols. Ungated
 /// (a read op, like `Instruments`); awaits live provider REST, hence
 /// dispatched off-actor.
-async fn dispatch_capabilities(dm: &Datamancer, provider: &str, symbols: &[String]) -> Reply {
-    let pid = ProviderId::new(provider.to_string());
+async fn dispatch_capabilities(dm: &Datamancer, pid: &ProviderId, symbols: &[String]) -> Reply {
     // `capabilities` is keyed on symbol; the asset class here is a placeholder
     // the provider overwrites with the authoritative class on the returned
     // entry (see `Provider::capabilities`). Do not treat it as a real class.
@@ -2058,7 +2056,7 @@ async fn dispatch_capabilities(dm: &Datamancer, provider: &str, symbols: &[Strin
         .iter()
         .map(|s| Instrument::new(pid.clone(), AssetClass::Equity, s.clone()))
         .collect();
-    match dm.instrument_capabilities(&pid, &instruments).await {
+    match dm.instrument_capabilities(pid, &instruments).await {
         Ok(entries) => Reply::capabilities(entries),
         Err(e) => reply_from_library_error(&e),
     }
@@ -2413,8 +2411,7 @@ async fn serve_connection<R, W>(
                 if let Err(detail) = reject_unknown_keys(&line, &request) {
                     Reply::error(codes::BAD_REQUEST, detail)
                 } else if let Request::Instruments { provider } = &request {
-                    let filter = provider.clone().map(ProviderId::new);
-                    match dm.instrument_catalog(filter.as_ref()).await {
+                    match dm.instrument_catalog(provider.as_ref()).await {
                         Ok(catalog) => Reply::instruments(catalog),
                         Err(e) => reply_from_library_error(&e),
                     }
@@ -3317,6 +3314,28 @@ always_on = true
                 other.map(|session| session.is_some())
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_naming_an_invalid_provider_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"Alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an invalid provider is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]

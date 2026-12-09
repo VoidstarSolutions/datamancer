@@ -380,7 +380,7 @@ impl Client for WsClient {
     ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
         let req = WsRequest::Instruments {
             id: self.next_id(),
-            provider: provider.map(|p| p.as_str().to_string()),
+            provider: provider.cloned(),
         };
         let reply = self.request(&req).await?;
         let instruments = reply.instruments.ok_or_else(|| {
@@ -401,7 +401,7 @@ impl Client for WsClient {
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let req = WsRequest::Capabilities {
             id: self.next_id(),
-            provider: provider.as_str().to_string(),
+            provider: provider.clone(),
             symbols: symbols.to_vec(),
         };
         let reply = self.request(&req).await?;
