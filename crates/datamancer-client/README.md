@@ -25,9 +25,14 @@ Every implementation upholds the same contract (from the doc comment on
   `codes` strings — identical across transports.
 - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
-  consumer is disconnected — the stream ends. A stream that ends after a
-  `SessionClosing` control closed gracefully; one that ends without it lost
-  its connection. On iceoryx2 the event stream and every query stream also
+  consumer is disconnected — the stream ends — and on an event frame of a
+  known `type` that the client cannot decode, or a text that is not JSON,
+  the client closes the connection: the stream ends, pending and later
+  control calls fail with `ConnectionClosed`, and the daemon drops the
+  client's subscriptions. A frame of a `type` the client does not know (one a
+  newer server added) is skipped, and its `seq` slot reads as a hole. A
+  stream that ends after a `SessionClosing` control closed gracefully; one
+  that ends without it lost its connection. On iceoryx2 the event stream and every query stream also
   end when the control connection closes, a killed daemon included, after
   delivering what was already published; a query that had not reached its
   terminal event then yields `ClientError::QueryDropped`. The close is seen by
@@ -110,23 +115,20 @@ written before the socket closes).
 
 ```rust,no_run
 use datamancer_client::{Client, spec::SubscriptionSpec};
-use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId};
+use datamancer_core::{EventKind, Instrument, ProviderId};
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 use futures::StreamExt as _;
 use std::time::Duration;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let cfg = Iceoryx2Config {
-    control_socket: "/tmp/datamancerd/control.sock".into(),
-    client_name: "my-consumer".to_string(),
-    poll_interval: Duration::from_millis(5),
-    event_buffer: 1024,
-};
+let mut cfg = Iceoryx2Config::new("/tmp/datamancerd/control.sock", "my-consumer");
+cfg.poll_interval = Duration::from_millis(5);
+cfg.event_buffer = 1024;
 let (mut client, mut events) = Iceoryx2Client::connect(cfg).await?;
 
-let btc_usd = Instrument::new(ProviderId::from_static("alpaca-crypto"), AssetClass::Crypto, "BTC/USD");
+let btc_usd = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
 client
-    .subscribe(&SubscriptionSpec::new(&btc_usd, EventKind::Trade)?)
+    .subscribe(&SubscriptionSpec::new(btc_usd, EventKind::Trade))
     .await?;
 
 while let Some(event) = events.next().await {
@@ -140,21 +142,19 @@ while let Some(event) = events.next().await {
 
 ```rust,no_run
 use datamancer_client::{Client, spec::SubscriptionSpec};
-use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId};
+use datamancer_core::{EventKind, Instrument, ProviderId};
 use datamancer_client::ws::{WsClient, WsConfig};
 use futures::StreamExt as _;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let cfg = WsConfig {
-    url: "ws://127.0.0.1:8765".to_string(),
-    auth_token: Some("s3cr3t".to_string()),
-    event_buffer: 1024,
-};
+let mut cfg = WsConfig::new("ws://127.0.0.1:8765");
+cfg.auth_token = Some("s3cr3t".to_string());
+cfg.event_buffer = 1024;
 let (mut client, mut events) = WsClient::connect(cfg).await?;
 
-let btc_usd = Instrument::new(ProviderId::from_static("alpaca-crypto"), AssetClass::Crypto, "BTC/USD");
+let btc_usd = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
 client
-    .subscribe(&SubscriptionSpec::new(&btc_usd, EventKind::Trade)?)
+    .subscribe(&SubscriptionSpec::new(btc_usd, EventKind::Trade))
     .await?;
 
 while let Some(event) = events.next().await {
@@ -171,15 +171,24 @@ the `connect` call differ.
 A subscription with history ahead of the live tail asks for a backfill, and
 reads what it got from the returned `Subscribed`:
 
-```rust,ignore
-use datamancer_client::spec::SubscriptionSpec;
+```rust,no_run
+use datamancer_client::{Client, spec::SubscriptionSpec};
+use datamancer_core::{EventKind, Instrument, Timestamp};
 
+# async fn run<C: Client>(
+#     client: &mut C,
+#     instrument: Instrument,
+#     kind: EventKind,
+#     an_hour_ago: Timestamp,
+# ) -> Result<(), datamancer_client::ClientError<C::Error>> {
 // An hour ago, say: the daemon refuses a start past `max_backfill_days`.
-let spec = SubscriptionSpec::new(&instrument, kind)?
-    .with_backfill_from(an_hour_ago);
+let spec = SubscriptionSpec::new(instrument, kind).with_backfill_from(an_hour_ago);
 if let Some(from) = client.subscribe(&spec).await?.history_from() {
     // history from `from` leads this stream, then the live tail
+    # let _ = from;
 }
+# Ok(())
+# }
 ```
 
 `SubscriptionSpec::without_seed` declines the latest-value seed;
@@ -199,21 +208,27 @@ every `seq` hole, and a summary, and its header says how to read them:
 
 ```text
 cargo run -p datamancer-client --features iceoryx2 --example backfill_tape -- \
-    /path/to/control.sock alpaca equity AAPL trade 90 25
+    /path/to/control.sock alpaca AAPL trade 90 25
 ```
 
-When starting from discovery instead of a hand-written spec, use
-`SubscriptionSpec::new` to close the loop — it converts the core vocabulary
-`Client::instruments` returns into the wire vocabulary `subscribe` takes:
+When starting from discovery instead of a hand-written spec, the catalog
+`Client::instruments` returns carries the same `Instrument` and `EventKind`
+values `SubscriptionSpec::new` takes, so a row's instrument and its live kinds
+subscribe as they are:
 
-```rust,ignore
-for info in client.instruments(None).await? {
-    for kind in info.kinds {
+```rust,no_run
+use datamancer_client::{Client, spec::SubscriptionSpec};
+
+# async fn run<C: Client>(client: &mut C) -> Result<(), datamancer_client::ClientError<C::Error>> {
+for info in client.instruments(None).await?.instruments {
+    for kind in info.live_kinds {
         client
-            .subscribe(&SubscriptionSpec::new(&info.instrument, kind)?)
+            .subscribe(&SubscriptionSpec::new(info.entry.instrument.clone(), kind))
             .await?;
     }
 }
+# Ok(())
+# }
 ```
 
 ## App facade (feature `app`)
@@ -318,20 +333,21 @@ protocol semantics — they map to `set-credentials`/`get-credentials`/
 
 ```rust,no_run
 # use datamancer_client::app::AppHandle;
-use datamancer_core::ProviderCredentials;
+use datamancer_core::{ProviderCredentials, ProviderId};
 
 # async fn run(handle: &mut AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+let alpaca = ProviderId::from_static("alpaca");
 handle
     .set_credentials(
-        "alpaca",
+        &alpaca,
         ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
             secret: "s3cr3t".to_string(),
         },
     )
     .await?;
-let creds = handle.get_credentials("alpaca").await?;
-handle.clear_credentials("alpaca").await?;
+let creds = handle.get_credentials(&alpaca).await?;
+handle.clear_credentials(&alpaca).await?;
 # let _ = creds;
 # Ok(())
 # }

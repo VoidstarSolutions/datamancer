@@ -123,7 +123,7 @@ a provider's per-message decode loop stays monomorphic behind its own concrete
 | `supports(instrument, kind, surface)` | capability predicate, answered **per `Surface`** |
 | `start_live(sink)` | open a streaming subscription, returning a `LiveHandle` |
 | `fetch_history(request, sink)` | serve a bounded range in source-timestamp order |
-| `list_instruments()` | bulk catalog for the instrument picker (default: empty) |
+| `list_instruments()` | bulk catalog for the instrument picker: the provider's symbols with their metadata, which datamancer names under the provider's id (default: empty) |
 | `capabilities(instrument)` | on-demand per-contract lookup (default: `None`) |
 | `latest(instrument, kind)` | one-shot most-recent value, to seed a live subscription (default: `None`) |
 | `metrics()` | optional byte / rate-limit counters from inside the decode loop |
@@ -147,7 +147,7 @@ Capability answers are **best-effort and may be partial**: an absent field means
 A subscription is one `(instrument, kind)` pair, added to a `ClientSession`'s set:
 
 ```rust
-let aapl = Instrument::new("alpaca", AssetClass::Equity, "AAPL");
+let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
 
 let mut client = dm.client_session();
 client.subscribe(aapl.clone(), EventKind::Trade, scope, options).await?;
@@ -229,22 +229,40 @@ stop without notice. Do not use it for trading decisions.
 
 ## Instrument Identity
 
-`Instrument` is the qualifying tuple `(provider, asset_class, symbol)`. The triple is what
-makes the id unique across the union of all sources: the same ticker can name an equity and
-an ETF, and the same crypto pair trades on several venues. Symbol *grammar* stays
-provider-specific (`"AAPL"` on Alpaca equities, `"BTC/USD"` on Alpaca crypto), and engine
-code holding an `Instrument` can round-trip back to the right provider with no external
-lookup.
+`Instrument` is `(provider, symbol)`: the provider's canonical symbol, qualified by the
+provider that serves it. The provider is what makes the id unique across the union of all
+sources (the same crypto pair trades on several venues); a provider's symbol is unique within
+that provider. Symbol *grammar* stays provider-specific (`"AAPL"` on Alpaca equities,
+`"BTC/USD"` on Alpaca crypto), and engine code holding an `Instrument` can round-trip back to
+the right provider with no external lookup. It serializes as
+`{"provider":"alpaca","symbol":"AAPL"}`, and its one text form is `Instrument::key`,
+`"alpaca:AAPL"`, read back by `Instrument::from_key` (split at the first `:`; a provider id
+never holds one).
 
-Beyond that triple the type stays **opaque**. Exchange, contract specification, expiry,
+An `Instrument` is valid by construction. `Instrument::new` checks the symbol and is the one
+way to build one from text: the symbol is not empty, is at most `Instrument::MAX_SYMBOL_LEN`
+(128) bytes of UTF-8, and holds no control character and no leading or trailing whitespace.
+`Instrument::from_static` builds one from a literal and panics on a malformed one;
+`from_key` and deserializing check the same rule. So every `Instrument` a consumer holds has
+a key that reads back, and nothing downstream re-checks it. A provider skips, with a warning,
+a feed message whose symbol `new` refuses, and the instrument catalog skips a listing row
+whose symbol `new` refuses, rather than failing the whole reply.
+
+The asset class is catalog metadata, not identity: it is `InstrumentMetadata::asset_class`,
+present when the provider knows it. An `InstrumentEntry` holds its metadata flattened, and so
+does a catalog row (`InstrumentInfo`, which holds its entry flattened), so `asset_class` sits
+beside the row's `instrument`; it chooses which of a provider's `DataNote`s applies to the
+row.
+
+Beyond that pair the type stays **opaque**. Exchange, contract specification, expiry,
 multiplier, and the like are not fields — a provider that needs them resolves
 symbol→contract *inside itself*, which is what keeps output source-agnostic. `AssetClass`
-is `#[non_exhaustive]` (`Equity`, `Etf`, `Crypto` today) so new classes are additive.
+is `#[non_exhaustive]`, so new classes are additive; see the enum for today's classes.
 
-This is a live constraint rather than a settled one: a structured-contract provider such as
-IBKR is the use case most likely to force the question, and the recorded position is that
-`Instrument` stays opaque until a real cross-provider collision forces it, with a
-provider-qualified instrument namespace as the likely eventual shape.
+Identity is provider-qualified now: `(provider, symbol)`, with one text form,
+`Instrument::key`, so two providers' symbols never collide. A structured-contract provider
+such as IBKR is the use case most likely to ask for more, and the recorded position is that
+`Instrument` gains structured fields only when a real use case demands them.
 
 ## Persistence — Historical Cache
 

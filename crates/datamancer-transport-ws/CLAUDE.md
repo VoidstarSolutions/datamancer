@@ -23,7 +23,9 @@ owns the listener and the per-connection orchestrator glue
   handshake types); keep the two in lockstep — this crate's public
   `run_writer` takes a `Sink<Message>` from that exact tungstenite version.
 - **Wire format is transport-internal.** `EventFrame` is `pub` so external
-  tooling can decode it directly if needed, but the JSON shape may change
+  tooling can decode it directly if needed (through `EventFrame::decode`
+  only: it has no `Deserialize` impl, so an unknown frame type is skipped
+  rather than ending the stream), but the JSON shape may change
   between versions. `to_wire`/`from_wire` are the supported conversion path
   between `MarketEvent` and the wire type — always go through them rather
   than constructing/matching `EventFrame` by hand.

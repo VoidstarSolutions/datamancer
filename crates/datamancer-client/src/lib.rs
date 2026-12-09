@@ -45,5 +45,10 @@ pub use datamancer_core::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeNam
 pub use error::ClientError;
 pub use paths::default_control_socket;
 
+// The README's examples compile as doctests, so they cannot drift from the API.
+#[cfg(all(doctest, feature = "app"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 /// This crate's version — the client side of the daemon's ping version gate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
