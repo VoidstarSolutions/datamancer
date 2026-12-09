@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 /// protect against a *reinterpretation* of a field (`size: 100` parses fine
 /// whether it means whole units or raw 1e-9 units). History: v1 (implicit —
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
-/// as raw 1e-9 `Quantity` units.
+/// as raw 1e-9 `Quantity` units; v3 spells asset classes, event kinds and bar
+/// intervals as core's text (`"equity"`, `"bar1m"`, `"1m"`).
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
 /// token: a client that does not know the type skips the frame, and sees its
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the
 /// missing echo is the only mismatch signal on the client side).
-pub const WS_SUBPROTOCOL: &str = "datamancer.v2";
+pub const WS_SUBPROTOCOL: &str = "datamancer.v3";
 
 /// The tagged JSON event frame. One `type` per data/control kind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -353,6 +354,11 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_subprotocol_names_v3() {
+        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v3");
+    }
+
     use super::{EventFrame, from_wire, to_wire};
     use datamancer_core::{
         AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan,

@@ -24,6 +24,7 @@ mod price;
 mod quantity;
 mod snapshot;
 mod subscription;
+mod text_serde;
 pub mod traits;
 
 pub use adjustment::Adjustment;
@@ -34,7 +35,7 @@ pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
     GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
-    UnknownBarInterval, UnknownEventKind,
+    UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,

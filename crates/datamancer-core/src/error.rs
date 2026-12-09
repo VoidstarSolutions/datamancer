@@ -13,7 +13,7 @@ pub enum Error {
     UnknownProvider(String),
 
     /// The provider an instrument names lacks a surface the request needs.
-    #[error("{instrument} is not served on the {surface:?} surface for event kind {kind:?}")]
+    #[error("{instrument} is not served on the {surface} surface for event kind {kind:?}")]
     UnsupportedEventKind {
         kind: crate::EventKind,
         instrument: crate::Instrument,

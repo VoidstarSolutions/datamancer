@@ -203,7 +203,7 @@ pub struct LatencySummary {
 
 impl HealthView {
     /// Shape version of the current reduction.
-    pub const SCHEMA_VERSION: u32 = 3;
+    pub const SCHEMA_VERSION: u32 = 4;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
     /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
     /// does not affect `Stale`, which is judged on fault evidence alone.
@@ -530,10 +530,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_3() {
+    fn schema_version_is_4() {
         let snap = snapshot(vec![], vec![], 0);
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        assert_eq!(view.schema_version, 3);
+        assert_eq!(view.schema_version, 4);
     }
 
     #[test]

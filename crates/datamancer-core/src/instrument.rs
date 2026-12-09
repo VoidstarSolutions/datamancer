@@ -115,10 +115,10 @@ impl From<String> for ProviderId {
 /// Broad classification of what an instrument trades.
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
-/// is `equity`, `etf`, `crypto` or `future`. The serde form is separate and
-/// keeps the variant names (`"Equity"`).
+/// is `equity`, `etf`, `crypto` or `future`, and serde writes and reads the
+/// same text.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AssetClass {
     Equity,
     Etf,
@@ -147,6 +147,8 @@ impl fmt::Display for AssetClass {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown asset class")]
 pub struct UnknownAssetClass;
+
+crate::text_serde::serde_as_text!(AssetClass, "asset class");
 
 /// Reads an asset class from its text; see [`AssetClass`]. The match is
 /// exact: case matters and nothing is trimmed.
@@ -453,6 +455,17 @@ impl InstrumentEntry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asset_class_serializes_as_its_text() {
+        use super::AssetClass;
+        assert_eq!(serde_json::to_string(&AssetClass::Etf).unwrap(), "\"etf\"");
+        assert_eq!(
+            serde_json::from_str::<AssetClass>("\"etf\"").unwrap(),
+            AssetClass::Etf
+        );
+        assert!(serde_json::from_str::<AssetClass>("\"Etf\"").is_err());
+    }
+
     use super::{
         AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentInfo, ProviderId,
         ProviderNotes, Surface,
@@ -475,7 +488,7 @@ mod tests {
             AssetClass::Equity,
             "AAPL",
         );
-        let json = r#"{"provider":"alpaca","asset_class":"Equity","symbol":"AAPL"}"#;
+        let json = r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"}"#;
         assert_eq!(serde_json::to_string(&aapl).unwrap(), json);
         assert_eq!(serde_json::from_str::<Instrument>(json).unwrap(), aapl);
     }
@@ -488,7 +501,7 @@ mod tests {
                 "invalid type: null, expected struct Instrument at line 1 column 4",
             ),
             (
-                r#"["alpaca","Equity"]"#,
+                r#"["alpaca","equity"]"#,
                 "invalid length 2, expected struct Instrument with 3 elements at line 1 column 19",
             ),
         ] {
@@ -610,7 +623,7 @@ mod tests {
     /// split removes. An old peer must fail loudly and be upgraded.
     #[test]
     fn instrument_info_rejects_pre_split_kinds_field() {
-        let legacy = r#"{"instrument":{"provider":"alpaca","asset_class":"Equity","symbol":"AAPL"},"kinds":["Trade"]}"#;
+        let legacy = r#"{"instrument":{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"},"kinds":["trade"]}"#;
         assert!(serde_json::from_str::<InstrumentInfo>(legacy).is_err());
     }
 
@@ -636,7 +649,7 @@ mod tests {
         assert_eq!(info, back);
 
         // JSON without the optional capabilities key still deserializes.
-        let bare = r#"{"instrument":{"provider":"alpaca","asset_class":"Equity","symbol":"AAPL"},"live_kinds":["Trade"],"history_kinds":[]}"#;
+        let bare = r#"{"instrument":{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"},"live_kinds":["trade"],"history_kinds":[]}"#;
         let parsed: InstrumentInfo = serde_json::from_str(bare).unwrap();
         assert!(parsed.capabilities.is_none());
 
@@ -733,9 +746,9 @@ mod tests {
             serde_json::json!({
                 "provider": "alpaca",
                 "notes": [{
-                    "asset_class": "Equity",
-                    "kind": {"Bar": "OneDay"},
-                    "surface": "History",
+                    "asset_class": "equity",
+                    "kind": "bar1d",
+                    "surface": "history",
                     "text": "history note",
                 }],
             })

@@ -5,7 +5,7 @@
 //! `(provider, asset_class, symbol, kind)`, and prints each live event frame the
 //! daemon serves. This is the exact path validated in the Windows live bring-up:
 //! the daemon boots WS-only on Windows and serves real market data to an
-//! external client over the `datamancer.v2` subprotocol.
+//! external client over the `datamancer.v3` subprotocol.
 //!
 //! Requires the `ws` feature. Run against a daemon started with `--features ws`
 //! and `[ws] enabled = true` (see the "Live bring-up (WS)" section of

@@ -79,7 +79,7 @@ pub fn update_from_snapshot(snap: &SystemSnapshot) {
         // series. `kind` completes the per-`(instrument, kind)` identity.
         let provider = s.instrument.provider().to_string();
         let inst = s.instrument.symbol().to_string();
-        let kind = format!("{:?}", s.kind);
+        let kind = s.kind.to_string();
         gauge!("datamancerd_session_subscriber_refcount", "provider" => provider.clone(), "instrument" => inst.clone(), "kind" => kind.clone())
             .set(f64::from(s.subscriber_refcount));
         counter!("datamancerd_session_gaps_total", "provider" => provider.clone(), "instrument" => inst.clone(), "kind" => kind.clone())

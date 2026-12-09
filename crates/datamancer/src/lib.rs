@@ -53,7 +53,7 @@ pub use datamancer_core::{
     REPLAY_STALL_LIMIT, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot, ScopeMismatch,
     ScopeName, Seq, StreamConnection, StreamHealth, Subscribed, SubscriptionRef, Surface,
     SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade, UnknownAssetClass,
-    UnknownBarInterval, UnknownEventKind,
+    UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub use providers::SettingsSource;

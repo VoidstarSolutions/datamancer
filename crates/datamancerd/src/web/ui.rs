@@ -81,7 +81,7 @@ const PAGE_JS: &str = r"
 const conn = document.getElementById('conn');
 const CAP = 300; // ~5 min @ 1/s
 const hist = new Map(); // key -> [latency_ns,...]
-function key(s){ return s.instrument.provider + ':' + s.instrument.symbol + ':' + JSON.stringify(s.kind); }
+function key(s){ return s.instrument.provider + ':' + s.instrument.symbol + ':' + s.kind; }
 function esc(v){ return String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 // Format a nanosecond duration as a signed, human-readable value. latency_ns is
 // rx_ts - source_ts across two clocks (ours and the provider's), so it can be
@@ -117,7 +117,7 @@ function paint(snap){
   const auth = document.getElementById('authoritative');
   const arows = (snap.authoritative_sessions||[]).map(s=>{
     const k = key(s); const h = hist.get(k) || []; if(s.latency_ns!=null){ h.push(s.latency_ns); if(h.length>CAP) h.shift(); hist.set(k,h); }
-    return [s.instrument.provider, s.instrument.symbol, JSON.stringify(s.kind), s.subscriber_refcount, (s.seq_position?.[0] ?? s.seq_position ?? '—'), fmtNs(s.latency_ns), s.gap_count, spark(h)];
+    return [s.instrument.provider, s.instrument.symbol, s.kind, s.subscriber_refcount, (s.seq_position?.[0] ?? s.seq_position ?? '—'), fmtNs(s.latency_ns), s.gap_count, spark(h)];
   });
   auth.replaceChildren(table(['provider','symbol','kind','refcount','seq (per-pair)','latency (obs, rx−src)','gaps','latency'], arows));
   const cl = document.getElementById('clients');
@@ -125,7 +125,7 @@ function paint(snap){
     (snap.client_sessions||[]).map(c=>[c.id?.[0]??c.id, (c.subscriptions||[]).map(x=>x.instrument.provider+':'+x.instrument.symbol).join(', '), (c.resume_buffer.occupancy+'/'+c.resume_buffer.capacity), c.resume_buffer.dropped_events])));
   const cache = document.getElementById('cache');
   cache.replaceChildren(table(['provider','symbol','kind','adjustment','events','est_bytes','gaps'],
-    ((snap.cache&&snap.cache.entries)||[]).map(e=>[e.provider, e.symbol, JSON.stringify(e.kind), JSON.stringify(e.adjustment), e.event_count, (e.est_bytes??'—'), (e.gaps||[]).length])));
+    ((snap.cache&&snap.cache.entries)||[]).map(e=>[e.provider, e.symbol, e.kind, JSON.stringify(e.adjustment), e.event_count, (e.est_bytes??'—'), (e.gaps||[]).length])));
 }
 const es = new EventSource('/api/stream');
 es.onopen = () => { conn.textContent = 'live'; };

@@ -111,9 +111,9 @@ pub struct Timestamp(pub i64);
 /// Bar interval. Skeletal — extended as additional intervals become first-class.
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
-/// is `1s`, `1m`, `5m`, `15m`, `1h` or `1d`. The serde form is separate and
-/// keeps the variant names (`"OneMinute"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// is `1s`, `1m`, `5m`, `15m`, `1h` or `1d`, and serde writes and reads the
+/// same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BarInterval {
     OneSecond,
     OneMinute,
@@ -166,6 +166,8 @@ impl fmt::Display for BarInterval {
 #[error("unknown bar interval")]
 pub struct UnknownBarInterval;
 
+crate::text_serde::serde_as_text!(BarInterval, "bar interval");
+
 /// Reads an interval from its text; see [`BarInterval`]. The match is exact:
 /// case matters and nothing is trimmed.
 ///
@@ -188,9 +190,8 @@ impl FromStr for BarInterval {
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
 /// is `trade`, `quote`, or `bar` followed by the [`BarInterval`]'s text, such
-/// as `bar1m`. The serde form is separate and keeps the variant names
-/// (`"Trade"`, `{"Bar":"OneMinute"}`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// as `bar1m`, and serde writes and reads the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     Trade,
     Quote,
@@ -234,6 +235,8 @@ impl fmt::Display for EventKind {
 #[error("unknown event kind")]
 pub struct UnknownEventKind;
 
+crate::text_serde::serde_as_text!(EventKind, "event kind");
+
 /// Reads a kind from its text; see [`EventKind`]. The match is exact: case
 /// matters and nothing is trimmed.
 ///
@@ -273,7 +276,10 @@ impl FromStr for EventKind {
 /// surface a compile error every provider must consciously answer.
 /// [`crate::Provider::latest`] is such a future variant: it is a third surface
 /// in all but name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
+/// is `live` or `history`, and serde writes and reads the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Surface {
     /// The streaming subscription path ([`crate::Provider::start_live`]).
     Live,
@@ -285,6 +291,45 @@ impl Surface {
     /// Both surfaces, in declaration order. Lets callers probe the full
     /// capability matrix without hard-coding the variant list.
     pub const ALL: [Surface; 2] = [Surface::Live, Surface::History];
+}
+
+/// Writes the surface's text; see [`Surface`]. Format flags apply as they do
+/// to a `str`.
+impl fmt::Display for Surface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Live => "live",
+            Self::History => "history",
+        })
+    }
+}
+
+/// The text names no [`Surface`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown surface")]
+pub struct UnknownSurface;
+
+crate::text_serde::serde_as_text!(Surface, "surface");
+
+/// Reads a surface from its text; see [`Surface`]. The match is exact: case
+/// matters and nothing is trimmed.
+///
+/// # Errors
+///
+/// [`UnknownSurface`] for any other text.
+impl FromStr for Surface {
+    type Err = UnknownSurface;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "live" => Ok(Self::Live),
+            "history" => Ok(Self::History),
+            _ => Err(UnknownSurface),
+        }
+    }
 }
 
 /// The unified output stream entry.
@@ -1037,6 +1082,56 @@ mod serde_tests {
 #[cfg(test)]
 mod text_tests {
     use super::{BarInterval, EventKind, UnknownBarInterval, UnknownEventKind};
+
+    #[test]
+    fn event_kind_serializes_as_its_text() {
+        let kind = EventKind::Bar(BarInterval::OneMinute);
+        assert_eq!(serde_json::to_string(&kind).unwrap(), "\"bar1m\"");
+        assert_eq!(
+            serde_json::to_string(&EventKind::Trade).unwrap(),
+            "\"trade\""
+        );
+        assert_eq!(
+            serde_json::from_str::<EventKind>("\"bar1m\"").unwrap(),
+            kind
+        );
+        assert!(serde_json::from_str::<EventKind>("\"Trade\"").is_err());
+    }
+
+    #[test]
+    fn bar_interval_serializes_as_its_text() {
+        let interval = BarInterval::OneMinute;
+        assert_eq!(serde_json::to_string(&interval).unwrap(), "\"1m\"");
+        assert_eq!(
+            serde_json::from_str::<BarInterval>("\"1m\"").unwrap(),
+            interval
+        );
+        assert!(serde_json::from_str::<BarInterval>("\"OneMinute\"").is_err());
+    }
+
+    #[test]
+    fn surface_serializes_as_its_text() {
+        use super::Surface;
+        for (surface, json) in [
+            (Surface::Live, "\"live\""),
+            (Surface::History, "\"history\""),
+        ] {
+            assert_eq!(serde_json::to_string(&surface).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Surface>(json).unwrap(), surface);
+        }
+        for surface in Surface::ALL {
+            assert_eq!(surface.to_string().parse(), Ok(surface));
+        }
+        assert_eq!("Live".parse::<Surface>(), Err(super::UnknownSurface));
+        let err = serde_json::from_str::<Surface>("\"Live\"").unwrap_err();
+        assert!(err.to_string().contains("unknown surface `Live`"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_kind_text_is_a_serde_error() {
+        let err = serde_json::from_str::<EventKind>("\"bar2m\"").unwrap_err();
+        assert!(err.to_string().contains("bar2m"), "{err}");
+    }
 
     #[test]
     fn a_bar_interval_has_its_text() {
