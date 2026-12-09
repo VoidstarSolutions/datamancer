@@ -22,8 +22,14 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   [`crate::codes`] strings — identical across transports.
 /// - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
 ///   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
-///   consumer is disconnected — the stream ends. A stream that ends after a
-///   `SessionClosing` control closed gracefully; one that ends without it
+///   consumer is disconnected — the stream ends — and on an event frame of a
+///   known `type` that the client cannot decode, or a text that is not JSON,
+///   the client closes the connection: the stream ends, pending and later
+///   control calls fail, and the daemon drops the client's subscriptions.
+///   A frame of a `type` the client does not know (one
+///   a newer server added) is skipped, and its `seq` slot reads as a hole,
+///   as the WS wire's `WS_SUBPROTOCOL` documents. A stream that ends after
+///   a `SessionClosing` control closed gracefully; one that ends without it
 ///   lost its connection. Reconnect policy is the consumer's choice.
 /// - Connection-scoped provider controls are suppressed from the stream;
 ///   read connectivity from [`Client::snapshot`].
