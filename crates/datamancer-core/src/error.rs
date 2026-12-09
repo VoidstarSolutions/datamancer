@@ -13,7 +13,7 @@ pub enum Error {
     UnknownProvider(String),
 
     /// The provider an instrument names lacks a surface the request needs.
-    #[error("{instrument} is not served on the {surface} surface for event kind {kind:?}")]
+    #[error("{instrument} is not served on the {surface} surface for event kind {kind}")]
     UnsupportedEventKind {
         kind: crate::EventKind,
         instrument: crate::Instrument,
@@ -44,14 +44,14 @@ pub enum Error {
 
     /// A client session already holds a subscription for `(instrument, kind)`.
     /// Subscribe once per pair; demux is a consumer concern.
-    #[error("client already subscribed to {kind:?} on {instrument}")]
+    #[error("client already subscribed to {kind} on {instrument}")]
     DuplicateSubscription {
         instrument: crate::Instrument,
         kind: crate::EventKind,
     },
 
     /// A client session was asked to unsubscribe from a pair it does not hold.
-    #[error("client is not subscribed to {kind:?} on {instrument}")]
+    #[error("client is not subscribed to {kind} on {instrument}")]
     NotSubscribed {
         instrument: crate::Instrument,
         kind: crate::EventKind,
@@ -111,6 +111,17 @@ pub enum Error {
         message: String,
     },
 
+    /// Looking up one instrument failed: [`source`](std::error::Error::source)
+    /// is the error its provider answered, unchanged. Returned by a request
+    /// over several instruments, so the caller knows which one failed.
+    #[error("lookup of {instrument} failed")]
+    InstrumentLookup {
+        /// The instrument whose lookup failed.
+        instrument: crate::Instrument,
+        /// The provider's error.
+        source: Box<Error>,
+    },
+
     /// Storage-layer error.
     #[error("storage: {0}")]
     Storage(String),
@@ -122,4 +133,70 @@ pub enum Error {
     /// Generic catch-all for I/O.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use crate::{BarInterval, EventKind, Instrument, ProviderId, Surface};
+
+    fn aapl() -> Instrument {
+        Instrument::new(ProviderId::from_static("alpaca"), "AAPL").unwrap()
+    }
+
+    #[test]
+    fn errors_name_an_event_kind_by_its_text() {
+        let kind = EventKind::Bar(BarInterval::OneMinute);
+        let errors = [
+            Error::UnsupportedEventKind {
+                kind,
+                instrument: aapl(),
+                surface: Surface::Live,
+            },
+            Error::DuplicateSubscription {
+                instrument: aapl(),
+                kind,
+            },
+            Error::NotSubscribed {
+                instrument: aapl(),
+                kind,
+            },
+        ];
+        let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "alpaca:AAPL is not served on the live surface for event kind bar1m",
+                "client already subscribed to bar1m on alpaca:AAPL",
+                "client is not subscribed to bar1m on alpaca:AAPL",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_error_naming_an_instrument_names_it_by_its_key() {
+        let kind = EventKind::Bar(BarInterval::OneMinute);
+        let errors = [
+            Error::InstrumentLookup {
+                instrument: aapl(),
+                source: Box::new(Error::Storage("x".into())),
+            },
+            Error::UnsupportedEventKind {
+                kind,
+                instrument: aapl(),
+                surface: Surface::Live,
+            },
+            Error::DuplicateSubscription {
+                instrument: aapl(),
+                kind,
+            },
+            Error::NotSubscribed {
+                instrument: aapl(),
+                kind,
+            },
+        ];
+        for error in &errors {
+            assert!(error.to_string().contains(&aapl().key()), "{error}");
+        }
+    }
 }

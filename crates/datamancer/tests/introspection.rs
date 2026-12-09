@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
-    GapSpan, HealthView, Instrument, LiveHandle, LiveScope, Liveness, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderId, ProviderSnapshot, ProviderState, Result,
-    Scope, Seq, StreamConnection, SurfaceOutcome, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
+    HealthView, Instrument, LiveHandle, LiveScope, Liveness, MarketEvent, PersistenceOptions,
+    Price, Provider, ProviderId, ProviderSnapshot, ProviderState, Result, Scope, Seq,
+    StreamConnection, SurfaceOutcome, Timestamp, Trade,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 // ---------------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {

@@ -29,8 +29,8 @@ use std::path::Path;
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, Bar, CacheCatalogEntry, CacheCoverage, CacheKey, Error, EventKind, GapSpan,
-    HistoricalCache, MarketEvent, Price, ProviderId, Quantity, Quote, ReplayRequest, ReplaySource,
-    Result, Seq, Timestamp, Trade,
+    HistoricalCache, Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, ReplayRequest,
+    ReplaySource, Result, Seq, Timestamp, Trade,
 };
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::Mutex;
@@ -115,7 +115,6 @@ impl TursoCache {
                provider TEXT NOT NULL, symbol TEXT NOT NULL, \
                kind TEXT NOT NULL, adjustment TEXT NOT NULL, \
                segments TEXT NOT NULL, event_count INTEGER NOT NULL, \
-               asset_class TEXT, \
                PRIMARY KEY (provider, symbol, kind, adjustment))",
             (),
         )
@@ -161,7 +160,7 @@ impl TursoCache {
     ) -> Result<Option<CoverageDoc>> {
         let raw = query_rows(
             conn,
-            "SELECT segments, event_count, asset_class FROM coverage \
+            "SELECT segments, event_count FROM coverage \
              WHERE provider = ?1 AND symbol = ?2 AND kind = ?3 AND adjustment = ?4",
             (
                 key.instrument.provider().as_str(),
@@ -169,26 +168,19 @@ impl TursoCache {
                 key.kind.to_string(),
                 Self::effective_adjustment(key).as_str(),
             ),
-            |row| {
-                Ok((
-                    row.get::<String>(0)?,
-                    row.get::<i64>(1)?,
-                    row.get::<Option<String>>(2)?,
-                ))
-            },
+            |row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)),
         )
         .await?
         .into_iter()
         .next();
         match raw {
             None => Ok(None),
-            Some((segments_json, event_count, asset_class)) => {
+            Some((segments_json, event_count)) => {
                 let segments: Vec<(i64, i64)> = serde_json::from_str(&segments_json)
                     .map_err(|e| Error::Storage(format!("coverage segments decode: {e}")))?;
                 Ok(Some(CoverageDoc {
                     segments,
                     event_count: event_count.cast_unsigned(),
-                    asset_class,
                 }))
             }
         }
@@ -285,8 +277,7 @@ impl HistoricalCache for TursoCache {
         let conn = connect(&self.db).await?;
         let rows = query_rows(
             &conn,
-            "SELECT provider, symbol, kind, adjustment, segments, event_count, asset_class \
-             FROM coverage",
+            "SELECT provider, symbol, kind, adjustment, segments, event_count FROM coverage",
             (),
             |row| {
                 Ok((
@@ -296,22 +287,12 @@ impl HistoricalCache for TursoCache {
                     row.get::<String>(3)?,
                     row.get::<String>(4)?,
                     row.get::<i64>(5)?,
-                    row.get::<Option<String>>(6)?,
                 ))
             },
         )
         .await?;
         let mut entries = Vec::new();
-        for (
-            provider,
-            symbol,
-            kind_token,
-            adjustment_token,
-            segments_json,
-            event_count,
-            asset_class,
-        ) in rows
-        {
+        for (provider, symbol, kind_token, adjustment_token, segments_json, event_count) in rows {
             let Ok(kind) = kind_token.parse::<EventKind>() else {
                 tracing::warn!(provider = %provider, symbol = %symbol, kind = %kind_token,
                     "skipping coverage row with unknown kind token");
@@ -336,12 +317,19 @@ impl HistoricalCache for TursoCache {
                     "skipping coverage row whose provider is not a well-formed id");
                 continue;
             };
+            // `store` writes only an `Instrument`'s symbol, which reads back,
+            // and preflight refuses an older version's file, so only a hand
+            // edit reaches this skip.
+            let Ok(instrument) = Instrument::new(provider_id, symbol.as_str()) else {
+                tracing::warn!(provider = %provider, symbol = %symbol,
+                    "skipping coverage row whose symbol is not a well-formed symbol");
+                continue;
+            };
             let event_count = event_count.cast_unsigned();
             let est_bytes = Some(event_count.saturating_mul(Self::bytes_per_row(kind)));
             entries.push(
                 CacheCatalogEntry::new(
-                    provider_id,
-                    symbol,
+                    instrument,
                     kind,
                     adjustment,
                     segments
@@ -350,7 +338,6 @@ impl HistoricalCache for TursoCache {
                         .collect(),
                     event_count,
                 )
-                .with_asset_class(asset_class.as_deref().and_then(|text| text.parse().ok()))
                 .with_est_bytes(est_bytes),
             );
         }
@@ -488,8 +475,8 @@ async fn store_in_tx(
     execute_retry(
         write,
         "INSERT OR REPLACE INTO coverage \
-         (provider, symbol, kind, adjustment, segments, event_count, asset_class) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (provider, symbol, kind, adjustment, segments, event_count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         (
             provider,
             symbol,
@@ -497,7 +484,6 @@ async fn store_in_tx(
             adj,
             segments_json,
             doc.event_count.cast_signed(),
-            key.instrument.asset_class().to_string(),
         ),
     )
     .await?;
@@ -637,17 +623,13 @@ mod tests {
     use super::super::turso_tap_log::{TursoTapLog, TursoTapLogConfig};
     use super::{TursoCache, TursoCacheConfig};
     use datamancer_core::{
-        Adjustment, AssetClass, Bar, BarInterval, CacheKey, EventKind, HistoricalCache, Instrument,
+        Adjustment, Bar, BarInterval, CacheKey, EventKind, HistoricalCache, Instrument,
         MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp,
     };
 
     fn bar_1m(ts: i64) -> MarketEvent {
         MarketEvent::Bar(Bar {
-            instrument: Instrument::new(
-                ProviderId::from_static("alpaca"),
-                AssetClass::Equity,
-                "AAPL",
-            ),
+            instrument: Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
             interval: BarInterval::OneMinute,
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
@@ -696,6 +678,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tables, ["events_bar1m"]);
+    }
+
+    #[tokio::test]
+    async fn a_coverage_row_with_a_malformed_symbol_is_left_out_of_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        let MarketEvent::Bar(bar) = bar_1m(10) else {
+            unreachable!()
+        };
+        let key = CacheKey {
+            instrument: bar.instrument.clone(),
+            kind: EventKind::Bar(BarInterval::OneMinute),
+            from: Timestamp(0),
+            to: Timestamp(100),
+            adjustment: Adjustment::default(),
+        };
+        cache.store(&key, &[bar_1m(10)]).await.unwrap();
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute(
+                "INSERT INTO coverage (provider, symbol, kind, adjustment, segments, event_count) \
+                 VALUES ('alpaca', ' AAPL', 'bar1m', 'all', '[[0,100]]', 1)",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        let catalog = cache.catalog().await.unwrap();
+        assert_eq!(catalog.len(), 1, "{catalog:?}");
+        assert_eq!(catalog[0].instrument, bar.instrument);
     }
 
     #[tokio::test]

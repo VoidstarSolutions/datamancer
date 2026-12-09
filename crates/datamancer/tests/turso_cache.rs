@@ -9,18 +9,14 @@
 
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Adjustment, AssetClass, Bar, BarInterval, CacheKey, EventKind, GapSpan, HistoricalCache,
-    Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
+    Adjustment, Bar, BarInterval, CacheKey, EventKind, GapSpan, HistoricalCache, Instrument,
+    MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
 };
 use datamancer_core::ReplayRequest;
 use futures::StreamExt;
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        symbol,
-    )
+    Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap()
 }
 
 fn trade(symbol: &str, ts: i64, price: f64, size: u64) -> MarketEvent {
@@ -349,7 +345,7 @@ async fn catalog_survives_separator_characters_in_symbols() {
         1,
         "the pipe-symbol entry must not be skipped"
     );
-    assert_eq!(catalog[0].symbol, weird);
+    assert_eq!(catalog[0].instrument.symbol(), weird);
     assert_eq!(catalog[0].kind, EventKind::Trade);
     assert_eq!(catalog[0].event_count, 2);
 }
@@ -402,9 +398,8 @@ async fn catalog_roundtrips_stored_ranges() {
 
     // Trades always store under Raw, even though the key requested All.
     let t = find(EventKind::Trade, Adjustment::Raw);
-    assert_eq!(t.symbol, "AAPL");
-    assert_eq!(t.provider.as_str(), "alpaca");
-    assert_eq!(t.asset_class, Some(AssetClass::Equity));
+    assert_eq!(t.instrument.symbol(), "AAPL");
+    assert_eq!(t.instrument.provider().as_str(), "alpaca");
     assert_eq!(t.event_count, 2);
     assert_eq!(
         t.segments,
@@ -414,7 +409,6 @@ async fn catalog_roundtrips_stored_ranges() {
 
     let b_all = find(EventKind::Bar(BarInterval::OneMinute), Adjustment::All);
     assert_eq!(b_all.event_count, 2);
-    assert_eq!(b_all.asset_class, Some(AssetClass::Equity));
     let b_raw = find(EventKind::Bar(BarInterval::OneMinute), Adjustment::Raw);
     assert_eq!(b_raw.event_count, 1);
 }

@@ -307,14 +307,14 @@ mod tests {
     use super::{ConnectionChange, ProviderAccounting};
     use datamancer_core::EventKind;
     use datamancer_core::{
-        AssetClass, ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument,
-        MarketEvent, Price, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome,
-        Timestamp, Trade,
+        ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument, MarketEvent,
+        Price, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome, Timestamp,
+        Trade,
     };
 
     fn trade() -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(0),
@@ -559,7 +559,7 @@ mod tests {
         a.record_provider_control(
             &ControlKind::subscription_error(
                 "p",
-                Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+                Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",
             ),
@@ -587,7 +587,7 @@ mod tests {
         a.record_forwarded(
             &control(ControlKind::Gap {
                 provider: "p".to_string(),
-                instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+                instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
                 span: GapSpan::new(Timestamp(1), Timestamp(2)),
             }),
             true,
@@ -597,7 +597,7 @@ mod tests {
         a.record_provider_control(
             &ControlKind::subscription_error(
                 "p",
-                Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+                Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",
             ),

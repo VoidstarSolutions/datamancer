@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use datamancer_core::{
-    ControlKind, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
-    SystemSnapshot,
+    ControlKind, Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId,
+    Subscribed, SystemSnapshot,
 };
 use datamancer_transport_iceoryx2::{DataServiceName, DataSubscriber, Polled, TransportError};
 use futures::Stream;
@@ -62,6 +62,11 @@ impl Iceoryx2Config {
     /// A config for `client_name` on `control_socket`, polling every
     /// [`Self::DEFAULT_POLL_INTERVAL`] with a
     /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `control_socket` - the daemon's control socket.
+    /// * `client_name` - the name the daemon knows this client by.
     #[must_use]
     pub fn new(control_socket: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
         Self {
@@ -143,7 +148,7 @@ type Forwarded = Result<MarketEvent, StreamEnd>;
 /// `poll_interval` after an empty poll, until `stop` is set, the consumer
 /// drops its receiver, or the service's stream ends. How it ended is forwarded
 /// last; whatever `wrap` maps to `None` is not forwarded. Every `poll` error
-/// ends the stream, [`TransportError::Interning`] included.
+/// ends the stream, [`TransportError::Announcement`] included.
 ///
 /// A killed daemon never ends its service, so the stream also ends once
 /// `control_closed` is set and a poll begun after that comes back empty,
@@ -463,7 +468,7 @@ enum QueryState {
 /// [`ControlKind::SessionClosing`]. If the query does not get that far, the
 /// last item is the error that ended it: [`ClientError::QueryDropped`], or
 /// [`ClientError::Transport`] when receiving failed or an announcement was
-/// malformed ([`TransportError::Interning`]). A query whose control
+/// malformed ([`TransportError::Announcement`]). A query whose control
 /// connection closes, a killed daemon's included, first yields what was
 /// already published and then ends the same way: cleanly if that held its
 /// terminal event, with [`ClientError::QueryDropped`] if not.
@@ -712,14 +717,12 @@ impl Client for Iceoryx2Client {
 
     async fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let reply = self
             .control
             .request(&Request::Capabilities {
-                provider: provider.clone(),
-                symbols: symbols.to_vec(),
+                instruments: instruments.to_vec(),
             })
             .await
             .map_err(ClientError::Transport)?;
@@ -896,7 +899,7 @@ mod tests {
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]
-    use datamancer_transport_iceoryx2::{Polled, TransportError};
+    use datamancer_transport_iceoryx2::{Polled, SymbolDecodeError, TransportError};
     #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
@@ -986,7 +989,7 @@ mod tests {
             closed: false,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -1051,7 +1054,7 @@ mod tests {
             closed: false,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -1263,7 +1266,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_malformed_announcement_ends_the_stream_though_poll_could_carry_on() {
-        let malformed = TransportError::Interning("bad announcement".to_string());
+        let malformed = TransportError::Announcement(SymbolDecodeError::InvalidKey(
+            datamancer_core::Instrument::from_key("no-separator").unwrap_err(),
+        ));
         let received = forward(
             vec![
                 Err(malformed.clone()),
@@ -1839,9 +1844,8 @@ mod tests {
     /// The one instrument the fake daemon of `closed_connection_run` trades.
     #[cfg(unix)]
     fn fake_instrument() -> datamancer_core::Instrument {
-        datamancer_core::Instrument::new(
+        datamancer_core::Instrument::from_static(
             datamancer_core::ProviderId::from_static("fake"),
-            datamancer_core::AssetClass::Equity,
             "AAPL",
         )
     }

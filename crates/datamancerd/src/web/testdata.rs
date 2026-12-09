@@ -4,29 +4,21 @@
 #![cfg(test)]
 
 use datamancer::{
-    Adjustment, AssetClass, AuthoritativeSessionSnapshot, BarInterval, CacheCatalogEntry,
-    CacheSnapshot, ClientSessionId, ClientSessionSnapshot, ConnectionState, EventKind, GapSpan,
-    Instrument, ProviderId, ProviderSnapshot, ResumeBufferSnapshot, Seq, SubscriptionRef,
-    SystemSnapshot, Timestamp,
+    Adjustment, AuthoritativeSessionSnapshot, BarInterval, CacheCatalogEntry, CacheSnapshot,
+    ClientSessionId, ClientSessionSnapshot, ConnectionState, EventKind, GapSpan, Instrument,
+    ProviderId, ProviderSnapshot, ResumeBufferSnapshot, Seq, SubscriptionRef, SystemSnapshot,
+    Timestamp,
 };
 
 /// Two distinct instruments under one provider.
 #[must_use]
 pub(crate) fn aapl() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        "AAPL",
-    )
+    Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL")
 }
 
 #[must_use]
 pub(crate) fn msft() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        "MSFT",
-    )
+    Instrument::from_static(ProviderId::from_static("alpaca"), "MSFT")
 }
 
 /// A known snapshot with two per-pair authoritative sessions (distinct `seq`),
@@ -54,14 +46,12 @@ pub(crate) fn snapshot() -> SystemSnapshot {
     let cache = CacheSnapshot::new(
         vec![
             CacheCatalogEntry::new(
-                ProviderId::from_static("alpaca"),
-                "AAPL".to_string(),
+                Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
                 EventKind::Bar(BarInterval::OneMinute),
                 Adjustment::All,
                 vec![GapSpan::new(Timestamp(0), Timestamp(100))],
                 42,
             )
-            .with_asset_class(Some(AssetClass::Equity))
             .with_est_bytes(Some(560)),
         ],
         Some(8192),

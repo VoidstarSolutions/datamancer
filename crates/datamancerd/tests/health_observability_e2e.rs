@@ -238,7 +238,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         "no pushed health view showed alpaca-crypto off Disabled within 3s \
          (publish cadence 200ms) — push plane stale or hot-apply not reflected",
     );
-    assert_eq!(pushed.schema_version, 3, "pushed view must carry schema 3");
+    assert_eq!(pushed.schema_version, 4, "pushed view must carry schema 4");
     assert_eq!(pushed.schema_version, health_after_configure.schema_version);
     let pushed_alpaca_state = pushed
         .providers
@@ -310,9 +310,9 @@ fn scripted_surfaces(view: &datamancer_core::HealthView) -> datamancer_core::Pro
 fn scripted_instrument(symbol: &str) -> datamancer_core::Instrument {
     datamancer_core::Instrument::new(
         datamancer_core::ProviderId::from_static(SCRIPTED_PROVIDER_ID),
-        datamancer_core::AssetClass::Equity,
         symbol,
     )
+    .unwrap()
 }
 
 /// Run one history query through the facade to the end of its stream, which

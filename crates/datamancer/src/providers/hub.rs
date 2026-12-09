@@ -1240,8 +1240,8 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use datamancer_core::{
-        AssetClass, Bar, BarInterval, ErrorOrigin, FanoutId, MarketDataState, Price, ProviderId,
-        Quantity, Seq, Timestamp, Trade,
+        Bar, BarInterval, ErrorOrigin, FanoutId, MarketDataState, Price, ProviderId, Quantity, Seq,
+        Timestamp, Trade,
     };
     use tokio::sync::watch;
 
@@ -1520,11 +1520,7 @@ pub(super) mod tests {
     }
 
     fn instrument(symbol: &str) -> Instrument {
-        Instrument::new(
-            ProviderId::from_static(FakeConnector::PROVIDER_ID),
-            AssetClass::Equity,
-            symbol,
-        )
+        Instrument::new(ProviderId::from_static(FakeConnector::PROVIDER_ID), symbol).unwrap()
     }
 
     fn aapl() -> Instrument {

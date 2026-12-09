@@ -7,15 +7,11 @@
 
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, TapLog, Timestamp, Trade,
+    Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, TapLog, Timestamp, Trade,
 };
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        symbol,
-    )
+    Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap()
 }
 
 // The tap log persists the source `seq` verbatim (it no longer mints its own),
@@ -279,11 +275,7 @@ async fn replay_windows_by_source_ts() {
 #[tokio::test]
 async fn awkward_symbol_round_trips() {
     let log = TursoTapLog::open(TursoTapLogConfig::Memory).await.unwrap();
-    let crypto = Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Crypto,
-        "BTC/USD",
-    );
+    let crypto = Instrument::from_static(ProviderId::from_static("alpaca"), "BTC/USD");
     let ev = MarketEvent::Trade(Trade {
         instrument: crypto.clone(),
         source_ts: Timestamp(1),

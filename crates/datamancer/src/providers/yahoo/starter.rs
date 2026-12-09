@@ -3,7 +3,7 @@
 //! subscribed, and Yahoo answers for it.
 
 use datamancer_core::AssetClass::{self, Crypto, Equity, Etf};
-use datamancer_core::InstrumentEntry;
+use datamancer_core::{InstrumentEntry, InstrumentMetadata};
 
 use super::yahoo_instrument;
 
@@ -373,7 +373,12 @@ const STARTER_SYMBOLS: &[(&str, AssetClass)] = &[
 pub(super) fn starter_entries() -> Vec<InstrumentEntry> {
     STARTER_SYMBOLS
         .iter()
-        .map(|&(symbol, class)| InstrumentEntry::bare(yahoo_instrument(class, symbol)))
+        .map(|&(symbol, class)| {
+            InstrumentEntry::new(
+                yahoo_instrument(symbol),
+                InstrumentMetadata::default().with_asset_class(class),
+            )
+        })
         .collect()
 }
 

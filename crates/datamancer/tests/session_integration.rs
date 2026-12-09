@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Datamancer, EventKind, Instrument,
-    LiveHandle, LiveScope, MarketEvent, PersistenceOptions, Price, Provider, ProviderId,
-    ReplayRequest, Result, Scope, Seq, Subscribed, TapLog, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, Datamancer, EventKind, Instrument, LiveHandle,
+    LiveScope, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest, Result,
+    Scope, Seq, Subscribed, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -182,7 +182,7 @@ impl LiveHandle for FakeLiveHandle {
 /// throughout this suite. Tests can name a symbol without re-spelling the
 /// full qualifying tuple at every callsite.
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn trade(symbol: &str, ts: i64, price: f64) -> MarketEvent {

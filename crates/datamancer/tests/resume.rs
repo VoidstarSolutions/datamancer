@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Adjustment, AssetClass, CacheKey, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache,
-    Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId,
-    ReplayRequest, Result, Scope, Seq, TapLog, Timestamp, Trade,
+    Adjustment, CacheKey, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache, Instrument,
+    LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest,
+    Result, Scope, Seq, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -192,7 +192,7 @@ impl LiveHandle for FakeLiveHandle {
 // --- helpers ------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 /// The wall clock as epoch nanoseconds, the way the session samples its

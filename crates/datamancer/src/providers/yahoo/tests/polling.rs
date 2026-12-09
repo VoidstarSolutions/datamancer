@@ -85,7 +85,7 @@ async fn subscribe_to_an_unknown_symbol_fails_in_yahoos_words() {
     let script = serve_script(vec![(404, NOT_FOUND.into()), (200, SPY.into())]).await;
     let provider = provider_at(&script.base, 10);
     let (handle, mut rx) = live(&provider, 64).await;
-    let nope = yahoo_instrument(AssetClass::Equity, "NOPE");
+    let nope = yahoo_instrument("NOPE");
     let err = handle.subscribe(nope.clone(), DAILY).await.unwrap_err();
     assert!(
         err.to_string()
@@ -116,7 +116,7 @@ async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_
     let provider = provider_at(&script.base, 10);
     let (handle, mut rx) = live(&provider, 64).await;
     let t0 = Instant::now();
-    let fund = yahoo_instrument(AssetClass::Equity, "VFIAX");
+    let fund = yahoo_instrument("VFIAX");
     let result = handle.subscribe(fund.clone(), DAILY).await;
     assert!(
         matches!(

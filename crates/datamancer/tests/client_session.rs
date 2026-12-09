@@ -14,9 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
-    AssetClass, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
-    MarketDataState, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope,
-    Seq, Subscribed, Timestamp, Trade,
+    ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope, MarketDataState,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq, Subscribed,
+    Timestamp, Trade,
 };
 use datamancer_core::{
     CacheCoverage, CacheKey, HistoricalCache, HistoryRequest, ReplaySource, TapLog,
@@ -278,7 +278,7 @@ impl LiveHandle for FakeLiveHandle {
 // ---------------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn trade(symbol: &str, ts: i64) -> MarketEvent {

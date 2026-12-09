@@ -29,15 +29,15 @@ mod sessions;
 const SECOND: Duration = Duration::from_secs(1);
 
 fn aapl() -> Instrument {
-    yahoo_instrument(AssetClass::Equity, "AAPL")
+    yahoo_instrument("AAPL")
 }
 
 fn spy() -> Instrument {
-    yahoo_instrument(AssetClass::Etf, "SPY")
+    yahoo_instrument("SPY")
 }
 
 fn btc() -> Instrument {
-    yahoo_instrument(AssetClass::Crypto, "BTC-USD")
+    yahoo_instrument("BTC-USD")
 }
 
 /// `body` decoded, its bars as live polling sends them at [`PINNED_NOW`].

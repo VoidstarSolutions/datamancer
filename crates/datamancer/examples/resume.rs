@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    AssetClass, Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderId, Result, Scope, Seq, Timestamp, Trade,
+    Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price,
+    Provider, ProviderId, Result, Scope, Seq, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -31,11 +31,7 @@ use tokio::sync::mpsc;
 const PROVIDER: &str = "synthetic";
 
 fn instrument() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER),
-        AssetClass::Equity,
-        "ACME",
-    )
+    Instrument::from_static(ProviderId::from_static(PROVIDER), "ACME")
 }
 
 fn trade(ts: i64) -> MarketEvent {

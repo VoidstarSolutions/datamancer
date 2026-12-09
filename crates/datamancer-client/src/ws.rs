@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use datamancer_core::{
-    HealthView, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
-    SystemSnapshot,
+    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId,
+    Subscribed, SystemSnapshot,
 };
 use datamancer_transport_ws::{EventFrame, WS_SUBPROTOCOL, from_wire};
 use futures::stream::{SplitSink, SplitStream};
@@ -57,6 +57,10 @@ impl WsConfig {
 
     /// A config for `url` with no auth token and a
     /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `url` - the daemon's WS endpoint.
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -396,13 +400,11 @@ impl Client for WsClient {
 
     async fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let req = WsRequest::Capabilities {
             id: self.next_id(),
-            provider: provider.clone(),
-            symbols: symbols.to_vec(),
+            instruments: instruments.to_vec(),
         };
         let reply = self.request(&req).await?;
         reply.capabilities.ok_or_else(|| {
@@ -512,11 +514,10 @@ mod tests {
     }
 
     fn trade() -> MarketEvent {
-        use datamancer_core::{AssetClass, Instrument, ProviderId, Trade};
+        use datamancer_core::{Instrument, ProviderId, Trade};
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(
+            instrument: Instrument::from_static(
                 ProviderId::from_static("alpaca-crypto"),
-                AssetClass::Crypto,
                 "BTC/USD",
             ),
             source_ts: Timestamp(111),
@@ -562,7 +563,7 @@ mod tests {
 
         let (mut client, mut events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let actual = client.subscribe(&spec).await.expect("subscribe acked");
@@ -620,7 +621,7 @@ mod tests {
 
     fn unseeded_spec() -> SubscriptionSpec {
         serde_json::from_str::<SubscriptionSpec>(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap()
         .without_seed()
@@ -702,7 +703,7 @@ mod tests {
 
         let (mut client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -809,7 +810,7 @@ mod tests {
         let (mut client, events) = WsClient::connect(cfg(url)).await.expect("connect");
         drop(events);
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         client
@@ -846,7 +847,7 @@ mod tests {
 
         let (mut client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let outcome =
@@ -911,7 +912,7 @@ mod tests {
             health_rx: None,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -967,7 +968,7 @@ mod tests {
         );
 
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let result =

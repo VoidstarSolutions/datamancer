@@ -41,8 +41,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use datamancer_core::{
-    HealthView, InstrumentCatalog, InstrumentEntry, ProviderCredentials, ProviderId, Subscribed,
-    SystemSnapshot,
+    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, ProviderCredentials, ProviderId,
+    Subscribed, SystemSnapshot,
 };
 
 use crate::Client as _;
@@ -527,10 +527,9 @@ impl AppHandle {
     /// See [`crate::Client::capabilities`].
     pub async fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<DataError>> {
-        self.data_mut().capabilities(provider, symbols).await
+        self.data_mut().capabilities(instruments).await
     }
 
     /// The raw diagnostics snapshot (prefer [`Self::health`] for rendering).

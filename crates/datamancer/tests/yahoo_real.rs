@@ -47,7 +47,7 @@ async fn yahoo_serves_the_floor() {
         (AssetClass::Etf, "SPY"),
         (AssetClass::Crypto, "BTC-USD"),
     ] {
-        let instrument = Instrument::new(ProviderId::from_static(PROVIDER_ID), class, symbol);
+        let instrument = Instrument::new(ProviderId::from_static(PROVIDER_ID), symbol).unwrap();
 
         let latest = provider
             .latest(&instrument, DAILY)

@@ -19,7 +19,7 @@ use datamancer_core::{
 };
 use iceoryx2::prelude::ZeroCopySend;
 
-use crate::symbol_table::{InstrumentTooLong, SymbolId, SymbolResolver, SymbolTable};
+use crate::symbol_table::{SymbolId, SymbolResolver, SymbolTable};
 
 /// Top-level payload discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,21 +205,14 @@ impl DataPayload {
 
 /// Convert a logical event to its wire payload, interning its instrument.
 ///
-/// Returns `Ok(None)` for connection-scoped controls that are **suppressed on
+/// Returns `None` for connection-scoped controls that are **suppressed on
 /// the data plane** (`ProviderConnected`/`ProviderDisconnected`/
-/// `ProviderError`); those surface on the diagnostics plane instead.
-///
-/// # Errors
-///
-/// Returns [`InstrumentTooLong`] if the event's instrument cannot be interned
-/// (its encoded tuple exceeds the announcement capacity).
-pub fn to_pod(
-    ev: &MarketEvent,
-    table: &mut SymbolTable,
-) -> Result<Option<DataPayload>, InstrumentTooLong> {
+/// `ProviderError`); those surface on the diagnostics plane instead. Also
+/// `None` for a `MarketEvent` variant newer than this transport build.
+pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> {
     let payload = match ev {
         MarketEvent::Trade(t) => {
-            let symbol = table.intern(&t.instrument)?;
+            let symbol = table.intern(&t.instrument);
             let mut p = DataPayload::blank(
                 PayloadKind::Trade,
                 symbol,
@@ -232,7 +225,7 @@ pub fn to_pod(
             p
         }
         MarketEvent::Quote(q) => {
-            let symbol = table.intern(&q.instrument)?;
+            let symbol = table.intern(&q.instrument);
             let mut p = DataPayload::blank(
                 PayloadKind::Quote,
                 symbol,
@@ -247,7 +240,7 @@ pub fn to_pod(
             p
         }
         MarketEvent::Bar(b) => {
-            let symbol = table.intern(&b.instrument)?;
+            let symbol = table.intern(&b.instrument);
             let mut p =
                 DataPayload::blank(PayloadKind::Bar, symbol, b.source_ts.0, b.rx_ts.0, b.seq.0);
             p.interval = interval_to_tag(b.interval);
@@ -262,15 +255,12 @@ pub fn to_pod(
         // `MarketEvent` is `#[non_exhaustive]`: a future data variant is not
         // known to this transport version, so it is not forwarded on the data
         // plane (it would surface via a newer transport build).
-        _ => return Ok(None),
+        _ => return None,
     };
-    Ok(Some(payload))
+    Some(payload)
 }
 
-fn control_to_pod(
-    c: &Control,
-    table: &mut SymbolTable,
-) -> Result<Option<DataPayload>, InstrumentTooLong> {
+fn control_to_pod(c: &Control, table: &mut SymbolTable) -> Option<DataPayload> {
     let blank = |tag: ControlTag, symbol: SymbolId| {
         let mut p = DataPayload::blank(
             PayloadKind::Control,
@@ -286,12 +276,12 @@ fn control_to_pod(
         // Connection-scoped, free-text: suppressed on the data plane.
         ControlKind::ProviderConnected { .. }
         | ControlKind::ProviderDisconnected { .. }
-        | ControlKind::ProviderError { .. } => return Ok(None),
+        | ControlKind::ProviderError { .. } => return None,
         ControlKind::SessionClosing => blank(ControlTag::SessionClosing, SymbolId::CONNECTION),
         ControlKind::Gap {
             instrument, span, ..
         } => {
-            let mut p = blank(ControlTag::Gap, table.intern(instrument)?);
+            let mut p = blank(ControlTag::Gap, table.intern(instrument));
             p.a = span.from_source_ts.0;
             p.b = span.to_source_ts.0;
             p
@@ -302,7 +292,7 @@ fn control_to_pod(
             active,
             ..
         } => {
-            let mut p = blank(ControlTag::SubscriptionChanged, table.intern(instrument)?);
+            let mut p = blank(ControlTag::SubscriptionChanged, table.intern(instrument));
             (p.sub_kind, p.interval) = event_kind_to_tags(*kind);
             p.active = u8::from(*active);
             p
@@ -312,13 +302,13 @@ fn control_to_pod(
             kind,
             state,
         } => {
-            let mut p = blank(ControlTag::MarketDataState, table.intern(instrument)?);
+            let mut p = blank(ControlTag::MarketDataState, table.intern(instrument));
             (p.sub_kind, p.interval) = event_kind_to_tags(*kind);
             p.a = state_to_wire(*state);
             p
         }
     };
-    Ok(Some(payload))
+    Some(payload)
 }
 
 /// Error reconstructing a logical event from a wire payload.
@@ -465,24 +455,19 @@ mod tests {
     use super::{DataPayload, FromPodError, PayloadKind, from_pod, to_pod};
     use crate::symbol_table::{SymbolId, SymbolResolver, SymbolTable};
     use datamancer_core::{
-        AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan,
-        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
-        Timestamp, Trade,
+        Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan, Instrument,
+        MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
-        Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Crypto,
-            symbol,
-        )
+        Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap()
     }
 
     /// `ev` through `to_pod`, and a resolver built from the table's
     /// announcements.
     fn encoded(ev: &MarketEvent) -> (DataPayload, SymbolResolver) {
         let mut table = SymbolTable::new();
-        let pod = to_pod(ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(ev, &mut table).unwrap();
         let mut resolver = SymbolResolver::new();
         for a in table.announcements() {
             resolver.apply(&a).unwrap();
@@ -604,7 +589,7 @@ mod tests {
                 },
             });
             let mut table = SymbolTable::new();
-            let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+            let pod = to_pod(&ev, &mut table).unwrap();
             assert_eq!(pod.a, a, "{state:?}");
             assert_ne!(pod.symbol, SymbolId::CONNECTION, "{state:?}");
             assert_eq!(round_trip(&ev), ev, "{state:?}");
@@ -627,7 +612,7 @@ mod tests {
                 },
             });
             let mut table = SymbolTable::new();
-            let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+            let pod = to_pod(&ev, &mut table).unwrap();
             assert_eq!(
                 (pod.sub_kind, pod.interval),
                 super::event_kind_to_tags(kind),
@@ -695,7 +680,7 @@ mod tests {
             kind: ControlKind::SessionClosing,
         });
         let mut table = SymbolTable::new();
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         assert_eq!(pod.symbol, SymbolId::CONNECTION);
         // No instrument needed to reconstruct it.
         let resolver = SymbolResolver::new();
@@ -711,7 +696,7 @@ mod tests {
             kind: ControlKind::SessionClosing,
         });
         let mut table = SymbolTable::new();
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         assert_eq!(pod.seq, u64::MAX);
         assert_eq!(round_trip(&ev), ev);
     }
@@ -736,7 +721,7 @@ mod tests {
                 kind,
             });
             let mut table = SymbolTable::new();
-            assert!(to_pod(&ev, &mut table).unwrap().is_none());
+            assert!(to_pod(&ev, &mut table).is_none());
         }
     }
 
@@ -753,7 +738,7 @@ mod tests {
             },
         });
         let mut table = SymbolTable::new();
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         assert_ne!(pod.symbol, SymbolId::CONNECTION);
         assert_eq!(pod.symbol, SymbolId(0));
     }
@@ -769,7 +754,7 @@ mod tests {
             size: Quantity::from_raw(1),
         });
         let mut table = SymbolTable::new();
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         assert_eq!(pod.rx_ts, 999_999);
         assert_ne!(pod.rx_ts, pod.source_ts);
     }

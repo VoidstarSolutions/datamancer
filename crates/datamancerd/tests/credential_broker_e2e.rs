@@ -165,9 +165,8 @@ async fn broker_provisions_credentials_and_provider_connects() {
     // 5. Subscribe BTC/USD trades; within a bounded wait, the provider
     //    transitions to Connected: the watch seeded None, set hot-applied,
     //    the streaming task connected with the brokered credentials.
-    let btc_usd = datamancer_core::Instrument::new(
+    let btc_usd = datamancer_core::Instrument::from_static(
         datamancer_core::ProviderId::from_static("alpaca-crypto"),
-        datamancer_core::AssetClass::Crypto,
         "BTC/USD",
     );
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);

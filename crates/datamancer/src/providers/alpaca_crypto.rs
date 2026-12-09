@@ -36,9 +36,9 @@
 use async_trait::async_trait;
 use datamancer_core::{
     AssetClass, Bar, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent,
-    OrderType, Price, Provider, ProviderId, Quantity, Quote, Result, Seq, Surface, TimeInForce,
-    Timestamp, Trade,
+    Instrument, InstrumentCapabilities, InstrumentEntry, InstrumentMetadata, LiveHandle,
+    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Quote, Result,
+    Seq, Surface, TimeInForce, Timestamp, Trade,
 };
 use oxidized_alpaca::{
     AccountType, CryptoFeed, MarketDataClient, TradingClient,
@@ -52,7 +52,9 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts};
+use super::alpaca_common::{
+    AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text,
+};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
@@ -61,15 +63,12 @@ use crate::session::ReconnectPolicy;
 /// Stable provider identifier for the Alpaca crypto provider.
 pub const PROVIDER_ID: &str = "alpaca-crypto";
 
-/// Construct an `Instrument` rooted at this provider. Crypto pairs always
-/// land as [`AssetClass::Crypto`]; the decoder doesn't need a catalog
-/// roundtrip to disambiguate.
-fn provider_instrument(symbol: impl Into<String>) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER_ID),
-        AssetClass::Crypto,
-        symbol,
-    )
+/// Construct an `Instrument` rooted at this provider. Every instrument of
+/// this provider is a crypto pair; its catalog entry carries
+/// [`AssetClass::Crypto`] ([`crypto_metadata`]).
+#[cfg(test)]
+fn provider_instrument(symbol: &'static str) -> Instrument {
+    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
 }
 
 // Crypto order policy is NOT the equity fractional policy: Alpaca crypto
@@ -99,30 +98,50 @@ fn crypto_capabilities(asset: &Asset) -> InstrumentCapabilities {
     caps
 }
 
-/// Build a catalog entry for one Alpaca crypto `Asset`: the instrument stamped
-/// with the authoritative [`AssetClass::Crypto`] plus its capabilities. Shared
-/// by bulk listing and the on-demand `capabilities` lookup so both stamp the
-/// same class (and the on-demand path corrects the daemon's placeholder).
-fn crypto_entry(asset: &Asset) -> InstrumentEntry {
-    let instrument = Instrument::new(
-        ProviderId::from_static(PROVIDER_ID),
-        AssetClass::Crypto,
-        asset.symbol.clone(),
-    );
-    let mut entry = InstrumentEntry::bare(instrument);
-    entry.capabilities = Some(crypto_capabilities(asset));
-    entry
+/// What this provider knows about one Alpaca crypto `Asset`:
+/// [`AssetClass::Crypto`] as its catalog metadata, plus its capabilities.
+/// Shared by bulk listing and the on-demand `capabilities` lookup so both
+/// carry the same class.
+fn crypto_metadata(asset: &Asset) -> InstrumentMetadata {
+    InstrumentMetadata::default()
+        .with_asset_class(AssetClass::Crypto)
+        .with_capabilities(crypto_capabilities(asset))
 }
 
-/// Map one Alpaca `Asset` to a catalog entry **iff** it is eligible for this
+/// What this provider knows about one Alpaca `Asset` **iff** it is eligible for this
 /// crypto provider: tradable and [`AlpacaAssetClass::Crypto`]. Non-tradable
 /// rows and non-crypto classes map to `None`, so neither bulk listing nor the
 /// on-demand `capabilities` lookup ever stamps an ineligible asset as an
 /// authoritative crypto instrument. (Alpaca's `Crypto` request-side filter
 /// should already exclude these, but the guard is cheap and defends against
 /// API drift — and the `capabilities` path has no such request-side filter.)
+fn asset_metadata(asset: &Asset) -> Option<InstrumentMetadata> {
+    (asset.tradable && matches!(asset.class, AlpacaAssetClass::Crypto))
+        .then(|| crypto_metadata(asset))
+}
+
+/// What the on-demand `capabilities` lookup answers for `instrument` from
+/// the `asset` Alpaca returned for it: the asset's metadata when it is
+/// eligible ([`asset_metadata`]) and its symbol is the asked instrument's
+/// symbol exactly; otherwise `None`, not found.
+///
+/// Alpaca's `get_asset` resolves a symbol or an asset id, so an instrument
+/// whose symbol is an asset id gets another symbol's asset back. The symbol
+/// compared is Alpaca's own listed spelling (`BTC/USD`; `BTCUSD` is not it).
+fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentMetadata> {
+    if asset.symbol != instrument.symbol() {
+        return None;
+    }
+    asset_metadata(asset)
+}
+
+/// The catalog entry for one Alpaca `Asset`: the instrument Alpaca's row
+/// names, with its metadata, when the asset is eligible
+/// ([`asset_metadata`]) and its symbol is well formed.
 fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
-    (asset.tradable && matches!(asset.class, AlpacaAssetClass::Crypto)).then(|| crypto_entry(asset))
+    let metadata = asset_metadata(asset)?;
+    let instrument = instrument_from_text(PROVIDER_ID, &asset.symbol)?;
+    Some(InstrumentEntry::new(instrument, metadata))
 }
 
 /// Translate Alpaca's `/v2/assets` crypto rows into the datamancer catalog.
@@ -327,9 +346,7 @@ impl Provider for AlpacaCryptoProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        if instrument.asset_class() != AssetClass::Crypto {
-            return false;
-        }
+        let _ = instrument;
         match surface {
             Surface::Live => SymbolLists::carries(kind),
             // No historical surface is wired yet: `oxidized_alpaca` exposes only
@@ -402,7 +419,7 @@ impl Provider for AlpacaCryptoProvider {
         Ok(assets_to_entries(&assets))
     }
 
-    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
+    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
         let trading = self.refresh_rest().trading()?;
         let asset = trading
             .get_asset(instrument.symbol())
@@ -411,10 +428,7 @@ impl Provider for AlpacaCryptoProvider {
                 provider: PROVIDER_ID.to_string(),
                 message: format!("get_asset({}): {e}", instrument.symbol()),
             })?;
-        // Same eligibility gate as bulk listing: an ineligible asset (equity,
-        // non-tradable) resolves to `None`, so the caller keeps its placeholder
-        // instrument rather than a mislabeled authoritative crypto instrument.
-        Ok(asset_to_entry(&asset))
+        Ok(lookup_metadata(instrument, &asset))
     }
 }
 
@@ -535,18 +549,25 @@ fn crypto_symbol_lists(list: &mut CryptoSubscriptionList) -> SymbolLists<'_> {
 pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEvent> {
     let rx = wall_clock_ts();
     match msg {
-        CryptoStreamMessage::Trade(t) => vec![MarketEvent::Trade(translate_trade(&t, rx))],
-        CryptoStreamMessage::Quote(q) => vec![MarketEvent::Quote(translate_quote(&q, rx))],
+        // A message whose symbol is refused translates to nothing.
+        CryptoStreamMessage::Trade(t) => translate_trade(&t, rx)
+            .map(MarketEvent::Trade)
+            .into_iter()
+            .collect(),
+        CryptoStreamMessage::Quote(q) => translate_quote(&q, rx)
+            .map(MarketEvent::Quote)
+            .into_iter()
+            .collect(),
         CryptoStreamMessage::Bar(b) | CryptoStreamMessage::UpdatedBar(b) => {
-            vec![MarketEvent::Bar(translate_bar(
-                &b,
-                BarInterval::OneMinute,
-                rx,
-            ))]
+            translate_bar(&b, BarInterval::OneMinute, rx)
+                .map(MarketEvent::Bar)
+                .into_iter()
+                .collect()
         }
-        CryptoStreamMessage::DailyBar(b) => {
-            vec![MarketEvent::Bar(translate_bar(&b, BarInterval::OneDay, rx))]
-        }
+        CryptoStreamMessage::DailyBar(b) => translate_bar(&b, BarInterval::OneDay, rx)
+            .map(MarketEvent::Bar)
+            .into_iter()
+            .collect(),
         CryptoStreamMessage::Error(err) => vec![MarketEvent::Control(Control {
             source_ts: rx,
             rx_ts: rx,
@@ -562,20 +583,20 @@ pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEv
     }
 }
 
-fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Trade {
-    Trade {
-        instrument: provider_instrument(&t.symbol),
+fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Option<Trade> {
+    Some(Trade {
+        instrument: instrument_from_text(PROVIDER_ID, &t.symbol)?,
         source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_f64_round(t.size),
-    }
+    })
 }
 
-fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Quote {
-    Quote {
-        instrument: provider_instrument(&q.symbol),
+fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Option<Quote> {
+    Some(Quote {
+        instrument: instrument_from_text(PROVIDER_ID, &q.symbol)?,
         source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -583,12 +604,12 @@ fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Quote {
         bid_size: Quantity::from_f64_round(q.bid_size),
         ask: Price::from_f64_round(q.ask_price),
         ask_size: Quantity::from_f64_round(q.ask_size),
-    }
+    })
 }
 
-fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Bar {
-    Bar {
-        instrument: provider_instrument(&b.symbol),
+fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
+    Some(Bar {
+        instrument: instrument_from_text(PROVIDER_ID, &b.symbol)?,
         interval,
         source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
@@ -598,7 +619,7 @@ fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Ba
         low: Price::from_f64_round(b.low),
         close: Price::from_f64_round(b.close),
         volume: Quantity::from_f64_round(b.volume),
-    }
+    })
 }
 
 /// Map a crypto snapshot onto the canonical event for `kind`, or `None` when the
@@ -829,6 +850,83 @@ mod tests {
         );
     }
 
+    /// An Alpaca asset row whose symbol is `symbol`, with the asset id
+    /// `b0b6dd9d-8b9b-48a9-ba46-b9d54906e415`.
+    fn asset_with_symbol(symbol: &str) -> Asset {
+        serde_json::from_str(&format!(
+            r#"{{
+                "id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","class":"crypto","exchange":"CRYPTO",
+                "symbol":"{symbol}","name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }}"#
+        ))
+        .expect("parse fixture")
+    }
+
+    /// Alpaca's `get_asset` resolves a symbol or an asset id, so a lookup by
+    /// an asset id returns the asset of another symbol; the lookup answers
+    /// only for the asset whose symbol, as listed, is the asked one.
+    #[test]
+    fn a_capabilities_lookup_answers_only_for_the_asked_symbol() {
+        let asset = asset_with_symbol("BTC/USD");
+        assert!(lookup_metadata(&provider_instrument("BTC/USD"), &asset).is_some());
+        for asked in ["b0b6dd9d-8b9b-48a9-ba46-b9d54906e415", "BTCUSD"] {
+            assert_eq!(
+                lookup_metadata(&provider_instrument(asked), &asset),
+                None,
+                "{asked} answered with the metadata of BTC/USD"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listing_row_with_a_malformed_symbol_is_skipped_and_the_rest_listed() {
+        let json = format!(
+            "[{},{},{}]",
+            r#"            {
+                "id":"1","class":"crypto","exchange":"CRYPTO","symbol":"BTC/USD",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+            r#"            {
+                "id":"2","class":"crypto","exchange":"CRYPTO","symbol":"DOGE/USD\u0007",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+            r#"            {
+                "id":"3","class":"crypto","exchange":"CRYPTO","symbol":"ETH/USD",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+        );
+        let assets: Vec<Asset> = serde_json::from_str(&json).expect("parse fixture");
+        let symbols: Vec<String> = assets_to_entries(&assets)
+            .iter()
+            .map(|e| e.instrument.symbol().to_owned())
+            .collect();
+        assert_eq!(symbols, vec!["BTC/USD", "ETH/USD"]);
+        assert!(
+            asset_metadata(&assets[1]).is_some(),
+            "eligibility does not read the symbol"
+        );
+    }
+
+    #[test]
+    fn a_feed_message_with_a_malformed_symbol_is_skipped() {
+        for json in [
+            r#"{"T":"t","S":"BTC/USD ","i":1,"p":1.0,"s":1.0,"tks":"B","t":"2024-01-02T15:30:00Z"}"#,
+            r#"{"T":"q","S":"BTC/USD ","bp":1.0,"bs":1.0,"ap":1.0,"as":1.0,"t":"2024-01-02T15:30:00Z"}"#,
+            r#"{"T":"b","S":"BTC/USD ","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1.0,"t":"2024-01-02T15:30:00Z","n":1,"vw":1.0}"#,
+        ] {
+            let msg: CryptoStreamMessage = serde_json::from_str(json).expect(json);
+            assert!(translate_crypto_message(msg).is_empty(), "{json}");
+        }
+    }
+
     #[test]
     fn assets_to_entries_filters_and_maps() {
         let json = r#"[
@@ -859,7 +957,7 @@ mod tests {
         assert_eq!(symbols, vec!["BTC/USD"]);
         for e in &entries {
             assert_eq!(e.instrument.provider().as_str(), PROVIDER_ID);
-            assert_eq!(e.instrument.asset_class(), AssetClass::Crypto);
+            assert_eq!(e.metadata.asset_class, Some(AssetClass::Crypto));
         }
     }
 
@@ -879,8 +977,8 @@ mod tests {
             .iter()
             .find(|e| e.instrument.symbol() == "BTC/USD")
             .unwrap();
-        assert_eq!(frac.instrument.asset_class(), AssetClass::Crypto);
-        let caps = frac.capabilities.as_ref().unwrap();
+        assert_eq!(frac.metadata.asset_class, Some(AssetClass::Crypto));
+        let caps = frac.metadata.capabilities.as_ref().unwrap();
         assert_eq!(caps.fractionable, Some(true));
         assert_eq!(caps.supports_notional_orders, Some(true));
         // Crypto policy, NOT the equity fractional policy: market/limit/stop-limit
@@ -929,7 +1027,7 @@ mod tests {
         );
         let ok = asset_to_entry(&assets[2]).expect("eligible crypto");
         assert_eq!(ok.instrument.symbol(), "BTC/USD");
-        assert_eq!(ok.instrument.asset_class(), AssetClass::Crypto);
+        assert_eq!(ok.metadata.asset_class, Some(AssetClass::Crypto));
     }
 
     #[test]

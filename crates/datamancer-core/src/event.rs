@@ -534,7 +534,7 @@ pub enum ControlKind {
     /// use std::collections::HashMap;
     ///
     /// use datamancer_core::{
-    ///     AssetClass, Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
+    ///     Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
     ///     ProviderId, Seq, Timestamp,
     /// };
     ///
@@ -554,7 +554,7 @@ pub enum ControlKind {
     ///     states.get(pair).copied().unwrap_or_default()
     /// }
     ///
-    /// let aapl = Instrument::new(ProviderId::from_static("alpaca"), AssetClass::Equity, "AAPL");
+    /// let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
     /// let pair = (aapl, EventKind::Trade);
     /// let mut states = States::new();
     /// assert_eq!(state_of(&states, &pair), MarketDataState::Unknown);
@@ -800,6 +800,11 @@ pub struct GapSpan {
 
 impl GapSpan {
     /// The span from `from_source_ts` to `to_source_ts`.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_source_ts` - where the span starts, included.
+    /// * `to_source_ts` - where the span ends, excluded.
     #[must_use]
     pub const fn new(from_source_ts: Timestamp, to_source_ts: Timestamp) -> Self {
         Self {
@@ -822,10 +827,10 @@ mod serde_tests {
         BarInterval, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId, GapSpan,
         MarketDataState, Seq, Timestamp,
     };
-    use crate::{AssetClass, Instrument, ProviderId, SubscriptionRef};
+    use crate::{Instrument, ProviderId, SubscriptionRef};
 
     fn aapl() -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL")
+        Instrument::from_static(ProviderId::from_static("p"), "AAPL")
     }
 
     /// A fan-out error is about no one subscription, so it names no pair

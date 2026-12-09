@@ -76,11 +76,10 @@ const KINDS = ['trade','quote','bar1s','bar1m','bar5m','bar15m','bar1h','bar1d']
 const PERSIST = ['none','cached','cached_with_tap','read_only','refresh','tap_only'];
 
 function sessionRow(s, i) {
-  s = s || {provider:'alpaca-crypto', asset_class:'crypto', symbol:'', kind:'trade',
+  s = s || {provider:'alpaca-crypto', symbol:'', kind:'trade',
             scope:'live', persistence:'none', always_on:false};
   return `<div class="session-row" data-i="${esc(i)}">`
     + L('provider', TXT(`ss-provider-${i}`, s.provider))
-    + L('asset_class', SEL(`ss-asset-${i}`, ['equity','etf','crypto','future'], s.asset_class))
     + L('symbol', TXT(`ss-symbol-${i}`, s.symbol))
     + L('kind', SEL(`ss-kind-${i}`, KINDS, s.kind))
     + L('scope', SEL(`ss-scope-${i}`, ['live','live_backfill'], s.scope))
@@ -188,7 +187,7 @@ function collect() {
   cfg.startup_session = [...document.querySelectorAll('.session-row')].map(row => {
     const i = row.dataset.i;
     const saved = { ...current.startup_session?.[i],
-             provider: val(`ss-provider-${i}`), asset_class: val(`ss-asset-${i}`),
+             provider: val(`ss-provider-${i}`),
              symbol: val(`ss-symbol-${i}`), kind: val(`ss-kind-${i}`),
              scope: val(`ss-scope-${i}`), backfill_from: opt(val(`ss-backfill-${i}`)),
              persistence: val(`ss-persist-${i}`), always_on: chk(`ss-always-${i}`) };
@@ -234,32 +233,6 @@ fetch('/api/config').then(r => r.json()).then(show).catch(e => fail(String(e)));
 #[cfg(test)]
 mod tests {
     use super::JS;
-    use datamancer_core::AssetClass;
-
-    /// Every asset class the config accepts is offered by a startup-session
-    /// row, so saving the page never rewrites a class the row could not show
-    /// (a select with no matching option falls back to its first).
-    #[test]
-    fn a_session_row_offers_every_asset_class() {
-        let options = JS
-            .split("SEL(`ss-asset-${i}`, [")
-            .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .expect("the session row's asset_class options");
-        for class in [
-            AssetClass::Equity,
-            AssetClass::Etf,
-            AssetClass::Crypto,
-            AssetClass::Future,
-        ] {
-            let name = serde_json::to_value(class).expect("serializes");
-            let name = name.as_str().expect("a string");
-            assert!(
-                options.contains(&format!("'{name}'")),
-                "{name} is not offered: [{options}]"
-            );
-        }
-    }
 
     /// Run the page script under node with a stub DOM whose inputs hold
     /// `values` by name and are otherwise empty, all unchecked, with one row
@@ -343,7 +316,7 @@ process.stdout.write(vm.runInContext(`current = ${config}; JSON.stringify(collec
     fn saving_the_web_form_keeps_a_startup_session_seed() {
         let config = crate::config::Config::parse(
             "[provider.alpaca_crypto]\naccount_type = \"paper\"\n\n\
-             [[startup_session]]\nprovider = \"alpaca-crypto\"\nasset_class = \"crypto\"\n\
+             [[startup_session]]\nprovider = \"alpaca-crypto\"\n\
              symbol = \"BTC/USD\"\nkind = \"trade\"\nseed = false\n",
         )
         .expect("parse");

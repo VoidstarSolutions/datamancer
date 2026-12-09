@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use common::joined_as;
 use datamancer::{
-    AssetClass, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, MarketEvent,
+    Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, MarketEvent,
     PersistenceOptions, Provider, ProviderId, Result, Scope, Subscribed, Surface, Timestamp,
 };
 use datamancer_core::HistoryRequest;
@@ -74,7 +74,7 @@ impl Provider for SurfaceFake {
 }
 
 fn instrument() -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, "AAPL")
+    Instrument::from_static(ProviderId::from_static("fake"), "AAPL")
 }
 
 fn dm(providers: Vec<Arc<dyn Provider>>) -> Datamancer {
@@ -129,11 +129,7 @@ const LIVE: Scope = Scope::live();
 
 /// An instrument whose id no test provider owns.
 fn unowned() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("nobody"),
-        AssetClass::Equity,
-        "AAPL",
-    )
+    Instrument::from_static(ProviderId::from_static("nobody"), "AAPL")
 }
 
 /// Asserts the error names the surface that was missing, not merely that the
@@ -330,11 +326,7 @@ async fn instrument_provider_id_picks_among_overlapping_providers() {
     let dm = dm(vec![first.clone(), second.clone()]);
     let session = dm
         .session(
-            Instrument::new(
-                ProviderId::from_static("second"),
-                AssetClass::Equity,
-                "AAPL",
-            ),
+            Instrument::from_static(ProviderId::from_static("second"), "AAPL"),
             EventKind::Trade,
             Scope::live(),
             PersistenceOptions::default(),
@@ -413,7 +405,7 @@ async fn named_provider_that_cannot_serve_is_an_error_not_a_fallthrough() {
     let dm = dm(vec![other.clone(), history_only("named")]);
     let err = dm
         .session(
-            Instrument::new(ProviderId::from_static("named"), AssetClass::Equity, "AAPL"),
+            Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
             Scope::live(),
             PersistenceOptions::default(),
@@ -437,7 +429,7 @@ async fn disabled_named_provider_is_an_error_not_a_fallthrough() {
     let dm = dm(vec![other.clone(), disabled("named")]);
     let err = dm
         .session(
-            Instrument::new(ProviderId::from_static("named"), AssetClass::Equity, "AAPL"),
+            Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
             Scope::live(),
             PersistenceOptions::default(),
@@ -568,11 +560,7 @@ async fn a_disabled_pair_answers_the_surface_refusal_first_on_both_paths() {
         enabled: AtomicBool::new(false),
     });
     let dm = dm(vec![alpaca]);
-    let pair = Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Crypto,
-        "BTC/USD",
-    );
+    let pair = Instrument::from_static(ProviderId::from_static("alpaca"), "BTC/USD");
     let live = dm
         .session(
             pair.clone(),

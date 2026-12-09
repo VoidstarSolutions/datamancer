@@ -907,15 +907,15 @@ impl Datamancer {
     ///
     /// Unfiltered (`provider: None`), the catalog covers only providers whose
     /// [`Provider::enabled`] is `true`: a parked provider is absent rather than
-    /// failing the call. A named `provider` is asked whether or not it is
-    /// enabled.
+    /// failing the call. A named `provider` that is disabled is refused
+    /// without being asked.
     ///
     /// Beside the rows, the catalog carries each asked provider's
     /// [`Provider::data_notes`] as one [`ProviderNotes`] table, omitted for a
     /// provider with nothing to disclose; look a row's note up with
-    /// [`InstrumentCatalog::note`]. A table holds one note per asset class,
-    /// kind and surface: of notes a provider repeats for one, the first
-    /// stands.
+    /// [`InstrumentCatalog::note`]. A table holds one note per asset class
+    /// (or none), kind and surface: of notes a provider repeats for one, the
+    /// first stands. Each row carries its entry's asset class as metadata.
     ///
     /// Freshness is pass-through: every call hits the provider's
     /// reference-data path live. Requests are startup/operator-time, not
@@ -924,13 +924,22 @@ impl Datamancer {
     /// # Errors
     ///
     /// - [`Error::UnknownProvider`] — `provider` names no registered provider.
+    /// - [`Error::ProviderDisabled`] — `provider` names a disabled provider.
     /// - Any error surfaced by an asked provider's `list_instruments` call.
     pub async fn instrument_catalog(
         &self,
         provider: Option<&ProviderId>,
     ) -> Result<InstrumentCatalog> {
         let providers: Vec<&Arc<dyn Provider>> = match provider {
-            Some(id) => vec![self.registered(id.as_str())?],
+            Some(id) => {
+                let named = self.registered(id.as_str())?;
+                if !named.enabled() {
+                    return Err(Error::ProviderDisabled {
+                        provider: named.id().to_string(),
+                    });
+                }
+                vec![named]
+            }
             // Unfiltered: a parked provider is absent, never poisoning.
             None => self
                 .inner
@@ -955,50 +964,68 @@ impl Datamancer {
                 let history_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::History))
                     .collect();
-                let mut info = InstrumentInfo::new(entry.instrument, live_kinds, history_kinds);
-                info.capabilities = entry.capabilities;
-                catalog.instruments.push(info);
+                catalog
+                    .instruments
+                    .push(InstrumentInfo::new(entry, live_kinds, history_kinds));
             }
         }
         Ok(catalog)
     }
 
-    /// Enrich a specific set of instruments with on-demand capabilities from a
-    /// single named provider.
+    /// Enrich a specific set of instruments with on-demand capabilities, each
+    /// asked of its own provider (the one its [`Instrument::provider`] names).
     ///
     /// Loops [`Provider::capabilities`] over `instruments`, returning one
-    /// [`InstrumentEntry`] per input (input order preserved; `capabilities:
-    /// None` where the provider reported nothing). This is the expensive path
-    /// for providers without a bulk reference-data surface — the caller chooses
-    /// the subset, the provider paces itself.
+    /// [`InstrumentEntry`] per input, built from the asked instrument and the
+    /// provider's metadata (input order preserved; no asset class and
+    /// `capabilities: None` where the provider reported nothing). This is the
+    /// expensive path for providers without a bulk reference-data surface —
+    /// the caller chooses the subset, the provider paces itself. A disabled
+    /// provider (its [`Provider::enabled`] is `false`) is never asked.
     ///
-    /// This op is **fail-fast**: any single instrument's capability-lookup
-    /// error aborts the whole batch and is returned as the error (which
-    /// identifies the failing symbol); callers wanting per-symbol resilience
+    /// This op is **fail-fast**: every instrument's provider is resolved and
+    /// checked before any lookup, so an unknown provider anywhere in the
+    /// request fails it, and otherwise a disabled provider anywhere fails it,
+    /// both without asking any provider; otherwise the first capability
+    /// lookup to fail, in input order, aborts the whole batch and is returned
+    /// as [`Error::InstrumentLookup`], naming the instrument, with the
+    /// provider's error as its source. Callers wanting per-symbol resilience
     /// should request symbols individually.
     ///
     /// # Errors
     ///
-    /// - [`Error::UnknownProvider`] — `provider` names no registered provider.
-    /// - Any error surfaced by the provider's `capabilities` call.
+    /// - [`Error::UnknownProvider`] — an instrument names no registered
+    ///   provider (the first such instrument's provider is named).
+    /// - [`Error::ProviderDisabled`] — every provider is registered and an
+    ///   instrument's provider is disabled (the first such instrument's
+    ///   provider is named).
+    /// - [`Error::InstrumentLookup`] — a provider's `capabilities` call
+    ///   failed for the instrument it names; its source is the provider's
+    ///   error.
     pub async fn instrument_capabilities(
         &self,
-        provider: &ProviderId,
         instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>> {
-        let p = self.registered(provider.as_str())?;
+        let providers = instruments
+            .iter()
+            .map(|instrument| self.registered(instrument.provider().as_str()))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(parked) = providers.iter().find(|p| !p.enabled()) {
+            return Err(Error::ProviderDisabled {
+                provider: parked.id().to_string(),
+            });
+        }
         let mut out = Vec::with_capacity(instruments.len());
-        for instrument in instruments {
-            // The provider is the authority on asset class: when it resolves
-            // the symbol it returns an entry whose instrument carries the real
-            // class, correcting the daemon's placeholder. Providers with no
-            // reference-data surface return `None`, so we keep the caller's
-            // instrument (placeholder class and all — no better answer exists).
-            let entry = p
+        for (instrument, p) in instruments.iter().zip(providers) {
+            let metadata = p
                 .capabilities(instrument)
-                .await?
-                .unwrap_or_else(|| InstrumentEntry::bare(instrument.clone()));
-            out.push(entry);
+                .await
+                .map_err(|source| Error::InstrumentLookup {
+                    instrument: instrument.clone(),
+                    source: Box::new(source),
+                })?
+                .unwrap_or_default();
+            out.push(InstrumentEntry::new(instrument.clone(), metadata));
         }
         Ok(out)
     }
@@ -3462,13 +3489,12 @@ mod tile_tests {
 mod event_ring_tests {
     use super::{EventRing, stamp_seq};
     use datamancer_core::{
-        AssetClass, Control, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq,
-        Timestamp, Trade,
+        Control, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
     };
 
     fn trade(ts: i64) -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
             seq: Seq(0),
@@ -3498,7 +3524,7 @@ mod event_ring_tests {
             seq: Seq(0),
             kind: ControlKind::Gap {
                 provider: "t".to_string(),
-                instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+                instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
                 span: GapSpan::new(Timestamp(from), Timestamp(to)),
             },
         })
@@ -3672,14 +3698,14 @@ mod event_ring_tests {
 mod sink_tests {
     use super::InProcessSink;
     use datamancer_core::{
-        AssetClass, EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Seq,
-        Timestamp, Trade,
+        EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Seq, Timestamp,
+        Trade,
     };
     use tokio::sync::mpsc;
 
     fn trade(ts: i64) -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
             seq: Seq(0),
@@ -3818,7 +3844,7 @@ mod conclude_fetch_tests {
 #[cfg(test)]
 mod backfill_window_tests {
     use super::*;
-    use datamancer_core::AssetClass;
+
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Counts what a confirmed subscribe's undo asks of the provider.
@@ -3865,7 +3891,7 @@ mod backfill_window_tests {
     }
 
     fn pair() -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL")
+        Instrument::from_static(ProviderId::from_static("p"), "AAPL")
     }
 
     /// Runs `live` through a window that cannot exist, checking the undo

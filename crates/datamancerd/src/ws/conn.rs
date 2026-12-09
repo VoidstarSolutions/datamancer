@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use datamancer::traits::{EventSink, PublishOutcome};
 use datamancer::transport_ws::{WS_SUBPROTOCOL, WsDataSink, run_writer};
-use datamancer::{AssetClass, ClientSession, Datamancer, Instrument};
+use datamancer::{ClientSession, Datamancer};
 use futures::StreamExt as _;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -281,17 +281,15 @@ fn invalid_frame_reply(line: &str, error: &serde_json::Error) -> WsReply {
 fn parse_frame(line: &str) -> Result<WsRequest, Box<WsReply>> {
     let req = serde_json::from_str::<WsRequest>(line)
         .map_err(|e| Box::new(invalid_frame_reply(line, &e)))?;
-    let refused = |detail: String| Box::new(WsReply::error(req.id(), codes::BAD_REQUEST, detail));
-    let input: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| refused(format!("invalid request: {e}")))?;
-    let canonical =
-        serde_json::to_value(&req).map_err(|e| refused(format!("invalid request: {e}")))?;
-    crate::server::reject_unknown_object_keys(
-        &input,
-        &canonical,
-        matches!(req, WsRequest::Subscribe { .. }),
-    )
-    .map_err(refused)?;
+    // A spec-bearing frame's spec refuses every leftover key while decoding.
+    if matches!(
+        req,
+        WsRequest::Subscribe { .. } | WsRequest::Unsubscribe { .. }
+    ) {
+        return Ok(req);
+    }
+    crate::server::reject_keys_not_round_tripped(line, &req)
+        .map_err(|detail| Box::new(WsReply::error(req.id(), codes::BAD_REQUEST, detail)))?;
     Ok(req)
 }
 
@@ -341,18 +339,8 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
                 Err(e) => ws_reply_from_library_error(id, &e),
             }
         }
-        WsRequest::Capabilities {
-            provider, symbols, ..
-        } => {
-            let pid = provider;
-            // Placeholder asset class — the provider overwrites it with the
-            // authoritative class on the returned entry (see
-            // `Provider::capabilities`); `capabilities` is keyed on symbol.
-            let instruments: Vec<Instrument> = symbols
-                .iter()
-                .map(|s| Instrument::new(pid.clone(), AssetClass::Equity, s.clone()))
-                .collect();
-            match dm.instrument_capabilities(&pid, &instruments).await {
+        WsRequest::Capabilities { instruments, .. } => {
+            match dm.instrument_capabilities(&instruments).await {
                 Ok(entries) => WsReply::capabilities(id, entries),
                 Err(e) => ws_reply_from_library_error(id, &e),
             }
@@ -422,7 +410,8 @@ mod tests {
         invalid_frame_reply(line, &error)
     }
 
-    const SUBSCRIBE: &str = r#""op":"subscribe","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade""#;
+    const SUBSCRIBE: &str =
+        r#""op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade""#;
 
     #[test]
     fn a_disagreeing_scope_pair_is_answered_bad_request_under_its_own_id() {
@@ -472,7 +461,8 @@ mod tests {
 
     #[test]
     fn an_unknown_key_on_any_ws_request_is_refused() {
-        let unsubscribe = r#""op":"unsubscribe","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade""#;
+        let unsubscribe =
+            r#""op":"unsubscribe","provider":"alpaca","symbol":"AAPL","kind":"trade""#;
         for (fields, ok) in [
             (unsubscribe.to_string(), true),
             (format!(r#"{unsubscribe},"scope":"live_backfill""#), false),
@@ -484,9 +474,20 @@ mod tests {
                 r#""op":"instruments","provider":"alpaca""#.to_string(),
                 true,
             ),
+            (r#""op":"capabilities","instruments":[]"#.to_string(), true),
             (
-                r#""op":"capabilities","provider":"alpaca""#.to_string(),
+                r#""op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"}]"#
+                    .to_string(),
                 true,
+            ),
+            (
+                r#""op":"capabilities","provider":"alpaca","instruments":[]"#.to_string(),
+                false,
+            ),
+            (
+                r#""op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL","kind":"trade"}]"#
+                    .to_string(),
+                false,
             ),
             (r#""op":"watch-health","every":5"#.to_string(), false),
         ] {
@@ -500,6 +501,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A malformed symbol fails the frame's decode: the daemon answers
+    /// `bad_request` under the frame's id and never asks a provider.
+    #[test]
+    fn a_capabilities_frame_with_a_malformed_symbol_is_answered_bad_request() {
+        let line = r#"{"id":7,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":" AAPL"}]}"#;
+        let reply = parse_frame(line).expect_err("a malformed symbol must be refused");
+        assert_eq!(reply.id, 7);
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert!(
+            reply
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("invalid symbol")),
+            "{reply:?}"
+        );
     }
 
     #[test]

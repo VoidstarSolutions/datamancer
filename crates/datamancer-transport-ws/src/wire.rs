@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 /// protect against a *reinterpretation* of a field (`size: 100` parses fine
 /// whether it means whole units or raw 1e-9 units). History: v1 (implicit —
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
-/// as raw 1e-9 `Quantity` units; v3 spells asset classes, event kinds and bar
-/// intervals as core's text (`"equity"`, `"bar1m"`, `"1m"`).
+/// as raw 1e-9 `Quantity` units; v3 spells event kinds and bar intervals as
+/// core's text (`"bar1m"`, `"1m"`) and carries an instrument as its provider
+/// and symbol, with no asset class.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
 /// token: a client that does not know the type skips the frame, and sees its
@@ -361,17 +362,12 @@ mod tests {
 
     use super::{EventFrame, from_wire, to_wire};
     use datamancer_core::{
-        AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan,
-        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
-        Timestamp, Trade,
+        Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan, Instrument,
+        MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
-        Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Crypto,
-            symbol,
-        )
+        Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap()
     }
 
     fn round_trip(ev: &MarketEvent) -> MarketEvent {
@@ -384,8 +380,7 @@ mod tests {
     #[test]
     fn a_futures_contract_round_trips_the_event_frame() {
         for symbol in ["ESZ6", "CL F7", "6E.Z6"] {
-            let instrument =
-                Instrument::new(ProviderId::from_static("ibkr"), AssetClass::Future, symbol);
+            let instrument = Instrument::new(ProviderId::from_static("ibkr"), symbol).unwrap();
             let ev = MarketEvent::Trade(Trade {
                 instrument: instrument.clone(),
                 source_ts: Timestamp(111),
@@ -399,7 +394,6 @@ mod tests {
                 panic!("expected a trade, got {back:?}");
             };
             assert_eq!(t.instrument.provider(), instrument.provider());
-            assert_eq!(t.instrument.asset_class(), AssetClass::Future);
             assert_eq!(t.instrument.symbol(), symbol);
             assert_eq!(t.instrument, instrument);
         }

@@ -12,8 +12,7 @@
 //!   commit, so a crash resumes the counters exactly (tighter than the
 //!   prior backend's batch reservation; still satisfies "gaps allowed,
 //!   reuse never").
-//! - `streams` — registry `(id, provider, asset_class, symbol, kind_tag,
-//!   shard_table)`; drives write-path shard resolution and replay
+//! - `streams` — registry `(id, provider, symbol, kind_tag, shard_table)`; drives write-path shard resolution and replay
 //!   enumeration. (`shard_table`, not `table`: `table` is an SQL keyword.)
 //! - `tap_NNNNNN` — one shard table per `(instrument, kind)`, homogeneous
 //!   per-kind rows keyed by `ord`.
@@ -84,7 +83,6 @@ fn registry_id(instrument: &Instrument, kind: EventKind) -> String {
     let mut id = String::new();
     for part in [
         instrument.provider().as_str(),
-        &instrument.asset_class().to_string(),
         instrument.symbol(),
         &kind.to_string(),
     ] {
@@ -163,7 +161,7 @@ async fn recompute_next_shard(conn: &::turso::Connection, persisted: u64) -> Res
 async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, EventKind, String)>> {
     let rows = query_rows(
         conn,
-        "SELECT provider, asset_class, symbol, kind_tag, shard_table FROM streams",
+        "SELECT provider, symbol, kind_tag, shard_table FROM streams",
         (),
         |row| {
             Ok((
@@ -171,14 +169,13 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
                 row.get::<String>(1)?,
                 row.get::<String>(2)?,
                 row.get::<String>(3)?,
-                row.get::<String>(4)?,
             ))
         },
     )
     .await?;
     let mut registry = Vec::new();
-    for (provider, asset_class, symbol, kind_tag_s, shard_table) in rows {
-        let (Some(asset), Some(kind)) = (asset_class.parse().ok(), kind_tag_s.parse().ok()) else {
+    for (provider, symbol, kind_tag_s, shard_table) in rows {
+        let Ok(kind) = kind_tag_s.parse::<EventKind>() else {
             continue;
         };
         if !is_valid_shard_name(&shard_table) {
@@ -192,7 +189,14 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
                 "skipping streams row whose provider is not a well-formed id");
             continue;
         };
-        let instrument = Instrument::new(provider_id, asset, &symbol);
+        // Every instrument this version writes reads back, and preflight
+        // refuses an older version's file, so only a hand edit reaches this
+        // skip.
+        let Ok(instrument) = Instrument::new(provider_id, &symbol) else {
+            tracing::warn!(provider = %provider, symbol = %symbol,
+                "skipping streams row whose symbol is not a well-formed symbol");
+            continue;
+        };
         registry.push((instrument, kind, shard_table));
     }
     Ok(registry)
@@ -241,7 +245,7 @@ impl TursoTapLog {
         execute_retry(
             &conn,
             "CREATE TABLE IF NOT EXISTS streams (id TEXT PRIMARY KEY, \
-             provider TEXT NOT NULL, asset_class TEXT NOT NULL, symbol TEXT NOT NULL, \
+             provider TEXT NOT NULL, symbol TEXT NOT NULL, \
              kind_tag TEXT NOT NULL, shard_table TEXT NOT NULL)",
             (),
         )
@@ -521,12 +525,11 @@ impl Writer {
         execute_retry(
             &self.conn,
             "INSERT OR REPLACE INTO streams \
-             (id, provider, asset_class, symbol, kind_tag, shard_table) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (id, provider, symbol, kind_tag, shard_table) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             (
                 registry_id(instrument, kind),
                 instrument.provider().as_str(),
-                instrument.asset_class().to_string(),
                 instrument.symbol(),
                 kind.to_string(),
                 name.as_str(),
@@ -693,8 +696,8 @@ impl ReplaySource for TursoTapReplaySource {
 #[cfg(test)]
 mod tests {
     use datamancer_core::{
-        AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, TapLog as _,
-        Timestamp, Trade,
+        Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, TapLog as _, Timestamp,
+        Trade,
     };
 
     use super::super::turso::{TursoCache, TursoCacheConfig};
@@ -702,11 +705,7 @@ mod tests {
     use super::{TursoTapLog, TursoTapLogConfig};
 
     fn inst() -> Instrument {
-        Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        )
+        Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL")
     }
 
     #[tokio::test]
@@ -740,6 +739,27 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(kinds, ["bar1m"]);
+    }
+
+    #[tokio::test]
+    async fn a_streams_row_with_a_malformed_symbol_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.db");
+        drop(
+            TursoTapLog::open(TursoTapLogConfig::embedded(&path))
+                .await
+                .unwrap(),
+        );
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        conn.execute(
+            "INSERT INTO streams (id, provider, symbol, kind_tag, shard_table) \
+             VALUES ('x', 'alpaca', ' AAPL', 'trade', 'tap_1')",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(super::load_registry(&conn).await.unwrap().is_empty());
     }
 
     #[tokio::test]

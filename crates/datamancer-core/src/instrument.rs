@@ -1,9 +1,20 @@
 //! Instrument identity.
 //!
-//! An `Instrument` is the qualifying tuple `(provider, asset_class, symbol)`.
-//! Symbol grammar is provider-specific (`"AAPL"` on Alpaca equities,
-//! `"BTC/USD"` on Alpaca crypto), so the provider and asset class are needed
-//! to make the identifier unique across the union of all sources.
+//! An `Instrument` is `(provider, symbol)`: the provider's canonical symbol,
+//! qualified by the provider that serves it. Symbol grammar is
+//! provider-specific (`"AAPL"` on Alpaca equities, `"BTC/USD"` on Alpaca
+//! crypto), so the provider is what makes the identifier unique across the
+//! union of all sources. Asset class is catalog metadata
+//! ([`InstrumentMetadata::asset_class`]), not identity.
+//!
+//! One text form, [`Instrument::key`], is `"{provider}:{symbol}"`;
+//! [`Instrument::from_key`] reads it back, splitting at the first `:` (a
+//! provider id never holds one).
+//!
+//! An `Instrument` is valid by construction: [`Instrument::new`] checks the
+//! symbol, [`Instrument::from_static`] panics on a malformed literal, and
+//! [`Instrument::from_key`] and deserializing check the same rule (see
+//! [`InvalidSymbol`]). Code that holds one never re-checks it.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -20,19 +31,19 @@ use crate::{EventKind, Surface};
 /// representation keeps the common case — a static provider constant such as
 /// `"alpaca"` — zero-allocation while still supporting runtime-read ids.
 ///
-/// A provider id is 1 to 32 lowercase ASCII letters, ASCII digits or `-`,
-/// neither starting nor ending with `-`. Every way in checks that form:
-/// [`FromStr`] and [`TryFrom<String>`] return an error, deserializing fails,
-/// and [`ProviderId::from_static`] (and `From<&'static str>`, which calls it)
-/// panics, at compile time when called in a `const`. So a value of this type
-/// is proof of the form, and its text never holds a `:`.
+/// A provider id is 1 to [`ProviderId::MAX_LEN`] lowercase ASCII letters,
+/// ASCII digits or `-`, neither starting nor ending with `-`. Every way in
+/// checks that form: [`FromStr`] and [`TryFrom<String>`] return an error,
+/// deserializing fails, and [`ProviderId::from_static`] panics, at compile
+/// time when called in a `const`. So a value of this type is proof of the
+/// form, and its text never holds a `:`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct ProviderId(Cow<'static, str>);
 
 impl ProviderId {
     /// The most bytes a provider id has.
-    const MAX_LEN: usize = 32;
+    pub const MAX_LEN: usize = 32;
 
     /// Whether `id` has the form every provider id has.
     const fn well_formed(id: &str) -> bool {
@@ -127,17 +138,6 @@ impl TryFrom<String> for ProviderId {
     }
 }
 
-/// Calls [`ProviderId::from_static`].
-///
-/// # Panics
-///
-/// When the text does not have the form [`ProviderId`] states.
-impl From<&'static str> for ProviderId {
-    fn from(s: &'static str) -> Self {
-        Self::from_static(s)
-    }
-}
-
 /// Reads the text and checks its form; a malformed id fails to deserialize.
 impl<'de> Deserialize<'de> for ProviderId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -206,48 +206,148 @@ impl FromStr for AssetClass {
     }
 }
 
-/// Identifies one instrument as `(provider, asset_class, symbol)`.
+/// Identifies one instrument as `(provider, symbol)`.
 ///
-/// The qualifying tuple is what makes the id unique: the same `symbol` can
-/// appear under different providers or asset classes (an equity and an ETF
-/// that share a ticker; the same crypto pair on multiple venues), and engine
-/// code that holds an `Instrument` should be able to round-trip back to the
-/// right provider without an external lookup.
+/// The symbol is the provider's canonical symbol, and the provider qualifies
+/// it: the same `symbol` can appear under different providers (the same
+/// crypto pair on multiple venues), and engine code that holds an
+/// `Instrument` can round-trip back to the right provider without an
+/// external lookup. A provider's symbol is unique within that provider, so
+/// the asset class is not part of identity; the catalog carries it as
+/// metadata ([`InstrumentMetadata::asset_class`]).
 ///
-/// Clones share one copy of the tuple, so cloning is cheap and never
-/// allocates. Equality, ordering and hashing compare the tuple, field by
-/// field in the order above, never whether two values share it.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// Every way to build one checks the symbol ([`Instrument::new`],
+/// [`Instrument::from_static`], [`Instrument::from_key`], deserializing), so
+/// a value of this type is proof its symbol is well formed (see
+/// [`InvalidSymbol`]).
+///
+/// Serializes as `{"provider":"alpaca","symbol":"AAPL"}`; its one text form
+/// is [`Instrument::key`]. Deserializing it on its own refuses any other
+/// key; flattened into a larger value, it takes its own two keys and the
+/// larger value's type decides what the rest mean.
+///
+/// Clones share one copy of the pair, so cloning is cheap and never
+/// allocates. Equality, ordering and hashing compare the pair, provider
+/// first, never whether two values share it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Instrument(Arc<shared::Instrument>);
+
+/// Deserializing checks the symbol as [`Instrument::new`] does, so an
+/// instrument read from any wire or file has a [`key`](Instrument::key) that
+/// [`Instrument::from_key`] reads back.
+impl<'de> Deserialize<'de> for Instrument {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let shared = shared::Instrument::deserialize(deserializer)?;
+        check_symbol(&shared.symbol).map_err(|e| {
+            serde::de::Error::custom(format_args!("invalid symbol `{}`: {e}", shared.symbol))
+        })?;
+        Ok(Self(Arc::new(shared)))
+    }
+}
+
+/// The one symbol rule every way of building an instrument checks: not
+/// empty, at most [`Instrument::MAX_SYMBOL_LEN`] bytes, no control character,
+/// no leading or trailing whitespace.
+fn check_symbol(symbol: &str) -> Result<(), InvalidSymbol> {
+    if symbol.is_empty() {
+        return Err(InvalidSymbol::Empty);
+    }
+    if symbol.len() > Instrument::MAX_SYMBOL_LEN {
+        return Err(InvalidSymbol::TooLong { len: symbol.len() });
+    }
+    if symbol.trim() != symbol || symbol.chars().any(char::is_control) {
+        return Err(InvalidSymbol::Malformed);
+    }
+    Ok(())
+}
 
 /// The shared tuple. It carries the public type's name because serde's
 /// derived error messages and the derived `Debug` name the struct.
 mod shared {
     use serde::{Deserialize, Serialize};
 
-    use super::{AssetClass, ProviderId};
+    use super::ProviderId;
 
     #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct Instrument {
         pub(super) provider: ProviderId,
-        pub(super) asset_class: AssetClass,
         pub(super) symbol: String,
     }
 }
 
 impl Instrument {
-    /// Construct from the qualifying tuple.
-    pub fn new(
-        provider: impl Into<ProviderId>,
-        asset_class: AssetClass,
-        symbol: impl Into<String>,
-    ) -> Self {
-        Self(Arc::new(shared::Instrument {
-            provider: provider.into(),
-            asset_class,
-            symbol: symbol.into(),
-        }))
+    /// The most bytes a symbol has, counted in its UTF-8 text.
+    /// [`Instrument::new`] and deserializing refuse a longer symbol.
+    pub const MAX_SYMBOL_LEN: usize = 128;
+
+    /// The instrument `symbol` as served by `provider`, with the symbol
+    /// checked. This is the one way to build an instrument from text (a
+    /// provider's listing or feed, a config file, a client request); reading
+    /// one back with [`Instrument::from_key`] or serde checks the same rule.
+    /// So a value of this type always has a [`key`](Instrument::key) that
+    /// [`Instrument::from_key`] reads back.
+    ///
+    /// # Arguments
+    ///
+    /// * `provider` - the provider that serves the instrument.
+    /// * `symbol` - the provider's canonical symbol.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSymbol::Empty`] for an empty symbol;
+    /// [`InvalidSymbol::TooLong`] for one longer than
+    /// [`Instrument::MAX_SYMBOL_LEN`] bytes; [`InvalidSymbol::Malformed`] for
+    /// one that holds a control character or has leading or trailing
+    /// whitespace.
+    pub fn new(provider: ProviderId, symbol: impl Into<String>) -> Result<Self, InvalidSymbol> {
+        let symbol = symbol.into();
+        check_symbol(&symbol)?;
+        Ok(Self(Arc::new(shared::Instrument { provider, symbol })))
+    }
+
+    /// The instrument `symbol` as served by `provider`, from a `'static`
+    /// string such as a provider's starter list or a test's literal.
+    ///
+    /// # Panics
+    ///
+    /// When `symbol` is one [`Instrument::new`] refuses (see
+    /// [`InvalidSymbol`]).
+    #[must_use]
+    pub fn from_static(provider: ProviderId, symbol: &'static str) -> Self {
+        match Self::new(provider, symbol) {
+            Ok(instrument) => instrument,
+            Err(e) => panic!("the symbol {symbol:?} is refused: {e}"),
+        }
+    }
+
+    /// The instrument's one text form, `"{provider}:{symbol}"`, such as
+    /// `"alpaca:AAPL"`. [`Instrument::from_key`] reads it back.
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.to_string()
+    }
+
+    /// Reads an instrument from its [`key`](Instrument::key) text.
+    ///
+    /// Splits at the first `:`, since a provider id never holds one; the rest
+    /// is the symbol, which may hold further `:`s (`"databento:XNAS.ITCH:SPY"`).
+    ///
+    /// # Errors
+    ///
+    /// [`ParseInstrumentError::MissingSeparator`] when there is no `:`;
+    /// [`ParseInstrumentError::Provider`] when the text before it is not a
+    /// well-formed [`ProviderId`]; [`ParseInstrumentError::Symbol`] when the
+    /// rest is not a symbol [`Instrument::new`] accepts.
+    pub fn from_key(key: &str) -> Result<Self, ParseInstrumentError> {
+        let (provider, symbol) = key
+            .split_once(':')
+            .ok_or(ParseInstrumentError::MissingSeparator)?;
+        let provider = provider
+            .parse::<ProviderId>()
+            .map_err(ParseInstrumentError::Provider)?;
+        Self::new(provider, symbol).map_err(ParseInstrumentError::Symbol)
     }
 
     /// The provider that serves this instrument. Stable for the lifetime of
@@ -255,12 +355,6 @@ impl Instrument {
     #[must_use]
     pub fn provider(&self) -> &ProviderId {
         &self.0.provider
-    }
-
-    /// The instrument's broad asset class.
-    #[must_use]
-    pub fn asset_class(&self) -> AssetClass {
-        self.0.asset_class
     }
 
     /// The provider-specific symbol string.
@@ -277,17 +371,68 @@ impl fmt::Debug for Instrument {
 }
 
 impl fmt::Display for Instrument {
-    /// `"AAPL (alpaca/equity)"` — symbol-first for log readability, with the
-    /// qualifying tuple in parentheses so collisions are visible at a glance.
+    /// The instrument's one text form, its [`key`](Instrument::key)
+    /// (`"alpaca:AAPL"`), which [`Instrument::from_key`] reads back.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} ({}/{})",
-            self.symbol(),
-            self.provider(),
-            self.asset_class()
-        )
+        write!(f, "{}:{}", self.provider(), self.symbol())
     }
+}
+
+/// Reads an instrument from its [`key`](Instrument::key) text, as
+/// [`Instrument::from_key`] does; so `s.parse::<Instrument>()` reads back what
+/// [`Display`](fmt::Display) writes.
+///
+/// # Errors
+///
+/// [`ParseInstrumentError::MissingSeparator`] when there is no `:`;
+/// [`ParseInstrumentError::Provider`] when the text before it is not a
+/// well-formed [`ProviderId`]; [`ParseInstrumentError::Symbol`] when the
+/// rest is not a symbol [`Instrument::new`] accepts.
+impl FromStr for Instrument {
+    type Err = ParseInstrumentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_key(s)
+    }
+}
+
+/// Why a symbol cannot name an [`Instrument`]: what
+/// [`Instrument::new`] refuses.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidSymbol {
+    /// The symbol is empty.
+    #[error("an instrument's symbol is empty")]
+    Empty,
+    /// The symbol is longer than [`Instrument::MAX_SYMBOL_LEN`] bytes.
+    #[error(
+        "an instrument's symbol is {len} bytes, over the most, {}",
+        Instrument::MAX_SYMBOL_LEN
+    )]
+    TooLong {
+        /// The symbol's length in bytes of UTF-8.
+        len: usize,
+    },
+    /// The symbol holds a control character, or leading or trailing
+    /// whitespace.
+    #[error("an instrument's symbol holds a control character or surrounding whitespace")]
+    Malformed,
+}
+
+/// Why a text is not an [`Instrument::key`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseInstrumentError {
+    /// The text holds no `:` between provider and symbol.
+    #[error("an instrument key is `provider:symbol`, and this one has no `:`")]
+    MissingSeparator,
+    /// The text before the first `:` is not a well-formed provider id.
+    #[error("invalid provider in instrument key")]
+    Provider(#[source] InvalidProviderId),
+    /// The text after the first `:` is not a symbol [`Instrument::new`]
+    /// accepts.
+    #[error("invalid symbol in instrument key")]
+    Symbol(#[source] InvalidSymbol),
 }
 
 /// One catalog row: an instrument a provider can serve, with the event kinds
@@ -302,7 +447,11 @@ impl fmt::Display for Instrument {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentInfo {
-    pub instrument: Instrument,
+    /// The provider's listing of the instrument: the instrument, its asset
+    /// class and any capabilities filled inline. Flattened, so its fields
+    /// sit beside `live_kinds` and `history_kinds` in the serialized row.
+    #[serde(flatten)]
+    pub entry: InstrumentEntry,
     /// Kinds this provider streams for this instrument, in
     /// [`EventKind::enumerate`] order.
     pub live_kinds: Vec<EventKind>,
@@ -317,16 +466,11 @@ pub struct InstrumentInfo {
     /// the bug this split exists to fix. Callers wanting the union compute it
     /// from these two.
     pub history_kinds: Vec<EventKind>,
-    /// Order/fractional capabilities the provider could populate cheaply while
-    /// listing this instrument. `None` = not populated inline (the on-demand
-    /// `Provider::capabilities` path may still supply them). Absence of an
-    /// inner field means unknown, never unsupported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<crate::InstrumentCapabilities>,
 }
 
-/// How a provider's data for one asset class, kind and surface differs from
-/// the shared meaning of that kind, in words for the person using the product.
+/// How a provider's data for one kind and surface (and optionally one asset
+/// class) differs from the shared meaning of that kind, in words for the
+/// person using the product.
 ///
 /// A provider states its notes once, in [`ProviderNotes`], rather than on
 /// every catalog row: the note depends on the provider's configuration and on
@@ -336,8 +480,11 @@ pub struct InstrumentInfo {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataNote {
-    /// The asset class the note describes.
-    pub asset_class: AssetClass,
+    /// The asset class the note describes, matched against a catalog row's
+    /// [`InstrumentMetadata::asset_class`]; `None` applies to every instrument of
+    /// the provider. Omitted from the serialized note when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<AssetClass>,
     /// The kind the note describes.
     pub kind: EventKind,
     /// The surface the note describes.
@@ -351,13 +498,14 @@ impl DataNote {
     ///
     /// # Arguments
     ///
-    /// * `asset_class` - the asset class the note describes.
+    /// * `asset_class` - the asset class the note describes, or `None` for
+    ///   every instrument of the provider.
     /// * `kind` - the event kind the note describes.
     /// * `surface` - the surface the note describes.
     /// * `text` - the disclosure, as a short sentence.
     #[must_use]
     pub fn new(
-        asset_class: AssetClass,
+        asset_class: Option<AssetClass>,
         kind: EventKind,
         surface: Surface,
         text: impl Into<String>,
@@ -424,73 +572,443 @@ impl InstrumentCatalog {
         Self { instruments, notes }
     }
 
-    /// The disclosure for `kind` on `surface` that applies to `instrument`,
-    /// if its provider has one for the instrument's asset class.
+    /// The row for `instrument`, if the catalog has one: what a consumer
+    /// holding an instrument from the event stream passes to
+    /// [`note`](Self::note).
     ///
     /// # Arguments
     ///
-    /// * `instrument` - a catalog row's instrument; its provider and asset
+    /// * `instrument` - the instrument whose row to find.
+    #[must_use]
+    pub fn row(&self, instrument: &Instrument) -> Option<&InstrumentInfo> {
+        self.instruments
+            .iter()
+            .find(|info| info.entry.instrument == *instrument)
+    }
+
+    /// The disclosure for `kind` on `surface` that applies to the row
+    /// `info`, if its provider has one: a note with no asset class applies to
+    /// every row of the provider, and one with a class applies to rows whose
+    /// [`InstrumentMetadata::asset_class`] is that class. A note for the row's
+    /// class wins over one with no class, whatever their order.
+    ///
+    /// # Arguments
+    ///
+    /// * `info` - a catalog row; its instrument's provider and its asset
     ///   class choose the note.
     /// * `kind` - the event kind to look up.
     /// * `surface` - the surface to look up.
     #[must_use]
-    pub fn note(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> Option<&str> {
-        self.notes
-            .iter()
-            .filter(|table| table.provider == *instrument.provider())
-            .flat_map(|table| &table.notes)
-            .find(|n| {
-                n.asset_class == instrument.asset_class() && n.kind == kind && n.surface == surface
-            })
+    pub fn note(&self, info: &InstrumentInfo, kind: EventKind, surface: Surface) -> Option<&str> {
+        let matching = || {
+            self.notes
+                .iter()
+                .filter(|table| table.provider == *info.entry.instrument.provider())
+                .flat_map(|table| &table.notes)
+                .filter(move |n| n.kind == kind && n.surface == surface)
+        };
+        matching()
+            .find(|n| n.asset_class.is_some() && n.asset_class == info.entry.metadata.asset_class)
+            .or_else(|| matching().find(|n| n.asset_class.is_none()))
             .map(|n| n.text.as_str())
     }
 }
 
 impl InstrumentInfo {
-    /// A catalog row for `instrument` serving `live_kinds` on the streaming
-    /// surface and `history_kinds` on the backfill surface, with no capabilities
-    /// populated. Set the public `capabilities` field afterwards if the provider
-    /// filled them inline.
+    /// The catalog row for `entry`, serving `live_kinds` on the streaming
+    /// surface and `history_kinds` on the backfill surface. The row carries
+    /// the entry's instrument and metadata (its asset class and any
+    /// capabilities the provider filled inline).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - the provider's listing of the instrument.
+    /// * `live_kinds` - the kinds it serves on [`Surface::Live`].
+    /// * `history_kinds` - the kinds it serves on [`Surface::History`].
     #[must_use]
     pub fn new(
-        instrument: Instrument,
+        entry: InstrumentEntry,
         live_kinds: Vec<EventKind>,
         history_kinds: Vec<EventKind>,
     ) -> Self {
         Self {
-            instrument,
+            entry,
             live_kinds,
             history_kinds,
-            capabilities: None,
         }
     }
 }
 
-/// One row of a provider's bulk instrument listing: the instrument plus any
-/// capabilities the provider could populate *cheaply* during the listing.
-/// Reused as the on-demand enrichment result and the `capabilities` control-op
-/// reply element.
+/// What a provider knows about one instrument: its asset class and any
+/// capabilities. Carries no instrument of its own: the caller pairs it with
+/// the instrument it asked about ([`InstrumentEntry::new`]), so a provider's
+/// reply cannot name a different instrument than the one asked.
+///
+/// The on-demand result of `Provider::capabilities`. Absence of a field means
+/// unknown, never unsupported.
+///
+/// An [`InstrumentEntry`] holds it flattened, so its keys sit beside the
+/// entry's `instrument`; each is omitted when `None`.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstrumentEntry {
-    pub instrument: Instrument,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstrumentMetadata {
+    /// The instrument's broad asset class, when the provider knows it.
+    /// Metadata, not identity: on a catalog row it chooses which [`DataNote`]
+    /// applies ([`InstrumentCatalog::note`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<AssetClass>,
+    /// Order/fractional capabilities, when the provider knows any. On a
+    /// listing row, `None` means not populated inline (the on-demand
+    /// `Provider::capabilities` path may still supply them). Absence of an
+    /// inner field means unknown, never unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<crate::InstrumentCapabilities>,
 }
 
-impl InstrumentEntry {
-    /// An entry with no capabilities populated.
+impl InstrumentMetadata {
+    /// This metadata, carrying `asset_class`.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset_class` - the instrument's broad asset class.
     #[must_use]
-    pub fn bare(instrument: Instrument) -> Self {
+    pub fn with_asset_class(mut self, asset_class: AssetClass) -> Self {
+        self.asset_class = Some(asset_class);
+        self
+    }
+
+    /// This metadata, carrying `capabilities`.
+    ///
+    /// # Arguments
+    ///
+    /// * `capabilities` - the instrument's order/fractional capabilities.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: crate::InstrumentCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+}
+
+/// One instrument and its metadata: a row of a provider's bulk instrument
+/// listing (with any capabilities the provider could populate *cheaply*
+/// during the listing), the on-demand enrichment result the library builds
+/// from the asked instrument and the provider's [`InstrumentMetadata`], and
+/// the `capabilities` control-op reply element.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstrumentEntry {
+    /// The listed instrument.
+    pub instrument: Instrument,
+    /// What the provider knows about it, flattened: `asset_class` and
+    /// `capabilities` sit beside `instrument`.
+    #[serde(flatten)]
+    pub metadata: InstrumentMetadata,
+}
+
+impl InstrumentEntry {
+    /// The entry pairing `instrument` with `metadata`.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrument` - the instrument the metadata describes.
+    /// * `metadata` - what the provider knows about it.
+    #[must_use]
+    pub fn new(instrument: Instrument, metadata: InstrumentMetadata) -> Self {
         Self {
             instrument,
-            capabilities: None,
+            metadata,
         }
+    }
+
+    /// An entry with no asset class and no capabilities populated.
+    #[must_use]
+    pub fn bare(instrument: Instrument) -> Self {
+        Self::new(instrument, InstrumentMetadata::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod key {
+        use crate::{
+            AssetClass, EventKind, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
+        };
+        use crate::{
+            DataNote, InstrumentMetadata, InvalidSymbol, ParseInstrumentError, ProviderId,
+            ProviderNotes, Surface,
+        };
+
+        use super::row;
+
+        #[test]
+        fn a_key_round_trips() {
+            for key in [
+                "alpaca:AAPL",
+                "alpaca-crypto:BTC/USD",
+                "databento:XNAS.ITCH:SPY",
+            ] {
+                assert_eq!(Instrument::from_key(key).expect(key).key(), key);
+            }
+            let spy = Instrument::from_key("databento:XNAS.ITCH:SPY").unwrap();
+            assert_eq!(spy.provider().as_str(), "databento");
+            assert_eq!(spy.symbol(), "XNAS.ITCH:SPY");
+        }
+
+        #[test]
+        fn from_str_reads_what_display_writes() {
+            use std::str::FromStr as _;
+
+            for key in [
+                "alpaca:AAPL",
+                "alpaca-crypto:BTC/USD",
+                "databento:XNAS.ITCH:SPY",
+            ] {
+                let i = Instrument::from_key(key).expect(key);
+                assert_eq!(Instrument::from_str(&i.to_string()), Ok(i.clone()));
+                assert_eq!(key.parse::<Instrument>(), Ok(i));
+            }
+            assert_eq!(
+                "AAPL".parse::<Instrument>(),
+                Err(ParseInstrumentError::MissingSeparator)
+            );
+        }
+
+        #[test]
+        fn from_key_refuses_bad_keys() {
+            assert!(matches!(
+                Instrument::from_key("AAPL"),
+                Err(ParseInstrumentError::MissingSeparator)
+            ));
+            for key in [":AAPL", "Alpaca:AAPL"] {
+                assert!(
+                    matches!(
+                        Instrument::from_key(key),
+                        Err(ParseInstrumentError::Provider(_))
+                    ),
+                    "{key}"
+                );
+            }
+            assert!(matches!(
+                Instrument::from_key("alpaca:"),
+                Err(ParseInstrumentError::Symbol(InvalidSymbol::Empty))
+            ));
+            for key in ["alpaca: AAPL", "alpaca:AAPL ", "alpaca:AA\u{7}PL"] {
+                assert!(
+                    matches!(
+                        Instrument::from_key(key),
+                        Err(ParseInstrumentError::Symbol(InvalidSymbol::Malformed))
+                    ),
+                    "{key:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_key_error_names_its_level_and_leaves_the_cause_to_source() {
+            use std::error::Error as _;
+
+            for key in ["Alpaca:AAPL", "alpaca:"] {
+                let err = Instrument::from_key(key).unwrap_err();
+                let cause = err.source().expect("the part's error is the source");
+                let shown = err.to_string();
+                assert!(
+                    !shown.contains(&cause.to_string()),
+                    "{key:?}: {shown:?} repeats its source"
+                );
+            }
+            assert!(Instrument::from_key("AAPL").unwrap_err().source().is_none());
+        }
+
+        #[test]
+        fn a_symbol_from_key_refuses_fails_to_deserialize_and_to_build() {
+            let long = "A".repeat(Instrument::MAX_SYMBOL_LEN + 1);
+            for (symbol, want) in [
+                ("", InvalidSymbol::Empty),
+                ("AAPL ", InvalidSymbol::Malformed),
+                (" AAPL", InvalidSymbol::Malformed),
+                ("AA\u{7}PL", InvalidSymbol::Malformed),
+                (long.as_str(), InvalidSymbol::TooLong { len: 129 }),
+            ] {
+                let json = serde_json::json!({ "provider": "alpaca", "symbol": symbol });
+                assert!(
+                    serde_json::from_value::<Instrument>(json).is_err(),
+                    "{symbol:?} deserialized"
+                );
+                assert_eq!(
+                    Instrument::new(ProviderId::from_static("alpaca"), symbol),
+                    Err(want),
+                    "{symbol:?}"
+                );
+            }
+            let spaced = Instrument::new(ProviderId::from_static("ibkr"), "CL F7").unwrap();
+            assert_eq!(Instrument::from_key(&spaced.key()).unwrap(), spaced);
+        }
+
+        #[test]
+        fn a_symbol_of_the_most_bytes_is_accepted_and_one_more_is_refused() {
+            assert_eq!(Instrument::MAX_SYMBOL_LEN, 128);
+            // Two-byte characters: the limit counts UTF-8 bytes, not chars.
+            let at_limit = "\u{c4}".repeat(Instrument::MAX_SYMBOL_LEN / 2);
+            assert_eq!(at_limit.len(), Instrument::MAX_SYMBOL_LEN);
+            let over = format!("{at_limit}A");
+
+            let built = Instrument::new(ProviderId::from_static("alpaca"), at_limit.as_str())
+                .expect("128 bytes is accepted");
+            assert_eq!(built.symbol(), at_limit);
+            let err = Instrument::new(ProviderId::from_static("alpaca"), over.as_str())
+                .expect_err("129 bytes is refused");
+            assert_eq!(err, InvalidSymbol::TooLong { len: 129 });
+            assert_eq!(
+                err.to_string(),
+                "an instrument's symbol is 129 bytes, over the most, 128"
+            );
+
+            assert_eq!(
+                Instrument::from_key(&format!("alpaca:{at_limit}")).unwrap(),
+                built
+            );
+            assert!(matches!(
+                Instrument::from_key(&format!("alpaca:{over}")),
+                Err(ParseInstrumentError::Symbol(InvalidSymbol::TooLong {
+                    len: 129
+                }))
+            ));
+
+            let json = |symbol: &str| serde_json::json!({ "provider": "alpaca", "symbol": symbol });
+            assert_eq!(
+                serde_json::from_value::<Instrument>(json(&at_limit)).unwrap(),
+                built
+            );
+            assert!(serde_json::from_value::<Instrument>(json(&over)).is_err());
+        }
+
+        #[test]
+        fn from_static_builds_a_well_formed_literal() {
+            assert_eq!(
+                Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
+                Instrument::new(ProviderId::from_static("alpaca"), "AAPL").unwrap()
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "symbol")]
+        fn from_static_panics_on_a_malformed_literal() {
+            let _ = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL ");
+        }
+
+        #[test]
+        fn an_instrument_serializes_as_provider_and_symbol() {
+            let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+            let json = r#"{"provider":"alpaca","symbol":"AAPL"}"#;
+            assert_eq!(serde_json::to_string(&aapl).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Instrument>(json).unwrap(), aapl);
+            assert!(
+                serde_json::from_str::<Instrument>(
+                    r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"}"#
+                )
+                .is_err(),
+                "the old three-field shape is refused"
+            );
+            assert_eq!(aapl.to_string(), "alpaca:AAPL");
+            assert_eq!(Instrument::from_key(&aapl.to_string()).unwrap(), aapl);
+        }
+
+        #[test]
+        fn catalog_note_reaches_rows_by_catalog_class() {
+            let iex = "IEX only";
+            let alpaca = ProviderId::from_static("alpaca");
+            let equity = row(
+                Instrument::from_static(alpaca.clone(), "AAPL"),
+                Some(AssetClass::Equity),
+            );
+            let crypto = row(
+                Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD"),
+                None,
+            );
+            let catalog = InstrumentCatalog::new(
+                vec![equity.clone(), crypto.clone()],
+                vec![ProviderNotes::new(
+                    alpaca,
+                    vec![DataNote::new(
+                        Some(AssetClass::Equity),
+                        EventKind::Trade,
+                        Surface::Live,
+                        iex,
+                    )],
+                )],
+            );
+            assert_eq!(
+                catalog.note(&equity, EventKind::Trade, Surface::Live),
+                Some(iex)
+            );
+            assert_eq!(catalog.note(&crypto, EventKind::Trade, Surface::Live), None);
+        }
+
+        #[test]
+        fn a_row_carries_its_entry_metadata() {
+            let mut entry = InstrumentEntry::new(
+                Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
+                InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
+            );
+            entry.metadata.capabilities = Some(crate::InstrumentCapabilities::default());
+            let row = InstrumentInfo::new(entry.clone(), vec![EventKind::Trade], vec![]);
+            assert_eq!(row.entry, entry);
+            assert_eq!(row.live_kinds, vec![EventKind::Trade]);
+        }
+
+        #[test]
+        fn the_catalog_finds_an_instruments_row() {
+            let alpaca = ProviderId::from_static("alpaca");
+            let equity = row(
+                Instrument::from_static(alpaca.clone(), "AAPL"),
+                Some(AssetClass::Equity),
+            );
+            let catalog = InstrumentCatalog::new(vec![equity.clone()], Vec::new());
+            assert_eq!(
+                catalog.row(&Instrument::from_static(alpaca.clone(), "AAPL")),
+                Some(&equity)
+            );
+            assert_eq!(catalog.row(&Instrument::from_static(alpaca, "MSFT")), None);
+        }
+
+        #[test]
+        fn a_class_note_wins_over_a_classless_note_whatever_the_order() {
+            let alpaca = ProviderId::from_static("alpaca");
+            let equity = row(
+                Instrument::from_static(alpaca.clone(), "AAPL"),
+                Some(AssetClass::Equity),
+            );
+            let crypto = row(
+                Instrument::from_static(alpaca.clone(), "BTC/USD"),
+                Some(AssetClass::Crypto),
+            );
+            let general = DataNote::new(None, EventKind::Trade, Surface::Live, "general");
+            let specific = DataNote::new(
+                Some(AssetClass::Equity),
+                EventKind::Trade,
+                Surface::Live,
+                "equity",
+            );
+            for notes in [
+                vec![general.clone(), specific.clone()],
+                vec![specific.clone(), general.clone()],
+            ] {
+                let catalog = InstrumentCatalog::new(
+                    vec![equity.clone(), crypto.clone()],
+                    vec![ProviderNotes::new(alpaca.clone(), notes)],
+                );
+                assert_eq!(
+                    catalog.note(&equity, EventKind::Trade, Surface::Live),
+                    Some("equity")
+                );
+                assert_eq!(
+                    catalog.note(&crypto, EventKind::Trade, Surface::Live),
+                    Some("general")
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_provider_id_with_uppercase_fails_to_deserialize() {
         use super::ProviderId;
@@ -519,10 +1037,10 @@ mod tests {
     }
 
     use super::{
-        AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentInfo, ProviderId,
-        ProviderNotes, Surface,
+        AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
+        ProviderId, ProviderNotes, Surface,
     };
-    use crate::{BarInterval, EventKind, InvalidProviderId, UnknownAssetClass};
+    use crate::{BarInterval, EventKind, InstrumentMetadata, InvalidProviderId, UnknownAssetClass};
 
     #[test]
     fn an_asset_class_and_a_provider_id_pad_to_a_format_width() {
@@ -535,12 +1053,8 @@ mod tests {
 
     #[test]
     fn an_instrument_serializes_in_its_wire_form() {
-        let aapl = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let json = r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"}"#;
+        let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+        let json = r#"{"provider":"alpaca","symbol":"AAPL"}"#;
         assert_eq!(serde_json::to_string(&aapl).unwrap(), json);
         assert_eq!(serde_json::from_str::<Instrument>(json).unwrap(), aapl);
     }
@@ -553,8 +1067,8 @@ mod tests {
                 "invalid type: null, expected struct Instrument at line 1 column 4",
             ),
             (
-                r#"["alpaca","equity"]"#,
-                "invalid length 2, expected struct Instrument with 3 elements at line 1 column 19",
+                r#"["alpaca"]"#,
+                "invalid length 1, expected struct Instrument with 2 elements at line 1 column 10",
             ),
         ] {
             let error = serde_json::from_str::<Instrument>(input)
@@ -566,42 +1080,27 @@ mod tests {
 
     #[test]
     fn a_clone_shares_the_tuple() {
-        let aapl = alpaca(AssetClass::Equity);
+        let aapl = alpaca();
         let clone = aapl.clone();
         assert!(std::ptr::eq(aapl.symbol(), clone.symbol()));
     }
 
     #[test]
-    fn instruments_compare_by_provider_then_asset_class_then_symbol() {
-        let id =
-            |p: &'static str, c, s: &'static str| Instrument::new(ProviderId::from_static(p), c, s);
-        let mut sorted = vec![
-            id("b", AssetClass::Equity, "A"),
-            id("a", AssetClass::Crypto, "A"),
-            id("a", AssetClass::Equity, "B"),
-            id("a", AssetClass::Equity, "A"),
-        ];
+    fn instruments_compare_by_provider_then_symbol() {
+        let id = |p: &'static str, s: &'static str| {
+            Instrument::from_static(ProviderId::from_static(p), s)
+        };
+        let mut sorted = vec![id("b", "A"), id("a", "B"), id("a", "A")];
         sorted.sort();
-        assert_eq!(
-            sorted,
-            vec![
-                id("a", AssetClass::Equity, "A"),
-                id("a", AssetClass::Equity, "B"),
-                id("a", AssetClass::Crypto, "A"),
-                id("b", AssetClass::Equity, "A"),
-            ]
-        );
-        assert_eq!(
-            id("a", AssetClass::Equity, "A"),
-            id("a", AssetClass::Equity, "A")
-        );
+        assert_eq!(sorted, vec![id("a", "A"), id("a", "B"), id("b", "A")]);
+        assert_eq!(id("a", "A"), id("a", "A"));
     }
 
     #[test]
     fn an_instrument_debugs_as_its_fields() {
         assert_eq!(
-            format!("{:?}", alpaca(AssetClass::Equity)),
-            r#"Instrument { provider: ProviderId("alpaca"), asset_class: Equity, symbol: "AAPL" }"#
+            format!("{:?}", alpaca()),
+            r#"Instrument { provider: ProviderId("alpaca"), symbol: "AAPL" }"#
         );
     }
 
@@ -618,23 +1117,103 @@ mod tests {
 
     #[test]
     fn instrument_info_serde_round_trips() {
-        let info = InstrumentInfo {
-            instrument: Instrument::new(
-                ProviderId::from_static("alpaca-crypto"),
-                AssetClass::Crypto,
-                "BTC/USD",
+        let info = InstrumentInfo::new(
+            InstrumentEntry::new(
+                Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD"),
+                InstrumentMetadata::default().with_asset_class(AssetClass::Crypto),
             ),
-            live_kinds: vec![
+            vec![
                 EventKind::Trade,
                 EventKind::Quote,
                 EventKind::Bar(BarInterval::OneDay),
             ],
-            history_kinds: vec![EventKind::Bar(BarInterval::OneDay)],
-            capabilities: None,
-        };
+            vec![EventKind::Bar(BarInterval::OneDay)],
+        );
         let json = serde_json::to_string(&info).unwrap();
         let back: InstrumentInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(info, back);
+    }
+
+    /// An entry's wire shape (the `capabilities` reply element): its
+    /// metadata's keys sit beside `instrument`, with no `metadata` key, and
+    /// each is left out when unset.
+    #[test]
+    fn instrument_entry_json_shape_is_pinned() {
+        let instrument = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+        let entry = InstrumentEntry::new(
+            instrument.clone(),
+            InstrumentMetadata::default()
+                .with_asset_class(AssetClass::Equity)
+                .with_capabilities(info_capabilities()),
+        );
+        let expected = serde_json::json!({
+            "instrument": { "provider": "alpaca", "symbol": "AAPL" },
+            "asset_class": "equity",
+            "capabilities": serde_json::to_value(info_capabilities()).unwrap(),
+        });
+        assert_eq!(serde_json::to_value(&entry).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<InstrumentEntry>(expected).unwrap(),
+            entry
+        );
+        let bare = serde_json::json!({ "instrument": { "provider": "alpaca", "symbol": "AAPL" } });
+        assert_eq!(
+            serde_json::to_value(InstrumentEntry::bare(instrument.clone())).unwrap(),
+            bare
+        );
+        assert_eq!(
+            serde_json::from_value::<InstrumentEntry>(bare).unwrap(),
+            InstrumentEntry::bare(instrument)
+        );
+    }
+
+    /// The catalog row's wire shape: the entry's fields sit beside the row's
+    /// own kinds at the top level, with no `entry` key, and the optional
+    /// fields are left out when unset.
+    #[test]
+    fn instrument_info_json_shape_is_pinned() {
+        let mut entry = InstrumentEntry::new(
+            Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
+            InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
+        );
+        entry.metadata.capabilities = Some(info_capabilities());
+        let info = InstrumentInfo::new(entry, vec![EventKind::Trade], vec![]);
+        let expected = serde_json::json!({
+            "instrument": { "provider": "alpaca", "symbol": "AAPL" },
+            "asset_class": "equity",
+            "capabilities": serde_json::to_value(info_capabilities()).unwrap(),
+            "live_kinds": ["trade"],
+            "history_kinds": [],
+        });
+        assert_eq!(serde_json::to_value(&info).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<InstrumentInfo>(expected).unwrap(),
+            info
+        );
+
+        let bare = InstrumentInfo::new(
+            InstrumentEntry::bare(Instrument::from_static(
+                ProviderId::from_static("alpaca"),
+                "AAPL",
+            )),
+            vec![],
+            vec![EventKind::Trade],
+        );
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            serde_json::json!({
+                "instrument": { "provider": "alpaca", "symbol": "AAPL" },
+                "live_kinds": [],
+                "history_kinds": ["trade"],
+            })
+        );
+    }
+
+    fn info_capabilities() -> crate::InstrumentCapabilities {
+        crate::InstrumentCapabilities {
+            fractionable: Some(true),
+            ..Default::default()
+        }
     }
 
     /// The two lists are independent: neither is derivable from the other, and
@@ -642,11 +1221,10 @@ mod tests {
     #[test]
     fn instrument_info_keeps_surfaces_distinct() {
         let info = InstrumentInfo::new(
-            Instrument::new(
+            InstrumentEntry::bare(Instrument::from_static(
                 ProviderId::from_static("alpaca"),
-                AssetClass::Equity,
                 "AAPL",
-            ),
+            )),
             vec![EventKind::Bar(BarInterval::OneMinute)],
             vec![
                 EventKind::Bar(BarInterval::OneMinute),
@@ -675,39 +1253,35 @@ mod tests {
     /// split removes. An old peer must fail loudly and be upgraded.
     #[test]
     fn instrument_info_rejects_pre_split_kinds_field() {
-        let legacy = r#"{"instrument":{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"},"kinds":["trade"]}"#;
+        let legacy = r#"{"instrument":{"provider":"alpaca","symbol":"AAPL"},"kinds":["trade"]}"#;
         assert!(serde_json::from_str::<InstrumentInfo>(legacy).is_err());
     }
 
     #[test]
     fn instrument_info_carries_capabilities() {
-        use crate::{InstrumentCapabilities, InstrumentEntry};
-        let inst = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let info = InstrumentInfo {
-            instrument: inst.clone(),
-            live_kinds: vec![EventKind::Trade],
-            history_kinds: vec![EventKind::Trade],
-            capabilities: Some(InstrumentCapabilities {
-                fractionable: Some(true),
-                ..Default::default()
-            }),
-        };
+        use crate::InstrumentCapabilities;
+        let inst = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+        let mut entry = InstrumentEntry::bare(inst.clone());
+        entry.metadata.capabilities = Some(InstrumentCapabilities {
+            fractionable: Some(true),
+            ..Default::default()
+        });
+        let info = InstrumentInfo::new(entry, vec![EventKind::Trade], vec![EventKind::Trade]);
         let back: InstrumentInfo =
             serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
         assert_eq!(info, back);
 
         // JSON without the optional capabilities key still deserializes.
-        let bare = r#"{"instrument":{"provider":"alpaca","asset_class":"equity","symbol":"AAPL"},"live_kinds":["trade"],"history_kinds":[]}"#;
+        let bare = r#"{"instrument":{"provider":"alpaca","symbol":"AAPL"},"live_kinds":["trade"],"history_kinds":[]}"#;
         let parsed: InstrumentInfo = serde_json::from_str(bare).unwrap();
-        assert!(parsed.capabilities.is_none());
+        assert!(parsed.entry.metadata.capabilities.is_none());
+        assert!(parsed.entry.metadata.asset_class.is_none());
 
         // InstrumentEntry::bare has no capabilities.
         let entry = InstrumentEntry::bare(inst);
-        assert!(entry.capabilities.is_none());
+        assert!(entry.metadata.capabilities.is_none());
+        assert!(entry.metadata.asset_class.is_none());
+        assert_eq!(entry.metadata, InstrumentMetadata::default());
     }
 
     fn catalog() -> InstrumentCatalog {
@@ -718,7 +1292,7 @@ mod tests {
                 ProviderNotes::new(
                     ProviderId::from_static("other"),
                     vec![DataNote::new(
-                        AssetClass::Equity,
+                        None,
                         EventKind::Trade,
                         Surface::Live,
                         "another provider's note",
@@ -727,22 +1301,39 @@ mod tests {
                 ProviderNotes::new(
                     ProviderId::from_static("alpaca"),
                     vec![
-                        DataNote::new(AssetClass::Equity, EventKind::Trade, Surface::Live, iex),
-                        DataNote::new(AssetClass::Etf, EventKind::Trade, Surface::History, iex),
+                        DataNote::new(
+                            Some(AssetClass::Equity),
+                            EventKind::Trade,
+                            Surface::Live,
+                            iex,
+                        ),
+                        DataNote::new(
+                            Some(AssetClass::Etf),
+                            EventKind::Trade,
+                            Surface::History,
+                            iex,
+                        ),
                     ],
                 ),
             ],
         )
     }
 
-    fn alpaca(class: AssetClass) -> Instrument {
-        Instrument::new(ProviderId::from_static("alpaca"), class, "AAPL")
+    fn alpaca() -> Instrument {
+        Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL")
+    }
+
+    fn row(instrument: Instrument, class: Option<AssetClass>) -> InstrumentInfo {
+        let mut info = InstrumentInfo::new(InstrumentEntry::bare(instrument), vec![], vec![]);
+        info.entry.metadata.asset_class = class;
+        info
     }
 
     #[test]
     fn a_note_is_found_by_asset_class_kind_and_surface() {
         let catalog = catalog();
-        let equity = alpaca(AssetClass::Equity);
+        let equity = row(alpaca(), Some(AssetClass::Equity));
+        let etf = row(alpaca(), Some(AssetClass::Etf));
         assert_eq!(
             catalog.note(&equity, EventKind::Trade, Surface::Live),
             Some("IEX feed: covers a small share of total US volume.")
@@ -753,27 +1344,32 @@ mod tests {
             None
         );
         assert_eq!(
-            catalog.note(&alpaca(AssetClass::Etf), EventKind::Trade, Surface::History),
+            catalog.note(&etf, EventKind::Trade, Surface::History),
             Some("IEX feed: covers a small share of total US volume.")
         );
+        assert_eq!(catalog.note(&etf, EventKind::Trade, Surface::Live), None);
         assert_eq!(
-            catalog.note(&alpaca(AssetClass::Etf), EventKind::Trade, Surface::Live),
-            None
+            catalog.note(&row(alpaca(), None), EventKind::Trade, Surface::Live),
+            None,
+            "a classed note does not reach a row of unknown class"
         );
     }
 
     #[test]
     fn a_note_comes_from_the_rows_own_provider() {
         let catalog = catalog();
-        let other = Instrument::new(ProviderId::from_static("other"), AssetClass::Equity, "AAPL");
+        let other = row(
+            Instrument::from_static(ProviderId::from_static("other"), "AAPL"),
+            Some(AssetClass::Crypto),
+        );
         assert_eq!(
             catalog.note(&other, EventKind::Trade, Surface::Live),
-            Some("another provider's note")
+            Some("another provider's note"),
+            "a note with no class reaches every row of its provider"
         );
-        let unlisted = Instrument::new(
-            ProviderId::from_static("unlisted"),
-            AssetClass::Equity,
-            "AAPL",
+        let unlisted = row(
+            Instrument::from_static(ProviderId::from_static("unlisted"), "AAPL"),
+            None,
         );
         assert_eq!(
             catalog.note(&unlisted, EventKind::Trade, Surface::Live),
@@ -786,7 +1382,7 @@ mod tests {
         let table = ProviderNotes::new(
             ProviderId::from_static("alpaca"),
             vec![DataNote::new(
-                AssetClass::Equity,
+                Some(AssetClass::Equity),
                 EventKind::Bar(BarInterval::OneDay),
                 Surface::History,
                 "history note",
@@ -820,7 +1416,7 @@ mod tests {
         assert_eq!(noted, back);
         let bare = InstrumentCatalog::new(
             vec![InstrumentInfo::new(
-                alpaca(AssetClass::Equity),
+                InstrumentEntry::bare(alpaca()),
                 vec![],
                 vec![],
             )],
@@ -836,7 +1432,11 @@ mod tests {
 
     #[test]
     fn a_row_carries_no_notes() {
-        let info = InstrumentInfo::new(alpaca(AssetClass::Equity), vec![EventKind::Trade], vec![]);
+        let info = InstrumentInfo::new(
+            InstrumentEntry::bare(alpaca()),
+            vec![EventKind::Trade],
+            vec![],
+        );
         let value = serde_json::to_value(&info).unwrap();
         assert!(value.get("notes").is_none(), "{value}");
     }

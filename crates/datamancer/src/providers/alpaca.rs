@@ -74,9 +74,9 @@
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AssetClass, BarInterval, Control, ControlKind, DataNote, Error, EventKind,
-    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentEntry, LiveHandle,
-    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Result, Seq,
-    Surface, TimeInForce, Timestamp, Trade,
+    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentEntry, InstrumentMetadata,
+    LiveHandle, MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity,
+    Result, Seq, Surface, TimeInForce, Timestamp, Trade,
 };
 use datamancer_core::{Bar, Quote};
 use oxidized_alpaca::jiff;
@@ -97,7 +97,9 @@ use oxidized_alpaca::{
 };
 use tokio::sync::mpsc;
 
-use super::alpaca_common::{AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, to_alpaca_ts};
+use super::alpaca_common::{
+    AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text, to_alpaca_ts,
+};
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
@@ -106,17 +108,12 @@ use crate::session::ReconnectPolicy;
 /// Stable provider identifier for the Alpaca-backed provider.
 pub const PROVIDER_ID: &str = "alpaca";
 
-/// Construct an `Instrument` rooted at this provider. The streaming decoder
-/// only sees symbols, not the asset-class metadata Alpaca tracks on the REST
-/// `/v2/assets` surface; until that catalog is wired, decoded events default
-/// to [`AssetClass::Equity`]. Catalog-driven construction (ETFs, etc.) will
-/// override this at the boundary where the rich `Instrument` is built.
-fn provider_instrument(symbol: impl Into<String>) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER_ID),
-        AssetClass::Equity,
-        symbol,
-    )
+/// Construct an `Instrument` rooted at this provider. An instrument is the
+/// provider and its symbol; the asset class is catalog metadata, set on the
+/// catalog entry ([`equity_metadata`]).
+#[cfg(test)]
+fn provider_instrument(symbol: &'static str) -> Instrument {
+    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
 }
 
 /// Order types Alpaca accepts for a fractional equity order (provider policy;
@@ -149,22 +146,17 @@ fn equity_capabilities(asset: &Asset) -> InstrumentCapabilities {
     caps
 }
 
-/// Build a catalog entry for one Alpaca equity `Asset`: the instrument stamped
-/// with the authoritative [`AssetClass::Equity`] plus its capabilities. Shared
-/// by bulk listing and the on-demand `capabilities` lookup so both stamp the
-/// same class (and the on-demand path corrects the daemon's placeholder).
-fn equity_entry(asset: &Asset) -> InstrumentEntry {
-    let instrument = Instrument::new(
-        ProviderId::from_static(PROVIDER_ID),
-        AssetClass::Equity,
-        asset.symbol.clone(),
-    );
-    let mut entry = InstrumentEntry::bare(instrument);
-    entry.capabilities = Some(equity_capabilities(asset));
-    entry
+/// What this provider knows about one Alpaca equity `Asset`:
+/// [`AssetClass::Equity`] as its catalog metadata, plus its capabilities.
+/// Shared by bulk listing and the on-demand `capabilities` lookup so both
+/// carry the same class.
+fn equity_metadata(asset: &Asset) -> InstrumentMetadata {
+    InstrumentMetadata::default()
+        .with_asset_class(AssetClass::Equity)
+        .with_capabilities(equity_capabilities(asset))
 }
 
-/// Map one Alpaca `Asset` to a catalog entry **iff** it is eligible for this
+/// What this provider knows about one Alpaca `Asset` **iff** it is eligible for this
 /// equities provider: tradable and [`AlpacaAssetClass::UsEquity`]. Everything
 /// else — non-tradable rows, options, crypto-perp, plain crypto (handled by the
 /// dedicated crypto provider) — maps to `None`, so neither bulk listing nor the
@@ -175,9 +167,33 @@ fn equity_entry(asset: &Asset) -> InstrumentEntry {
 /// flag on the row itself, so for now they land as [`AssetClass::Equity`]; a
 /// future revision can read the `attributes` vector (e.g. `"etp"`) to promote
 /// them to [`AssetClass::Etf`].
-fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
+fn asset_metadata(asset: &Asset) -> Option<InstrumentMetadata> {
     (asset.tradable && matches!(asset.class, AlpacaAssetClass::UsEquity))
-        .then(|| equity_entry(asset))
+        .then(|| equity_metadata(asset))
+}
+
+/// What the on-demand `capabilities` lookup answers for `instrument` from
+/// the `asset` Alpaca returned for it: the asset's metadata when it is
+/// eligible ([`asset_metadata`]) and its symbol is the asked instrument's
+/// symbol exactly; otherwise `None`, not found.
+///
+/// Alpaca's `get_asset` resolves a symbol or an asset id, so an instrument
+/// whose symbol is an asset id gets another symbol's asset back. The symbol
+/// compared is Alpaca's own listed spelling (`AAPL`).
+fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentMetadata> {
+    if asset.symbol != instrument.symbol() {
+        return None;
+    }
+    asset_metadata(asset)
+}
+
+/// The catalog entry for one Alpaca `Asset`: the instrument Alpaca's row
+/// names, with its metadata, when the asset is eligible
+/// ([`asset_metadata`]) and its symbol is well formed.
+fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
+    let metadata = asset_metadata(asset)?;
+    let instrument = instrument_from_text(PROVIDER_ID, &asset.symbol)?;
+    Some(InstrumentEntry::new(instrument, metadata))
 }
 
 /// Translate Alpaca's `/v2/assets` rows into the datamancer instrument catalog.
@@ -466,16 +482,13 @@ impl AlpacaProvider {
     }
 }
 
-/// Whether Alpaca serves `kind` for `class` on `surface`; the answer never
-/// depends on the symbol.
-fn serves(class: AssetClass, kind: EventKind, surface: Surface) -> bool {
-    if !matches!(class, AssetClass::Equity | AssetClass::Etf) {
-        return false;
-    }
+/// Whether Alpaca serves `kind` on `surface`; the answer never depends on the
+/// symbol.
+fn serves(kind: EventKind, surface: Surface) -> bool {
     match surface {
         // The equity websocket streams the kinds the subscription list has
-        // a symbol list for, all decoded as equities.
-        Surface::Live => class == AssetClass::Equity && SymbolLists::carries(kind),
+        // a symbol list for.
+        Surface::Live => SymbolLists::carries(kind),
         // The REST bar surface is wider than the streamed one: `stock_bars`
         // accepts every interval `fetch_history_via` maps except one-second,
         // which has no endpoint. Keep this in step with that match — an
@@ -503,8 +516,8 @@ impl Provider for AlpacaProvider {
         let history_iex = self.resolved_history_feed() == RestFeed::IEX;
         let mut notes = Vec::new();
         for surface in [Surface::Live, Surface::History] {
-            for class in [AssetClass::Equity, AssetClass::Etf] {
-                for kind in EventKind::enumerate().filter(|k| serves(class, *k, surface)) {
+            {
+                for kind in EventKind::enumerate().filter(|k| serves(*k, surface)) {
                     let volume = matches!(kind, EventKind::Trade | EventKind::Bar(_));
                     let text = match surface {
                         // History trades and bar volume come from the REST
@@ -522,7 +535,7 @@ impl Provider for AlpacaProvider {
                         },
                     };
                     if let Some(text) = text {
-                        notes.push(DataNote::new(class, kind, surface, text));
+                        notes.push(DataNote::new(None, kind, surface, text));
                     }
                 }
             }
@@ -531,7 +544,8 @@ impl Provider for AlpacaProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        serves(instrument.asset_class(), kind, surface)
+        let _ = instrument;
+        serves(kind, surface)
     }
 
     async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
@@ -599,7 +613,7 @@ impl Provider for AlpacaProvider {
         Ok(assets_to_entries(&assets))
     }
 
-    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
+    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
         let trading = self.rest_clients().trading()?;
         let asset = trading
             .get_asset(instrument.symbol())
@@ -608,10 +622,7 @@ impl Provider for AlpacaProvider {
                 provider: PROVIDER_ID.to_string(),
                 message: format!("get_asset({}): {e}", instrument.symbol()),
             })?;
-        // Same eligibility gate as bulk listing: an ineligible asset (crypto,
-        // option, non-tradable) resolves to `None`, so the caller keeps its
-        // placeholder instrument rather than a mislabeled authoritative equity.
-        Ok(asset_to_entry(&asset))
+        Ok(lookup_metadata(instrument, &asset))
     }
 }
 
@@ -754,23 +765,25 @@ fn stock_symbol_lists(list: &mut StockSubscriptionList) -> SymbolLists<'_> {
 pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEvent> {
     let rx = wall_clock_ts();
     match msg {
-        StockStreamMessage::Trade(t) => vec![MarketEvent::Trade(translate_trade(&t, rx))],
-        StockStreamMessage::Quote(q) => vec![MarketEvent::Quote(translate_quote(&q, rx))],
-        StockStreamMessage::Bar(b) => vec![MarketEvent::Bar(translate_bar(
-            &b,
-            BarInterval::OneMinute,
-            rx,
-        ))],
-        StockStreamMessage::DailyBar(b) => {
-            vec![MarketEvent::Bar(translate_bar(&b, BarInterval::OneDay, rx))]
+        // A message whose symbol is refused translates to nothing.
+        StockStreamMessage::Trade(t) => translate_trade(&t, rx)
+            .map(MarketEvent::Trade)
+            .into_iter()
+            .collect(),
+        StockStreamMessage::Quote(q) => translate_quote(&q, rx)
+            .map(MarketEvent::Quote)
+            .into_iter()
+            .collect(),
+        StockStreamMessage::Bar(b) | StockStreamMessage::UpdatedBar(b) => {
+            translate_bar(&b, BarInterval::OneMinute, rx)
+                .map(MarketEvent::Bar)
+                .into_iter()
+                .collect()
         }
-        StockStreamMessage::UpdatedBar(b) => {
-            vec![MarketEvent::Bar(translate_bar(
-                &b,
-                BarInterval::OneMinute,
-                rx,
-            ))]
-        }
+        StockStreamMessage::DailyBar(b) => translate_bar(&b, BarInterval::OneDay, rx)
+            .map(MarketEvent::Bar)
+            .into_iter()
+            .collect(),
         StockStreamMessage::Error(err) => vec![MarketEvent::Control(Control {
             source_ts: rx,
             rx_ts: rx,
@@ -786,20 +799,20 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
     }
 }
 
-fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Trade {
-    Trade {
-        instrument: provider_instrument(&t.symbol),
+fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
+    Some(Trade {
+        instrument: instrument_from_text(PROVIDER_ID, &t.symbol)?,
         source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_f64_round(t.size),
-    }
+    })
 }
 
-fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Quote {
-    Quote {
-        instrument: provider_instrument(&q.symbol),
+fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
+    Some(Quote {
+        instrument: instrument_from_text(PROVIDER_ID, &q.symbol)?,
         source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -807,7 +820,7 @@ fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Quote {
         bid_size: Quantity::from_f64_round(q.bid_size),
         ask: Price::from_f64_round(q.ask_price),
         ask_size: Quantity::from_f64_round(q.ask_size),
-    }
+    })
 }
 
 /// Map a historical REST quote onto the canonical [`Quote`], mirroring
@@ -829,9 +842,9 @@ fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -
     }
 }
 
-fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Bar {
-    Bar {
-        instrument: provider_instrument(&b.symbol),
+fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
+    Some(Bar {
+        instrument: instrument_from_text(PROVIDER_ID, &b.symbol)?,
         interval,
         source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
@@ -841,7 +854,7 @@ fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Bar {
         low: Price::from_f64_round(b.low),
         close: Price::from_f64_round(b.close),
         volume: Quantity::from_units(b.volume.max(0).cast_unsigned()),
-    }
+    })
 }
 
 /// The REST snapshot feed matching a live stream feed, so a live-seed snapshot
@@ -1277,7 +1290,7 @@ pub(super) mod tests {
         let rx = Timestamp(1_700_000_000_000_000_000);
 
         let from_rest = rest_quote_to_quote(&rest, &provider_instrument("MSFT"), rx);
-        let from_live = translate_quote(&live, rx);
+        let from_live = translate_quote(&live, rx).unwrap();
 
         assert_eq!(from_rest, from_live);
     }
@@ -1367,14 +1380,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_etf_is_history_only_because_live_decodes_as_equity() {
-        let p = AlpacaProvider::new(AlpacaProviderConfig::default());
-        let etf = Instrument::new(ProviderId::from_static(PROVIDER_ID), AssetClass::Etf, "SPY");
-        assert!(!p.supports(&etf, EventKind::Trade, Surface::Live));
-        assert!(p.supports(&etf, EventKind::Trade, Surface::History));
-    }
-
-    #[test]
     fn provider_supports_live_kinds() {
         let p = AlpacaProvider::new(AlpacaProviderConfig::default());
         let inst = provider_instrument("AAPL");
@@ -1422,31 +1427,29 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn provider_rejects_foreign_asset_class_on_both_surfaces() {
+    fn support_depends_on_kind_and_surface_never_on_the_symbol() {
         let p = AlpacaProvider::new(AlpacaProviderConfig::default());
-        let crypto = Instrument::new(
-            ProviderId::from_static(PROVIDER_ID),
-            AssetClass::Crypto,
-            "BTC/USD",
-        );
+        let one = provider_instrument("AAPL");
+        let other = provider_instrument("SPY");
         for surface in [Surface::Live, Surface::History] {
-            assert!(!p.supports(&crypto, EventKind::Trade, surface));
+            for kind in EventKind::enumerate() {
+                assert_eq!(
+                    p.supports(&one, kind, surface),
+                    p.supports(&other, kind, surface)
+                );
+                assert_eq!(p.supports(&one, kind, surface), serves(kind, surface));
+            }
         }
     }
 
-    /// The note `p` states for `class`, `kind` and `surface`, if any.
-    fn note(
-        p: &AlpacaProvider,
-        class: AssetClass,
-        kind: EventKind,
-        surface: Surface,
-    ) -> Option<String> {
+    /// The note `p` states for `kind` and `surface`, if any.
+    fn note(p: &AlpacaProvider, kind: EventKind, surface: Surface) -> Option<String> {
         let notes: Vec<_> = p
             .data_notes()
             .into_iter()
-            .filter(|n| n.asset_class == class && n.kind == kind && n.surface == surface)
+            .filter(|n| n.kind == kind && n.surface == surface)
             .collect();
-        assert!(notes.len() <= 1, "one note per class, kind and surface");
+        assert!(notes.len() <= 1, "one note per kind and surface");
         notes.into_iter().next().map(|n| n.text)
     }
 
@@ -1466,11 +1469,10 @@ pub(super) mod tests {
             EventKind::Bar(BarInterval::OneMinute),
             EventKind::Bar(BarInterval::OneDay),
         ];
-        let equity = AssetClass::Equity;
         for kind in live_kinds {
             let want =
                 matches!(kind, EventKind::Trade | EventKind::Bar(_)).then(|| iex.to_string());
-            let live = |feed| note(&on_feed(feed), equity, kind, Surface::Live);
+            let live = |feed| note(&on_feed(feed), kind, Surface::Live);
             assert_eq!(live(AlpacaStreamFeed::Iex), want);
             assert_eq!(live(AlpacaStreamFeed::Sip), None);
             // The stream reports `Delayed` in band; no note repeats it.
@@ -1482,45 +1484,38 @@ pub(super) mod tests {
         }
     }
 
-    /// The default IEX feed's whole table: the live trade and streamed bars
-    /// for equities, and history trades and every served bar interval for
-    /// equities and ETFs. A SIP feed discloses nothing.
+    /// The default IEX feed's whole table: the live trade and streamed bars,
+    /// and history trades and every served bar interval, each for every
+    /// Alpaca instrument. A SIP feed discloses nothing.
     #[test]
-    fn data_notes_hold_one_note_per_class_kind_and_surface_disclosed() {
+    fn data_notes_hold_one_note_per_kind_and_surface_disclosed() {
         let notes = on_feed(AlpacaStreamFeed::Iex).data_notes();
+        assert!(notes.iter().all(|n| n.asset_class.is_none()));
         let live: Vec<_> = notes
             .iter()
             .filter(|n| n.surface == Surface::Live)
             .collect();
-        assert!(live.iter().all(|n| n.asset_class == AssetClass::Equity));
         assert_eq!(
             live.iter().map(|n| n.kind).collect::<Vec<_>>(),
             EventKind::enumerate()
                 .filter(|k| SymbolLists::carries(*k) && *k != EventKind::Quote)
                 .collect::<Vec<_>>()
         );
-        for class in [AssetClass::Equity, AssetClass::Etf] {
-            let history: Vec<_> = notes
-                .iter()
-                .filter(|n| n.surface == Surface::History && n.asset_class == class)
-                .map(|n| n.kind)
-                .collect();
-            assert_eq!(
-                history,
-                EventKind::enumerate()
-                    .filter(|k| !matches!(
-                        k,
-                        EventKind::Quote | EventKind::Bar(BarInterval::OneSecond)
-                    ))
-                    .collect::<Vec<_>>(),
-                "{class:?}"
-            );
-        }
-        assert!(notes.iter().all(|n| n.asset_class != AssetClass::Crypto));
+        let history: Vec<_> = notes
+            .iter()
+            .filter(|n| n.surface == Surface::History)
+            .map(|n| n.kind)
+            .collect();
+        assert_eq!(
+            history,
+            EventKind::enumerate()
+                .filter(|k| !matches!(k, EventKind::Quote | EventKind::Bar(BarInterval::OneSecond)))
+                .collect::<Vec<_>>()
+        );
         assert!(on_feed(AlpacaStreamFeed::Sip).data_notes().is_empty());
     }
 
-    /// No note lands on a class, kind and surface Alpaca does not serve.
+    /// No note lands on a kind and surface Alpaca does not serve.
     #[test]
     fn data_notes_are_silent_on_what_alpaca_does_not_serve() {
         for feed in [
@@ -1530,7 +1525,7 @@ pub(super) mod tests {
             AlpacaStreamFeed::Test,
         ] {
             for n in on_feed(feed).data_notes() {
-                assert!(serves(n.asset_class, n.kind, n.surface), "{feed:?} {n:?}");
+                assert!(serves(n.kind, n.surface), "{feed:?} {n:?}");
             }
         }
     }
@@ -1549,7 +1544,7 @@ pub(super) mod tests {
                 stream_feed,
                 ..Default::default()
             });
-            note(&p, AssetClass::Equity, kind, Surface::History)
+            note(&p, kind, Surface::History)
         };
         let iex = "IEX feed: covers a small share of total US volume.";
         // (stream feed, explicit history feed, resolves to IEX)
@@ -1752,6 +1747,83 @@ pub(super) mod tests {
         assert_eq!(quotes["feed"], "iex", "{quotes}");
     }
 
+    /// An Alpaca asset row whose symbol is `symbol`, with the asset id
+    /// `b0b6dd9d-8b9b-48a9-ba46-b9d54906e415`.
+    fn asset_with_symbol(symbol: &str) -> Asset {
+        serde_json::from_str(&format!(
+            r#"{{
+                "id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","class":"us_equity","exchange":"NASDAQ",
+                "symbol":"{symbol}","name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }}"#
+        ))
+        .expect("parse fixture")
+    }
+
+    /// Alpaca's `get_asset` resolves a symbol or an asset id, so a lookup by
+    /// an asset id returns the asset of another symbol; the lookup answers
+    /// only for the asset whose symbol, as listed, is the asked one.
+    #[test]
+    fn a_capabilities_lookup_answers_only_for_the_asked_symbol() {
+        let asset = asset_with_symbol("AAPL");
+        assert!(lookup_metadata(&provider_instrument("AAPL"), &asset).is_some());
+        for asked in ["b0b6dd9d-8b9b-48a9-ba46-b9d54906e415", "MSFT"] {
+            assert_eq!(
+                lookup_metadata(&provider_instrument(asked), &asset),
+                None,
+                "{asked} answered with the metadata of AAPL"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listing_row_with_a_malformed_symbol_is_skipped_and_the_rest_listed() {
+        let json = format!(
+            "[{},{},{}]",
+            r#"            {
+                "id":"1","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+            r#"            {
+                "id":"2","class":"us_equity","exchange":"NASDAQ","symbol":"MSFT ",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+            r#"            {
+                "id":"3","class":"us_equity","exchange":"NASDAQ","symbol":"SPY",
+                "name":"n","status":"active","tradable":true,
+                "marginable":false,"shortable":false,"easy_to_borrow":false,
+                "fractionable":true,"attributes":[]
+            }"#,
+        );
+        let assets: Vec<Asset> = serde_json::from_str(&json).expect("parse fixture");
+        let symbols: Vec<String> = assets_to_entries(&assets)
+            .iter()
+            .map(|e| e.instrument.symbol().to_owned())
+            .collect();
+        assert_eq!(symbols, vec!["AAPL", "SPY"]);
+        assert!(
+            asset_metadata(&assets[1]).is_some(),
+            "eligibility does not read the symbol"
+        );
+    }
+
+    #[test]
+    fn a_feed_message_with_a_malformed_symbol_is_skipped() {
+        for json in [
+            r#"{"T":"t","S":"MSFT ","i":1,"x":"V","p":1.0,"s":1,"c":["@"],"t":"2024-01-02T15:30:00Z","z":"C"}"#,
+            r#"{"T":"q","S":"MSFT ","ax":"V","ap":1.0,"as":1,"bx":"V","bp":1.0,"bs":1,"c":["R"],"t":"2024-01-02T15:30:00Z","z":"C"}"#,
+            r#"{"T":"b","S":"MSFT ","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1,"t":"2024-01-02T15:30:00Z","n":1,"vw":1.0}"#,
+        ] {
+            let msg: StockStreamMessage = serde_json::from_str(json).expect(json);
+            assert!(translate_stock_message(msg).is_empty(), "{json}");
+        }
+    }
+
     #[test]
     fn assets_to_entries_filters_and_maps() {
         // Fixture mirrors Alpaca's `/v2/assets` JSON, including a row that
@@ -1789,7 +1861,7 @@ pub(super) mod tests {
         assert_eq!(symbols, vec!["AAPL", "SPY"]);
         for e in &entries {
             assert_eq!(e.instrument.provider().as_str(), PROVIDER_ID);
-            assert_eq!(e.instrument.asset_class(), AssetClass::Equity);
+            assert_eq!(e.metadata.asset_class, Some(AssetClass::Equity));
         }
     }
 
@@ -1815,7 +1887,7 @@ pub(super) mod tests {
             .iter()
             .find(|e| e.instrument.symbol() == "AAPL")
             .unwrap();
-        let caps = frac.capabilities.as_ref().unwrap();
+        let caps = frac.metadata.capabilities.as_ref().unwrap();
         assert_eq!(caps.fractionable, Some(true));
         assert_eq!(caps.supports_notional_orders, Some(true));
         assert_eq!(
@@ -1829,7 +1901,7 @@ pub(super) mod tests {
             .iter()
             .find(|e| e.instrument.symbol() == "GE")
             .unwrap();
-        let non_frac_caps = non_frac.capabilities.as_ref().unwrap();
+        let non_frac_caps = non_frac.metadata.capabilities.as_ref().unwrap();
         assert_eq!(non_frac_caps.fractionable, Some(false));
         // Non-fractionable: no notional support, and the fractional-only
         // order-type/TIF vocabulary is left unset (unknown, not asserted).
@@ -1878,7 +1950,7 @@ pub(super) mod tests {
         );
         let ok = asset_to_entry(&assets[3]).expect("eligible equity");
         assert_eq!(ok.instrument.symbol(), "AAPL");
-        assert_eq!(ok.instrument.asset_class(), AssetClass::Equity);
+        assert_eq!(ok.metadata.asset_class, Some(AssetClass::Equity));
     }
 
     /// Two live sessions on one provider share one hub (and so one socket):
@@ -2015,7 +2087,7 @@ pub(super) mod tests {
             (provider_instrument("AAPL"), EventKind::Trade),
             (provider_instrument("AAPL"), EventKind::Quote),
             (
-                Instrument::new(ProviderId::from_static(PROVIDER_ID), AssetClass::Etf, "SPY"),
+                provider_instrument("SPY"),
                 EventKind::Bar(BarInterval::OneMinute),
             ),
         ];

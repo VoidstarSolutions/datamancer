@@ -3,9 +3,8 @@
 //!
 //! # What is served
 //!
-//! Stocks, ETFs and crypto, as Yahoo itself types the symbol: the class a
-//! caller's [`Instrument`] carries may be a placeholder and is not what
-//! decides. A symbol Yahoo gives any other type, such as a mutual fund, an
+//! Stocks, ETFs and crypto, as Yahoo itself types the symbol: Yahoo's answer
+//! decides the class, since an [`Instrument`] carries none. A symbol Yahoo gives any other type, such as a mutual fund, an
 //! index, a future or a currency pair, is refused by
 //! [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
 //! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's type
@@ -185,8 +184,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AssetClass, Bar, BarInterval, DataNote, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent, Provider, ProviderId,
-    ProviderMetrics, Result, Seq, Surface, Timestamp,
+    Instrument, InstrumentEntry, InstrumentMetadata, LiveHandle, MarketDataState, MarketEvent,
+    Provider, ProviderId, ProviderMetrics, Result, Seq, Surface, Timestamp,
 };
 use reqwest::Url;
 use tokio::sync::mpsc;
@@ -411,8 +410,7 @@ fn provider_error(message: String) -> Error {
 
 /// The class Yahoo gives `symbol` in `chart`, or the refusal of a symbol
 /// whose Yahoo instrument type is not one of [`SERVED_CLASSES`], naming that
-/// type. The class the caller's [`Instrument`] carries is not looked at: it
-/// may be a placeholder.
+/// type.
 fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass> {
     chart.class.ok_or_else(|| {
         provider_error(format!(
@@ -448,13 +446,13 @@ impl Provider for YahooProvider {
                     ADJUSTED_NOTE
                 };
                 notes.push(DataNote::new(
-                    class,
+                    Some(class),
                     DAILY,
                     surface,
                     format!("{SOURCE_NOTE} {detail}"),
                 ));
                 for kind in [EventKind::Trade, EventKind::Quote] {
-                    notes.push(DataNote::new(class, kind, surface, NO_TRADE_NOTE));
+                    notes.push(DataNote::new(Some(class), kind, surface, NO_TRADE_NOTE));
                 }
             }
         }
@@ -549,12 +547,12 @@ impl Provider for YahooProvider {
         Ok(starter::starter_entries())
     }
 
-    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
+    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
         require_enabled(&self.settings)?;
         match self.client.fetch(instrument.symbol(), Range::Recent).await {
             Ok(chart) => Ok(chart
                 .class
-                .map(|class| InstrumentEntry::bare(yahoo_instrument(class, instrument.symbol())))),
+                .map(|class| InstrumentMetadata::default().with_asset_class(class))),
             Err(FetchError::Chart(e)) if e.is_not_found() => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -581,8 +579,10 @@ impl Provider for YahooProvider {
     }
 }
 
-fn yahoo_instrument(class: AssetClass, symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static(PROVIDER_ID), class, symbol)
+/// A `yahoo` instrument from a compile-time symbol: the starter list's, or a
+/// test's.
+fn yahoo_instrument(symbol: &'static str) -> Instrument {
+    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
 }
 
 /// One daily bar as a [`MarketEvent`], stamped at the bar's start.

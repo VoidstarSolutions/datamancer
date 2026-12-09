@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
     AssetClass, BarInterval, DataNote, Datamancer, Error, EventKind, Instrument, InstrumentEntry,
-    InstrumentInfo, LiveHandle, MarketEvent, Provider, ProviderId,
+    InstrumentInfo, InstrumentMetadata, LiveHandle, MarketEvent, Provider, ProviderId,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -66,21 +66,19 @@ impl Provider for VaryingFake {
     }
 
     async fn list_instruments(&self) -> datamancer::Result<Vec<InstrumentEntry>> {
-        let mut btc = InstrumentEntry::bare(Instrument::new(
-            ProviderId::from_static(self.id),
-            AssetClass::Crypto,
-            "BTC/USD",
-        ));
+        let mut btc = InstrumentEntry::new(
+            Instrument::from_static(ProviderId::from_static(self.id), "BTC/USD"),
+            InstrumentMetadata::default().with_asset_class(AssetClass::Crypto),
+        );
         if self.id == "fake" {
             let mut caps = datamancer::InstrumentCapabilities::default();
             caps.fractionable = Some(true);
-            btc.capabilities = Some(caps);
+            btc.metadata.capabilities = Some(caps);
         }
         Ok(vec![
             btc,
-            InstrumentEntry::bare(Instrument::new(
+            InstrumentEntry::bare(Instrument::from_static(
                 ProviderId::from_static(self.id),
-                AssetClass::Crypto,
                 "IDX",
             )),
         ])
@@ -88,8 +86,14 @@ impl Provider for VaryingFake {
 
     fn data_notes(&self) -> Vec<DataNote> {
         if self.id == "noted-twice" {
-            let note =
-                |text| DataNote::new(AssetClass::Crypto, EventKind::Trade, Surface::Live, text);
+            let note = |text| {
+                DataNote::new(
+                    Some(AssetClass::Crypto),
+                    EventKind::Trade,
+                    Surface::Live,
+                    text,
+                )
+            };
             return vec![note("first"), note("second")];
         }
         if self.id != "noted" {
@@ -100,14 +104,19 @@ impl Provider for VaryingFake {
         let minute = EventKind::Bar(BarInterval::OneMinute);
         vec![
             DataNote::new(
-                AssetClass::Crypto,
+                Some(AssetClass::Crypto),
                 EventKind::Trade,
                 Surface::Live,
                 "live trade",
             ),
-            DataNote::new(AssetClass::Crypto, minute, Surface::Live, "live minute"),
             DataNote::new(
-                AssetClass::Crypto,
+                Some(AssetClass::Crypto),
+                minute,
+                Surface::Live,
+                "live minute",
+            ),
+            DataNote::new(
+                Some(AssetClass::Crypto),
                 EventKind::Quote,
                 Surface::History,
                 "history quote",
@@ -118,20 +127,20 @@ impl Provider for VaryingFake {
     async fn capabilities(
         &self,
         instrument: &Instrument,
-    ) -> datamancer::Result<Option<InstrumentEntry>> {
-        if self.id == "fake" && instrument.symbol() == "BTC/USD" {
-            // Return the provider's authoritative instrument (Crypto), NOT the
-            // caller's — this is where a daemon placeholder class gets corrected.
-            let mut entry = InstrumentEntry::bare(Instrument::new(
-                ProviderId::from_static(self.id),
-                AssetClass::Crypto,
-                instrument.symbol().to_string(),
-            ));
+    ) -> datamancer::Result<Option<InstrumentMetadata>> {
+        // `BTCUSD` is the ask whose spelling differs from the listing's
+        // `BTC/USD`: the reply is metadata, so it cannot name another
+        // instrument.
+        if self.id == "fake" && matches!(instrument.symbol(), "BTC/USD" | "BTCUSD") {
+            // The provider knows the class and carries it as metadata.
             let mut caps = datamancer::InstrumentCapabilities::default();
             caps.fractionable = Some(true);
             caps.supports_notional_orders = Some(true);
-            entry.capabilities = Some(caps);
-            Ok(Some(entry))
+            Ok(Some(
+                InstrumentMetadata::default()
+                    .with_asset_class(AssetClass::Crypto)
+                    .with_capabilities(caps),
+            ))
         } else {
             Ok(None)
         }
@@ -152,24 +161,28 @@ async fn catalog_derives_kinds_per_instrument() {
         .instrument_catalog(Some(&ProviderId::from_static("fake-a")))
         .await
         .expect("catalog");
+    let mut btc = InstrumentInfo::new(
+        InstrumentEntry::bare(Instrument::from_static(
+            ProviderId::from_static("fake-a"),
+            "BTC/USD",
+        )),
+        vec![
+            EventKind::Trade,
+            EventKind::Quote,
+            EventKind::Bar(BarInterval::OneDay),
+        ],
+        vec![EventKind::Bar(BarInterval::OneDay)],
+    );
+    btc.entry.metadata.asset_class = Some(AssetClass::Crypto);
     assert_eq!(
         catalog.instruments,
         vec![
+            btc,
             InstrumentInfo::new(
-                Instrument::new(
+                InstrumentEntry::bare(Instrument::from_static(
                     ProviderId::from_static("fake-a"),
-                    AssetClass::Crypto,
-                    "BTC/USD"
-                ),
-                vec![
-                    EventKind::Trade,
-                    EventKind::Quote,
-                    EventKind::Bar(BarInterval::OneDay),
-                ],
-                vec![EventKind::Bar(BarInterval::OneDay)],
-            ),
-            InstrumentInfo::new(
-                Instrument::new(ProviderId::from_static("fake-a"), AssetClass::Crypto, "IDX"),
+                    "IDX"
+                )),
                 vec![EventKind::Bar(BarInterval::OneDay)],
                 // In `EventKind::enumerate` order, so the minute bar precedes
                 // the daily one.
@@ -191,13 +204,13 @@ async fn catalog_without_filter_fans_over_all_providers() {
         catalog
             .instruments
             .iter()
-            .any(|i| i.instrument.provider().as_str() == "fake-a")
+            .any(|i| i.entry.instrument.provider().as_str() == "fake-a")
     );
     assert!(
         catalog
             .instruments
             .iter()
-            .any(|i| i.instrument.provider().as_str() == "fake-b")
+            .any(|i| i.entry.instrument.provider().as_str() == "fake-b")
     );
 }
 
@@ -222,33 +235,37 @@ async fn catalog_carries_capabilities_and_enrichment_works() {
     let btc = catalog
         .instruments
         .iter()
-        .find(|i| i.instrument.symbol() == "BTC/USD")
+        .find(|i| i.entry.instrument.symbol() == "BTC/USD")
         .unwrap();
-    assert_eq!(btc.capabilities.as_ref().unwrap().fractionable, Some(true));
+    assert_eq!(
+        btc.entry
+            .metadata
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .fractionable,
+        Some(true)
+    );
     let idx = catalog
         .instruments
         .iter()
-        .find(|i| i.instrument.symbol() == "IDX")
+        .find(|i| i.entry.instrument.symbol() == "IDX")
         .unwrap();
-    assert!(idx.capabilities.is_none());
+    assert!(idx.entry.metadata.capabilities.is_none());
 
-    // The daemon builds lookups with a placeholder class; the provider must
-    // correct it on the returned entry (#1). Pass a deliberately-wrong Equity
-    // placeholder for both and assert what happens to each.
+    // A resolved symbol comes back with its class as metadata; an unresolved
+    // one comes back as asked, with no class.
     let want = vec![
-        Instrument::new(
-            ProviderId::from_static("fake"),
-            AssetClass::Equity, // wrong on purpose — a daemon-style placeholder
-            "BTC/USD",
-        ),
-        Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, "IDX"),
+        Instrument::from_static(ProviderId::from_static("fake"), "BTC/USD"),
+        Instrument::from_static(ProviderId::from_static("fake"), "IDX"),
     ];
-    let enriched = dm.instrument_capabilities(&pid, &want).await.unwrap();
+    let enriched = dm.instrument_capabilities(&want).await.unwrap();
     assert_eq!(enriched.len(), 2);
-    // BTC/USD resolved: provider stamped the authoritative Crypto class and caps.
-    assert_eq!(enriched[0].instrument.asset_class(), AssetClass::Crypto);
+    // BTC/USD resolved: the provider supplied its class and caps.
+    assert_eq!(enriched[0].metadata.asset_class, Some(AssetClass::Crypto));
     assert_eq!(
         enriched[0]
+            .metadata
             .capabilities
             .as_ref()
             .unwrap()
@@ -256,9 +273,26 @@ async fn catalog_carries_capabilities_and_enrichment_works() {
         Some(true)
     );
     // IDX unresolved (provider returned None): the input is echoed back
-    // unchanged — placeholder class and all — since no authority can correct it.
-    assert_eq!(enriched[1].instrument.asset_class(), AssetClass::Equity);
-    assert!(enriched[1].capabilities.is_none());
+    // unchanged, with no class.
+    assert_eq!(enriched[1].metadata.asset_class, None);
+    assert!(enriched[1].metadata.capabilities.is_none());
+}
+
+#[tokio::test]
+async fn an_entry_carries_the_asked_instrument_whatever_the_provider_spells() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(VaryingFake { id: "fake" }))
+        .build()
+        .expect("build");
+    let pid = ProviderId::from_static("fake");
+    let asked = Instrument::from_static(pid.clone(), "BTCUSD");
+    let entries = dm
+        .instrument_capabilities(std::slice::from_ref(&asked))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].instrument, asked);
+    assert_eq!(entries[0].metadata.asset_class, Some(AssetClass::Crypto));
 }
 
 /// Fake that is parked (`enabled() == false`, like a daemon provider with
@@ -309,11 +343,22 @@ impl Provider for GatedFake {
                 message: "Trading client not initialized".to_string(),
             });
         }
-        Ok(vec![InstrumentEntry::bare(Instrument::new(
+        Ok(vec![InstrumentEntry::bare(Instrument::from_static(
             ProviderId::from_static(self.id),
-            AssetClass::Crypto,
             "GATED",
         ))])
+    }
+    async fn capabilities(
+        &self,
+        _instrument: &Instrument,
+    ) -> datamancer::Result<Option<InstrumentMetadata>> {
+        if self.fails {
+            return Err(Error::Provider {
+                provider: self.id.to_string(),
+                message: "Trading client not initialized".to_string(),
+            });
+        }
+        Ok(None)
     }
 }
 
@@ -340,7 +385,7 @@ async fn unfiltered_catalog_omits_disabled_providers() {
         catalog
             .instruments
             .iter()
-            .all(|i| i.instrument.provider().as_str() == "fake-a")
+            .all(|i| i.entry.instrument.provider().as_str() == "fake-a")
     );
 }
 
@@ -361,20 +406,20 @@ async fn unfiltered_catalog_propagates_an_enabled_providers_error() {
 }
 
 #[tokio::test]
-async fn filtered_catalog_still_asks_a_disabled_provider() {
-    // The caller named it, so the enabled() filter does not apply.
-    let catalog = dm_with(GatedFake {
+async fn filtered_catalog_refuses_a_disabled_provider_without_asking_it() {
+    // `fails: true` makes an asked provider answer `Error::Provider`, so a
+    // `ProviderDisabled` here shows it was never asked.
+    let err = dm_with(GatedFake {
         id: "parked",
         enabled: false,
-        fails: false,
+        fails: true,
     })
     .instrument_catalog(Some(&ProviderId::from_static("parked")))
     .await
-    .expect("catalog");
-    assert_eq!(catalog.instruments.len(), 1);
-    assert_eq!(
-        catalog.instruments[0].instrument.provider().as_str(),
-        "parked"
+    .expect_err("a disabled provider is refused");
+    assert!(
+        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        "{err:?}"
     );
 }
 
@@ -420,31 +465,27 @@ async fn a_providers_notes_reach_the_catalog_once_beside_the_rows() {
     let btc = catalog
         .instruments
         .iter()
-        .find(|i| i.instrument.provider() == &noted && i.instrument.symbol() == "BTC/USD")
+        .find(|i| {
+            i.entry.instrument.provider() == &noted && i.entry.instrument.symbol() == "BTC/USD"
+        })
         .unwrap();
     let minute = EventKind::Bar(BarInterval::OneMinute);
     assert!(!btc.live_kinds.contains(&minute));
     assert_eq!(
-        catalog.note(&btc.instrument, minute, Surface::Live),
+        catalog.note(btc, minute, Surface::Live),
         Some("live minute")
     );
     assert_eq!(
-        catalog.note(&btc.instrument, EventKind::Quote, Surface::History),
+        catalog.note(btc, EventKind::Quote, Surface::History),
         Some("history quote")
     );
-    assert_eq!(
-        catalog.note(&btc.instrument, EventKind::Quote, Surface::Live),
-        None
-    );
+    assert_eq!(catalog.note(btc, EventKind::Quote, Surface::Live), None);
     let other = catalog
         .instruments
         .iter()
-        .find(|i| i.instrument.provider().as_str() == "fake-a")
+        .find(|i| i.entry.instrument.provider().as_str() == "fake-a")
         .unwrap();
-    assert_eq!(
-        catalog.note(&other.instrument, EventKind::Trade, Surface::Live),
-        None
-    );
+    assert_eq!(catalog.note(other, EventKind::Trade, Surface::Live), None);
 }
 
 /// A provider that lists two notes for one asset class, kind and surface
@@ -464,9 +505,165 @@ async fn the_catalog_keeps_the_first_note_for_a_repeated_key() {
         .map(|n| n.text.as_str())
         .collect();
     assert_eq!(texts, ["first"]);
-    let btc = &catalog.instruments[0].instrument;
+    let btc = &catalog.instruments[0];
+    assert_eq!(
+        btc.entry.metadata.asset_class,
+        Some(AssetClass::Crypto),
+        "the row carries its entry's class"
+    );
     assert_eq!(
         catalog.note(btc, EventKind::Trade, Surface::Live),
         Some("first")
+    );
+}
+
+#[tokio::test]
+async fn capabilities_ask_each_instrument_of_its_own_provider_in_input_order() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(VaryingFake { id: "fake" }))
+        .provider(Box::new(VaryingFake { id: "fake-b" }))
+        .build()
+        .expect("build");
+    let asked = vec![
+        Instrument::from_static(ProviderId::from_static("fake-b"), "BTC/USD"),
+        Instrument::from_static(ProviderId::from_static("fake"), "BTC/USD"),
+        Instrument::from_static(ProviderId::from_static("fake-b"), "IDX"),
+        Instrument::from_static(ProviderId::from_static("fake"), "IDX"),
+    ];
+    let entries = dm.instrument_capabilities(&asked).await.unwrap();
+    let instruments: Vec<_> = entries.iter().map(|e| e.instrument.clone()).collect();
+    assert_eq!(instruments, asked);
+    // Only `fake` answers for BTC/USD: each instrument reached its own
+    // provider, not its neighbour's.
+    let classes: Vec<_> = entries.iter().map(|e| e.metadata.asset_class).collect();
+    assert_eq!(classes, vec![None, Some(AssetClass::Crypto), None, None]);
+}
+
+#[tokio::test]
+async fn an_unknown_provider_anywhere_in_a_capabilities_request_wins_over_a_lookup_error() {
+    let dm = dm_with(GatedFake {
+        id: "broken",
+        enabled: true,
+        fails: true,
+    });
+    let asked = vec![
+        Instrument::from_static(ProviderId::from_static("broken"), "GATED"),
+        Instrument::from_static(ProviderId::from_static("nope"), "X"),
+    ];
+    let err = dm
+        .instrument_capabilities(&asked)
+        .await
+        .expect_err("unknown");
+    assert!(
+        matches!(&err, Error::UnknownProvider(p) if p == "nope"),
+        "{err:?}"
+    );
+
+    // With every provider known, the first lookup error in input order
+    // fails the request.
+    let err = dm
+        .instrument_capabilities(&asked[..1])
+        .await
+        .expect_err("lookup error");
+    assert!(
+        matches!(&err, Error::InstrumentLookup { instrument, source }
+            if *instrument == asked[0]
+                && matches!(&**source, Error::Provider { provider, .. } if provider == "broken")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_provider_fails_a_capabilities_request_without_being_asked() {
+    // `fails` would answer a lookup error if the provider were asked.
+    let dm = dm_with(GatedFake {
+        id: "parked",
+        enabled: false,
+        fails: true,
+    });
+    let asked = vec![Instrument::from_static(
+        ProviderId::from_static("parked"),
+        "GATED",
+    )];
+    let err = dm
+        .instrument_capabilities(&asked)
+        .await
+        .expect_err("a disabled provider answered");
+    assert!(
+        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_a_capabilities_request_an_unknown_provider_wins_over_a_disabled_one() {
+    let dm = dm_with(GatedFake {
+        id: "parked",
+        enabled: false,
+        fails: false,
+    });
+    let asked = vec![
+        Instrument::from_static(ProviderId::from_static("parked"), "GATED"),
+        Instrument::from_static(ProviderId::from_static("nope"), "X"),
+    ];
+    let err = dm
+        .instrument_capabilities(&asked)
+        .await
+        .expect_err("unknown");
+    assert!(
+        matches!(&err, Error::UnknownProvider(p) if p == "nope"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_a_capabilities_request_a_disabled_provider_wins_over_a_lookup_error() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(GatedFake {
+            id: "broken",
+            enabled: true,
+            fails: true,
+        }))
+        .provider(Box::new(GatedFake {
+            id: "parked",
+            enabled: false,
+            fails: false,
+        }))
+        .build()
+        .expect("build");
+    let asked = vec![
+        Instrument::from_static(ProviderId::from_static("broken"), "GATED"),
+        Instrument::from_static(ProviderId::from_static("parked"), "GATED"),
+    ];
+    let err = dm
+        .instrument_capabilities(&asked)
+        .await
+        .expect_err("disabled");
+    assert!(
+        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_capabilities_lookup_error_names_the_instrument_and_keeps_the_provider_error() {
+    let dm = dm_with(GatedFake {
+        id: "broken",
+        enabled: true,
+        fails: true,
+    });
+    let asked = vec![
+        Instrument::from_static(ProviderId::from_static("fake-a"), "BTC/USD"),
+        Instrument::from_static(ProviderId::from_static("broken"), "GATED"),
+    ];
+    let err = dm.instrument_capabilities(&asked).await.expect_err("fails");
+    assert!(
+        err.to_string().contains("broken:GATED"),
+        "no instrument in: {err}"
+    );
+    let source = std::error::Error::source(&err).expect("the provider error is the source");
+    assert_eq!(
+        source.to_string(),
+        "provider broken: Trading client not initialized"
     );
 }

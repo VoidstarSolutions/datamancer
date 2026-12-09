@@ -9,15 +9,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer::{
-    AssetClass, Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderId, ReplaySource, Result, Scope, Seq, Surface, TapLog, Timestamp,
-    Trade,
+    Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price,
+    Provider, ProviderId, ReplaySource, Result, Scope, Seq, Surface, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 fn inst() -> Instrument {
-    Instrument::new(ProviderId::from_static("hub"), AssetClass::Equity, "AAPL")
+    Instrument::from_static(ProviderId::from_static("hub"), "AAPL")
 }
 
 fn trade(ts: i64) -> MarketEvent {

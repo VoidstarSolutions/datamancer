@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument,
-    LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq,
-    Session, Timestamp,
+    Bar, BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq, Session,
+    Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -101,11 +101,7 @@ impl Provider for SyntheticProvider {
 }
 
 fn instrument(symbol: &str) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER),
-        AssetClass::Equity,
-        symbol,
-    )
+    Instrument::new(ProviderId::from_static(PROVIDER), symbol).expect("a well-formed symbol")
 }
 
 async fn run_once(dm: &Datamancer, label: &str) -> usize {

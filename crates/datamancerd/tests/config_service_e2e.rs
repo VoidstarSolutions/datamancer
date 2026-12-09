@@ -305,9 +305,8 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // 3. Without a configured/enabled provider, the daemon requires
     // configure-provider before data flows: subscribing against a disabled
     // provider must fail rather than silently succeed.
-    let btc_usd = datamancer_core::Instrument::new(
+    let btc_usd = datamancer_core::Instrument::from_static(
         datamancer_core::ProviderId::from_static("alpaca-crypto"),
-        datamancer_core::AssetClass::Crypto,
         "BTC/USD",
     );
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);

@@ -66,18 +66,14 @@ impl EventSink for WsDataSink {
 mod tests {
     use super::WsDataSink;
     use datamancer_core::{
-        AssetClass, Control, ControlKind, EventSink, Instrument, MarketEvent, Price, ProviderId,
+        Control, ControlKind, EventSink, Instrument, MarketEvent, Price, ProviderId,
         PublishOutcome, Quantity, Seq, Timestamp, Trade,
     };
     use std::time::Duration;
 
     fn trade() -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(
-                ProviderId::from_static("alpaca"),
-                AssetClass::Crypto,
-                "BTC/USD",
-            ),
+            instrument: Instrument::from_static(ProviderId::from_static("alpaca"), "BTC/USD"),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(1),

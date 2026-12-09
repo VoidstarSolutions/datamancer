@@ -7,11 +7,7 @@ use super::*;
 fn supports_only_daily_bars_on_both_surfaces() {
     let provider = provider_at("http://127.0.0.1:1", 10);
     for surface in [Surface::Live, Surface::History] {
-        for inst in [
-            aapl(),
-            spy(),
-            yahoo_instrument(AssetClass::Crypto, "ANYTHING-USD"),
-        ] {
+        for inst in [aapl(), spy(), yahoo_instrument("ANYTHING-USD")] {
             for kind in EventKind::enumerate() {
                 assert_eq!(
                     provider.supports(&inst, kind, surface),
@@ -30,7 +26,7 @@ fn data_notes_disclose_the_source_and_the_missing_fields() {
     let note = |class, kind, surface| {
         let found: Vec<_> = notes
             .iter()
-            .filter(|n| n.asset_class == class && n.kind == kind && n.surface == surface)
+            .filter(|n| n.asset_class == Some(class) && n.kind == kind && n.surface == surface)
             .map(|n| n.text.as_str())
             .collect();
         assert_eq!(
@@ -122,7 +118,7 @@ async fn the_starter_list_holds_well_known_symbols_of_each_class_once_each() {
         assert!(
             entries
                 .iter()
-                .any(|e| e.instrument.symbol() == symbol && e.instrument.asset_class() == class),
+                .any(|e| e.instrument.symbol() == symbol && e.metadata.asset_class == Some(class)),
             "{symbol} as {class:?}"
         );
     }
@@ -148,12 +144,10 @@ async fn capabilities_take_yahoos_class_or_none() {
     ])
     .await;
     let provider = provider_at(&script.base, 10);
-    // The class asked with is a placeholder; Yahoo's class wins.
-    let asked = yahoo_instrument(AssetClass::Crypto, "AAPL");
-    let entry = provider.capabilities(&asked).await.unwrap().unwrap();
-    assert_eq!(entry.instrument, aapl());
-    let entry = provider.capabilities(&spy()).await.unwrap().unwrap();
-    assert_eq!(entry.instrument.asset_class(), AssetClass::Etf);
+    let metadata = provider.capabilities(&aapl()).await.unwrap().unwrap();
+    assert_eq!(metadata.asset_class, Some(AssetClass::Equity));
+    let metadata = provider.capabilities(&spy()).await.unwrap().unwrap();
+    assert_eq!(metadata.asset_class, Some(AssetClass::Etf));
     assert!(provider.capabilities(&aapl()).await.unwrap().is_none());
     assert!(provider.capabilities(&aapl()).await.unwrap().is_none());
 }
@@ -334,7 +328,7 @@ async fn a_starter_stocks_history_refuses_other_adjustments_without_asking() {
 async fn an_unlisted_stocks_history_refuses_other_adjustments_on_yahoos_class() {
     let mut script = serve_script(vec![(200, AAPL.into())]).await;
     let provider = provider_at(&script.base, 10);
-    for inst in [yahoo_instrument(AssetClass::Equity, "ZZZZ")] {
+    for inst in [yahoo_instrument("ZZZZ")] {
         for adjustment in [Adjustment::All, Adjustment::Raw, Adjustment::Dividend] {
             let (tx, _rx) = mpsc::channel(64);
             let err = provider
@@ -366,7 +360,7 @@ async fn crypto_history_takes_any_adjustment() {
 }
 
 #[tokio::test]
-async fn a_placeholder_class_is_decided_on_yahoos_class() {
+async fn an_unlisted_symbols_class_is_decided_on_yahoos_answer() {
     let mut script = serve_script(vec![
         (200, AAPL.into()),
         (200, AAPL.into()),
@@ -374,11 +368,9 @@ async fn a_placeholder_class_is_decided_on_yahoos_class() {
     ])
     .await;
     let provider = provider_at(&script.base, 10);
-    // A symbol the starter list does not hold, so Yahoo's answer decides.
-    for asked in [
-        yahoo_instrument(AssetClass::Crypto, "ZZZZ"),
-        yahoo_instrument(AssetClass::Future, "ZZZZ"),
-    ] {
+    // A symbol the starter list does not hold, so Yahoo's answer decides,
+    // on every ask.
+    for asked in [yahoo_instrument("ZZZZ"), yahoo_instrument("ZZZZ")] {
         let (tx, mut rx) = mpsc::channel(64);
         let err = provider
             .fetch_history(history(asked.clone(), DAILY, Adjustment::All), tx)
@@ -391,28 +383,11 @@ async fn a_placeholder_class_is_decided_on_yahoos_class() {
     let (tx, mut rx) = mpsc::channel(64);
     provider
         .fetch_history(
-            history(
-                yahoo_instrument(AssetClass::Future, "BTC-USD"),
-                DAILY,
-                Adjustment::All,
-            ),
+            history(yahoo_instrument("BTC-USD"), DAILY, Adjustment::All),
             tx,
         )
         .await
         .unwrap();
-    assert!(!bars(&drain(&mut rx)).is_empty());
-}
-
-#[tokio::test]
-async fn crypto_history_under_the_equity_placeholder_takes_any_adjustment() {
-    let script = serve_script(vec![(200, BTC.into())]).await;
-    let provider = provider_at(&script.base, 10);
-    let asked = yahoo_instrument(AssetClass::Equity, "BTC-USD");
-    let (tx, mut rx) = mpsc::channel(64);
-    let result = provider
-        .fetch_history(history(asked, DAILY, Adjustment::All), tx)
-        .await;
-    assert!(result.is_ok(), "crypto history refused: {result:?}");
     assert!(!bars(&drain(&mut rx)).is_empty());
 }
 
@@ -459,7 +434,7 @@ fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {
 async fn latest_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type() {
     let script = serve_script(vec![(200, with_instrument_type(AAPL, "MUTUALFUND"))]).await;
     let provider = provider_at(&script.base, 10);
-    let fund = yahoo_instrument(AssetClass::Equity, "VFIAX");
+    let fund = yahoo_instrument("VFIAX");
     let result = provider.latest(&fund, DAILY).await;
     assert!(
         matches!(&result, Err(err) if is_unserved_type_refusal(err, "VFIAX", "MUTUALFUND")),
@@ -474,7 +449,7 @@ async fn latest_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type
 async fn fetch_history_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type() {
     let mut script = serve_script(vec![(200, with_instrument_type(AAPL, "INDEX"))]).await;
     let provider = provider_at(&script.base, 10);
-    let index = yahoo_instrument(AssetClass::Equity, "^GSPC");
+    let index = yahoo_instrument("^GSPC");
     for adjustment in [Adjustment::Split, Adjustment::All] {
         let (tx, mut rx) = mpsc::channel(64);
         let result = provider

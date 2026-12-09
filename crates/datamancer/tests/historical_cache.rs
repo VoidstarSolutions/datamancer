@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Adjustment, AssetClass, Bar, BarInterval, CacheKey, ControlKind, Datamancer, EventKind,
-    HistoricalCache, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider,
-    ProviderId, Result, Scope, Seq, Timestamp,
+    Adjustment, Bar, BarInterval, CacheKey, ControlKind, Datamancer, EventKind, HistoricalCache,
+    Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result,
+    Scope, Seq, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -178,7 +178,7 @@ impl LiveHandle for NoopLive {
 // --- helpers ----------------------------------------------------------------
 
 fn inst() -> Instrument {
-    Instrument::new(ProviderId::from_static("rec"), AssetClass::Equity, "AAPL")
+    Instrument::from_static(ProviderId::from_static("rec"), "AAPL")
 }
 
 fn bar(ts: i64, close: f64) -> MarketEvent {

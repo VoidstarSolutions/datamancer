@@ -7,13 +7,30 @@
 use std::future::Future;
 
 use datamancer_core::{
-    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Timestamp,
+    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, ProviderId,
+    Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::StreamErrorCode;
 
 use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream};
 use super::runtime::control_event;
+
+/// The instrument `symbol` names under `provider`, read from Alpaca's text (a
+/// `/v2/assets` row or a stream message), or `None`, with a warning naming
+/// the provider and the text, when it is not a symbol [`Instrument::new`]
+/// accepts. The caller skips that row or message, so one malformed symbol
+/// never spoils a whole listing or stream.
+pub(super) fn instrument_from_text(provider: &'static str, symbol: &str) -> Option<Instrument> {
+    match Instrument::new(ProviderId::from_static(provider), symbol) {
+        Ok(instrument) => Some(instrument),
+        Err(e) => {
+            tracing::warn!(provider, symbol = ?symbol, error = %e,
+                "skipping a row whose symbol is refused");
+            None
+        }
+    }
+}
 
 /// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
 /// (before 1677 or after 2262) reads as the epoch, as it did under chrono.

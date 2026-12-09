@@ -2500,13 +2500,13 @@ impl ClientSession {
 mod live_stats_tests {
     use super::LiveStats;
     use datamancer_core::{
-        AssetClass, Control, ControlKind, GapSpan, Instrument, MarketEvent, Price, ProviderId, Seq,
-        Timestamp, Trade,
+        Control, ControlKind, GapSpan, Instrument, MarketEvent, Price, ProviderId, Seq, Timestamp,
+        Trade,
     };
 
     fn trade(ts: i64, seq: u64) -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts + 5),
             seq: Seq(seq),
@@ -2522,7 +2522,7 @@ mod live_stats_tests {
             seq: Seq(7),
             kind: ControlKind::Gap {
                 provider: "t".to_string(),
-                instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+                instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
                 span: GapSpan::new(Timestamp(1), Timestamp(2)),
             },
         })
@@ -2573,11 +2573,7 @@ mod live_stats_tests {
                 seq: Seq(u64::try_from(i).unwrap()),
                 kind: ControlKind::Gap {
                     provider: "p".to_string(),
-                    instrument: Instrument::new(
-                        ProviderId::from_static("p"),
-                        AssetClass::Equity,
-                        "X",
-                    ),
+                    instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
                     span: GapSpan::new(Timestamp(i), Timestamp(i + 1)),
                 },
             }));
@@ -2604,12 +2600,12 @@ mod live_stats_tests {
 mod client_ring_tests {
     use super::ClientRing;
     use datamancer_core::{
-        AssetClass, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState,
-        MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
+        Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState, MarketEvent, Price,
+        ProviderId, Seq, Timestamp, Trade,
     };
 
     fn inst(symbol: &str) -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, symbol)
+        Instrument::new(ProviderId::from_static("p"), symbol).unwrap()
     }
 
     fn trade(symbol: &str, ts: i64, seq: u64) -> MarketEvent {
@@ -2753,8 +2749,7 @@ mod client_ring_tests {
         for seq in 0..3 {
             let mut ev = trade("MSFT", 100 + i64::try_from(seq).unwrap(), seq);
             if let MarketEvent::Trade(t) = &mut ev {
-                t.instrument =
-                    Instrument::new(ProviderId::from_static("q"), AssetClass::Equity, "MSFT");
+                t.instrument = Instrument::from_static(ProviderId::from_static("q"), "MSFT");
             }
             ring.push(ev, "q".to_string());
         }
@@ -3000,15 +2995,15 @@ mod fanout_tests {
 
     use super::{FanOut, SEAM_CONTROL_CAP, SubscriberId};
     use datamancer_core::{
-        AssetClass, ControlKind, Instrument, MarketDataState, MarketEvent, Price, ProviderId, Seq,
-        Timestamp, Trade,
+        ControlKind, Instrument, MarketDataState, MarketEvent, Price, ProviderId, Seq, Timestamp,
+        Trade,
     };
     use tokio::sync::mpsc;
 
     const LIMIT: Duration = Duration::from_secs(30);
 
     fn inst(symbol: &str) -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, symbol)
+        Instrument::new(ProviderId::from_static("p"), symbol).unwrap()
     }
 
     fn trade(ts: i64, seq: u64) -> MarketEvent {
@@ -3451,9 +3446,8 @@ mod fanout_tests {
         fanout.add(SubscriberId(1), tx, false);
         let trade = |ts| {
             datamancer_core::MarketEvent::Trade(datamancer_core::Trade {
-                instrument: datamancer_core::Instrument::new(
+                instrument: datamancer_core::Instrument::from_static(
                     datamancer_core::ProviderId::from_static("fake"),
-                    datamancer_core::AssetClass::Equity,
                     "AAPL",
                 ),
                 source_ts: datamancer_core::Timestamp(ts),

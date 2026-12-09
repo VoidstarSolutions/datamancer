@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
-    Adjustment, AssetClass, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
-    PersistenceOptions, ProviderId, Timestamp,
+    Adjustment, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
+    PersistenceOptions, Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
@@ -485,14 +485,15 @@ const fn default_ws_keepalive() -> u64 {
 }
 
 /// A boot-time authoritative session held as a lifecycle anchor.
+///
+/// Its TOML form spells the instrument as flat `provider` and `symbol` keys;
+/// loading checks the symbol as [`Instrument::new`] does and refuses any
+/// unknown key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StartupSession {
-    // Not a flattened `Instrument`: serde's `deny_unknown_fields` does not
-    // work with `flatten`, and an unknown key here must stay an error.
-    pub provider: ProviderId,
-    pub asset_class: AssetClass,
-    pub symbol: String,
+    /// The anchored instrument.
+    #[serde(flatten)]
+    pub instrument: Instrument,
     pub kind: EventKind,
     #[serde(default)]
     pub scope: ScopeName,
@@ -508,8 +509,11 @@ pub struct StartupSession {
     /// `false` (default) is refcount-driven warmth.
     #[serde(default)]
     pub always_on: bool,
+    #[serde(flatten)]
+    no_other_keys: NoOtherKeys,
 }
 
+use datamancer_client::spec::NoOtherKeys;
 pub use datamancer_client::spec::PersistenceCfg;
 
 /// Map a persistence preset to the library [`PersistenceOptions`]. Lives here
@@ -547,12 +551,6 @@ pub fn resolve_query_persistence(config: &Config) -> PersistenceOptions {
 }
 
 impl StartupSession {
-    /// The resolved [`Instrument`] for this anchor.
-    #[must_use]
-    pub fn instrument(&self) -> Instrument {
-        Instrument::new(self.provider.clone(), self.asset_class, self.symbol.clone())
-    }
-
     /// Resolve the [`LiveScope`], rejecting `live_backfill` without
     /// `backfill_from` or with a `seed`, `live` with a `backfill_from`, and an
     /// unparseable timestamp.
@@ -569,16 +567,13 @@ impl StartupSession {
                 parse_rfc3339_nanos(raw).ok_or_else(|| {
                     DaemonError::ConfigInvalid(format!(
                         "startup_session {} backfill_from {raw:?} is not an RFC3339 timestamp",
-                        self.symbol
+                        self.instrument
                     ))
                 })
             })
             .transpose()?;
         LiveScope::from_parts(self.scope, backfill_from, self.seed).map_err(|e| {
-            DaemonError::ConfigInvalid(format!(
-                "startup_session {}/{}: {e}",
-                self.symbol, self.provider
-            ))
+            DaemonError::ConfigInvalid(format!("startup_session {}: {e}", self.instrument))
         })
     }
 }
@@ -726,24 +721,25 @@ impl Config {
         }
         let compiled = compiled_provider_ids();
         for s in &self.startup_session {
-            if !compiled.contains(&s.provider.as_str()) {
+            if !compiled.contains(&s.instrument.provider().as_str()) {
                 return Err(DaemonError::ConfigInvalid(format!(
-                    "startup_session {} names provider {:?}, which is not one of {compiled:?}",
-                    s.symbol,
-                    s.provider.as_str()
+                    "startup_session {} names provider {}, which is not one of {}",
+                    s.instrument,
+                    s.instrument.provider(),
+                    compiled.join(", ")
                 )));
             }
             let options = persistence_options(s.persistence);
             if options.uses_cache() && self.cache.is_none() {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} uses a cache persistence preset but no [cache] is configured",
-                    s.symbol
+                    s.instrument
                 )));
             }
             if options.write_tap_log && self.tap_log.is_none() {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} writes the tap log but no [tap_log] is configured",
-                    s.symbol
+                    s.instrument
                 )));
             }
             s.resolve_scope()?;
@@ -997,6 +993,12 @@ account_type = "paper"
 "#;
 
     #[test]
+    fn the_shipped_example_config_loads() {
+        let text = include_str!("../../../datamancerd.toml");
+        Config::parse(text).expect("the repo's example datamancerd.toml must load");
+    }
+
+    #[test]
     fn config_parses_minimal_toml() {
         let config = Config::parse(MINIMAL).expect("parse");
         config.validate().expect("validate");
@@ -1107,7 +1109,6 @@ account_type = "paper"
         let text = r#"
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "bar5m"
 "#;
@@ -1326,7 +1327,6 @@ venue = "us"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live"
@@ -1348,7 +1348,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 persistence = "tap_only"
@@ -1369,7 +1368,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1423,7 +1421,6 @@ backfill_from = "2200-01-01T00:00:00Z"
         let text = r#"
 [[startup_session]]
 provider = "nosuch"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
@@ -1444,11 +1441,96 @@ kind = "trade"
     }
 
     #[test]
+    fn a_startup_session_with_asset_class_fails_to_load() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca-crypto"
+asset_class = "crypto"
+symbol = "BTC/USD"
+kind = "trade"
+"#;
+        let err = Config::parse(text).expect_err("asset_class is no longer a startup_session key");
+        assert!(err.to_string().contains("asset_class"), "{err}");
+    }
+
+    #[test]
+    fn config_refuses_a_startup_session_with_a_malformed_symbol() {
+        for symbol in ["", " BTC/USD", "BTC/USD "] {
+            let text = format!(
+                "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = {symbol:?}\nkind = \"trade\"\n"
+            );
+            let err = Config::parse(&text).expect_err("a malformed symbol fails to load");
+            assert!(err.to_string().contains("symbol"), "{symbol:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_startup_session_holds_its_instrument() {
+        let text = "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = \"BTC/USD\"\nkind = \"trade\"\n";
+        let config = Config::parse(text).unwrap();
+        assert_eq!(
+            config.startup_session[0].instrument,
+            Instrument::from_static(
+                datamancer::ProviderId::from_static("alpaca-crypto"),
+                "BTC/USD"
+            )
+        );
+    }
+
+    #[test]
+    fn startup_session_errors_name_the_instrument_by_its_key() {
+        let session = |provider: &str, extra: &str| {
+            format!(
+                "[provider.alpaca_crypto]\naccount_type = \"paper\"\n\n\
+                 [[startup_session]]\nprovider = \"{provider}\"\nsymbol = \"BTC/USD\"\n\
+                 kind = \"trade\"\n{extra}"
+            )
+        };
+        for (text, key) in [
+            (session("nope", ""), "nope:BTC/USD"),
+            (
+                session("alpaca-crypto", "persistence = \"cached\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session("alpaca-crypto", "persistence = \"tap_only\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session("alpaca-crypto", "backfill_from = \"yesterday\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session(
+                    "alpaca-crypto",
+                    "scope = \"live\"\nbackfill_from = \"2026-01-01T00:00:00Z\"\n",
+                ),
+                "alpaca-crypto:BTC/USD",
+            ),
+        ] {
+            let err = Config::parse(&text)
+                .expect("parse")
+                .validate()
+                .expect_err("refused");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("startup_session {key}")), "{msg}");
+        }
+        let err = Config::parse(&session("nope", ""))
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("names provider nope, which is not one of alpaca"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn config_refuses_a_startup_session_with_a_malformed_provider_id() {
         let text = r#"
 [[startup_session]]
 provider = "alpaca_crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
@@ -1464,7 +1546,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live"
@@ -1487,7 +1568,7 @@ backfill_from = "2024-01-01T00:00:00Z"
         let session = |seed: &str| {
             let text = format!(
                 "[provider.alpaca_crypto]\naccount_type = \"paper\"\n\n\
-                 [[startup_session]]\nprovider = \"alpaca-crypto\"\nasset_class = \"crypto\"\n\
+                 [[startup_session]]\nprovider = \"alpaca-crypto\"\n\
                  symbol = \"BTC/USD\"\nkind = \"trade\"\n{seed}"
             );
             let config = Config::parse(&text).expect("parse");
@@ -1511,7 +1592,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1533,7 +1613,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1582,7 +1661,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1592,7 +1670,7 @@ persistence = "none"
         let config = Config::parse(text).expect("parse");
         config.validate().expect("validate");
         let s = &config.startup_session[0];
-        let inst = s.instrument();
+        let inst = s.instrument.clone();
         assert_eq!(inst.symbol(), "BTC/USD");
         assert_eq!(inst.provider().as_str(), "alpaca-crypto");
         // 2026-06-01T00:00:00Z in epoch nanos.
@@ -1718,7 +1796,6 @@ format = "json"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"

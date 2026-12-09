@@ -389,17 +389,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use datamancer::providers::SettingsSource;
-    use datamancer_core::{AssetClass, Error, EventKind, Instrument, Provider as _, ProviderId};
+    use datamancer_core::{Error, EventKind, Instrument, Provider as _, ProviderId};
     use tokio::sync::{mpsc, watch};
 
     use super::{PROVIDER_ID, ScriptedProvider, ScriptedSettings};
 
     fn aapl() -> Instrument {
-        Instrument::new(
-            ProviderId::from_static(PROVIDER_ID),
-            AssetClass::Equity,
-            "AAPL",
-        )
+        Instrument::from_static(ProviderId::from_static(PROVIDER_ID), "AAPL")
     }
 
     /// A `connect_delay_ms` change reaches the next subscribe on a live

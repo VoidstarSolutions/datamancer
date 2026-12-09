@@ -733,8 +733,8 @@ async fn a_direct_calls_rate_limit_during_a_round_is_not_eased_by_that_round() {
     let (base, _hold) = concurrent_server().await;
     let provider = provider_at(&base, 10);
     let (handle, _rx) = live(&provider, 64).await;
-    let slow = yahoo_instrument(AssetClass::Equity, "SLOW");
-    let limit = yahoo_instrument(AssetClass::Equity, "LIMIT");
+    let slow = yahoo_instrument("SLOW");
+    let limit = yahoo_instrument("LIMIT");
     let t0 = Instant::now();
     // The subscribe's own fetch is slow too: answered at t0 + 1 s.
     let subscribe = handle.subscribe(slow, DAILY);

@@ -17,9 +17,8 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    AssetClass, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderId, ReplayRequest, Result, Scope, Seq, TapLog,
-    Timestamp, Trade,
+    Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, MarketEvent, PersistenceOptions,
+    Price, Provider, ProviderId, ReplayRequest, Result, Scope, Seq, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use tokio::sync::{Mutex, mpsc};
@@ -76,11 +75,7 @@ impl LiveHandle for SyntheticLiveHandle {
 }
 
 fn instrument() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER),
-        AssetClass::Equity,
-        "ACME",
-    )
+    Instrument::from_static(ProviderId::from_static(PROVIDER), "ACME")
 }
 
 fn trade(source_ts: i64, price: i64) -> MarketEvent {

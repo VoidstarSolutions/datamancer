@@ -124,8 +124,8 @@ function paint(snap){
   cl.replaceChildren(table(['id','subscriptions','buffer occ/cap','dropped'],
     (snap.client_sessions||[]).map(c=>[c.id?.[0]??c.id, (c.subscriptions||[]).map(x=>x.instrument.provider+':'+x.instrument.symbol).join(', '), (c.resume_buffer.occupancy+'/'+c.resume_buffer.capacity), c.resume_buffer.dropped_events])));
   const cache = document.getElementById('cache');
-  cache.replaceChildren(table(['provider','symbol','kind','adjustment','events','est_bytes','gaps'],
-    ((snap.cache&&snap.cache.entries)||[]).map(e=>[e.provider, e.symbol, e.kind, JSON.stringify(e.adjustment), e.event_count, (e.est_bytes??'—'), (e.gaps||[]).length])));
+  cache.replaceChildren(table(['provider','symbol','kind','adjustment','events','est_bytes','segments'],
+    ((snap.cache&&snap.cache.entries)||[]).map(e=>[e.instrument.provider, e.instrument.symbol, e.kind, e.adjustment, e.event_count, (e.est_bytes??'—'), (e.segments||[]).length])));
 }
 const es = new EventSource('/api/stream');
 es.onopen = () => { conn.textContent = 'live'; };
@@ -140,3 +140,76 @@ es.onmessage = (ev) => {
 // The live-state stream already carries the (slow-cadence) cache catalog; the
 // dedicated /api/cache endpoint exists for machine consumers.
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::PAGE_JS;
+    use crate::web::testdata;
+
+    /// The paths the page's JS reads as `<var>.<path>` inside `region`, as
+    /// JSON pointers (`e.instrument.symbol` is `/instrument/symbol`).
+    fn fields_read(region: &str, var: &str) -> Vec<String> {
+        let prefix = format!("{var}.");
+        let mut fields = Vec::new();
+        let mut rest = region;
+        while let Some(at) = rest.find(&prefix) {
+            let before = region.len() - rest.len() + at;
+            let starts_token = region[..before]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.'));
+            let tail = &rest[at + prefix.len()..];
+            let name: String = tail
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            let name = name.trim_end_matches('.');
+            if starts_token && !name.is_empty() {
+                fields.push(format!("/{}", name.replace('.', "/")));
+            }
+            rest = tail;
+        }
+        fields
+    }
+
+    #[test]
+    fn the_cache_table_reads_only_fields_a_catalog_entry_serializes() {
+        let entry = testdata::snapshot().cache.entries.remove(0);
+        let serialized = serde_json::to_value(&entry).unwrap();
+        let start = PAGE_JS
+            .find("snap.cache.entries")
+            .expect("the page paints the cache catalog");
+        let end = start + PAGE_JS[start..].find('\n').unwrap();
+        let fields = fields_read(&PAGE_JS[start..end], "e");
+        assert!(!fields.is_empty(), "the cache row reads no fields");
+        for field in fields {
+            assert!(
+                serialized.pointer(&field).is_some(),
+                "the cache table reads `e{}`, which a catalog entry does not serialize: \
+                 {serialized}",
+                field.replace('/', ".")
+            );
+        }
+    }
+
+    #[test]
+    fn the_cache_table_prints_text_fields_raw() {
+        let entry = testdata::snapshot().cache.entries.remove(0);
+        let serialized = serde_json::to_value(&entry).unwrap();
+        let start = PAGE_JS.find("snap.cache.entries").unwrap();
+        let end = start + PAGE_JS[start..].find('\n').unwrap();
+        let line = &PAGE_JS[start..end];
+        for field in fields_read(line, "e") {
+            if serialized
+                .pointer(&field)
+                .is_some_and(serde_json::Value::is_string)
+            {
+                let read = format!("e{}", field.replace('/', "."));
+                assert!(
+                    !line.contains(&format!("JSON.stringify({read})")),
+                    "the cache table prints `{read}` in quotes: {line}"
+                );
+            }
+        }
+    }
+}

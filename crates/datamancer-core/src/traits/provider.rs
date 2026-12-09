@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::{
-    DataNote, InstrumentEntry,
+    DataNote, InstrumentEntry, InstrumentMetadata,
     adjustment::Adjustment,
     error::Result,
     event::{EventKind, MarketEvent, Surface, Timestamp},
@@ -122,26 +122,23 @@ pub trait Provider: Send + Sync + 'static {
     /// Default returns `None` — providers without a reference-data surface leave
     /// this alone.
     ///
-    /// Implementations MUST key only on `instrument.symbol()`;
-    /// `instrument.asset_class()` may be a caller-supplied default (the daemon
-    /// builds lookups with a placeholder class) and is NOT authoritative for
-    /// this lookup. A provider that resolves the symbol therefore returns an
-    /// [`InstrumentEntry`] whose `instrument` carries the **authoritative**
-    /// asset class (the placeholder is corrected here), not merely the bare
-    /// [`crate::InstrumentCapabilities`]. Returning `None` means no authoritative
-    /// entry was resolved — either the provider has no reference-data surface at
-    /// all, or the symbol is unknown / ineligible for this provider (e.g. a
-    /// crypto symbol asked of an equities provider). In every `None` case the
-    /// caller keeps the instrument it passed in, placeholder class included.
-    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
+    /// Implementations key on `instrument.symbol()`. A provider that resolves
+    /// the symbol returns its [`InstrumentMetadata`]: the instrument's asset
+    /// class when the provider knows it, and any
+    /// [`crate::InstrumentCapabilities`]. Returning `None` means nothing was
+    /// resolved: either the provider has no reference-data surface at all, or
+    /// the symbol is unknown or ineligible for this provider (a crypto symbol
+    /// asked of an equities provider).
+    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
         let _ = instrument;
         Ok(None)
     }
 
     /// Short disclosures about how this provider's data differs from the
     /// shared meaning of a kind, such as a feed that covers only part of the
-    /// market or a test feed, one per asset class, kind and surface that has
-    /// one.
+    /// market or a test feed, one per kind and surface that has one, for
+    /// every instrument of the provider or for one asset class
+    /// ([`DataNote::asset_class`]).
     ///
     /// Stated once per provider rather than per instrument, so a note may not
     /// depend on the symbol. The instrument catalog asks at every call, so a
@@ -149,7 +146,9 @@ pub trait Provider: Send + Sync + 'static {
     /// the provider does not serve is allowed, and then says why it is absent.
     /// A fact the stream already carries in band, such as a delayed feed's
     /// [`crate::MarketDataState::Delayed`], needs no note. Of notes repeated
-    /// for one asset class, kind and surface, the catalog keeps the first.
+    /// for one asset class (or none), kind and surface, the catalog keeps the
+    /// first; a row's own class note wins over a note with no class
+    /// ([`crate::InstrumentCatalog::note`]).
     /// The default has nothing to disclose.
     fn data_notes(&self) -> Vec<DataNote> {
         Vec::new()
@@ -335,9 +334,9 @@ mod tests {
 
     #[tokio::test]
     async fn default_provider_latest_is_none() {
-        use crate::instrument::{AssetClass, ProviderId};
+        use crate::instrument::ProviderId;
         let p = BareProvider;
-        let inst = Instrument::new(ProviderId::from_static("bare"), AssetClass::Equity, "AAPL");
+        let inst = Instrument::from_static(ProviderId::from_static("bare"), "AAPL");
         let got = p.latest(&inst, EventKind::Trade).await.unwrap();
         assert!(got.is_none());
     }

@@ -74,14 +74,12 @@ impl<K: Clone + Eq + Hash> KeyedLocks<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datamancer_core::{
-        Adjustment, AssetClass, BarInterval, EventKind, Instrument, ProviderId, Timestamp,
-    };
+    use datamancer_core::{Adjustment, BarInterval, EventKind, Instrument, ProviderId, Timestamp};
     use futures::FutureExt;
 
     fn key(from: i64, to: i64) -> CacheKey {
         CacheKey {
-            instrument: Instrument::new(ProviderId::from_static("rec"), AssetClass::Equity, "AAPL"),
+            instrument: Instrument::from_static(ProviderId::from_static("rec"), "AAPL"),
             kind: EventKind::Bar(BarInterval::OneMinute),
             from: Timestamp(from),
             to: Timestamp(to),

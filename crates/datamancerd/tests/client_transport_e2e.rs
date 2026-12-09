@@ -207,10 +207,9 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
 
     // Subscribe to the same (provider, symbol, kind) the existing e2e tests
     // use against the real paper-crypto feed.
-    let spec: SubscriptionSpec = serde_json::from_str(
-        r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
-    )
-    .unwrap();
+    let spec: SubscriptionSpec =
+        serde_json::from_str(r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#)
+            .unwrap();
     client.subscribe(&spec).await.expect("subscribe");
 
     // An event arrives with the timestamp triple verbatim. This is a REAL
@@ -260,10 +259,9 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
         other => panic!("expected duplicate_subscription, got {other:?}"),
     }
 
-    let unspec: UnsubscribeSpec = serde_json::from_str(
-        r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
-    )
-    .unwrap();
+    let unspec: UnsubscribeSpec =
+        serde_json::from_str(r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#)
+            .unwrap();
     client.unsubscribe(&unspec).await.expect("unsubscribe");
 
     // Graceful close: terminal SessionClosing, then the stream ends. Bounded

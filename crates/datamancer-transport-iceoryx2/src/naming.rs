@@ -38,8 +38,11 @@ use crate::error::{Result, TransportError};
 /// the service it created; v4 keeps the v3 names and adds the
 /// [`ControlTag::MarketDataState`](crate::ControlTag::MarketDataState) control tag, which gives field [`a`](crate::DataPayload::a) (the state) and
 /// fields [`sub_kind`](crate::DataPayload::sub_kind) and [`interval`](crate::DataPayload::interval) (the pair's kind) a meaning under that
-/// tag.
-pub const WIRE_VERSION: u32 = 4;
+/// tag; v5 keeps the v4 payload and carries a [`SymbolAnnouncement`](crate::SymbolAnnouncement)'s
+/// instrument as the UTF-8 bytes of its [`Instrument::key`](datamancer_core::Instrument::key)
+/// (`provider:symbol`, no asset class) in a buffer of
+/// [`INSTRUMENT_KEY_CAPACITY`](crate::INSTRUMENT_KEY_CAPACITY) bytes.
+pub const WIRE_VERSION: u32 = 5;
 
 /// A daemon's `[server].service_prefix`, validated once: non-empty, and short
 /// enough that every per-client name derived from it is a legal iceoryx2
@@ -302,18 +305,18 @@ mod tests {
     #[test]
     fn service_names_embed_the_scoped_prefix_and_the_wire_version() {
         let name = DataServiceName::new(&scoped("datamancerd"), 7);
-        assert_eq!(name.to_string(), "datamancerd/1729600000-4321/v4/data/7");
+        assert_eq!(name.to_string(), "datamancerd/1729600000-4321/v5/data/7");
         assert_eq!(name.prefix().as_str(), "datamancerd/1729600000-4321");
         assert_eq!(name.client_id(), 7);
         let (data, announcement) = name.service_names();
-        assert_eq!(data.as_str(), "datamancerd/1729600000-4321/v4/data/7");
+        assert_eq!(data.as_str(), "datamancerd/1729600000-4321/v5/data/7");
         assert_eq!(
             announcement.as_str(),
-            "datamancerd/1729600000-4321/v4/symbols/7"
+            "datamancerd/1729600000-4321/v5/symbols/7"
         );
         assert_eq!(
             DataServiceName::new(&scoped("run-42"), 0).to_string(),
-            "run-42/1729600000-4321/v4/data/0"
+            "run-42/1729600000-4321/v5/data/0"
         );
     }
 
@@ -353,7 +356,7 @@ mod tests {
         );
         assert_eq!(parsed.client_id(), 40);
         // A prefix may itself contain slashes; the last marker wins.
-        let parsed: DataServiceName = "team/box/v4/data/3".parse().expect("parses");
+        let parsed: DataServiceName = "team/box/v5/data/3".parse().expect("parses");
         assert_eq!(parsed.prefix().as_str(), "team/box");
         assert_eq!(parsed.client_id(), 3);
     }
@@ -364,12 +367,12 @@ mod tests {
             "datamancer/v2/data/3",
             "datamancer/data/3",
             "p/v3/data/3",
-            "/v4/data/3",
-            "p/v4/data/",
-            "p/v4/data/not-a-number",
-            "p/v4/data/-1",
-            "p/v4/data/99999999999999999999",
-            "p/v4/symbols/3",
+            "/v5/data/3",
+            "p/v5/data/",
+            "p/v5/data/not-a-number",
+            "p/v5/data/-1",
+            "p/v5/data/99999999999999999999",
+            "p/v5/symbols/3",
             "3",
         ] {
             let err = bad.parse::<DataServiceName>().unwrap_err();

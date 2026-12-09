@@ -368,7 +368,6 @@ mod tests {
 
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "trade"
 always_on = true
@@ -614,9 +613,8 @@ always_on = true
             .find(|s| s.id() == crate::scripted::PROVIDER_ID)
             .expect("scripted seed");
         let provider = seed.build(datamancer::CredentialsSource::default());
-        let instrument = datamancer::Instrument::new(
+        let instrument = datamancer::Instrument::from_static(
             datamancer::ProviderId::from_static(crate::scripted::PROVIDER_ID),
-            datamancer::AssetClass::Equity,
             "AAPL",
         );
         let disabled = provider
