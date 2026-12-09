@@ -170,8 +170,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
         datamancer_core::AssetClass::Crypto,
         "BTC/USD",
     );
-    let spec = SubscriptionSpec::new(&btc_usd, datamancer_core::EventKind::Trade)
-        .expect("crypto is on the wire");
+    let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
     handle.subscribe(&spec).await.expect("subscribe");
 
     assert!(

@@ -340,7 +340,7 @@ impl HistoricalCache for TursoCache {
                     "skipping coverage row with unknown kind token");
                 continue;
             };
-            let Some(adjustment) = Adjustment::from_token(&adjustment_token) else {
+            let Ok(adjustment) = adjustment_token.parse::<Adjustment>() else {
                 tracing::warn!(provider = %provider, symbol = %symbol,
                     adjustment = %adjustment_token,
                     "skipping coverage row with unknown adjustment token");

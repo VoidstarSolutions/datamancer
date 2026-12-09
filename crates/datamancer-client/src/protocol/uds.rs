@@ -392,20 +392,25 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{AssetClassCfg, EventKindCfg, PersistenceCfg};
+    use crate::spec::PersistenceCfg;
+    use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId};
     use datamancer_core::{LiveScope, Timestamp};
 
     #[test]
     fn control_protocol_roundtrip_open_client() {
         let req = Request::OpenClient {
             client: "exec-1".to_string(),
-            subscriptions: vec![SubscriptionSpec {
-                provider: "alpaca-crypto".to_string(),
-                asset_class: AssetClassCfg::Crypto,
-                symbol: "BTC/USD".to_string(),
-                kind: EventKindCfg::Trade,
-                scope: LiveScope::default(),
-                persistence: PersistenceCfg::CachedWithTap,
+            subscriptions: vec![{
+                let mut spec = SubscriptionSpec::new(
+                    Instrument::new(
+                        ProviderId::from_static("alpaca-crypto"),
+                        AssetClass::Crypto,
+                        "BTC/USD",
+                    ),
+                    EventKind::Trade,
+                );
+                spec.persistence = PersistenceCfg::CachedWithTap;
+                spec
             }],
         };
         let line = serde_json::to_string(&req).expect("ser");
@@ -454,13 +459,12 @@ mod tests {
     }
 
     fn aapl_subscribe(spec: impl FnOnce(SubscriptionSpec) -> SubscriptionSpec) -> String {
-        use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId};
         let aapl = Instrument::new(
             ProviderId::from_static("alpaca"),
             AssetClass::Equity,
             "AAPL",
         );
-        let spec = spec(SubscriptionSpec::new(&aapl, EventKind::Trade).unwrap());
+        let spec = spec(SubscriptionSpec::new(aapl, EventKind::Trade));
         serde_json::to_string(&Request::Subscribe {
             client: "exec-1".to_string(),
             spec,
@@ -562,8 +566,8 @@ mod tests {
         match req {
             Request::Subscribe { client, spec } => {
                 assert_eq!(client, "exec-1");
-                assert_eq!(spec.symbol, "BTC/USD");
-                assert_eq!(spec.kind, EventKindCfg::Trade);
+                assert_eq!(spec.instrument.symbol(), "BTC/USD");
+                assert_eq!(spec.kind, EventKind::Trade);
                 assert_eq!(spec.persistence, PersistenceCfg::CachedWithTap);
             }
             other => panic!("wrong variant: {other:?}"),
@@ -863,7 +867,7 @@ mod tests {
         let request: Request = serde_json::from_str(line).expect("parse");
         match request {
             Request::OpenQuery { spec } => {
-                assert_eq!(spec.symbol, "AAPL");
+                assert_eq!(spec.instrument.symbol(), "AAPL");
                 assert_eq!(spec.from, datamancer_core::Timestamp(100));
                 assert_eq!(spec.to, datamancer_core::Timestamp(200));
             }

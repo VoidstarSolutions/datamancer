@@ -186,10 +186,9 @@ impl ClientEntry {
         session: &ClientSession,
         spec: &SubscriptionSpec,
     ) -> Refused<InFlight<datamancer::Subscribed>> {
-        let instrument = spec_instrument(spec);
         self.in_flight(session.queue_subscribe(
-            instrument,
-            spec.kind.into(),
+            spec.instrument.clone(),
+            spec.kind,
             spec.scope,
             crate::config::persistence_options(spec.persistence),
         ))
@@ -202,12 +201,7 @@ impl ClientEntry {
         session: &ClientSession,
         spec: datamancer_client::spec::UnsubscribeSpec,
     ) -> Refused<InFlight<()>> {
-        let instrument = Instrument::new(
-            ProviderId::new(spec.provider),
-            spec.asset_class.into(),
-            spec.symbol,
-        );
-        self.in_flight(session.queue_unsubscribe(instrument, spec.kind.into()))
+        self.in_flight(session.queue_unsubscribe(spec.instrument, spec.kind))
     }
 
     /// The command the session took, or the refusal if it took none.
@@ -571,7 +565,7 @@ async fn open_anchor(
     let opened = dm
         .session(
             startup.instrument(),
-            startup.kind.into(),
+            startup.kind,
             Scope::Live(startup.resolve_scope()?),
             crate::config::persistence_options(startup.persistence),
         )
@@ -1455,14 +1449,14 @@ impl Server {
         {
             return reply;
         }
-        let instrument = query_instrument(&spec);
+        let instrument = spec.instrument.clone();
         let scope = Scope::Historical {
             from: spec.from,
             to: spec.to,
         };
         let session = match self
             .dm
-            .session(instrument, spec.kind.into(), scope, self.query_persistence)
+            .session(instrument, spec.kind, scope, self.query_persistence)
             .await
         {
             Ok(session) => session,
@@ -1790,26 +1784,6 @@ fn answer_from_task<T: Send + 'static>(
     }
 }
 
-/// The instrument for a subscription spec.
-fn spec_instrument(spec: &SubscriptionSpec) -> Instrument {
-    Instrument::new(
-        ProviderId::new(spec.provider.clone()),
-        spec.asset_class.into(),
-        spec.symbol.clone(),
-    )
-}
-
-/// The `Instrument` a query names. Mirrors `spec_instrument` for queries.
-/// Unix/macOS only — its sole non-test caller is the unix `open_query`.
-#[cfg(not(windows))]
-fn query_instrument(spec: &QuerySpec) -> Instrument {
-    Instrument::new(
-        ProviderId::new(spec.provider.clone()),
-        spec.asset_class.into(),
-        spec.symbol.clone(),
-    )
-}
-
 /// Validate an `open-query` request *before* any session or sink is
 /// allocated: the range must not be inverted, and the concurrent-query cap
 /// must not already be met. `Some(reply)` means reject with that reply;
@@ -1850,7 +1824,7 @@ fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<
                 codes::BAD_REQUEST,
                 format!(
                     "open-client subscription {} is not live; subscribe after opening to backfill",
-                    spec.symbol
+                    spec.instrument.symbol()
                 ),
             )
         })
@@ -1876,8 +1850,12 @@ fn reject_unknown_keys(line: &str, request: &Request) -> std::result::Result<(),
         && let Some(elements) = input.get("subscriptions").and_then(|v| v.as_array())
     {
         for (element, spec) in elements.iter().zip(subscriptions) {
-            reject_spec_keys(element, spec)
-                .map_err(|detail| format!("subscriptions element {}: {detail}", spec.symbol))?;
+            reject_spec_keys(element, spec).map_err(|detail| {
+                format!(
+                    "subscriptions element {}: {detail}",
+                    spec.instrument.symbol()
+                )
+            })?;
         }
     }
     Ok(())
@@ -3992,16 +3970,17 @@ always_on = true
         );
     }
 
-    // `query_instrument` is unix/macOS only (see its definition); Windows has
-    // no `open_query` arm that calls it.
-    #[cfg(not(windows))]
     #[test]
-    fn query_instrument_maps_the_wire_tuple() {
+    fn a_query_spec_parses_to_its_instrument_and_kind() {
         let spec: QuerySpec = serde_json::from_str(
             r#"{"provider":"alpaca","asset_class":"crypto","symbol":"BTC/USD","kind":"bar1d","from":1,"to":2}"#,
         )
         .expect("parse");
-        let instrument = query_instrument(&spec);
+        let instrument = &spec.instrument;
+        assert_eq!(
+            spec.kind,
+            datamancer::EventKind::Bar(datamancer::BarInterval::OneDay)
+        );
         assert_eq!(instrument.symbol(), "BTC/USD");
         assert_eq!(instrument.provider().as_str(), "alpaca");
         assert_eq!(instrument.asset_class(), AssetClass::Crypto);

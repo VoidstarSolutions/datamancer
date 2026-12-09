@@ -59,7 +59,7 @@ button { font: inherit; padding: .3rem .8rem; }
 .session-row { border-bottom: 1px dashed rgba(127,127,127,.4); padding: .4rem 0; }
 ";
 
-const JS: &str = r#"
+pub(crate) const JS: &str = r#"
 const $ = (id) => document.getElementById(id);
 let current = null;
 
@@ -80,7 +80,7 @@ function sessionRow(s, i) {
             scope:'live', persistence:'none', always_on:false};
   return `<div class="session-row" data-i="${esc(i)}">`
     + L('provider', TXT(`ss-provider-${i}`, s.provider))
-    + L('asset_class', SEL(`ss-asset-${i}`, ['equity','crypto','future'], s.asset_class))
+    + L('asset_class', SEL(`ss-asset-${i}`, ['equity','etf','crypto','future'], s.asset_class))
     + L('symbol', TXT(`ss-symbol-${i}`, s.symbol))
     + L('kind', SEL(`ss-kind-${i}`, KINDS, s.kind))
     + L('scope', SEL(`ss-scope-${i}`, ['live','live_backfill'], s.scope))
@@ -118,7 +118,7 @@ function render(cfg) {
     + storageFields('tap_log', cfg.tap_log)
     + `<fieldset><legend>session</legend>`
       + L('resume_buffer_events', NUM('sess-buffer', cfg.session.resume_buffer_events))
-      + L('adjustment', SEL('sess-adjust', ['raw','split','dividend','spin_off','all'], cfg.session.adjustment))
+      + L('adjustment', SEL('sess-adjust', ['raw','split','dividend','spinoff','all'], cfg.session.adjustment))
       + L('query_persistence', SEL('sess-query', ['none','cached','cached_with_tap','read_only','refresh','tap_only'], cfg.session.query_persistence))
       + L('max_backfill_days', NUM('sess-backfill', cfg.session.max_backfill_days))
     + `</fieldset>`
@@ -234,29 +234,24 @@ fetch('/api/config').then(r => r.json()).then(show).catch(e => fail(String(e)));
 #[cfg(test)]
 mod tests {
     use super::JS;
-    use crate::config::AssetClassCfg;
+    use datamancer_core::AssetClass;
 
     /// Every asset class the config accepts is offered by a startup-session
     /// row, so saving the page never rewrites a class the row could not show
     /// (a select with no matching option falls back to its first).
     #[test]
     fn a_session_row_offers_every_asset_class() {
-        // Exhaustive, so a new class must be listed here before this builds.
-        let listed = |class: AssetClassCfg| match class {
-            AssetClassCfg::Equity | AssetClassCfg::Crypto | AssetClassCfg::Future => class,
-        };
         let options = JS
             .split("SEL(`ss-asset-${i}`, [")
             .nth(1)
             .and_then(|rest| rest.split(']').next())
             .expect("the session row's asset_class options");
         for class in [
-            AssetClassCfg::Equity,
-            AssetClassCfg::Crypto,
-            AssetClassCfg::Future,
-        ]
-        .map(listed)
-        {
+            AssetClass::Equity,
+            AssetClass::Etf,
+            AssetClass::Crypto,
+            AssetClass::Future,
+        ] {
             let name = serde_json::to_value(class).expect("serializes");
             let name = name.as_str().expect("a string");
             assert!(

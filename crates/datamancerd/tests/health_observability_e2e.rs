@@ -324,12 +324,11 @@ async fn drain_query(handle: &mut AppHandle, symbol: &str) -> usize {
     use datamancer_core::{ControlKind, EventKind, MarketEvent, Timestamp};
 
     let spec = QuerySpec::new(
-        &scripted_instrument(symbol),
+        scripted_instrument(symbol),
         EventKind::Trade,
         Timestamp(1_000_000_000),
         Timestamp(2_000_000_000),
-    )
-    .expect("equity is a wire asset class");
+    );
     let (_id, mut stream) = handle.query(&spec).await.expect("query accepted");
     let mut data = 0;
     let mut closing = false;
@@ -470,10 +469,9 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     // 5. A live subscribe: the provider sends no connect control, and the
     // accepted subscribe is the evidence.
     let spec = SubscriptionSpec::new(
-        &scripted_instrument("AAPL"),
+        scripted_instrument("AAPL"),
         datamancer_core::EventKind::Trade,
-    )
-    .expect("equity is a wire asset class");
+    );
     handle.subscribe(&spec).await.expect("subscribe accepted");
     let health = handle.health().await.expect("health after the subscribe");
     let s = scripted_surfaces(&health);

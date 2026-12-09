@@ -212,7 +212,7 @@ impl WsReply {
 #[cfg(test)]
 mod tests {
     use super::{WsHealthPush, WsReply, WsRequest};
-    use crate::spec::EventKindCfg;
+    use datamancer_core::EventKind;
     use datamancer_core::{LiveScope, Subscribed, Timestamp};
 
     /// A subscribe reply carries what was opened, echoing the id.
@@ -255,8 +255,8 @@ mod tests {
         match req {
             WsRequest::Subscribe { id, spec } => {
                 assert_eq!(id, 7);
-                assert_eq!(spec.symbol, "BTC/USD");
-                assert_eq!(spec.kind, EventKindCfg::Trade);
+                assert_eq!(spec.instrument.symbol(), "BTC/USD");
+                assert_eq!(spec.kind, EventKind::Trade);
             }
             other => panic!("wrong variant: {other:?}"),
         }

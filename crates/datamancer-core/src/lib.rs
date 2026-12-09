@@ -27,7 +27,7 @@ mod subscription;
 mod text_serde;
 pub mod traits;
 
-pub use adjustment::Adjustment;
+pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use credentials::ProviderCredentials;
 pub use decimal::ParseDecimalError;

@@ -1,102 +1,12 @@
-//! The subscription vocabulary shared by every control surface: the wire-level
-//! `Cfg` selectors and the `(instrument, kind)` + scope/persistence spec that
-//! `subscribe`/`unsubscribe` carry.
+//! The subscription vocabulary shared by every control surface: the
+//! `(instrument, kind)` + scope/persistence spec that `subscribe` and
+//! `unsubscribe` carry, and the query spec. Every value is a core type and
+//! is spelled as core's text on the wire.
 
-use datamancer_core::{
-    AssetClass, BarInterval, EventKind, Instrument, LiveScope, Subscribed, Timestamp,
-};
+use datamancer_core::{EventKind, Instrument, LiveScope, Subscribed, Timestamp};
 
 use crate::error::ClientError;
 use serde::{Deserialize, Serialize};
-
-/// The core value has no wire selector: the daemon's control vocabulary is a
-/// closed set that can lag `datamancer-core`'s `#[non_exhaustive]` enums
-/// (e.g. [`AssetClass::Etf`] today). Extending the vocabulary is a daemon
-/// contract change, not a client-side conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("asset class {0} has no wire selector in the control vocabulary")]
-pub struct UnsupportedAssetClass(pub AssetClass);
-
-/// Asset class selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssetClassCfg {
-    Equity,
-    Crypto,
-    /// [`AssetClass::Future`].
-    Future,
-}
-
-impl From<AssetClassCfg> for AssetClass {
-    fn from(value: AssetClassCfg) -> Self {
-        match value {
-            AssetClassCfg::Equity => AssetClass::Equity,
-            AssetClassCfg::Crypto => AssetClass::Crypto,
-            AssetClassCfg::Future => AssetClass::Future,
-        }
-    }
-}
-
-impl TryFrom<AssetClass> for AssetClassCfg {
-    type Error = UnsupportedAssetClass;
-
-    /// Fallible because `AssetClass` is `#[non_exhaustive]` and already wider
-    /// than the wire vocabulary (`Etf` has no selector).
-    fn try_from(value: AssetClass) -> Result<Self, Self::Error> {
-        match value {
-            AssetClass::Equity => Ok(AssetClassCfg::Equity),
-            AssetClass::Crypto => Ok(AssetClassCfg::Crypto),
-            AssetClass::Future => Ok(AssetClassCfg::Future),
-            other => Err(UnsupportedAssetClass(other)),
-        }
-    }
-}
-
-/// Event-kind selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKindCfg {
-    Trade,
-    Quote,
-    Bar1s,
-    Bar1m,
-    Bar5m,
-    Bar15m,
-    Bar1h,
-    Bar1d,
-}
-
-impl From<EventKindCfg> for EventKind {
-    fn from(value: EventKindCfg) -> Self {
-        match value {
-            EventKindCfg::Trade => EventKind::Trade,
-            EventKindCfg::Quote => EventKind::Quote,
-            EventKindCfg::Bar1s => EventKind::Bar(BarInterval::OneSecond),
-            EventKindCfg::Bar1m => EventKind::Bar(BarInterval::OneMinute),
-            EventKindCfg::Bar5m => EventKind::Bar(BarInterval::FiveMinute),
-            EventKindCfg::Bar15m => EventKind::Bar(BarInterval::FifteenMinute),
-            EventKindCfg::Bar1h => EventKind::Bar(BarInterval::OneHour),
-            EventKindCfg::Bar1d => EventKind::Bar(BarInterval::OneDay),
-        }
-    }
-}
-
-impl From<EventKind> for EventKindCfg {
-    /// Total: `EventKind`/`BarInterval` are closed enums, and the wire
-    /// vocabulary covers the full kind space ([`EventKind::enumerate`]).
-    fn from(value: EventKind) -> Self {
-        match value {
-            EventKind::Trade => EventKindCfg::Trade,
-            EventKind::Quote => EventKindCfg::Quote,
-            EventKind::Bar(BarInterval::OneSecond) => EventKindCfg::Bar1s,
-            EventKind::Bar(BarInterval::OneMinute) => EventKindCfg::Bar1m,
-            EventKind::Bar(BarInterval::FiveMinute) => EventKindCfg::Bar5m,
-            EventKind::Bar(BarInterval::FifteenMinute) => EventKindCfg::Bar15m,
-            EventKind::Bar(BarInterval::OneHour) => EventKindCfg::Bar1h,
-            EventKind::Bar(BarInterval::OneDay) => EventKindCfg::Bar1d,
-        }
-    }
-}
 
 /// Persistence-preset selector for a startup session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,10 +28,10 @@ pub enum PersistenceCfg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SubscriptionSpec {
-    pub provider: String,
-    pub asset_class: AssetClassCfg,
-    pub symbol: String,
-    pub kind: EventKindCfg,
+    /// The instrument, flattened into the frame (`provider`, `symbol`, ...).
+    #[serde(flatten)]
+    pub instrument: Instrument,
+    pub kind: EventKind,
     /// The scope to open. A `scope` key absent from the wire means live, and
     /// under live a `seed` absent or `null` means `true`; a `scope`,
     /// `backfill_from` and non-null `seed` that disagree fail to parse. A live
@@ -136,20 +46,14 @@ impl SubscriptionSpec {
     /// Build a spec for `(instrument, kind)` with default scope/persistence —
     /// closing the discovery loop: this is exactly the vocabulary
     /// [`crate::Client::instruments`] hands back.
-    ///
-    /// # Errors
-    ///
-    /// [`UnsupportedAssetClass`] when the instrument's asset class has no
-    /// wire selector (see [`AssetClassCfg`]).
-    pub fn new(instrument: &Instrument, kind: EventKind) -> Result<Self, UnsupportedAssetClass> {
-        Ok(Self {
-            provider: instrument.provider().as_str().to_string(),
-            asset_class: instrument.asset_class().try_into()?,
-            symbol: instrument.symbol().to_string(),
-            kind: kind.into(),
+    #[must_use]
+    pub fn new(instrument: Instrument, kind: EventKind) -> Self {
+        Self {
+            instrument,
+            kind,
             scope: LiveScope::default(),
             persistence: PersistenceCfg::default(),
-        })
+        }
     }
 
     /// Ask for history from `from`: see [`LiveScope::LiveBackfill`].
@@ -192,45 +96,32 @@ impl SubscriptionSpec {
     }
 }
 
-/// The `(provider, asset_class, symbol, kind)` tuple an `unsubscribe` names,
-/// flattened into the request frame. The daemon refuses an unknown key on every
-/// control and WS request frame.
+/// The `(instrument, kind)` an `unsubscribe` names, flattened into the
+/// request frame. The daemon refuses an unknown key on every control and WS
+/// request frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UnsubscribeSpec {
-    pub provider: String,
-    pub asset_class: AssetClassCfg,
-    pub symbol: String,
-    pub kind: EventKindCfg,
+    /// The instrument, flattened into the frame.
+    #[serde(flatten)]
+    pub instrument: Instrument,
+    pub kind: EventKind,
 }
 
 impl UnsubscribeSpec {
     /// Name the `(instrument, kind)` to unsubscribe — the counterpart of
     /// [`SubscriptionSpec::new`].
-    ///
-    /// # Errors
-    ///
-    /// [`UnsupportedAssetClass`] when the instrument's asset class has no
-    /// wire selector (see [`AssetClassCfg`]).
-    pub fn new(instrument: &Instrument, kind: EventKind) -> Result<Self, UnsupportedAssetClass> {
-        Ok(Self {
-            provider: instrument.provider().as_str().to_string(),
-            asset_class: instrument.asset_class().try_into()?,
-            symbol: instrument.symbol().to_string(),
-            kind: kind.into(),
-        })
+    #[must_use]
+    pub fn new(instrument: Instrument, kind: EventKind) -> Self {
+        Self { instrument, kind }
     }
 }
 
 impl From<SubscriptionSpec> for UnsubscribeSpec {
-    /// An unsubscribe names the same tuple a subscribe did; scope and
+    /// An unsubscribe names the same pair a subscribe did; scope and
     /// persistence do not participate in identity.
     fn from(spec: SubscriptionSpec) -> Self {
-        Self {
-            provider: spec.provider,
-            asset_class: spec.asset_class,
-            symbol: spec.symbol,
-            kind: spec.kind,
-        }
+        Self::new(spec.instrument, spec.kind)
     }
 }
 
@@ -241,19 +132,20 @@ impl From<SubscriptionSpec> for UnsubscribeSpec {
 /// every call site.
 pub type QueryId = u64;
 
-/// One bounded historical query: the `(provider, asset_class, symbol, kind)`
-/// tuple plus a source-time range.
+/// One bounded historical query: an `(instrument, kind)` plus a source-time
+/// range.
 ///
 /// Deliberately carries **no** persistence selector — cache policy for queries
 /// is the daemon's, configured under `[session] query_persistence`. Flattened
 /// into the request frame, so (like [`SubscriptionSpec`]) it cannot use
 /// `deny_unknown_fields`; the daemon enforces unknown-key rejection server-side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QuerySpec {
-    pub provider: String,
-    pub asset_class: AssetClassCfg,
-    pub symbol: String,
-    pub kind: EventKindCfg,
+    /// The instrument, flattened into the frame.
+    #[serde(flatten)]
+    pub instrument: Instrument,
+    pub kind: EventKind,
     /// Inclusive start of the source-time range.
     pub from: Timestamp,
     /// End of the source-time range. Must be `>= from`.
@@ -262,91 +154,55 @@ pub struct QuerySpec {
 
 impl QuerySpec {
     /// Build a query spec for `(instrument, kind)` over `from..to`.
-    ///
-    /// # Errors
-    ///
-    /// [`UnsupportedAssetClass`] when the instrument's asset class has no wire
-    /// selector (see [`AssetClassCfg`]).
-    pub fn new(
-        instrument: &Instrument,
-        kind: EventKind,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> Result<Self, UnsupportedAssetClass> {
-        Ok(Self {
-            provider: instrument.provider().as_str().to_string(),
-            asset_class: instrument.asset_class().try_into()?,
-            symbol: instrument.symbol().to_string(),
-            kind: kind.into(),
+    #[must_use]
+    pub fn new(instrument: Instrument, kind: EventKind, from: Timestamp, to: Timestamp) -> Self {
+        Self {
+            instrument,
+            kind,
             from,
             to,
-        })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetClassCfg, EventKindCfg, PersistenceCfg, SubscriptionSpec, UnsubscribeSpec};
-    use datamancer_core::{AssetClass, EventKind, Instrument, LiveScope, ProviderId, Timestamp};
+    use super::{PersistenceCfg, SubscriptionSpec, UnsubscribeSpec};
+    use datamancer_core::{
+        AssetClass, BarInterval, EventKind, Instrument, LiveScope, ProviderId, Timestamp,
+    };
 
-    #[test]
-    fn future_has_a_wire_selector() {
-        assert_eq!(AssetClass::from(AssetClassCfg::Future), AssetClass::Future);
-        assert_eq!(
-            AssetClassCfg::try_from(AssetClass::Future),
-            Ok(AssetClassCfg::Future)
-        );
-        assert_eq!(
-            serde_json::to_string(&AssetClassCfg::Future).unwrap(),
-            "\"future\""
-        );
-        assert_eq!(
-            serde_json::from_str::<AssetClassCfg>("\"future\"").unwrap(),
-            AssetClassCfg::Future
-        );
-    }
-
-    /// The Cfg→core→Cfg round trip is the identity over the full kind space:
-    /// the wire vocabulary covers exactly `EventKind::enumerate`.
-    #[test]
-    fn event_kind_round_trips_over_the_full_kind_space() {
-        for kind in EventKind::enumerate() {
-            assert_eq!(EventKind::from(EventKindCfg::from(kind)), kind);
-        }
-    }
-
-    #[test]
-    fn asset_class_conversion_covers_the_wire_vocabulary_and_rejects_the_rest() {
-        assert_eq!(
-            AssetClassCfg::try_from(AssetClass::Equity),
-            Ok(AssetClassCfg::Equity)
-        );
-        assert_eq!(
-            AssetClassCfg::try_from(AssetClass::Crypto),
-            Ok(AssetClassCfg::Crypto)
-        );
-        assert!(AssetClassCfg::try_from(AssetClass::Etf).is_err());
-    }
-
-    /// `SubscriptionSpec::new` from discovery vocabulary must serialize to
-    /// the exact wire shape a hand-written JSON spec produces.
-    #[test]
-    fn subscription_spec_new_matches_the_wire_shape() {
-        let instrument = Instrument::new(
-            ProviderId::from_static("alpaca-crypto"),
-            AssetClass::Crypto,
-            "BTC/USD",
-        );
-        let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).unwrap();
-        let from_json: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+    fn aapl() -> Instrument {
+        Instrument::new(
+            ProviderId::from_static("alpaca"),
+            AssetClass::Equity,
+            "AAPL",
         )
-        .unwrap();
-        assert_eq!(spec, from_json);
+    }
+
+    #[test]
+    fn subscription_spec_round_trips_with_core_text() {
+        let json = r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m"}"#;
+        let spec: SubscriptionSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            spec,
+            SubscriptionSpec::new(aapl(), EventKind::Bar(BarInterval::OneMinute))
+        );
         assert_eq!(spec.scope, LiveScope::default());
         assert_eq!(spec.persistence, PersistenceCfg::None);
+        let back = serde_json::to_value(&spec).unwrap();
+        for key in ["provider", "asset_class", "symbol", "kind"] {
+            assert!(back.get(key).is_some(), "{key} missing from {back}");
+        }
+        assert_eq!(back["kind"], "bar1m");
+    }
 
-        let unsub = UnsubscribeSpec::new(&instrument, EventKind::Trade).unwrap();
+    #[test]
+    fn an_etf_subscription_spec_is_built_without_error() {
+        let spy = Instrument::new(ProviderId::from_static("alpaca"), AssetClass::Etf, "SPY");
+        let spec = SubscriptionSpec::new(spy.clone(), EventKind::Trade);
+        assert_eq!(spec.instrument, spy);
+        let unsub = UnsubscribeSpec::new(spy, EventKind::Trade);
         assert_eq!(UnsubscribeSpec::from(spec), unsub);
     }
 
@@ -354,12 +210,7 @@ mod tests {
     /// integer timestamp under `live_backfill`.
     #[test]
     fn backfill_from_is_omitted_when_none_and_carried_under_live_backfill() {
-        let instrument = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let live = SubscriptionSpec::new(&instrument, EventKind::Trade).unwrap();
+        let live = SubscriptionSpec::new(aapl(), EventKind::Trade);
         let json = serde_json::to_string(&live).unwrap();
         assert!(!json.contains("backfill_from"), "{json}");
 
@@ -413,12 +264,7 @@ mod tests {
 
     #[test]
     fn seed_is_written_only_when_false() {
-        let instrument = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).unwrap();
+        let spec = SubscriptionSpec::new(aapl(), EventKind::Trade);
         let wire = serde_json::to_string(&spec).unwrap();
         assert!(wire.contains(r#""scope":"live","persistence""#), "{wire}");
         let wire = serde_json::to_string(&spec.clone().without_seed()).unwrap();
@@ -429,12 +275,7 @@ mod tests {
 
     #[test]
     fn with_backfill_from_and_without_seed_commute_on_a_backfill() {
-        let instrument = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).unwrap();
+        let spec = SubscriptionSpec::new(aapl(), EventKind::Trade);
         let backfill = LiveScope::backfill(Timestamp(7));
         assert_eq!(
             spec.clone()
@@ -485,19 +326,18 @@ mod tests {
     }
 
     mod query_spec_tests {
-        use super::super::{AssetClassCfg, EventKindCfg, QuerySpec};
-        use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId, Timestamp};
+        use super::super::QuerySpec;
+        use super::aapl;
+        use datamancer_core::{BarInterval, EventKind, Timestamp};
 
         #[test]
         fn query_spec_round_trips_with_bare_integer_timestamps() {
-            let spec = QuerySpec {
-                provider: "alpaca".to_string(),
-                asset_class: AssetClassCfg::Equity,
-                symbol: "AAPL".to_string(),
-                kind: EventKindCfg::Bar1d,
-                from: Timestamp(1_000),
-                to: Timestamp(2_000),
-            };
+            let spec = QuerySpec::new(
+                aapl(),
+                EventKind::Bar(BarInterval::OneDay),
+                Timestamp(1_000),
+                Timestamp(2_000),
+            );
             let json = serde_json::to_string(&spec).expect("serialize");
             assert_eq!(
                 json,
@@ -505,34 +345,6 @@ mod tests {
             );
             let back: QuerySpec = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(back, spec);
-        }
-
-        #[test]
-        fn new_builds_from_an_instrument_and_kind() {
-            let instrument = Instrument::new(
-                ProviderId::new("alpaca"),
-                AssetClass::Equity,
-                "MSFT".to_string(),
-            );
-            let spec = QuerySpec::new(&instrument, EventKind::Trade, Timestamp(5), Timestamp(9))
-                .expect("equity has a wire selector");
-            assert_eq!(spec.provider, "alpaca");
-            assert_eq!(spec.symbol, "MSFT");
-            assert_eq!(spec.kind, EventKindCfg::Trade);
-            assert_eq!(spec.from, Timestamp(5));
-            assert_eq!(spec.to, Timestamp(9));
-        }
-
-        #[test]
-        fn new_rejects_an_asset_class_with_no_wire_selector() {
-            let instrument = Instrument::new(
-                ProviderId::new("alpaca"),
-                AssetClass::Etf,
-                "SPY".to_string(),
-            );
-            assert!(
-                QuerySpec::new(&instrument, EventKind::Trade, Timestamp(0), Timestamp(1)).is_err()
-            );
         }
     }
 }

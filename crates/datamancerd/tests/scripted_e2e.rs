@@ -1013,7 +1013,7 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         AssetClass::Equity,
         "AAPL",
     );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let from = Timestamp(now_nanos() - 60_000_000_000);
     let backfill = LiveScope::backfill(from);
 
@@ -1950,7 +1950,7 @@ async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
         AssetClass::Equity,
         "AAPL",
     );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let (mut client, _events) = connect_ws(PORT).await;
     let _subscribing = tokio::spawn(async move {
         let _ = client.subscribe(&spec).await;
@@ -2008,7 +2008,7 @@ async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
         AssetClass::Equity,
         "AAPL",
     );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let (mut client, _events) = connect_ws(PORT).await;
     let _subscribing = tokio::spawn(async move {
         let _ = client.subscribe(&spec).await;

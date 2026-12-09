@@ -538,7 +538,7 @@ mod tests {
             let WsRequest::Subscribe { id, spec } = req else {
                 panic!("expected subscribe")
             };
-            assert_eq!(spec.symbol, "BTC/USD");
+            assert_eq!(spec.instrument.symbol(), "BTC/USD");
             // Interleave: event frame BEFORE the reply — correlation must
             // still resolve, and the event must land on the stream.
             let frame = to_wire(&trade()).unwrap();
@@ -638,7 +638,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.symbol == "BTC/USD"),
+            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }
@@ -663,7 +663,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.symbol == "BTC/USD"),
+            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }

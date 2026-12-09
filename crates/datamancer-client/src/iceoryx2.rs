@@ -1064,7 +1064,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert!(
-            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }] if spec.symbol == "BTC/USD"),
+            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }] if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {sent:?}"
         );
     }
@@ -1953,12 +1953,11 @@ mod tests {
         .await
         .expect("connect");
         let spec = crate::spec::QuerySpec::new(
-            &fake_instrument(),
+            fake_instrument(),
             EventKind::Trade,
             Timestamp(0),
             Timestamp(1_000),
-        )
-        .unwrap();
+        );
         let (_id, mut queried) = client.query(&spec).await.expect("query");
 
         let reading = async {

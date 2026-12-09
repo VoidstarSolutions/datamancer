@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
-    Adjustment, CredentialsSource, Datamancer, Instrument, LiveScope, PersistenceOptions,
-    ProviderId, Timestamp,
+    Adjustment, AssetClass, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
+    PersistenceOptions, ProviderId, Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
@@ -230,7 +230,9 @@ pub struct SessionConfig {
     #[serde(default = "default_resume_buffer")]
     pub resume_buffer_events: usize,
     #[serde(default)]
-    pub adjustment: AdjustmentCfg,
+    /// Corporate-action adjustment for history, spelled as core's text
+    /// ([`Adjustment::as_str`]).
+    pub adjustment: Adjustment,
     /// Cache policy for daemon-served historical queries. Queries carry no
     /// per-request persistence selector — this is the daemon's policy for all
     /// of them.
@@ -245,7 +247,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_buffer_events: default_resume_buffer(),
-            adjustment: AdjustmentCfg::default(),
+            adjustment: Adjustment::default(),
             query_persistence: default_query_persistence(),
             max_backfill_days: default_max_backfill_days(),
         }
@@ -262,30 +264,6 @@ const fn default_resume_buffer() -> usize {
 
 const fn default_query_persistence() -> PersistenceCfg {
     PersistenceCfg::Cached
-}
-
-/// Corporate-action adjustment mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdjustmentCfg {
-    Raw,
-    Split,
-    Dividend,
-    SpinOff,
-    #[default]
-    All,
-}
-
-impl From<AdjustmentCfg> for Adjustment {
-    fn from(value: AdjustmentCfg) -> Self {
-        match value {
-            AdjustmentCfg::Raw => Adjustment::Raw,
-            AdjustmentCfg::Split => Adjustment::Split,
-            AdjustmentCfg::Dividend => Adjustment::Dividend,
-            AdjustmentCfg::SpinOff => Adjustment::SpinOff,
-            AdjustmentCfg::All => Adjustment::All,
-        }
-    }
 }
 
 /// Control surface + iceoryx2 naming.
@@ -510,10 +488,12 @@ const fn default_ws_keepalive() -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartupSession {
+    // Not a flattened `Instrument`: serde's `deny_unknown_fields` does not
+    // work with `flatten`, and an unknown key here must stay an error.
     pub provider: String,
-    pub asset_class: AssetClassCfg,
+    pub asset_class: AssetClass,
     pub symbol: String,
-    pub kind: EventKindCfg,
+    pub kind: EventKind,
     #[serde(default)]
     pub scope: ScopeName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,7 +510,7 @@ pub struct StartupSession {
     pub always_on: bool,
 }
 
-pub use datamancer_client::spec::{AssetClassCfg, EventKindCfg, PersistenceCfg};
+pub use datamancer_client::spec::PersistenceCfg;
 
 /// Map a persistence preset to the library [`PersistenceOptions`]. Lives here
 /// (not on the moved enum) because the target type is the orchestrator's.
@@ -572,7 +552,7 @@ impl StartupSession {
     pub fn instrument(&self) -> Instrument {
         Instrument::new(
             ProviderId::new(self.provider.clone()),
-            self.asset_class.into(),
+            self.asset_class,
             self.symbol.clone(),
         )
     }
@@ -905,7 +885,7 @@ impl Config {
                     },
                 )?,
             )
-            .adjustment(self.session.adjustment.into());
+            .adjustment(self.session.adjustment);
 
         // Cycle 3: every compiled-in provider is constructed and registered,
         // parked unless its settings watch carries a value. Presence of a
@@ -1123,43 +1103,29 @@ account_type = "paper"
         storage_to_tap_config(&cfg).expect("tap config resolves without explicit path");
     }
 
-    /// Pins the `EventKindCfg` wire form consumed by the `/config` settings
-    /// page's JS `KINDS` constant (`crates/datamancerd/src/web/settings.rs`):
-    /// `snake_case` does **not** insert an underscore before a leading digit.
+    /// The page's JS `KINDS` constant (`crates/datamancerd/src/web/settings.rs`)
+    /// lists core's kind text; a startup session reads exactly that text.
     #[test]
-    fn event_kind_wire_values() {
+    fn a_startup_session_kind_reads_core_text() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca"
+asset_class = "equity"
+symbol = "AAPL"
+kind = "bar5m"
+"#;
+        let config = Config::parse(text).expect("parse");
         assert_eq!(
-            serde_json::to_string(&EventKindCfg::Trade).unwrap(),
-            "\"trade\""
+            config.startup_session[0].kind,
+            EventKind::Bar(BarInterval::FiveMinute)
         );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Quote).unwrap(),
-            "\"quote\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1s).unwrap(),
-            "\"bar1s\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1m).unwrap(),
-            "\"bar1m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar5m).unwrap(),
-            "\"bar5m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar15m).unwrap(),
-            "\"bar15m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1h).unwrap(),
-            "\"bar1h\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1d).unwrap(),
-            "\"bar1d\""
-        );
+        for kind in EventKind::enumerate() {
+            let text = kind.to_string();
+            assert!(
+                crate::web::settings::JS.contains(&format!("'{text}'")),
+                "{text} is not offered by the settings page"
+            );
+        }
     }
 
     #[test]
@@ -1472,6 +1438,14 @@ kind = "trade"
     }
 
     #[test]
+    fn the_session_adjustment_reads_core_text() {
+        let config = Config::parse("[session]\nadjustment = \"spinoff\"\n").expect("parse");
+        assert_eq!(config.session.adjustment, Adjustment::SpinOff);
+        let err = Config::parse("[session]\nadjustment = \"spin_off\"\n")
+            .expect_err("the old spelling is refused");
+        assert!(err.to_string().contains("spin_off"), "{err}");
+    }
+
     fn config_rejects_a_backfill_from_under_scope_live() {
         let text = r#"
 [provider.alpaca_crypto]
@@ -1586,20 +1560,6 @@ scope = "live_backfill"
         assert_eq!(
             persistence_options(PersistenceCfg::TapOnly),
             PersistenceOptions::none().with_tap_log(true)
-        );
-    }
-
-    #[test]
-    fn event_kind_maps() {
-        assert_eq!(EventKind::from(EventKindCfg::Trade), EventKind::Trade);
-        assert_eq!(EventKind::from(EventKindCfg::Quote), EventKind::Quote);
-        assert_eq!(
-            EventKind::from(EventKindCfg::Bar1m),
-            EventKind::Bar(BarInterval::OneMinute)
-        );
-        assert_eq!(
-            EventKind::from(EventKindCfg::Bar1d),
-            EventKind::Bar(BarInterval::OneDay)
         );
     }
 

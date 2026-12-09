@@ -308,15 +308,10 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
     let is_watch_health = matches!(req, WsRequest::WatchHealth { .. });
     let reply = match req {
         WsRequest::Subscribe { spec, .. } => {
-            let instrument = Instrument::new(
-                ProviderId::new(spec.provider.clone()),
-                spec.asset_class.into(),
-                spec.symbol.clone(),
-            );
             match session
                 .subscribe(
-                    instrument,
-                    spec.kind.into(),
+                    spec.instrument,
+                    spec.kind,
                     spec.scope,
                     crate::config::persistence_options(spec.persistence),
                 )
@@ -327,12 +322,7 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
             }
         }
         WsRequest::Unsubscribe { spec, .. } => {
-            let instrument = Instrument::new(
-                ProviderId::new(spec.provider),
-                spec.asset_class.into(),
-                spec.symbol,
-            );
-            match session.unsubscribe(instrument, spec.kind.into()).await {
+            match session.unsubscribe(spec.instrument, spec.kind).await {
                 Ok(()) => WsReply::ok(id),
                 Err(e) => ws_reply_from_library_error(id, &e),
             }

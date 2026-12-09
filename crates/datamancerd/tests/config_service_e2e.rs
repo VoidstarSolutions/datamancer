@@ -310,8 +310,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
         datamancer_core::AssetClass::Crypto,
         "BTC/USD",
     );
-    let spec = SubscriptionSpec::new(&btc_usd, datamancer_core::EventKind::Trade)
-        .expect("crypto is on the wire");
+    let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
     let pre_configure = handle.subscribe(&spec).await;
     match pre_configure {
         Err(ClientError::Control { .. }) => {}
