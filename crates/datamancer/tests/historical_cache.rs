@@ -89,7 +89,7 @@ impl Provider for RecordingProvider {
             .push((request.from.0, request.to.0));
         if self.disabled {
             return Err(datamancer::Error::ProviderDisabled {
-                provider: self.id.to_string(),
+                provider: self.id.clone(),
             });
         }
         for ev in &self.data {
@@ -105,7 +105,7 @@ impl Provider for RecordingProvider {
                 && ts >= fail
             {
                 return Err(datamancer::Error::Provider {
-                    provider: self.id.to_string(),
+                    provider: self.id.clone(),
                     message: "synthetic mid-fetch failure".to_string(),
                 });
             }
@@ -1277,7 +1277,7 @@ impl Provider for GatedFailingProvider {
             // Only the gated winner fails; later fetches serve the remainder.
             if n == 0 && ts >= self.fail_at {
                 return Err(datamancer::Error::Provider {
-                    provider: self.id.to_string(),
+                    provider: self.id.clone(),
                     message: "synthetic gated mid-fetch failure".to_string(),
                 });
             }

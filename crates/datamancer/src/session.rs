@@ -350,7 +350,7 @@ impl Datamancer {
                 // Historical sessions do not participate in the live registry
                 // (concurrent reads for the same pair run independently) and keep
                 // the single-consumer controller verbatim.
-                let provider = self.registered(instrument.provider().as_str())?.clone();
+                let provider = self.registered(instrument.provider())?.clone();
                 self.admit(
                     provider.as_ref(),
                     &instrument,
@@ -409,11 +409,10 @@ impl Datamancer {
                 } = self
                     .authoritative(instrument.clone(), kind, scope, options, Caller::Operator)
                     .await?;
-                let provider = authoritative.provider_id.clone();
                 let handle = spawn_client(
                     self.clone(),
                     self.inner.resume_buffer_events,
-                    Some(((instrument.clone(), kind), guard, rx, provider)),
+                    Some(((instrument.clone(), kind), guard, rx)),
                 );
                 Ok(Session {
                     variant: SessionVariant::Live(LiveSession {
@@ -461,7 +460,7 @@ impl Datamancer {
                 }
             }
 
-            let provider = self.registered(instrument.provider().as_str())?.clone();
+            let provider = self.registered(instrument.provider())?.clone();
             self.admit(
                 provider.as_ref(),
                 &instrument,
@@ -474,7 +473,7 @@ impl Datamancer {
 
             // Another opener claimed the slot while this one waited for the
             // pair's turn: look again, and join it.
-            let Some(turn) = self.live_turn(&key, provider.id().as_str()).await? else {
+            let Some(turn) = self.live_turn(&key, &provider.id()).await? else {
                 continue;
             };
             match self
@@ -501,7 +500,7 @@ impl Datamancer {
     async fn live_turn(
         &self,
         key: &(Instrument, EventKind),
-        provider: &str,
+        provider: &ProviderId,
     ) -> Result<Option<OwnedMutexGuard<()>>> {
         let deadline = tokio::time::Instant::now() + LIVE_TURN_LIMIT;
         loop {
@@ -523,7 +522,7 @@ impl Datamancer {
                 () = &mut claimed => {}
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(Error::Provider {
-                        provider: provider.to_string(),
+                        provider: provider.clone(),
                         message: format!(
                             "the previous session for {} is still tearing down after {} s",
                             key.0,
@@ -575,7 +574,7 @@ impl Datamancer {
         options: PersistenceOptions,
         caller: Caller,
     ) -> Result<Attached> {
-        let provider = self.registered(&existing.provider_id)?;
+        let provider = self.registered(existing.instrument.provider())?;
         self.admit(
             provider.as_ref(),
             &existing.instrument,
@@ -637,7 +636,7 @@ impl Datamancer {
         let served_from_cache = matches!(scope, Scope::Historical { .. }) && options.read_cache;
         if !served_from_cache && !provider.enabled() {
             return Err(Error::ProviderDisabled {
-                provider: provider.id().to_string(),
+                provider: provider.id(),
             });
         }
         Ok(())
@@ -689,7 +688,6 @@ impl Datamancer {
         let authoritative = Arc::new(AuthoritativeSession::new(
             instrument.clone(),
             kind,
-            provider.id().to_string(),
             scope,
             options,
             cmd_tx.clone(),
@@ -932,10 +930,10 @@ impl Datamancer {
     ) -> Result<InstrumentCatalog> {
         let providers: Vec<&Arc<dyn Provider>> = match provider {
             Some(id) => {
-                let named = self.registered(id.as_str())?;
+                let named = self.registered(id)?;
                 if !named.enabled() {
                     return Err(Error::ProviderDisabled {
-                        provider: named.id().to_string(),
+                        provider: named.id(),
                     });
                 }
                 vec![named]
@@ -1008,11 +1006,11 @@ impl Datamancer {
     ) -> Result<Vec<InstrumentEntry>> {
         let providers = instruments
             .iter()
-            .map(|instrument| self.registered(instrument.provider().as_str()))
+            .map(|instrument| self.registered(instrument.provider()))
             .collect::<Result<Vec<_>>>()?;
         if let Some(parked) = providers.iter().find(|p| !p.enabled()) {
             return Err(Error::ProviderDisabled {
-                provider: parked.id().to_string(),
+                provider: parked.id(),
             });
         }
         let mut out = Vec::with_capacity(instruments.len());
@@ -1056,7 +1054,6 @@ impl Datamancer {
                         let refcount =
                             u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
                         (
-                            auth.provider_id.clone(),
                             auth.instrument.clone(),
                             auth.kind,
                             refcount,
@@ -1073,7 +1070,7 @@ impl Datamancer {
             .provider_accounting
             .iter()
             .map(|(id, acc)| {
-                let provider = self.registered(id.as_str()).ok();
+                let provider = self.registered(id).ok();
                 let metrics = provider.and_then(|p| p.metrics());
                 let (bytes, rate_limit_hits) = metrics.map_or((None, None), |m| {
                     (Some(m.bytes()), Some(m.rate_limit_hits()))
@@ -1085,7 +1082,7 @@ impl Datamancer {
                 // never disagree with the streams reported beside it.
                 let own = auth_handles
                     .iter()
-                    .filter(|(provider_id, ..)| provider_id.as_str() == id.as_str());
+                    .filter(|(instrument, ..)| instrument.provider() == id);
                 let active = own.clone().count();
                 let connection_state =
                     acc.connection_state(own.map(|(.., stats)| stats.connection()));
@@ -1116,7 +1113,7 @@ impl Datamancer {
         // 3. Authoritative sessions, from the handles sampled above.
         let authoritative_sessions = auth_handles
             .into_iter()
-            .map(|(_, instrument, kind, refcount, stats)| {
+            .map(|(instrument, kind, refcount, stats)| {
                 AuthoritativeSessionSnapshot::new(instrument, kind, refcount, stats.gap_count())
                     .with_seq_position(stats.seq_position())
                     .with_timestamps(stats.last_source_ts(), stats.last_rx_ts())
@@ -1161,19 +1158,19 @@ impl Datamancer {
     ///
     /// Returns `Error::UnknownProvider` if no provider with that id is
     /// registered.
-    pub fn provider(&self, id: &str) -> Result<&dyn Provider> {
+    pub fn provider(&self, id: &ProviderId) -> Result<&dyn Provider> {
         self.registered(id).map(AsRef::as_ref)
     }
 
     /// The registered provider with id `id`.
     ///
     /// [`Error::UnknownProvider`] when no registered provider has that id.
-    fn registered(&self, id: &str) -> Result<&Arc<dyn Provider>> {
+    fn registered(&self, id: &ProviderId) -> Result<&Arc<dyn Provider>> {
         self.inner
             .providers
             .iter()
-            .find(|p| p.id().as_str() == id)
-            .ok_or_else(|| Error::UnknownProvider(id.to_string()))
+            .find(|p| p.id() == *id)
+            .ok_or_else(|| Error::UnknownProvider(id.clone()))
     }
 }
 
@@ -1876,7 +1873,6 @@ impl Controller {
             rx_ts: source_ts,
             seq: Seq(0),
             kind: ControlKind::Gap {
-                provider: self.provider.id().to_string(),
                 instrument: self.inner.instrument.clone(),
                 span: GapSpan::new(from, to),
             },
@@ -1899,7 +1895,6 @@ impl Controller {
             rx_ts: source_ts,
             seq: Seq(0),
             kind: ControlKind::subscription_error(
-                self.provider.id().to_string(),
                 self.inner.instrument.clone(),
                 self.inner.kind,
                 message,
@@ -2016,7 +2011,7 @@ impl Controller {
         };
         if !enabled {
             fetched.error = Some(provider_error_message(&Error::ProviderDisabled {
-                provider: self.provider.id().to_string(),
+                provider: self.provider.id(),
             }));
             return Some(fetched);
         }
@@ -3523,7 +3518,6 @@ mod event_ring_tests {
             rx_ts: Timestamp(ts),
             seq: Seq(0),
             kind: ControlKind::Gap {
-                provider: "t".to_string(),
                 instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
                 span: GapSpan::new(Timestamp(from), Timestamp(to)),
             },
@@ -3814,7 +3808,7 @@ mod conclude_fetch_tests {
         accounting.record_history_outcome(SurfaceOutcome::ok(Timestamp(1)));
         let task = tokio::spawn(async {
             Err(Error::ProviderDisabled {
-                provider: "p".to_string(),
+                provider: ProviderId::from_static("p"),
             })
         });
         let conclusion = record_fetch(&accounting, task.await);
@@ -3869,7 +3863,7 @@ mod backfill_window_tests {
             }
             if self.refuse_unsubscribe {
                 return Err(Error::Provider {
-                    provider: "p".to_string(),
+                    provider: ProviderId::from_static("p"),
                     message: "venue said no".to_string(),
                 });
             }
@@ -3882,7 +3876,7 @@ mod backfill_window_tests {
             }
             if self.refuse_close {
                 return Err(Error::Provider {
-                    provider: "p".to_string(),
+                    provider: ProviderId::from_static("p"),
                     message: "venue kept the pair".to_string(),
                 });
             }

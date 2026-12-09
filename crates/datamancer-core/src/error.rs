@@ -10,7 +10,7 @@ pub enum Error {
     /// A provider id, in configuration or on an instrument, is not registered
     /// with this datamancer instance.
     #[error("unknown provider: {0}")]
-    UnknownProvider(String),
+    UnknownProvider(crate::ProviderId),
 
     /// The provider an instrument names lacks a surface the request needs.
     #[error("{instrument} is not served on the {surface} surface for event kind {kind}")]
@@ -87,13 +87,18 @@ pub enum Error {
     /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
     /// entries instead.
     #[error("provider {provider}: {message}")]
-    Provider { provider: String, message: String },
+    Provider {
+        /// The provider id.
+        provider: crate::ProviderId,
+        /// Provider-defined detail.
+        message: String,
+    },
 
     /// The provider an instrument is addressed to is registered but disabled.
     #[error("provider {provider} is disabled")]
     ProviderDisabled {
         /// The provider id.
-        provider: String,
+        provider: crate::ProviderId,
     },
 
     /// The provider cannot serve because it has no usable credentials: none
@@ -105,7 +110,7 @@ pub enum Error {
     #[error("provider {provider}: unauthenticated: {message}")]
     Unauthenticated {
         /// The provider id.
-        provider: String,
+        provider: crate::ProviderId,
         /// Provider-defined detail: which credentials are missing or why
         /// they were rejected.
         message: String,

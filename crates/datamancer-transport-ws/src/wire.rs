@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
 /// as raw 1e-9 `Quantity` units; v3 spells event kinds and bar intervals as
 /// core's text (`"bar1m"`, `"1m"`) and carries an instrument as its provider
-/// and symbol, with no asset class.
+/// and symbol, with no asset class; a `gap` or `subscription_changed` frame
+/// names its provider only inside its instrument.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
 /// token: a client that does not know the type skips the frame, and sees its
@@ -72,7 +73,6 @@ pub enum EventFrame {
     },
     Gap {
         instrument: Instrument,
-        provider: String,
         seq: Seq,
         source_ts: Timestamp,
         rx_ts: Timestamp,
@@ -81,7 +81,6 @@ pub enum EventFrame {
     },
     SubscriptionChanged {
         instrument: Instrument,
-        provider: String,
         kind: EventKind,
         active: bool,
         seq: Seq,
@@ -163,13 +162,8 @@ fn control_to_wire(c: &Control) -> Option<EventFrame> {
         ControlKind::ProviderConnected { .. }
         | ControlKind::ProviderDisconnected { .. }
         | ControlKind::ProviderError { .. } => None,
-        ControlKind::Gap {
-            provider,
-            instrument,
-            span,
-        } => Some(EventFrame::Gap {
+        ControlKind::Gap { instrument, span } => Some(EventFrame::Gap {
             instrument: instrument.clone(),
-            provider: provider.clone(),
             seq: c.seq,
             source_ts: c.source_ts,
             rx_ts: c.rx_ts,
@@ -177,13 +171,11 @@ fn control_to_wire(c: &Control) -> Option<EventFrame> {
             to_source_ts: span.to_source_ts,
         }),
         ControlKind::SubscriptionChanged {
-            provider,
             instrument,
             kind,
             active,
         } => Some(EventFrame::SubscriptionChanged {
             instrument: instrument.clone(),
-            provider: provider.clone(),
             kind: *kind,
             active: *active,
             seq: c.seq,
@@ -285,7 +277,6 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
     match frame {
         EventFrame::Gap {
             instrument,
-            provider,
             seq,
             source_ts,
             rx_ts,
@@ -296,14 +287,12 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
             rx_ts: *rx_ts,
             seq: *seq,
             kind: ControlKind::Gap {
-                provider: provider.clone(),
                 instrument: instrument.clone(),
                 span: GapSpan::new(*from_source_ts, *to_source_ts),
             },
         }),
         EventFrame::SubscriptionChanged {
             instrument,
-            provider,
             kind,
             active,
             seq,
@@ -314,7 +303,6 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
             rx_ts: *rx_ts,
             seq: *seq,
             kind: ControlKind::SubscriptionChanged {
-                provider: provider.clone(),
                 instrument: instrument.clone(),
                 kind: *kind,
                 active: *active,
@@ -479,18 +467,73 @@ mod tests {
     }
 
     #[test]
-    fn gap_control_round_trips_with_provider() {
+    fn gap_control_round_trips() {
         let ev = MarketEvent::Control(Control {
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(9),
             kind: ControlKind::Gap {
-                provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
                 span: GapSpan::new(Timestamp(100), Timestamp(200)),
             },
         });
         assert_eq!(round_trip(&ev), ev);
+    }
+
+    /// A gap frame names its provider once, inside its instrument.
+    #[test]
+    fn a_gap_frame_names_its_provider_through_its_instrument() {
+        let ev = MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(9),
+            kind: ControlKind::Gap {
+                instrument: inst("BTC/USD"),
+                span: GapSpan::new(Timestamp(100), Timestamp(200)),
+            },
+        });
+        let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "gap",
+                "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
+                "seq": 9,
+                "source_ts": 1,
+                "rx_ts": 2,
+                "from_source_ts": 100,
+                "to_source_ts": 200,
+            })
+        );
+    }
+
+    /// A subscription-changed frame names its provider once, inside its
+    /// instrument.
+    #[test]
+    fn a_subscription_changed_frame_names_its_provider_through_its_instrument() {
+        let ev = MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(9),
+            kind: ControlKind::SubscriptionChanged {
+                instrument: inst("BTC/USD"),
+                kind: EventKind::Trade,
+                active: true,
+            },
+        });
+        let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "subscription_changed",
+                "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
+                "kind": "trade",
+                "active": true,
+                "seq": 9,
+                "source_ts": 1,
+                "rx_ts": 2,
+            })
+        );
     }
 
     #[test]
@@ -500,7 +543,6 @@ mod tests {
             rx_ts: Timestamp(2),
             seq: Seq(9),
             kind: ControlKind::SubscriptionChanged {
-                provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
                 kind: EventKind::Bar(BarInterval::FiveMinute),
                 active: true,
@@ -606,14 +648,14 @@ mod tests {
     fn connection_scoped_controls_are_suppressed() {
         for kind in [
             ControlKind::ProviderConnected {
-                provider: "alpaca".to_string(),
+                provider: ProviderId::from_static("alpaca"),
             },
             ControlKind::ProviderDisconnected {
-                provider: "alpaca".to_string(),
+                provider: ProviderId::from_static("alpaca"),
                 reason: "boom".to_string(),
                 cause: DisconnectCause::Error,
             },
-            ControlKind::subscription_error("alpaca", inst("AAPL"), EventKind::Trade, "oops"),
+            ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
         ] {
             let ev = MarketEvent::Control(Control {
                 source_ts: Timestamp(1),

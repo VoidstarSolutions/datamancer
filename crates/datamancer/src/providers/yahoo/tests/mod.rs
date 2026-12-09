@@ -274,7 +274,7 @@ fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
                 subscription: Some(sub),
                 ..
             }) => {
-                assert_eq!(provider, PROVIDER_ID);
+                assert_eq!(provider.as_str(), PROVIDER_ID);
                 assert_eq!(sub.kind, DAILY);
                 Some((sub.instrument.symbol().to_string(), message.clone()))
             }
@@ -287,7 +287,7 @@ fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
 fn provider_message(err: Error) -> String {
     match err {
         Error::Provider { provider, message } => {
-            assert_eq!(provider, PROVIDER_ID);
+            assert_eq!(provider.as_str(), PROVIDER_ID);
             message
         }
         other => panic!("not a provider error: {other:?}"),

@@ -588,7 +588,7 @@ impl Provider for AlpacaProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("stock_snapshot: {e}"),
             })?;
         Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts()))
@@ -607,7 +607,7 @@ impl Provider for AlpacaProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("list_assets: {e}"),
             })?;
         Ok(assets_to_entries(&assets))
@@ -619,7 +619,7 @@ impl Provider for AlpacaProvider {
             .get_asset(instrument.symbol())
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("get_asset({}): {e}", instrument.symbol()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
@@ -789,7 +789,7 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
             rx_ts: rx,
             seq: Seq(0),
             kind: ControlKind::fanout_error(
-                PROVIDER_ID,
+                ProviderId::from_static(PROVIDER_ID),
                 format!("{:?}: {}", err.code, err.message),
             ),
         })],
@@ -1018,7 +1018,7 @@ async fn fetch_history_via(
                 .execute()
                 .await
                 .map_err(|e| Error::Provider {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                     message: format!("stock_trades: {e}"),
                 })?;
             for t in trades {
@@ -1040,7 +1040,7 @@ async fn fetch_history_via(
                 .execute()
                 .await
                 .map_err(|e| Error::Provider {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                     message: format!("stock_quotes: {e}"),
                 })?;
             for q in &quotes {
@@ -1077,7 +1077,7 @@ async fn fetch_history_via(
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("stock_bars: {e}"),
             })?;
             for b in bars {
@@ -1339,7 +1339,7 @@ pub(super) mod tests {
                     },
                 ..
             }) => {
-                assert_eq!(provider, PROVIDER_ID);
+                assert_eq!(provider.as_str(), PROVIDER_ID);
                 assert!(message.contains("invalid"), "msg={message:?}");
             }
             other => panic!("expected ProviderError control, got {other:?}"),

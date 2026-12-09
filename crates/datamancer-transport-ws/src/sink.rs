@@ -138,7 +138,7 @@ mod tests {
             rx_ts: Timestamp(2),
             seq: Seq(3),
             kind: ControlKind::ProviderConnected {
-                provider: "alpaca".to_string(),
+                provider: ProviderId::from_static("alpaca"),
             },
         });
         // Suppressed frames are acked as Delivered but put nothing on the wire.

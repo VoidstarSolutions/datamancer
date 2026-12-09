@@ -371,13 +371,13 @@ mod tests {
 
     fn connected() -> ControlKind {
         ControlKind::ProviderConnected {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
         }
     }
 
     fn disconnected(reason: &str, cause: DisconnectCause) -> ControlKind {
         ControlKind::ProviderDisconnected {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
             reason: reason.to_string(),
             cause,
         }
@@ -523,12 +523,12 @@ mod tests {
     fn live_outcomes_follow_connects_faults_and_open_failures() {
         let a = ProviderAccounting::default();
         let refused = datamancer_core::Error::Unauthenticated {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
             message: "no credentials".to_string(),
         };
         a.record_open_failure(
             &datamancer_core::Error::ProviderDisabled {
-                provider: "p".to_string(),
+                provider: ProviderId::from_static("p"),
             },
             Timestamp(4),
         );
@@ -558,7 +558,6 @@ mod tests {
         // A provider error frame is not an outcome on either surface.
         a.record_provider_control(
             &ControlKind::subscription_error(
-                "p",
                 Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",
@@ -586,7 +585,6 @@ mod tests {
         let a = ProviderAccounting::default();
         a.record_forwarded(
             &control(ControlKind::Gap {
-                provider: "p".to_string(),
                 instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
                 span: GapSpan::new(Timestamp(1), Timestamp(2)),
             }),
@@ -596,7 +594,6 @@ mod tests {
         assert_eq!(a.last_error(), None);
         a.record_provider_control(
             &ControlKind::subscription_error(
-                "p",
                 Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",

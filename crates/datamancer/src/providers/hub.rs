@@ -20,7 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Control, ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle,
-    MarketDataState, MarketEvent, Result,
+    MarketDataState, MarketEvent, ProviderId, Result,
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -66,8 +66,7 @@ enum Disconnected {
 
 impl Disconnected {
     /// The error `provider` refuses a subscribe with while in this state.
-    fn refusal(self, provider: &str) -> Error {
-        let provider = provider.to_string();
+    fn refusal(self, provider: ProviderId) -> Error {
         match self {
             Self::Disabled => Error::ProviderDisabled { provider },
             Self::MissingCredentials => Error::Unauthenticated {
@@ -704,7 +703,7 @@ impl<C: Connector> Hub<C> {
                 broadcast_control(
                     &self.routes,
                     ControlKind::ProviderConnected {
-                        provider: C::PROVIDER_ID.to_string(),
+                        provider: ProviderId::from_static(C::PROVIDER_ID),
                     },
                 )
                 .await;
@@ -881,7 +880,7 @@ impl<C: Connector> Hub<C> {
         broadcast_control(
             &self.routes,
             ControlKind::ProviderDisconnected {
-                provider: C::PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(C::PROVIDER_ID),
                 reason,
                 cause,
             },
@@ -961,7 +960,7 @@ impl<C: Connector> Hub<C> {
     async fn handle_disconnected_command(&mut self, cmd: HubCommand, why: Disconnected) {
         match cmd {
             HubCommand::Subscribe { ack, .. } => {
-                let _ = ack.send(Err(why.refusal(C::PROVIDER_ID)));
+                let _ = ack.send(Err(why.refusal(ProviderId::from_static(C::PROVIDER_ID))));
             }
             HubCommand::Unsubscribe {
                 instrument,
@@ -1023,7 +1022,7 @@ fn event_route_key(ev: &MarketEvent) -> Option<(Instrument, EventKind)> {
 /// The error a subscribe or unsubscribe is answered with when the upstream
 /// refuses `what`.
 fn ack_error<C: Connector>(what: &str, failure: &FailureOf<C>) -> Error {
-    let provider = C::PROVIDER_ID.to_string();
+    let provider = ProviderId::from_static(C::PROVIDER_ID);
     let message = format!("{what}: {}", error_chain(failure));
     match failure.classify() {
         StreamFailure::Unauthenticated => Error::Unauthenticated { provider, message },
@@ -1129,14 +1128,13 @@ async fn subscribe_route<C: Connector>(
     broadcast_control_to(
         route,
         ControlKind::ProviderConnected {
-            provider: C::PROVIDER_ID.to_string(),
+            provider: ProviderId::from_static(C::PROVIDER_ID),
         },
     )
     .await;
     broadcast_control_to(
         route,
         ControlKind::SubscriptionChanged {
-            provider: C::PROVIDER_ID.to_string(),
             instrument: key.0.clone(),
             kind: key.1,
             active: true,
@@ -1189,7 +1187,6 @@ async fn end_route<C: Connector>(
     broadcast_control_to(
         Some(&sink),
         ControlKind::SubscriptionChanged {
-            provider: C::PROVIDER_ID.to_string(),
             instrument,
             kind,
             active: false,
@@ -1210,7 +1207,11 @@ async fn broadcast_control(routes: &Routes, kind: ControlKind) {
 /// Fan one provider error out to every active sink, every copy carrying the
 /// same fresh fan-out id.
 async fn broadcast_error<C: Connector>(routes: &Routes, message: String) {
-    broadcast_control(routes, ControlKind::fanout_error(C::PROVIDER_ID, message)).await;
+    broadcast_control(
+        routes,
+        ControlKind::fanout_error(ProviderId::from_static(C::PROVIDER_ID), message),
+    )
+    .await;
 }
 
 /// Send a control to one sink, if present.
@@ -2785,7 +2786,7 @@ pub(super) mod tests {
         broadcast_control(
             &routes,
             ControlKind::ProviderConnected {
-                provider: FakeConnector::PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(FakeConnector::PROVIDER_ID),
             },
         )
         .await;
@@ -2874,7 +2875,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             event_route_key(&control_event(ControlKind::ProviderConnected {
-                provider: FakeConnector::PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(FakeConnector::PROVIDER_ID),
             })),
             None
         );
@@ -2989,7 +2990,7 @@ pub(super) mod tests {
         let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
         assert!(
             matches!(res, Err(Error::Unauthenticated { ref provider, ref message })
-                if provider == FakeConnector::PROVIDER_ID
+                if provider.as_str() == FakeConnector::PROVIDER_ID
                     && message.starts_with("add_subscriptions:")),
             "{res:?}"
         );

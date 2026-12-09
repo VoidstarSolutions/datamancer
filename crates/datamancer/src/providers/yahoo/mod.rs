@@ -397,13 +397,13 @@ fn require_enabled(settings: &SettingsSource<YahooSettings>) -> Result<()> {
 
 fn disabled() -> Error {
     Error::ProviderDisabled {
-        provider: PROVIDER_ID.to_string(),
+        provider: ProviderId::from_static(PROVIDER_ID),
     }
 }
 
 fn provider_error(message: String) -> Error {
     Error::Provider {
-        provider: PROVIDER_ID.to_string(),
+        provider: ProviderId::from_static(PROVIDER_ID),
         message,
     }
 }

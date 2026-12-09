@@ -76,7 +76,7 @@ impl Provider for SyntheticProvider {
 
     async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
         Err(datamancer::Error::Provider {
-            provider: PROVIDER.to_string(),
+            provider: ProviderId::from_static(PROVIDER),
             message: "synthetic provider is historical-only".to_string(),
         })
     }

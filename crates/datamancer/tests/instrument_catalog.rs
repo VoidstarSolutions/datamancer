@@ -52,7 +52,7 @@ impl Provider for VaryingFake {
         _sink: mpsc::Sender<MarketEvent>,
     ) -> datamancer::Result<Box<dyn LiveHandle>> {
         Err(Error::Provider {
-            provider: self.id.to_string(),
+            provider: ProviderId::from_static(self.id),
             message: "not live-capable".to_string(),
         })
     }
@@ -220,7 +220,7 @@ async fn unknown_provider_filter_is_an_error() {
         .instrument_catalog(Some(&ProviderId::from_static("nope")))
         .await
         .expect_err("unknown provider");
-    assert!(matches!(err, Error::UnknownProvider(p) if p == "nope"));
+    assert!(matches!(err, Error::UnknownProvider(p) if p.as_str() == "nope"));
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ impl Provider for GatedFake {
         _sink: mpsc::Sender<MarketEvent>,
     ) -> datamancer::Result<Box<dyn LiveHandle>> {
         Err(Error::Provider {
-            provider: self.id.to_string(),
+            provider: ProviderId::from_static(self.id),
             message: "not live-capable".to_string(),
         })
     }
@@ -339,7 +339,7 @@ impl Provider for GatedFake {
     async fn list_instruments(&self) -> datamancer::Result<Vec<InstrumentEntry>> {
         if self.fails {
             return Err(Error::Provider {
-                provider: self.id.to_string(),
+                provider: ProviderId::from_static(self.id),
                 message: "Trading client not initialized".to_string(),
             });
         }
@@ -354,7 +354,7 @@ impl Provider for GatedFake {
     ) -> datamancer::Result<Option<InstrumentMetadata>> {
         if self.fails {
             return Err(Error::Provider {
-                provider: self.id.to_string(),
+                provider: ProviderId::from_static(self.id),
                 message: "Trading client not initialized".to_string(),
             });
         }
@@ -402,7 +402,7 @@ async fn unfiltered_catalog_propagates_an_enabled_providers_error() {
     .instrument_catalog(None)
     .await
     .expect_err("an enabled provider's error must not be swallowed");
-    assert!(matches!(err, Error::Provider { provider, .. } if provider == "broken"));
+    assert!(matches!(err, Error::Provider { provider, .. } if provider.as_str() == "broken"));
 }
 
 #[tokio::test]
@@ -418,7 +418,7 @@ async fn filtered_catalog_refuses_a_disabled_provider_without_asking_it() {
     .await
     .expect_err("a disabled provider is refused");
     assert!(
-        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        matches!(&err, Error::ProviderDisabled { provider } if provider.as_str() == "parked"),
         "{err:?}"
     );
 }
@@ -433,7 +433,7 @@ async fn filtered_catalog_propagates_the_named_providers_error() {
     .instrument_catalog(Some(&ProviderId::from_static("broken")))
     .await
     .expect_err("the caller named the failing provider");
-    assert!(matches!(err, Error::Provider { provider, .. } if provider == "broken"));
+    assert!(matches!(err, Error::Provider { provider, .. } if provider.as_str() == "broken"));
 }
 
 #[tokio::test]
@@ -555,7 +555,7 @@ async fn an_unknown_provider_anywhere_in_a_capabilities_request_wins_over_a_look
         .await
         .expect_err("unknown");
     assert!(
-        matches!(&err, Error::UnknownProvider(p) if p == "nope"),
+        matches!(&err, Error::UnknownProvider(p) if p.as_str() == "nope"),
         "{err:?}"
     );
 
@@ -568,7 +568,7 @@ async fn an_unknown_provider_anywhere_in_a_capabilities_request_wins_over_a_look
     assert!(
         matches!(&err, Error::InstrumentLookup { instrument, source }
             if *instrument == asked[0]
-                && matches!(&**source, Error::Provider { provider, .. } if provider == "broken")),
+                && matches!(&**source, Error::Provider { provider, .. } if provider.as_str() == "broken")),
         "{err:?}"
     );
 }
@@ -590,7 +590,7 @@ async fn a_disabled_provider_fails_a_capabilities_request_without_being_asked() 
         .await
         .expect_err("a disabled provider answered");
     assert!(
-        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        matches!(&err, Error::ProviderDisabled { provider } if provider.as_str() == "parked"),
         "{err:?}"
     );
 }
@@ -611,7 +611,7 @@ async fn in_a_capabilities_request_an_unknown_provider_wins_over_a_disabled_one(
         .await
         .expect_err("unknown");
     assert!(
-        matches!(&err, Error::UnknownProvider(p) if p == "nope"),
+        matches!(&err, Error::UnknownProvider(p) if p.as_str() == "nope"),
         "{err:?}"
     );
 }
@@ -640,7 +640,7 @@ async fn in_a_capabilities_request_a_disabled_provider_wins_over_a_lookup_error(
         .await
         .expect_err("disabled");
     assert!(
-        matches!(&err, Error::ProviderDisabled { provider } if provider == "parked"),
+        matches!(&err, Error::ProviderDisabled { provider } if provider.as_str() == "parked"),
         "{err:?}"
     );
 }

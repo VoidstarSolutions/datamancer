@@ -369,7 +369,7 @@ impl Provider for AlpacaCryptoProvider {
         _sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()> {
         Err(Error::Provider {
-            provider: PROVIDER_ID.to_string(),
+            provider: ProviderId::from_static(PROVIDER_ID),
             message: "crypto historical fetch is not wired up in this provider".to_string(),
         })
     }
@@ -390,7 +390,7 @@ impl Provider for AlpacaCryptoProvider {
             .crypto_snapshots(&[symbol], venue_location(venue))
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("crypto_snapshots: {e}"),
             })?;
         let Some(snap) = snaps.remove(symbol) else {
@@ -413,7 +413,7 @@ impl Provider for AlpacaCryptoProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("list_assets: {e}"),
             })?;
         Ok(assets_to_entries(&assets))
@@ -425,7 +425,7 @@ impl Provider for AlpacaCryptoProvider {
             .get_asset(instrument.symbol())
             .await
             .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("get_asset({}): {e}", instrument.symbol()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
@@ -573,7 +573,7 @@ pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEv
             rx_ts: rx,
             seq: Seq(0),
             kind: ControlKind::fanout_error(
-                PROVIDER_ID,
+                ProviderId::from_static(PROVIDER_ID),
                 format!("{:?}: {}", err.code, err.message),
             ),
         })],

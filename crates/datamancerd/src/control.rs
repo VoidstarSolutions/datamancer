@@ -113,12 +113,12 @@ mod tests {
             codes::NOT_SUBSCRIBED
         );
         assert_eq!(
-            error_code(&Error::UnknownProvider("x".to_string())),
+            error_code(&Error::UnknownProvider(ProviderId::from_static("x"))),
             codes::UNKNOWN_PROVIDER
         );
         assert_eq!(
             error_code(&Error::ProviderDisabled {
-                provider: "x".to_string()
+                provider: ProviderId::from_static("x")
             }),
             codes::PROVIDER_DISABLED
         );
@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(error_code(&Error::Config("c".into())), codes::CONFIG);
         assert_eq!(
             error_code(&Error::Provider {
-                provider: "p".into(),
+                provider: ProviderId::from_static("p"),
                 message: "m".into()
             }),
             codes::PROVIDER
@@ -145,14 +145,14 @@ mod tests {
         for (source, code) in [
             (
                 Error::Provider {
-                    provider: "alpaca".into(),
+                    provider: ProviderId::from_static("alpaca"),
                     message: "Trading client not initialized".into(),
                 },
                 codes::PROVIDER,
             ),
             (
                 Error::ProviderDisabled {
-                    provider: "alpaca".into(),
+                    provider: ProviderId::from_static("alpaca"),
                 },
                 codes::PROVIDER_DISABLED,
             ),

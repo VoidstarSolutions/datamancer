@@ -120,7 +120,7 @@ fn disabled(id: &'static str) -> Arc<SurfaceFake> {
 /// Asserts the error is [`Error::ProviderDisabled`] naming `want`.
 fn assert_disabled(err: &Error, want: &str) {
     assert!(
-        matches!(err, Error::ProviderDisabled { provider } if provider == want),
+        matches!(err, Error::ProviderDisabled { provider } if provider.as_str() == want),
         "{err:?}"
     );
 }
@@ -368,7 +368,7 @@ async fn id_no_provider_owns_is_an_unknown_provider() {
             .err()
             .expect("nobody owns the id");
         assert!(
-            matches!(&err, Error::UnknownProvider(id) if id == "nobody"),
+            matches!(&err, Error::UnknownProvider(id) if id.as_str() == "nobody"),
             "{err:?}"
         );
     }
@@ -391,7 +391,7 @@ async fn subscribe_to_an_id_no_provider_owns_is_an_unknown_provider() {
         .await
         .expect_err("nobody owns the id");
     assert!(
-        matches!(&err, Error::UnknownProvider(id) if id == "nobody"),
+        matches!(&err, Error::UnknownProvider(id) if id.as_str() == "nobody"),
         "{err:?}"
     );
     let _ = client.close().await;

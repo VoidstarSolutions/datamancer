@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle, MarketDataState,
-    MarketEvent, Result, Surface, Timestamp,
+    MarketEvent, ProviderId, Result, Surface, Timestamp,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -785,7 +785,6 @@ impl Poller {
         self.tell(
             owner,
             control_event(ControlKind::subscription_error(
-                PROVIDER_ID,
                 instrument.clone(),
                 DAILY,
                 text,
@@ -844,7 +843,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderConnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                 }))
                 .await;
         }
@@ -874,7 +873,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderDisconnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                     reason: reason.clone(),
                     cause,
                 }))
@@ -955,7 +954,6 @@ impl Poller {
 
 fn subscription_changed(instrument: Instrument, active: bool) -> MarketEvent {
     control_event(ControlKind::SubscriptionChanged {
-        provider: PROVIDER_ID.to_string(),
         instrument,
         kind: DAILY,
         active,

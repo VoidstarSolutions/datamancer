@@ -311,18 +311,19 @@ fn seq_label(seq: Seq) -> String {
 /// One line per control kind; the Gap span is the part that matters.
 fn describe_control(kind: &ControlKind) -> String {
     match kind {
-        ControlKind::Gap { provider, span, .. } => format!(
-            "Gap provider={provider} span=[{}, {})",
-            span.from_source_ts.0, span.to_source_ts.0
+        ControlKind::Gap { instrument, span } => format!(
+            "Gap {} span=[{}, {})",
+            instrument.key(),
+            span.from_source_ts.0,
+            span.to_source_ts.0
         ),
         ControlKind::SubscriptionChanged {
-            provider,
             instrument,
             kind,
             active,
         } => format!(
-            "SubscriptionChanged provider={provider} {} {kind:?} active={active}",
-            instrument.symbol()
+            "SubscriptionChanged {} {kind:?} active={active}",
+            instrument.key()
         ),
         ControlKind::ProviderConnected { provider } => {
             format!("ProviderConnected provider={provider}")

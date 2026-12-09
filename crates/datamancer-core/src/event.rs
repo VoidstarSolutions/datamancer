@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Instrument, Price, Quantity, SubscriptionRef};
+use crate::{Instrument, Price, ProviderId, Quantity, SubscriptionRef};
 
 /// A per-`(instrument, kind)` ordering identifier stamped **once at the
 /// source** of that pair's authoritative session, in the session's canonical
@@ -450,10 +450,14 @@ pub enum DisconnectCause {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlKind {
     /// Provider connection established or re-established.
-    ProviderConnected { provider: String },
+    ProviderConnected {
+        /// The provider whose connection this is.
+        provider: ProviderId,
+    },
     /// Provider connection lost; a reconnect attempt is scheduled or in flight.
     ProviderDisconnected {
-        provider: String,
+        /// The provider whose connection this is.
+        provider: ProviderId,
         reason: String,
         /// Classified cause; `Error` on frames that predate the field.
         #[serde(default)]
@@ -461,9 +465,9 @@ pub enum ControlKind {
     },
     /// Subscription state changed (acknowledged by the provider). Each
     /// session subscribes to exactly one `(instrument, kind)` pair, so the
-    /// notification carries the same shape.
+    /// notification carries the same shape; the instrument names the
+    /// provider.
     SubscriptionChanged {
-        provider: String,
         instrument: Instrument,
         kind: EventKind,
         active: bool,
@@ -471,9 +475,8 @@ pub enum ControlKind {
     /// Datamancer detected a gap in a provider's stream (sequence break,
     /// dropped messages, or a reconnect with missed window). It names the
     /// instrument only, so with two kinds on one instrument it does not say
-    /// which kind.
+    /// which kind. The instrument names the provider.
     Gap {
-        provider: String,
         instrument: Instrument,
         span: GapSpan,
     },
@@ -488,7 +491,7 @@ pub enum ControlKind {
     #[non_exhaustive]
     ProviderError {
         /// The provider that reported the error.
-        provider: String,
+        provider: ProviderId,
         /// The provider's error text.
         message: String,
         /// Where the error came from; [`ErrorOrigin::Subscription`] on frames
@@ -630,17 +633,18 @@ impl ControlKind {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_core::ControlKind;
+    /// use datamancer_core::{ControlKind, ProviderId};
     ///
-    /// let error = ControlKind::fanout_error("venue", "HTTP 403");
+    /// let venue = ProviderId::from_static("venue");
+    /// let error = ControlKind::fanout_error(venue.clone(), "HTTP 403");
     /// let copy_for_another_route = error.clone();
     /// assert_eq!(error, copy_for_another_route);
     ///
-    /// let built_again = ControlKind::fanout_error("venue", "HTTP 403");
+    /// let built_again = ControlKind::fanout_error(venue, "HTTP 403");
     /// assert_ne!(error, built_again);
     /// ```
     #[must_use]
-    pub fn fanout_error(provider: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn fanout_error(provider: ProviderId, message: impl Into<String>) -> Self {
         Self::provider_error(
             provider,
             message,
@@ -652,23 +656,21 @@ impl ControlKind {
     /// Builds a [`ControlKind::ProviderError`] about one subscription, which a
     /// client session never drops as a copy of another. It names the
     /// subscription, so a consumer of a multiplexed stream can tell which
-    /// pair failed.
+    /// pair failed. The error's provider is the instrument's.
     ///
     /// # Arguments
     ///
-    /// * `provider` - the provider that reported the error.
     /// * `instrument` - the subscription's instrument.
     /// * `kind` - the subscription's event kind.
     /// * `message` - the provider's error text.
     #[must_use]
     pub fn subscription_error(
-        provider: impl Into<String>,
         instrument: Instrument,
         kind: EventKind,
         message: impl Into<String>,
     ) -> Self {
         Self::provider_error(
-            provider,
+            instrument.provider().clone(),
             message,
             ErrorOrigin::Subscription,
             Some(SubscriptionRef { instrument, kind }),
@@ -676,13 +678,13 @@ impl ControlKind {
     }
 
     fn provider_error(
-        provider: impl Into<String>,
+        provider: ProviderId,
         message: impl Into<String>,
         origin: ErrorOrigin,
         subscription: Option<SubscriptionRef>,
     ) -> Self {
         Self::ProviderError {
-            provider: provider.into(),
+            provider,
             message: message.into(),
             origin,
             subscription,
@@ -838,7 +840,6 @@ mod serde_tests {
     #[test]
     fn a_fanout_error_names_no_pair() {
         let mut json = serde_json::to_value(ControlKind::subscription_error(
-            "p",
             aapl(),
             EventKind::Trade,
             "x",
@@ -862,7 +863,6 @@ mod serde_tests {
     #[test]
     fn a_control_names_its_pair_only_when_it_has_one() {
         let changed = ControlKind::SubscriptionChanged {
-            provider: "p".into(),
             instrument: aapl(),
             kind: EventKind::Trade,
             active: true,
@@ -874,17 +874,65 @@ mod serde_tests {
             state: MarketDataState::Delayed,
         };
         assert_eq!(state.pair(), Some((&aapl(), EventKind::Quote)));
-        let refused = ControlKind::subscription_error("p", aapl(), EventKind::Trade, "refused");
+        let refused = ControlKind::subscription_error(aapl(), EventKind::Trade, "refused");
         assert_eq!(refused.pair(), Some((&aapl(), EventKind::Trade)));
-        assert_eq!(ControlKind::fanout_error("p", "down").pair(), None);
+        assert_eq!(
+            ControlKind::fanout_error(ProviderId::from_static("p"), "down").pair(),
+            None
+        );
         assert_eq!(
             ControlKind::ProviderConnected {
-                provider: "p".into()
+                provider: ProviderId::from_static("p")
             }
             .pair(),
             None
         );
         assert_eq!(ControlKind::SessionClosing.pair(), None);
+    }
+
+    /// A gap and a subscription change name their provider once, inside
+    /// their instrument.
+    #[test]
+    fn a_gap_and_a_subscription_change_name_their_provider_through_their_instrument() {
+        let gap: ControlKind = serde_json::from_str(
+            r#"{"Gap":{"instrument":{"provider":"p","symbol":"AAPL"},"span":{"from_source_ts":1,"to_source_ts":2}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(&gap, ControlKind::Gap { instrument, .. } if *instrument == aapl()));
+        let changed: ControlKind = serde_json::from_str(
+            r#"{"SubscriptionChanged":{"instrument":{"provider":"p","symbol":"AAPL"},"kind":"trade","active":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(changed.pair(), Some((&aapl(), EventKind::Trade)));
+    }
+
+    /// A connection control spells its provider as the id's text, and an
+    /// ill-formed id does not read.
+    #[test]
+    fn a_connection_control_names_its_provider_by_a_well_formed_id() {
+        for text in [
+            r#"{"ProviderConnected":{"provider":"alpaca"}}"#,
+            r#"{"ProviderDisconnected":{"provider":"alpaca","reason":"x","cause":"error"}}"#,
+            r#"{"ProviderError":{"provider":"alpaca","message":"x","origin":"subscription"}}"#,
+        ] {
+            let kind: ControlKind = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+            let ill_formed = text.replace("alpaca", "Alpaca");
+            assert!(
+                serde_json::from_str::<ControlKind>(&ill_formed).is_err(),
+                "{ill_formed}"
+            );
+        }
+    }
+
+    /// A subscription error names the provider of the instrument it is about.
+    #[test]
+    fn a_subscription_error_names_its_instruments_provider() {
+        let refused = ControlKind::subscription_error(aapl(), EventKind::Trade, "refused");
+        assert!(
+            matches!(&refused, ControlKind::ProviderError { provider, .. } if provider.as_str() == "p"),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -937,7 +985,6 @@ mod serde_tests {
     #[test]
     fn a_subscription_error_names_its_pair_on_the_wire() {
         let error = ControlKind::subscription_error(
-            "p",
             aapl(),
             EventKind::Bar(BarInterval::OneDay),
             "HTTP 403",
@@ -959,15 +1006,18 @@ mod serde_tests {
 
     #[test]
     fn provider_error_round_trips_with_its_origin() {
-        let subscription =
-            ControlKind::subscription_error("p", aapl(), EventKind::Trade, "HTTP 403");
+        let subscription = ControlKind::subscription_error(aapl(), EventKind::Trade, "HTTP 403");
         let json = serde_json::to_string(&subscription).unwrap();
         assert_eq!(
             serde_json::from_str::<ControlKind>(&json).unwrap(),
             subscription
         );
 
-        let json = serde_json::to_string(&ControlKind::fanout_error("p", "HTTP 403")).unwrap();
+        let json = serde_json::to_string(&ControlKind::fanout_error(
+            ProviderId::from_static("p"),
+            "HTTP 403",
+        ))
+        .unwrap();
         assert!(matches!(
             serde_json::from_str::<ControlKind>(&json).unwrap(),
             ControlKind::ProviderError {

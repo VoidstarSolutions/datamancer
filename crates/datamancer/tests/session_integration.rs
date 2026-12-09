@@ -130,7 +130,7 @@ impl Provider for FakeProvider {
         }
         if let Some(message) = history_error {
             return Err(datamancer::Error::Provider {
-                provider: self.id.to_string(),
+                provider: self.id.clone(),
                 message,
             });
         }
@@ -1003,7 +1003,7 @@ async fn connect_control_does_not_cancel_seed() {
         rx_ts: Timestamp(50),
         seq: Seq(0),
         kind: ControlKind::ProviderConnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
         },
     }))
     .await;
@@ -1248,7 +1248,7 @@ fn connected() -> MarketEvent {
         rx_ts: Timestamp(50),
         seq: Seq(0),
         kind: ControlKind::ProviderConnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
         },
     })
 }
@@ -1408,7 +1408,6 @@ fn subscription_ack() -> MarketEvent {
         rx_ts: Timestamp(60),
         seq: Seq(0),
         kind: ControlKind::SubscriptionChanged {
-            provider: "fake".to_string(),
             instrument: inst("AAPL"),
             kind: EventKind::Trade,
             active: true,

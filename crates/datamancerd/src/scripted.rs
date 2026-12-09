@@ -105,7 +105,7 @@ impl ScriptedProvider {
         self.settings
             .current()
             .ok_or_else(|| Error::ProviderDisabled {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
             })
     }
 }
@@ -162,7 +162,7 @@ impl Provider for ScriptedProvider {
         let symbol = request.instrument.symbol();
         if settings.failing_symbol.as_deref() == Some(symbol) {
             return Err(Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("scripted history failure for {symbol}"),
             });
         }
@@ -257,7 +257,7 @@ async fn emit(
         let Some(current) = settings.current() else {
             if sink
                 .send(control(ControlKind::ProviderDisconnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                     reason: "provider disabled".to_string(),
                     cause: DisconnectCause::Disabled,
                 }))
@@ -271,7 +271,7 @@ async fn emit(
             }
             if sink
                 .send(control(ControlKind::ProviderConnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: ProviderId::from_static(PROVIDER_ID),
                 }))
                 .await
                 .is_err()
@@ -308,14 +308,14 @@ impl LiveHandle for ScriptedLiveHandle {
     async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
         let Some(settings) = self.settings.current() else {
             return Err(Error::ProviderDisabled {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
             });
         };
         tokio::time::sleep(Duration::from_millis(settings.connect_delay_ms)).await;
         let _ = self
             .sink
             .send(control(ControlKind::ProviderConnected {
-                provider: PROVIDER_ID.to_string(),
+                provider: ProviderId::from_static(PROVIDER_ID),
             }))
             .await;
         let task = tokio::spawn(emit(
@@ -436,7 +436,7 @@ mod tests {
         tx.send_replace(None);
         let result = live.subscribe(aapl(), EventKind::Trade).await;
         assert!(
-            matches!(result, Err(Error::ProviderDisabled { ref provider }) if provider == PROVIDER_ID),
+            matches!(result, Err(Error::ProviderDisabled { ref provider }) if provider.as_str() == PROVIDER_ID),
             "expected ProviderDisabled, got {result:?}"
         );
         live.close().await.expect("close");

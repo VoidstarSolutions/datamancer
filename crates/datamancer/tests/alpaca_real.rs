@@ -205,7 +205,9 @@ async fn paper_keys_authenticate_on_the_iex_stream() {
     };
 
     match control.kind {
-        datamancer::ControlKind::ProviderConnected { provider } => assert_eq!(provider, "alpaca"),
+        datamancer::ControlKind::ProviderConnected { provider } => {
+            assert_eq!(provider.as_str(), "alpaca");
+        }
         other => panic!("expected ProviderConnected on the IEX stream, got {other:?}"),
     }
 

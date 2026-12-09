@@ -294,7 +294,7 @@ fn is_split_only_refusal(err: &Error) -> bool {
     matches!(
         err,
         Error::Provider { provider, message }
-            if provider == PROVIDER_ID
+            if provider.as_str() == PROVIDER_ID
                 && message.contains("split-adjusted only")
                 && message.contains("Adjustment::Split")
     )
@@ -423,7 +423,7 @@ fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {
     matches!(
         err,
         Error::Provider { provider, message }
-            if provider == PROVIDER_ID
+            if provider.as_str() == PROVIDER_ID
                 && message.contains(symbol)
                 && message.contains(kind)
                 && message.contains("not served")

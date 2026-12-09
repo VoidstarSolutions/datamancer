@@ -14,8 +14,8 @@ fn subscribe_order(
         .position(|ev| {
             matches!(
                 control(ev),
-                Some(ControlKind::SubscriptionChanged { provider, instrument: i, kind, active: true })
-                    if provider == PROVIDER_ID && i == instrument && *kind == DAILY
+                Some(ControlKind::SubscriptionChanged { instrument: i, kind, active: true })
+                    if i == instrument && *kind == DAILY
             )
         })
         .expect("SubscriptionChanged");
@@ -122,7 +122,7 @@ async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_
         matches!(
             &result,
             Err(Error::Provider { provider, message })
-                if provider == PROVIDER_ID
+                if provider.as_str() == PROVIDER_ID
                     && message.contains("VFIAX")
                     && message.contains("MUTUALFUND")
         ),

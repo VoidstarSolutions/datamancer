@@ -155,7 +155,7 @@ impl Provider for FakeProvider {
                 && ts >= fail
             {
                 return Err(datamancer::Error::Provider {
-                    provider: self.id.to_string(),
+                    provider: self.id.clone(),
                     message: "synthetic mid-fetch failure".to_string(),
                 });
             }

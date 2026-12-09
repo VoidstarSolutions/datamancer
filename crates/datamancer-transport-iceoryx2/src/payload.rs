@@ -9,9 +9,8 @@
 //! `ProviderError`) are **suppressed** here — they ride the diagnostics plane
 //! only — so [`to_pod`] returns `None` for them. `SessionClosing` is a bare tag
 //! routed to [`SymbolId::CONNECTION`]; per-symbol `Gap`/`SubscriptionChanged`/
-//! `MarketDataState` carry their real [`SymbolId`]. The `provider` string on
-//! `Gap` and `SubscriptionChanged` is recovered from the resolved
-//! [`Instrument`] (Alpaca-only), never carried on the hot path.
+//! `MarketDataState` carry their real [`SymbolId`], whose resolved
+//! [`Instrument`] names the provider.
 
 use datamancer_core::{
     Bar, BarInterval, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState,
@@ -339,8 +338,7 @@ fn resolve(resolver: &SymbolResolver, id: SymbolId) -> Result<&Instrument, FromP
 
 /// Reconstruct a logical event from a wire payload, resolving its symbol.
 ///
-/// `rx_ts` is carried through verbatim — never synthesized. The control
-/// `provider` string is recovered from the resolved instrument (Alpaca-only).
+/// `rx_ts` is carried through verbatim — never synthesized.
 ///
 /// # Errors
 ///
@@ -410,20 +408,16 @@ fn control_from_pod(
         x if x == ControlTag::SessionClosing as u8 => ControlKind::SessionClosing,
         x if x == ControlTag::Gap as u8 => {
             let instrument = resolve(resolver, p.symbol)?.clone();
-            let provider = instrument.provider().as_str().to_string();
             ControlKind::Gap {
-                provider,
                 instrument,
                 span: GapSpan::new(Timestamp(p.a), Timestamp(p.b)),
             }
         }
         x if x == ControlTag::SubscriptionChanged as u8 => {
             let instrument = resolve(resolver, p.symbol)?.clone();
-            let provider = instrument.provider().as_str().to_string();
             let kind =
                 tags_to_event_kind(p.sub_kind, p.interval).ok_or(FromPodError::BadDiscriminant)?;
             ControlKind::SubscriptionChanged {
-                provider,
                 instrument,
                 kind,
                 active: p.active != 0,
@@ -538,13 +532,12 @@ mod tests {
     }
 
     #[test]
-    fn gap_control_round_trips_with_provider() {
+    fn gap_control_round_trips() {
         let ev = MarketEvent::Control(Control {
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(9),
             kind: ControlKind::Gap {
-                provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
                 span: GapSpan::new(Timestamp(100), Timestamp(200)),
             },
@@ -559,7 +552,6 @@ mod tests {
             rx_ts: Timestamp(2),
             seq: Seq(9),
             kind: ControlKind::SubscriptionChanged {
-                provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
                 kind: EventKind::Bar(BarInterval::FiveMinute),
                 active: true,
@@ -705,14 +697,14 @@ mod tests {
     fn connection_scoped_controls_are_suppressed() {
         for kind in [
             ControlKind::ProviderConnected {
-                provider: "alpaca".to_string(),
+                provider: ProviderId::from_static("alpaca"),
             },
             ControlKind::ProviderDisconnected {
-                provider: "alpaca".to_string(),
+                provider: ProviderId::from_static("alpaca"),
                 reason: "boom".to_string(),
                 cause: DisconnectCause::Error,
             },
-            ControlKind::subscription_error("alpaca", inst("AAPL"), EventKind::Trade, "oops"),
+            ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
         ] {
             let ev = MarketEvent::Control(Control {
                 source_ts: Timestamp(1),
@@ -732,7 +724,6 @@ mod tests {
             rx_ts: Timestamp(2),
             seq: Seq(3),
             kind: ControlKind::Gap {
-                provider: "alpaca".to_string(),
                 instrument: inst("BTC/USD"),
                 span: GapSpan::new(Timestamp(0), Timestamp(1)),
             },
