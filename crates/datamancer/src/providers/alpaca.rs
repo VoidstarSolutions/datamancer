@@ -98,7 +98,8 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text, to_alpaca_ts,
+    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text,
+    to_alpaca_ts,
 };
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
@@ -482,8 +483,8 @@ impl AlpacaProvider {
     }
 }
 
-/// Whether Alpaca serves `kind` on `surface`; the answer never depends on the
-/// symbol.
+/// Whether Alpaca serves `kind` on `surface` for an Alpaca symbol; the answer
+/// is the same for every one.
 fn serves(kind: EventKind, surface: Surface) -> bool {
     match surface {
         // The equity websocket streams the kinds the subscription list has
@@ -544,7 +545,9 @@ impl Provider for AlpacaProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        let _ = instrument;
+        if AlpacaSymbol::stock(instrument.symbol()).is_none() {
+            return false;
+        }
         serves(kind, surface)
     }
 
@@ -559,12 +562,18 @@ impl Provider for AlpacaProvider {
         request: HistoryRequest,
         sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()> {
+        let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
+            return Err(Error::Provider {
+                provider: ProviderId::from_static(PROVIDER_ID),
+                message: format!("{:?} is not an Alpaca symbol", request.instrument.symbol()),
+            });
+        };
         let rest = self.rest_clients().market_data()?;
         // The REST client above is `None` whenever the settings are, so a
         // missing value here is unreachable; fall back to the default rule
         // rather than fail a fetch the client would otherwise serve.
         let feed = self.resolved_history_feed();
-        fetch_history_via(&rest, request, sink, feed).await
+        fetch_history_via(&rest, symbol, &request, sink, feed).await
     }
 
     async fn latest(
@@ -581,9 +590,12 @@ impl Provider for AlpacaProvider {
         let Some(feed) = snapshot_feed(self.cfg.stream_feed) else {
             return Ok(None);
         };
+        let Some(symbol) = AlpacaSymbol::stock(instrument.symbol()) else {
+            return Ok(None);
+        };
         let rest = self.rest_clients().market_data()?;
         let snap = rest
-            .stock_snapshot(instrument.symbol())
+            .stock_snapshot(symbol.as_str())
             .feed(feed)
             .execute()
             .await
@@ -614,13 +626,16 @@ impl Provider for AlpacaProvider {
     }
 
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
+        let Some(symbol) = AlpacaSymbol::stock(instrument.symbol()) else {
+            return Ok(None);
+        };
         let trading = self.rest_clients().trading()?;
         let asset = trading
-            .get_asset(instrument.symbol())
+            .get_asset(symbol.as_str())
             .await
             .map_err(|e| Error::Provider {
                 provider: ProviderId::from_static(PROVIDER_ID),
-                message: format!("get_asset({}): {e}", instrument.symbol()),
+                message: format!("get_asset({}): {e}", symbol.as_str()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
     }
@@ -966,36 +981,42 @@ fn map_adjustment(adjustment: Adjustment) -> AlpacaAdjustment {
 /// reaching into the last fifteen minutes.
 fn trades_request<'a>(
     rest: &'a MarketDataClient,
-    symbol: &str,
+    symbol: AlpacaSymbol<'_>,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
     feed: RestFeed,
 ) -> StockTradesRequest<'a> {
-    rest.stock_trades(symbol).start(from).end(to).feed(feed)
+    rest.stock_trades(symbol.as_str())
+        .start(from)
+        .end(to)
+        .feed(feed)
 }
 
 /// The historical-quotes request for one window; see [`trades_request`].
 fn quotes_request<'a>(
     rest: &'a MarketDataClient,
-    symbol: &str,
+    symbol: AlpacaSymbol<'_>,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
     feed: RestFeed,
 ) -> StockQuotesRequest<'a> {
-    rest.stock_quotes(symbol).start(from).end(to).feed(feed)
+    rest.stock_quotes(symbol.as_str())
+        .start(from)
+        .end(to)
+        .feed(feed)
 }
 
 /// The historical-bars request for one window; see [`trades_request`].
 fn bars_request<'a>(
     rest: &'a MarketDataClient,
-    symbol: &str,
+    symbol: AlpacaSymbol<'_>,
     timeframe: TimeFrame,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
     adjustment: AlpacaAdjustment,
     feed: RestFeed,
 ) -> StockBarsRequest<'a> {
-    rest.stock_bars(symbol, timeframe)
+    rest.stock_bars(symbol.as_str(), timeframe)
         .start(from)
         .end(to)
         .adjustment(adjustment)
@@ -1004,11 +1025,11 @@ fn bars_request<'a>(
 
 async fn fetch_history_via(
     rest: &MarketDataClient,
-    request: HistoryRequest,
+    symbol: AlpacaSymbol<'_>,
+    request: &HistoryRequest,
     sink: mpsc::Sender<MarketEvent>,
     feed: RestFeed,
 ) -> Result<()> {
-    let symbol = request.instrument.symbol();
     let from = to_alpaca_ts(request.from);
     let to = to_alpaca_ts(request.to);
     let rx = wall_clock_ts();
@@ -1105,7 +1126,9 @@ async fn fetch_history_via(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::providers::alpaca_common::tests::check_applied_sets_report;
+    use crate::providers::alpaca_common::tests::{
+        check_applied_sets_report, check_unshaped_live_symbols_refused,
+    };
     use crate::providers::hub::tests::{fanout_ids, two_routes};
     use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
     use datamancer_core::ErrorOrigin;
@@ -1427,7 +1450,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn support_depends_on_kind_and_surface_never_on_the_symbol() {
+    fn support_depends_on_kind_and_surface_never_on_an_alpaca_symbol() {
         let p = AlpacaProvider::new(AlpacaProviderConfig::default());
         let one = provider_instrument("AAPL");
         let other = provider_instrument("SPY");
@@ -1598,6 +1621,17 @@ pub(super) mod tests {
         handle.close().await.expect("close while parked");
     }
 
+    /// See [`check_unshaped_live_symbols_refused`].
+    #[tokio::test]
+    async fn a_live_subscription_to_a_symbol_that_is_not_alpaca_shaped_is_refused() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            credentials: CredentialsSource::Watch(rx),
+            ..Default::default()
+        });
+        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID).await;
+    }
+
     #[tokio::test]
     async fn missing_rest_credentials_are_unauthenticated() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
@@ -1623,6 +1657,45 @@ pub(super) mod tests {
             .await
             .expect_err("no credentials, no market-data client");
         assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
+    }
+
+    /// A symbol that is not Alpaca-shaped never reaches a request: these
+    /// would put a path traversal into `v2/assets/{symbol}` or
+    /// `v2/stocks/{symbol}/...`. With no credentials an asked REST call
+    /// answers `Unauthenticated`, so another answer shows none was made.
+    #[tokio::test]
+    async fn a_symbol_that_is_not_alpaca_shaped_makes_no_request() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            credentials: CredentialsSource::Watch(rx),
+            ..Default::default()
+        });
+        for symbol in ["../account", "AAPL/../../account", "."] {
+            let instrument = provider_instrument(symbol);
+            let found = p.capabilities(&instrument).await;
+            assert!(
+                matches!(found, Ok(None)),
+                "capabilities({symbol}): {found:?}"
+            );
+            let latest = p.latest(&instrument, EventKind::Trade).await;
+            assert!(matches!(latest, Ok(None)), "latest({symbol}): {latest:?}");
+            let (sink, _events) = tokio::sync::mpsc::channel(8);
+            let request = HistoryRequest {
+                instrument,
+                kind: EventKind::Trade,
+                from: Timestamp(0),
+                to: Timestamp(1),
+                adjustment: datamancer_core::Adjustment::default(),
+            };
+            let err = p
+                .fetch_history(request, sink)
+                .await
+                .expect_err("a refused symbol is no history");
+            assert!(
+                matches!(&err, Error::Provider { message, .. } if message.contains("not an Alpaca symbol")),
+                "fetch_history({symbol}): {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1725,9 +1798,10 @@ pub(super) mod tests {
         let from = jiff::Timestamp::from_second(1_704_200_000).unwrap();
         let to = jiff::Timestamp::from_second(1_704_300_000).unwrap();
 
+        let aapl = AlpacaSymbol::stock("AAPL").expect("an Alpaca symbol");
         let bars = serde_json::to_value(bars_request(
             &rest,
-            "AAPL",
+            aapl,
             TimeFrame::ONE_DAY,
             from,
             to,
@@ -1739,11 +1813,11 @@ pub(super) mod tests {
         assert_eq!(bars["adjustment"], "all", "{bars}");
 
         let trades =
-            serde_json::to_value(trades_request(&rest, "AAPL", from, to, RestFeed::SIP)).unwrap();
+            serde_json::to_value(trades_request(&rest, aapl, from, to, RestFeed::SIP)).unwrap();
         assert_eq!(trades["feed"], "sip", "{trades}");
 
         let quotes =
-            serde_json::to_value(quotes_request(&rest, "AAPL", from, to, RestFeed::IEX)).unwrap();
+            serde_json::to_value(quotes_request(&rest, aapl, from, to, RestFeed::IEX)).unwrap();
         assert_eq!(quotes["feed"], "iex", "{quotes}");
     }
 
@@ -2104,6 +2178,40 @@ pub(super) mod tests {
                 state,
             )
             .await;
+        }
+    }
+
+    /// `supports` promises history only for a symbol `fetch_history` serves:
+    /// a symbol that is not an Alpaca stock symbol, a crypto pair among
+    /// them, is refused on both surfaces.
+    #[tokio::test]
+    async fn history_support_matches_fetch_history_for_a_symbol_that_is_not_a_stock_symbol() {
+        let p = AlpacaProvider::new(AlpacaProviderConfig::default());
+        for symbol in ["../account", "A B", "BTC/USD"] {
+            let instrument = provider_instrument(symbol);
+            for surface in [Surface::Live, Surface::History] {
+                assert!(
+                    !p.supports(&instrument, EventKind::Trade, surface),
+                    "{symbol}: {surface} promised"
+                );
+            }
+            let (sink, _events) = tokio::sync::mpsc::channel(8);
+            let served = p
+                .fetch_history(
+                    HistoryRequest {
+                        instrument,
+                        kind: EventKind::Trade,
+                        from: Timestamp(0),
+                        to: Timestamp(1),
+                        adjustment: datamancer_core::Adjustment::default(),
+                    },
+                    sink,
+                )
+                .await;
+            assert!(
+                matches!(served, Err(Error::Provider { .. })),
+                "{symbol}: {served:?}"
+            );
         }
     }
 }

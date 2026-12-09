@@ -53,7 +53,7 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaStream, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text,
+    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text,
 };
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
@@ -346,9 +346,10 @@ impl Provider for AlpacaCryptoProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        let _ = instrument;
         match surface {
-            Surface::Live => SymbolLists::carries(kind),
+            Surface::Live => {
+                AlpacaSymbol::pair(instrument.symbol()).is_some() && SymbolLists::carries(kind)
+            }
             // No historical surface is wired yet: `oxidized_alpaca` exposes only
             // `crypto_latest_*`, not the historical crypto trade/quote
             // endpoints, and `fetch_history` below errors unconditionally.
@@ -379,21 +380,23 @@ impl Provider for AlpacaCryptoProvider {
         instrument: &Instrument,
         kind: EventKind,
     ) -> Result<Option<MarketEvent>> {
+        let Some(symbol) = AlpacaSymbol::pair(instrument.symbol()) else {
+            return Ok(None);
+        };
         let rest = self.refresh_rest().market_data()?;
         let venue = self
             .cfg
             .settings
             .current()
             .map_or(AlpacaCryptoVenue::Us, |s| s.venue);
-        let symbol = instrument.symbol();
         let mut snaps = rest
-            .crypto_snapshots(&[symbol], venue_location(venue))
+            .crypto_snapshots(&[symbol.as_str()], venue_location(venue))
             .await
             .map_err(|e| Error::Provider {
                 provider: ProviderId::from_static(PROVIDER_ID),
                 message: format!("crypto_snapshots: {e}"),
             })?;
-        let Some(snap) = snaps.remove(symbol) else {
+        let Some(snap) = snaps.remove(symbol.as_str()) else {
             return Ok(None);
         };
         Ok(crypto_snapshot_to_event(
@@ -420,13 +423,16 @@ impl Provider for AlpacaCryptoProvider {
     }
 
     async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
+        let Some(symbol) = AlpacaSymbol::pair(instrument.symbol()) else {
+            return Ok(None);
+        };
         let trading = self.refresh_rest().trading()?;
         let asset = trading
-            .get_asset(instrument.symbol())
+            .get_asset(symbol.as_str())
             .await
             .map_err(|e| Error::Provider {
                 provider: ProviderId::from_static(PROVIDER_ID),
-                message: format!("get_asset({}): {e}", instrument.symbol()),
+                message: format!("get_asset({}): {e}", symbol.as_str()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
     }
@@ -678,7 +684,9 @@ fn crypto_snapshot_to_event(
 mod tests {
     use super::*;
     use crate::providers::alpaca::tests::server_error;
-    use crate::providers::alpaca_common::tests::check_applied_sets_report;
+    use crate::providers::alpaca_common::tests::{
+        check_applied_sets_report, check_unshaped_live_symbols_refused,
+    };
     use crate::providers::hub::tests::{fanout_ids, two_routes};
     use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
     use oxidized_alpaca::streaming::StreamErrorCode;
@@ -766,6 +774,30 @@ mod tests {
         }
     }
 
+    /// The crypto feed serves pairs only: a stock symbol is not one of its
+    /// instruments, so no kind is promised for it.
+    #[test]
+    fn a_stock_symbol_is_not_supported() {
+        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig::default());
+        let stock = provider_instrument("AAPL");
+        for kind in EventKind::enumerate() {
+            for surface in [Surface::Live, Surface::History] {
+                assert!(!p.supports(&stock, kind, surface), "{kind:?} on {surface}");
+            }
+        }
+    }
+
+    /// See [`check_unshaped_live_symbols_refused`].
+    #[tokio::test]
+    async fn a_live_subscription_to_a_symbol_that_is_not_alpaca_shaped_is_refused() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+            credentials: CredentialsSource::Watch(rx),
+            ..Default::default()
+        });
+        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID).await;
+    }
+
     #[tokio::test]
     async fn missing_rest_credentials_are_unauthenticated() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
@@ -783,6 +815,44 @@ mod tests {
             .await
             .expect_err("no credentials, no market-data client");
         assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
+    }
+
+    /// A symbol that is not Alpaca-shaped never reaches `v2/assets/{symbol}`.
+    /// With no credentials an asked lookup answers `Unauthenticated`, so
+    /// another answer shows no request was made.
+    #[tokio::test]
+    async fn a_symbol_that_is_not_alpaca_shaped_makes_no_asset_lookup() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+            credentials: CredentialsSource::Watch(rx),
+            ..Default::default()
+        });
+        for symbol in ["../account", "AAPL/../../account", "."] {
+            let found = p.capabilities(&provider_instrument(symbol)).await;
+            assert!(
+                matches!(found, Ok(None)),
+                "capabilities({symbol}): {found:?}"
+            );
+        }
+    }
+
+    /// A symbol that is not Alpaca-shaped (the stream's wildcard `*`, or one
+    /// carrying a query separator) never reaches `crypto_snapshots`. With no
+    /// credentials an asked snapshot answers `Unauthenticated`, so another
+    /// answer shows none was made.
+    #[tokio::test]
+    async fn a_symbol_that_is_not_alpaca_shaped_makes_no_snapshot_request() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+            credentials: CredentialsSource::Watch(rx),
+            ..Default::default()
+        });
+        for symbol in ["*", "a&b"] {
+            let latest = p
+                .latest(&provider_instrument(symbol), EventKind::Trade)
+                .await;
+            assert!(matches!(latest, Ok(None)), "latest({symbol}): {latest:?}");
+        }
     }
 
     #[test]
