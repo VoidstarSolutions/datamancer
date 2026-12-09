@@ -88,12 +88,16 @@ pub enum Request {
     /// Store (create or rotate) credentials for a configured provider.
     /// UDS-only, peer-cred gated; a configured provider hot-applies.
     SetCredentials {
-        provider: String,
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
         credentials: datamancer_core::ProviderCredentials,
     },
     /// Read the stored credentials (the trade app reuses the same keys for
     /// its own trading connections — the daemon is the one copy).
-    GetCredentials { provider: String },
+    GetCredentials {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Remove stored credentials and withdraw the running provider's
     /// credentials, whether they came from the store or from the
     /// environment: its stream ends as unauthenticated and it parks until
@@ -109,7 +113,10 @@ pub enum Request {
     /// account type is set, a provider that is still configured takes it
     /// at the daemon's next start, since the store is then empty; unset
     /// those too.
-    ClearCredentials { provider: String },
+    ClearCredentials {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Return the daemon's current config (TOML as JSON) plus whether it
     /// takes a restart to fully apply: a cold-classified field differs from
     /// the boot-applied config, or an `always_on` startup session skipped at
@@ -120,14 +127,18 @@ pub enum Request {
     /// unknown fields are rejected with `unknown_config_field`. UDS-only,
     /// peer-cred gated; applies live and persists atomically.
     ConfigureProvider {
-        provider: String,
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
         #[serde(default)]
         settings: serde_json::Value,
     },
     /// Disable a compiled-in provider (its section is removed from the
     /// persisted config; stored credentials are untouched). UDS-only,
     /// peer-cred gated; applies live.
-    RemoveProvider { provider: String },
+    RemoveProvider {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Graceful, deliberate daemon stop (the full drain path). UDS-only,
     /// peer-cred gated.
     Shutdown,
@@ -654,7 +665,7 @@ mod tests {
                 provider,
                 credentials,
             } => {
-                assert_eq!(provider, "alpaca");
+                assert_eq!(provider.as_str(), "alpaca");
                 assert!(matches!(
                     credentials,
                     ProviderCredentials::ApiKeyPair { .. }
@@ -672,6 +683,21 @@ mod tests {
         let clear: Request =
             serde_json::from_str(r#"{"op":"clear-credentials","provider":"alpaca"}"#).unwrap();
         assert!(matches!(clear, Request::ClearCredentials { .. }));
+    }
+
+    /// Every admin op carries a typed provider id: a malformed one fails the
+    /// decode, which the daemon answers `bad_request`.
+    #[test]
+    fn admin_ops_refuse_a_malformed_provider_id() {
+        for line in [
+            r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#,
+            r#"{"op":"get-credentials","provider":"Alpaca"}"#,
+            r#"{"op":"clear-credentials","provider":""}"#,
+            r#"{"op":"configure-provider","provider":"-alpaca","settings":{}}"#,
+            r#"{"op":"remove-provider","provider":"al paca"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -804,7 +830,7 @@ mod tests {
         .expect("de");
         match &cfg {
             Request::ConfigureProvider { provider, settings } => {
-                assert_eq!(provider, "alpaca");
+                assert_eq!(provider.as_str(), "alpaca");
                 assert_eq!(settings["account_type"], "live");
             }
             other => panic!("wrong variant: {other:?}"),

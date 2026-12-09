@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle, MarketDataState,
-    MarketEvent, ProviderId, Result, Surface, Timestamp,
+    MarketEvent, Result, Surface, Timestamp,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -774,7 +774,7 @@ impl Poller {
         let text = err.to_string();
         if route.failing.replace(kind).is_none() {
             tracing::warn!(
-                provider = PROVIDER_ID,
+                provider = %PROVIDER_ID,
                 symbol = instrument.symbol(),
                 error = %text,
                 "symbol failing"
@@ -805,7 +805,7 @@ impl Poller {
         route.pending = None;
         if route.failing.take().is_some() {
             tracing::info!(
-                provider = PROVIDER_ID,
+                provider = %PROVIDER_ID,
                 symbol = instrument.symbol(),
                 "symbol recovered"
             );
@@ -831,7 +831,7 @@ impl Poller {
     async fn connected(&mut self) {
         self.failed_rounds = 0;
         if matches!(self.link, Link::Down(_)) {
-            tracing::info!(provider = PROVIDER_ID, "provider back up");
+            tracing::info!(provider = %PROVIDER_ID, "provider back up");
         }
         self.link = Link::Connected;
         let routed = self.routed_owners();
@@ -843,7 +843,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderConnected {
-                    provider: ProviderId::from_static(PROVIDER_ID),
+                    provider: PROVIDER_ID,
                 }))
                 .await;
         }
@@ -857,9 +857,9 @@ impl Poller {
             return;
         }
         if cause == DisconnectCause::Error {
-            tracing::warn!(provider = PROVIDER_ID, %reason, "provider down");
+            tracing::warn!(provider = %PROVIDER_ID, %reason, "provider down");
         } else {
-            tracing::info!(provider = PROVIDER_ID, ?cause, "provider down");
+            tracing::info!(provider = %PROVIDER_ID, ?cause, "provider down");
         }
         self.link = Link::Down(cause);
         let routed = self.routed_owners();
@@ -873,7 +873,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderDisconnected {
-                    provider: ProviderId::from_static(PROVIDER_ID),
+                    provider: PROVIDER_ID,
                     reason: reason.clone(),
                     cause,
                 }))

@@ -107,14 +107,14 @@ use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// Stable provider identifier for the Alpaca-backed provider.
-pub const PROVIDER_ID: &str = "alpaca";
+pub const PROVIDER_ID: ProviderId = ProviderId::from_static("alpaca");
 
 /// Construct an `Instrument` rooted at this provider. An instrument is the
 /// provider and its symbol; the asset class is catalog metadata, set on the
 /// catalog entry ([`equity_metadata`]).
 #[cfg(test)]
 fn provider_instrument(symbol: &'static str) -> Instrument {
-    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
+    Instrument::from_static(PROVIDER_ID, symbol)
 }
 
 /// Order types Alpaca accepts for a fractional equity order (provider policy;
@@ -193,7 +193,7 @@ fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentM
 /// ([`asset_metadata`]) and its symbol is well formed.
 fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
     let metadata = asset_metadata(asset)?;
-    let instrument = instrument_from_text(PROVIDER_ID, &asset.symbol)?;
+    let instrument = instrument_from_text(&PROVIDER_ID, &asset.symbol)?;
     Some(InstrumentEntry::new(instrument, metadata))
 }
 
@@ -505,7 +505,7 @@ fn serves(kind: EventKind, surface: Surface) -> bool {
 #[async_trait]
 impl Provider for AlpacaProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::from_static(PROVIDER_ID)
+        PROVIDER_ID
     }
 
     fn enabled(&self) -> bool {
@@ -564,7 +564,7 @@ impl Provider for AlpacaProvider {
     ) -> Result<()> {
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
             return Err(Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("{:?} is not an Alpaca symbol", request.instrument.symbol()),
             });
         };
@@ -600,7 +600,7 @@ impl Provider for AlpacaProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("stock_snapshot: {e}"),
             })?;
         Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts()))
@@ -619,7 +619,7 @@ impl Provider for AlpacaProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("list_assets: {e}"),
             })?;
         Ok(assets_to_entries(&assets))
@@ -634,7 +634,7 @@ impl Provider for AlpacaProvider {
             .get_asset(symbol.as_str())
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("get_asset({}): {e}", symbol.as_str()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
@@ -681,7 +681,7 @@ impl StockConnector {
 }
 
 impl Connector for StockConnector {
-    const PROVIDER_ID: &'static str = PROVIDER_ID;
+    const PROVIDER_ID: ProviderId = PROVIDER_ID;
     type Settings = AlpacaSettings;
     type Upstream = AlpacaUpstream<StreamingStockClient>;
 
@@ -695,7 +695,7 @@ impl Connector for StockConnector {
         // type it sees is `STREAM_ACCOUNT_TYPE` (the production data host);
         // the configured account type only picks which env pair `Env` reads.
         tracing::info!(
-            provider = PROVIDER_ID,
+            provider = %PROVIDER_ID,
             url = stream_url(self.stream_feed),
             account_type = ?settings.account_type,
             "connecting to the market-data stream"
@@ -804,7 +804,7 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
             rx_ts: rx,
             seq: Seq(0),
             kind: ControlKind::fanout_error(
-                ProviderId::from_static(PROVIDER_ID),
+                PROVIDER_ID,
                 format!("{:?}: {}", err.code, err.message),
             ),
         })],
@@ -816,7 +816,7 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
 
 fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
     Some(Trade {
-        instrument: instrument_from_text(PROVIDER_ID, &t.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &t.symbol)?,
         source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -827,7 +827,7 @@ fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
 
 fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
     Some(Quote {
-        instrument: instrument_from_text(PROVIDER_ID, &q.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &q.symbol)?,
         source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -859,7 +859,7 @@ fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -
 
 fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
     Some(Bar {
-        instrument: instrument_from_text(PROVIDER_ID, &b.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &b.symbol)?,
         interval,
         source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
@@ -1039,7 +1039,7 @@ async fn fetch_history_via(
                 .execute()
                 .await
                 .map_err(|e| Error::Provider {
-                    provider: ProviderId::from_static(PROVIDER_ID),
+                    provider: PROVIDER_ID,
                     message: format!("stock_trades: {e}"),
                 })?;
             for t in trades {
@@ -1061,7 +1061,7 @@ async fn fetch_history_via(
                 .execute()
                 .await
                 .map_err(|e| Error::Provider {
-                    provider: ProviderId::from_static(PROVIDER_ID),
+                    provider: PROVIDER_ID,
                     message: format!("stock_quotes: {e}"),
                 })?;
             for q in &quotes {
@@ -1098,7 +1098,7 @@ async fn fetch_history_via(
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("stock_bars: {e}"),
             })?;
             for b in bars {
@@ -1362,7 +1362,7 @@ pub(super) mod tests {
                     },
                 ..
             }) => {
-                assert_eq!(provider.as_str(), PROVIDER_ID);
+                assert_eq!(provider, &PROVIDER_ID);
                 assert!(message.contains("invalid"), "msg={message:?}");
             }
             other => panic!("expected ProviderError control, got {other:?}"),
@@ -1934,7 +1934,7 @@ pub(super) mod tests {
         let symbols: Vec<&str> = entries.iter().map(|e| e.instrument.symbol()).collect();
         assert_eq!(symbols, vec!["AAPL", "SPY"]);
         for e in &entries {
-            assert_eq!(e.instrument.provider().as_str(), PROVIDER_ID);
+            assert_eq!(e.instrument.provider(), &PROVIDER_ID);
             assert_eq!(e.metadata.asset_class, Some(AssetClass::Equity));
         }
     }

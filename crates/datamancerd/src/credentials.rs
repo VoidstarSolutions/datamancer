@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datamancer::providers::AccountType;
-use datamancer::{AlpacaCredentials, CredentialsSource};
+use datamancer::{AlpacaCredentials, CredentialsSource, ProviderId};
 use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
 use tokio::sync::watch;
@@ -29,14 +29,14 @@ pub(crate) fn privileged_op_permitted(peer_uid: Option<u32>, own_euid: u32) -> b
 /// configured provider (the hot-apply seam — providers hold the receivers).
 pub(crate) struct CredentialHub {
     store: Arc<CredentialStore>,
-    senders: HashMap<String, watch::Sender<Option<AlpacaCredentials>>>,
+    senders: HashMap<ProviderId, watch::Sender<Option<AlpacaCredentials>>>,
     /// Per-provider op serialization (same keys as `senders`). `set` and
     /// `clear` hold the provider's lock across the store write **and** the
     /// watch `send_replace`, so concurrent mutations for one provider can't
     /// interleave persist and apply (store ending on B while the live watch
     /// ends on A). `get` stays lock-free: it is a single atomic-enough store
     /// read and never touches the watch.
-    locks: HashMap<String, tokio::sync::Mutex<()>>,
+    locks: HashMap<ProviderId, tokio::sync::Mutex<()>>,
 }
 
 /// The Alpaca shape of a wire credential; `None` for any other shape (both
@@ -81,23 +81,23 @@ impl CredentialHub {
     /// before the async control surface exists.
     pub(crate) fn with_store(
         store: CredentialStore,
-        provider_ids: &[&str],
-    ) -> (Self, HashMap<String, CredentialsSource>) {
+        provider_ids: &[ProviderId],
+    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
-        for &id in provider_ids {
-            locks.insert(id.to_string(), tokio::sync::Mutex::new(()));
-            let seed = match store.get(id) {
+        for id in provider_ids {
+            locks.insert(id.clone(), tokio::sync::Mutex::new(()));
+            let seed = match store.get(id.as_str()) {
                 Ok(stored) => stored.as_ref().and_then(to_alpaca),
                 Err(e) => {
-                    tracing::warn!(provider = id, error = %e, "credential store read failed at bootstrap; provider starts unprovisioned");
+                    tracing::warn!(provider = %id, error = %e, "credential store read failed at bootstrap; provider starts unprovisioned");
                     None
                 }
             };
             let (tx, rx) = watch::channel(seed);
-            senders.insert(id.to_string(), tx);
-            sources.insert(id.to_string(), CredentialsSource::Watch(rx));
+            senders.insert(id.clone(), tx);
+            sources.insert(id.clone(), CredentialsSource::Watch(rx));
         }
         (
             Self {
@@ -120,30 +120,30 @@ impl CredentialHub {
     ///
     /// [`DaemonError::CredentialStore`] when no backend is available.
     pub(crate) fn bootstrap(
-        all_ids: &[&str],
-        env_fallback: &[(&str, AccountType)],
-    ) -> Result<(Arc<Self>, HashMap<String, CredentialsSource>)> {
+        all_ids: &[ProviderId],
+        env_fallback: &[(ProviderId, AccountType)],
+    ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
         let store = CredentialStore::open_default().map_err(DaemonError::CredentialStore)?;
         tracing::info!(backend = store.backend_name(), "credential store opened");
         let (hub, sources) = Self::with_store(store, all_ids);
-        for &(id, account_type) in env_fallback {
+        for (id, account_type) in env_fallback {
             let Some(sender) = hub.senders.get(id) else {
                 continue;
             };
             if sender.borrow().is_some() {
-                tracing::info!(provider = id, "credentials loaded from the store");
+                tracing::info!(provider = %id, "credentials loaded from the store");
                 continue;
             }
-            if let Some(env) = env_credentials(account_type) {
+            if let Some(env) = env_credentials(*account_type) {
                 tracing::warn!(
-                    provider = id,
+                    provider = %id,
                     "credentials loaded from environment variables (deprecated); provision via \
                      set-credentials — env fallback will be removed once the broker is proven"
                 );
                 sender.send_replace(Some(env));
             } else {
                 tracing::warn!(
-                    provider = id,
+                    provider = %id,
                     "no credentials at start (store empty, env unset); provider parks until \
                      set-credentials — subscribes will fail until then"
                 );
@@ -160,14 +160,17 @@ impl CredentialHub {
     /// Store (create or rotate) credentials for `provider`, then hot-apply
     /// them on the provider's watch. Persist-then-apply: a store failure
     /// leaves the running provider untouched.
-    pub(crate) async fn set(&self, provider: &str, creds: ProviderCredentials) -> Reply {
+    pub(crate) async fn set(&self, provider: &ProviderId, creds: ProviderCredentials) -> Reply {
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
         let Some(alpaca) = to_alpaca(&creds) else {
             return Reply::error(
                 codes::BAD_REQUEST,
-                format!("provider {provider:?} takes an api_key_pair credential"),
+                format!(
+                    "provider {:?} takes an api_key_pair credential",
+                    provider.as_str()
+                ),
             );
         };
         self.persist_then_apply(
@@ -184,17 +187,17 @@ impl CredentialHub {
     /// single source of truth — never the watch). Deliberately lock-free
     /// (see `locks`): a single store read is atomic enough, and a get racing
     /// a set legitimately observes either side of it.
-    pub(crate) async fn get(&self, provider: &str) -> Reply {
+    pub(crate) async fn get(&self, provider: &ProviderId) -> Reply {
         if !self.senders.contains_key(provider) {
             return unknown_provider(provider);
         }
         let store = Arc::clone(&self.store);
-        let id = provider.to_string();
-        match tokio::task::spawn_blocking(move || store.get(&id)).await {
+        let id = provider.clone();
+        match tokio::task::spawn_blocking(move || store.get(id.as_str())).await {
             Ok(Ok(Some(creds))) => Reply::credentials(creds),
             Ok(Ok(None)) => Reply::error(
                 codes::CREDENTIALS_MISSING,
-                format!("no stored credentials for provider {provider:?}"),
+                format!("no stored credentials for provider {:?}", provider.as_str()),
             ),
             Ok(Err(e)) => backend_error(&e),
             Err(e) => Reply::error(codes::INTERNAL, format!("credential task failed: {e}")),
@@ -206,7 +209,7 @@ impl CredentialHub {
     /// unauthenticated and parks until `set-credentials` delivers a pair.
     /// Persist-then-apply, as `set`: a store failure leaves the running
     /// provider untouched.
-    pub(crate) async fn clear(&self, provider: &str) -> Reply {
+    pub(crate) async fn clear(&self, provider: &ProviderId) -> Reply {
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
@@ -227,7 +230,7 @@ impl CredentialHub {
     /// on one value and the live watch on another.
     async fn persist_then_apply(
         &self,
-        provider: &str,
+        provider: &ProviderId,
         sender: &watch::Sender<Option<AlpacaCredentials>>,
         persist: impl FnOnce(&CredentialStore, &str) -> std::result::Result<(), CredentialError>
         + Send
@@ -237,11 +240,11 @@ impl CredentialHub {
     ) -> Reply {
         let _op_guard = self.locks[provider].lock().await;
         let store = Arc::clone(&self.store);
-        let id = provider.to_string();
-        match tokio::task::spawn_blocking(move || persist(&store, &id)).await {
+        let id = provider.clone();
+        match tokio::task::spawn_blocking(move || persist(&store, id.as_str())).await {
             Ok(Ok(())) => {
                 sender.send_replace(apply);
-                tracing::info!(provider, "{applied}");
+                tracing::info!(%provider, "{applied}");
                 Reply::ok()
             }
             Ok(Err(e)) => backend_error(&e),
@@ -250,16 +253,17 @@ impl CredentialHub {
     }
 }
 
-fn unknown_provider(provider: &str) -> Reply {
+fn unknown_provider(provider: &ProviderId) -> Reply {
     Reply::error(
         codes::UNKNOWN_PROVIDER,
-        format!("no configured provider {provider:?}"),
+        format!("no configured provider {:?}", provider.as_str()),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datamancer::providers::alpaca;
     use datamancer_core::ProviderCredentials;
 
     // The peer-cred gate is Unix-only (Windows uses the pipe owner DACL).
@@ -277,9 +281,9 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
         ));
-        let (hub, sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
         // Watch seeded None (no stored creds; `with_store` never reads env).
-        let src = sources.get("alpaca").unwrap().clone();
+        let src = sources.get(&alpaca::PROVIDER_ID).unwrap().clone();
         let mut rx = match &src {
             datamancer::CredentialsSource::Watch(rx) => rx.clone(),
             other => panic!("expected Watch source, got {other:?}"),
@@ -290,7 +294,7 @@ mod tests {
             key_id: "AKID".to_string(),
             secret: "s".to_string(),
         };
-        let reply = hub.set("alpaca", creds.clone()).await;
+        let reply = hub.set(&alpaca::PROVIDER_ID, creds.clone()).await;
         assert!(reply.ok, "set failed: {reply:?}");
         // Hot-apply: the provider-side watch sees the new value.
         assert_eq!(
@@ -298,13 +302,13 @@ mod tests {
             Some("AKID".to_string())
         );
         // get round-trips from the STORE (single source of truth).
-        let got = hub.get("alpaca").await;
+        let got = hub.get(&alpaca::PROVIDER_ID).await;
         assert_eq!(got.credentials, Some(creds));
         // clear: store emptied, and the running provider's watch withdrawn.
         rx.mark_unchanged();
-        assert!(hub.clear("alpaca").await.ok);
+        assert!(hub.clear(&alpaca::PROVIDER_ID).await.ok);
         assert_eq!(
-            hub.get("alpaca").await.code.as_deref(),
+            hub.get(&alpaca::PROVIDER_ID).await.code.as_deref(),
             Some("credentials_missing")
         );
         assert!(
@@ -356,17 +360,18 @@ mod tests {
     #[tokio::test]
     async fn hub_clear_that_fails_to_persist_leaves_the_watch_alone() {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(ClearFails));
-        let (hub, sources) = CredentialHub::with_store(store, &["alpaca"]);
-        let datamancer::CredentialsSource::Watch(mut rx) = sources["alpaca"].clone() else {
+        let (hub, sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
+        let datamancer::CredentialsSource::Watch(mut rx) = sources[&alpaca::PROVIDER_ID].clone()
+        else {
             panic!("expected a Watch source");
         };
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
             secret: "s".to_string(),
         };
-        assert!(hub.set("alpaca", creds).await.ok);
+        assert!(hub.set(&alpaca::PROVIDER_ID, creds).await.ok);
         rx.mark_unchanged();
-        let reply = hub.clear("alpaca").await;
+        let reply = hub.clear(&alpaca::PROVIDER_ID).await;
         assert_eq!(
             reply.code.as_deref(),
             Some("credential_backend_unavailable"),
@@ -385,13 +390,16 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, _sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "k".to_string(),
             secret: "s".to_string(),
         };
         assert_eq!(
-            hub.set("nope", creds).await.code.as_deref(),
+            hub.set(&ProviderId::from_static("nope"), creds)
+                .await
+                .code
+                .as_deref(),
             Some("unknown_provider")
         );
         let gateway = ProviderCredentials::Gateway {
@@ -400,7 +408,7 @@ mod tests {
             client_id: 1,
         };
         assert_eq!(
-            hub.set("alpaca", gateway).await.code.as_deref(),
+            hub.set(&alpaca::PROVIDER_ID, gateway).await.code.as_deref(),
             Some("bad_request")
         );
     }

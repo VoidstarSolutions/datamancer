@@ -177,7 +177,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     // Disabled.
     handle
         .configure_provider(
-            "alpaca-crypto",
+            &datamancer_core::ProviderId::from_static("alpaca-crypto"),
             serde_json::json!({"account_type": "paper"}),
         )
         .await

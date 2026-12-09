@@ -196,7 +196,7 @@ pub(super) trait Upstream: Send {
 /// [`HubSources`]; how a failure reads is the failure type's own.
 pub(super) trait Connector: Send + Sync + 'static {
     /// The provider id stamped on every control and error the hub emits.
-    const PROVIDER_ID: &'static str;
+    const PROVIDER_ID: ProviderId;
     /// The runtime settings a connect reads.
     type Settings: Clone + Send + Sync + 'static;
     /// The connected upstream; its `Failure` is what a failed connect
@@ -703,7 +703,7 @@ impl<C: Connector> Hub<C> {
                 broadcast_control(
                     &self.routes,
                     ControlKind::ProviderConnected {
-                        provider: ProviderId::from_static(C::PROVIDER_ID),
+                        provider: C::PROVIDER_ID,
                     },
                 )
                 .await;
@@ -834,14 +834,14 @@ impl<C: Connector> Hub<C> {
         } = &ending
         {
             tracing::warn!(
-                provider = C::PROVIDER_ID,
+                provider = %C::PROVIDER_ID,
                 ?failure,
                 error = %chain,
                 "{}",
                 point.log_message()
             );
         } else {
-            tracing::info!(provider = C::PROVIDER_ID, "{reason}; reconnecting");
+            tracing::info!(provider = %C::PROVIDER_ID, "{reason}; reconnecting");
         }
         self.broadcast_disconnected(cause, reason).await;
         if let Some(upstream) = upstream {
@@ -880,7 +880,7 @@ impl<C: Connector> Hub<C> {
         broadcast_control(
             &self.routes,
             ControlKind::ProviderDisconnected {
-                provider: ProviderId::from_static(C::PROVIDER_ID),
+                provider: C::PROVIDER_ID,
                 reason,
                 cause,
             },
@@ -911,7 +911,7 @@ impl<C: Connector> Hub<C> {
         if let Some((cause, reason)) = why.announcement()
             && self.routes_heard != Some(cause)
         {
-            tracing::info!(provider = C::PROVIDER_ID, "{reason}");
+            tracing::info!(provider = %C::PROVIDER_ID, "{reason}");
             self.broadcast_disconnected(cause, reason.to_string()).await;
         }
         loop {
@@ -960,7 +960,7 @@ impl<C: Connector> Hub<C> {
     async fn handle_disconnected_command(&mut self, cmd: HubCommand, why: Disconnected) {
         match cmd {
             HubCommand::Subscribe { ack, .. } => {
-                let _ = ack.send(Err(why.refusal(ProviderId::from_static(C::PROVIDER_ID))));
+                let _ = ack.send(Err(why.refusal(C::PROVIDER_ID)));
             }
             HubCommand::Unsubscribe {
                 instrument,
@@ -1022,7 +1022,7 @@ fn event_route_key(ev: &MarketEvent) -> Option<(Instrument, EventKind)> {
 /// The error a subscribe or unsubscribe is answered with when the upstream
 /// refuses `what`.
 fn ack_error<C: Connector>(what: &str, failure: &FailureOf<C>) -> Error {
-    let provider = ProviderId::from_static(C::PROVIDER_ID);
+    let provider = C::PROVIDER_ID;
     let message = format!("{what}: {}", error_chain(failure));
     match failure.classify() {
         StreamFailure::Unauthenticated => Error::Unauthenticated { provider, message },
@@ -1128,7 +1128,7 @@ async fn subscribe_route<C: Connector>(
     broadcast_control_to(
         route,
         ControlKind::ProviderConnected {
-            provider: ProviderId::from_static(C::PROVIDER_ID),
+            provider: C::PROVIDER_ID,
         },
     )
     .await;
@@ -1207,11 +1207,7 @@ async fn broadcast_control(routes: &Routes, kind: ControlKind) {
 /// Fan one provider error out to every active sink, every copy carrying the
 /// same fresh fan-out id.
 async fn broadcast_error<C: Connector>(routes: &Routes, message: String) {
-    broadcast_control(
-        routes,
-        ControlKind::fanout_error(ProviderId::from_static(C::PROVIDER_ID), message),
-    )
-    .await;
+    broadcast_control(routes, ControlKind::fanout_error(C::PROVIDER_ID, message)).await;
 }
 
 /// Send a control to one sink, if present.
@@ -1469,7 +1465,7 @@ pub(super) mod tests {
     }
 
     impl Connector for FakeConnector {
-        const PROVIDER_ID: &'static str = "fake";
+        const PROVIDER_ID: ProviderId = ProviderId::from_static("fake");
         type Settings = ();
         type Upstream = FakeUpstream;
 
@@ -1521,7 +1517,7 @@ pub(super) mod tests {
     }
 
     fn instrument(symbol: &str) -> Instrument {
-        Instrument::new(ProviderId::from_static(FakeConnector::PROVIDER_ID), symbol).unwrap()
+        Instrument::new(FakeConnector::PROVIDER_ID, symbol).unwrap()
     }
 
     fn aapl() -> Instrument {
@@ -2786,7 +2782,7 @@ pub(super) mod tests {
         broadcast_control(
             &routes,
             ControlKind::ProviderConnected {
-                provider: ProviderId::from_static(FakeConnector::PROVIDER_ID),
+                provider: FakeConnector::PROVIDER_ID,
             },
         )
         .await;
@@ -2875,7 +2871,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             event_route_key(&control_event(ControlKind::ProviderConnected {
-                provider: ProviderId::from_static(FakeConnector::PROVIDER_ID),
+                provider: FakeConnector::PROVIDER_ID,
             })),
             None
         );
@@ -2990,7 +2986,7 @@ pub(super) mod tests {
         let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
         assert!(
             matches!(res, Err(Error::Unauthenticated { ref provider, ref message })
-                if provider.as_str() == FakeConnector::PROVIDER_ID
+                if provider == &FakeConnector::PROVIDER_ID
                     && message.starts_with("add_subscriptions:")),
             "{res:?}"
         );

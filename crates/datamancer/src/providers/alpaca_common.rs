@@ -21,11 +21,11 @@ use super::runtime::control_event;
 /// the provider and the text, when it is not a symbol [`Instrument::new`]
 /// accepts. The caller skips that row or message, so one malformed symbol
 /// never spoils a whole listing or stream.
-pub(super) fn instrument_from_text(provider: &'static str, symbol: &str) -> Option<Instrument> {
-    match Instrument::new(ProviderId::from_static(provider), symbol) {
+pub(super) fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Option<Instrument> {
+    match Instrument::new(provider.clone(), symbol) {
         Ok(instrument) => Some(instrument),
         Err(e) => {
-            tracing::warn!(provider, symbol = ?symbol, error = %e,
+            tracing::warn!(%provider, symbol = ?symbol, error = %e,
                 "skipping a row whose symbol is refused");
             None
         }
@@ -440,13 +440,12 @@ pub(super) mod tests {
     /// reached the hub would answer `Unauthenticated` instead.
     pub(in crate::providers) async fn check_unshaped_live_symbols_refused(
         provider: std::sync::Arc<dyn crate::Provider>,
-        provider_id: &'static str,
+        provider_id: datamancer_core::ProviderId,
     ) {
         let dm = crate::Datamancer::builder()
             .provider_arc(provider)
             .build()
             .expect("build");
-        let provider_id = datamancer_core::ProviderId::from_static(provider_id);
         for symbol in ["*", "../v2", "A B"] {
             let err = dm
                 .client_session()

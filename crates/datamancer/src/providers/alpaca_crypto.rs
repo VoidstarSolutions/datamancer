@@ -61,14 +61,14 @@ use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// Stable provider identifier for the Alpaca crypto provider.
-pub const PROVIDER_ID: &str = "alpaca-crypto";
+pub const PROVIDER_ID: ProviderId = ProviderId::from_static("alpaca-crypto");
 
 /// Construct an `Instrument` rooted at this provider. Every instrument of
 /// this provider is a crypto pair; its catalog entry carries
 /// [`AssetClass::Crypto`] ([`crypto_metadata`]).
 #[cfg(test)]
 fn provider_instrument(symbol: &'static str) -> Instrument {
-    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
+    Instrument::from_static(PROVIDER_ID, symbol)
 }
 
 // Crypto order policy is NOT the equity fractional policy: Alpaca crypto
@@ -140,7 +140,7 @@ fn lookup_metadata(instrument: &Instrument, asset: &Asset) -> Option<InstrumentM
 /// ([`asset_metadata`]) and its symbol is well formed.
 fn asset_to_entry(asset: &Asset) -> Option<InstrumentEntry> {
     let metadata = asset_metadata(asset)?;
-    let instrument = instrument_from_text(PROVIDER_ID, &asset.symbol)?;
+    let instrument = instrument_from_text(&PROVIDER_ID, &asset.symbol)?;
     Some(InstrumentEntry::new(instrument, metadata))
 }
 
@@ -338,7 +338,7 @@ impl AlpacaCryptoProvider {
 #[async_trait]
 impl Provider for AlpacaCryptoProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::from_static(PROVIDER_ID)
+        PROVIDER_ID
     }
 
     fn enabled(&self) -> bool {
@@ -370,7 +370,7 @@ impl Provider for AlpacaCryptoProvider {
         _sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()> {
         Err(Error::Provider {
-            provider: ProviderId::from_static(PROVIDER_ID),
+            provider: PROVIDER_ID,
             message: "crypto historical fetch is not wired up in this provider".to_string(),
         })
     }
@@ -393,7 +393,7 @@ impl Provider for AlpacaCryptoProvider {
             .crypto_snapshots(&[symbol.as_str()], venue_location(venue))
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("crypto_snapshots: {e}"),
             })?;
         let Some(snap) = snaps.remove(symbol.as_str()) else {
@@ -416,7 +416,7 @@ impl Provider for AlpacaCryptoProvider {
             .execute()
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("list_assets: {e}"),
             })?;
         Ok(assets_to_entries(&assets))
@@ -431,7 +431,7 @@ impl Provider for AlpacaCryptoProvider {
             .get_asset(symbol.as_str())
             .await
             .map_err(|e| Error::Provider {
-                provider: ProviderId::from_static(PROVIDER_ID),
+                provider: PROVIDER_ID,
                 message: format!("get_asset({}): {e}", symbol.as_str()),
             })?;
         Ok(lookup_metadata(instrument, &asset))
@@ -454,7 +454,7 @@ impl CryptoConnector {
 }
 
 impl Connector for CryptoConnector {
-    const PROVIDER_ID: &'static str = PROVIDER_ID;
+    const PROVIDER_ID: ProviderId = PROVIDER_ID;
     type Settings = AlpacaCryptoSettings;
     type Upstream = AlpacaUpstream<StreamingCryptoClient>;
 
@@ -469,7 +469,7 @@ impl Connector for CryptoConnector {
             AlpacaCryptoVenue::EuKraken => CryptoFeed::EuKraken,
         };
         tracing::info!(
-            provider = PROVIDER_ID,
+            provider = %PROVIDER_ID,
             account_type = ?settings.account_type,
             "connecting to the market-data stream"
         );
@@ -579,7 +579,7 @@ pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEv
             rx_ts: rx,
             seq: Seq(0),
             kind: ControlKind::fanout_error(
-                ProviderId::from_static(PROVIDER_ID),
+                PROVIDER_ID,
                 format!("{:?}: {}", err.code, err.message),
             ),
         })],
@@ -591,7 +591,7 @@ pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Vec<MarketEv
 
 fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Option<Trade> {
     Some(Trade {
-        instrument: instrument_from_text(PROVIDER_ID, &t.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &t.symbol)?,
         source_ts: alpaca_ts(t.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -602,7 +602,7 @@ fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Option<Trade> {
 
 fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Option<Quote> {
     Some(Quote {
-        instrument: instrument_from_text(PROVIDER_ID, &q.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &q.symbol)?,
         source_ts: alpaca_ts(q.timestamp),
         rx_ts: rx,
         seq: Seq(0),
@@ -615,7 +615,7 @@ fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Option<Quote> {
 
 fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
     Some(Bar {
-        instrument: instrument_from_text(PROVIDER_ID, &b.symbol)?,
+        instrument: instrument_from_text(&PROVIDER_ID, &b.symbol)?,
         interval,
         source_ts: alpaca_ts(b.timestamp),
         rx_ts: rx,
@@ -1026,7 +1026,7 @@ mod tests {
         let symbols: Vec<&str> = entries.iter().map(|e| e.instrument.symbol()).collect();
         assert_eq!(symbols, vec!["BTC/USD"]);
         for e in &entries {
-            assert_eq!(e.instrument.provider().as_str(), PROVIDER_ID);
+            assert_eq!(e.instrument.provider(), &PROVIDER_ID);
             assert_eq!(e.metadata.asset_class, Some(AssetClass::Crypto));
         }
     }

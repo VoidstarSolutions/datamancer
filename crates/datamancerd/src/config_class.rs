@@ -84,8 +84,8 @@ pub(crate) fn restart_divergence(baseline: &Config, current: &Config) -> Vec<Str
             .iter()
             .filter(|s| {
                 s.always_on
-                    && !enabled_at_boot.contains(&s.instrument.provider().as_str())
-                    && enabled_now.contains(&s.instrument.provider().as_str())
+                    && !enabled_at_boot.contains(s.instrument.provider())
+                    && enabled_now.contains(s.instrument.provider())
             })
             .map(|s| format!("startup_session.{}.{}", s.instrument.key(), s.kind)),
     );

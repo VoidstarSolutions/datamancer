@@ -21,7 +21,7 @@ use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
     Adjustment, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
-    PersistenceOptions, Timestamp,
+    PersistenceOptions, ProviderId, Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
@@ -663,7 +663,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// per entry (cycle-3 revision: fixed compiled-in set, runtime
 /// enable/disable).
 #[must_use]
-pub fn compiled_provider_ids() -> Vec<&'static str> {
+pub fn compiled_provider_ids() -> Vec<ProviderId> {
     entries(&ProviderConfig::default())
         .iter()
         .map(|e| e.id())
@@ -721,12 +721,16 @@ impl Config {
         }
         let compiled = compiled_provider_ids();
         for s in &self.startup_session {
-            if !compiled.contains(&s.instrument.provider().as_str()) {
+            if !compiled.contains(s.instrument.provider()) {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} names provider {}, which is not one of {}",
                     s.instrument,
                     s.instrument.provider(),
-                    compiled.join(", ")
+                    compiled
+                        .iter()
+                        .map(ProviderId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )));
             }
             let options = persistence_options(s.persistence);
@@ -827,7 +831,7 @@ impl Config {
     /// exact ids the providers register via `Provider::id()`. This is what
     /// the credential hub seeds its per-provider watch channels from.
     #[must_use]
-    pub fn configured_providers(&self) -> Vec<(&'static str, AccountType)> {
+    pub fn configured_providers(&self) -> Vec<(ProviderId, AccountType)> {
         entries(&self.provider)
             .iter()
             .filter_map(|e| {
@@ -840,7 +844,7 @@ impl Config {
     /// The ids of the providers whose section is present, in the order of the
     /// provider entry list (`provider_entries::entries`).
     #[must_use]
-    pub fn provider_ids(&self) -> Vec<&'static str> {
+    pub fn provider_ids(&self) -> Vec<ProviderId> {
         entries(&self.provider)
             .iter()
             .filter(|e| e.enabled(&self.provider))
@@ -861,7 +865,7 @@ impl Config {
     /// Propagates storage-open and builder errors as [`DaemonError`].
     pub async fn build_runtime(
         self,
-        sources: &HashMap<String, CredentialsSource>,
+        sources: &HashMap<ProviderId, CredentialsSource>,
         seeds: ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
@@ -885,7 +889,7 @@ impl Config {
         // `[provider.*]` section is enablement, applied through the watch —
         // not through conditional construction.
         for seed in seeds {
-            let credentials = sources.get(seed.id()).cloned().unwrap_or_default();
+            let credentials = sources.get(&seed.id()).cloned().unwrap_or_default();
             builder = builder.provider(seed.build(credentials));
         }
 

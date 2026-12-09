@@ -344,11 +344,11 @@ impl AppHandle {
     /// or a transport failure.
     pub async fn set_credentials(
         &mut self,
-        provider: &str,
+        provider: &ProviderId,
         credentials: ProviderCredentials,
     ) -> Result<(), ClientError<AdminError>> {
         self.admin_request(&Request::SetCredentials {
-            provider: provider.to_string(),
+            provider: provider.clone(),
             credentials,
         })
         .await
@@ -365,11 +365,11 @@ impl AppHandle {
     /// `credentials` payload).
     pub async fn get_credentials(
         &mut self,
-        provider: &str,
+        provider: &ProviderId,
     ) -> Result<ProviderCredentials, ClientError<AdminError>> {
         let reply = self
             .admin_request(&Request::GetCredentials {
-                provider: provider.to_string(),
+                provider: provider.clone(),
             })
             .await?;
         reply.credentials.ok_or_else(|| {
@@ -390,10 +390,10 @@ impl AppHandle {
     /// failure.
     pub async fn clear_credentials(
         &mut self,
-        provider: &str,
+        provider: &ProviderId,
     ) -> Result<(), ClientError<AdminError>> {
         self.admin_request(&Request::ClearCredentials {
-            provider: provider.to_string(),
+            provider: provider.clone(),
         })
         .await
         .map(|_| ())
@@ -421,12 +421,12 @@ impl AppHandle {
     /// transport failure.
     pub async fn configure_provider(
         &mut self,
-        provider: &str,
+        provider: &ProviderId,
         settings: serde_json::Value,
     ) -> Result<Applied, ClientError<AdminError>> {
         let reply = self
             .admin_request(&Request::ConfigureProvider {
-                provider: provider.to_string(),
+                provider: provider.clone(),
                 settings,
             })
             .await?;
@@ -442,11 +442,11 @@ impl AppHandle {
     /// `permission_denied`; or a transport failure.
     pub async fn remove_provider(
         &mut self,
-        provider: &str,
+        provider: &ProviderId,
     ) -> Result<Applied, ClientError<AdminError>> {
         let reply = self
             .admin_request(&Request::RemoveProvider {
-                provider: provider.to_string(),
+                provider: provider.clone(),
             })
             .await?;
         Ok(applied_from(&reply))

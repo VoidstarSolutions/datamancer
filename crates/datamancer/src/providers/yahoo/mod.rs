@@ -197,7 +197,7 @@ use self::throttle::Throttle;
 use super::runtime::{SettingsSource, wall_clock_ts};
 
 /// Stable provider identifier for the Yahoo demo provider.
-pub const PROVIDER_ID: &str = "yahoo";
+pub const PROVIDER_ID: ProviderId = ProviderId::from_static("yahoo");
 
 const PRODUCTION_BASE_URL: &str = "https://query1.finance.yahoo.com";
 const DAILY: EventKind = EventKind::Bar(BarInterval::OneDay);
@@ -397,13 +397,13 @@ fn require_enabled(settings: &SettingsSource<YahooSettings>) -> Result<()> {
 
 fn disabled() -> Error {
     Error::ProviderDisabled {
-        provider: ProviderId::from_static(PROVIDER_ID),
+        provider: PROVIDER_ID,
     }
 }
 
 fn provider_error(message: String) -> Error {
     Error::Provider {
-        provider: ProviderId::from_static(PROVIDER_ID),
+        provider: PROVIDER_ID,
         message,
     }
 }
@@ -429,7 +429,7 @@ impl From<FetchError> for Error {
 #[async_trait]
 impl Provider for YahooProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::from_static(PROVIDER_ID)
+        PROVIDER_ID
     }
 
     fn supports(&self, _instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {
@@ -582,7 +582,7 @@ impl Provider for YahooProvider {
 /// A `yahoo` instrument from a compile-time symbol: the starter list's, or a
 /// test's.
 fn yahoo_instrument(symbol: &'static str) -> Instrument {
-    Instrument::from_static(ProviderId::from_static(PROVIDER_ID), symbol)
+    Instrument::from_static(PROVIDER_ID, symbol)
 }
 
 /// One daily bar as a [`MarketEvent`], stamped at the bar's start.

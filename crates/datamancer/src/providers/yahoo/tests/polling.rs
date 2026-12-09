@@ -122,7 +122,7 @@ async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_
         matches!(
             &result,
             Err(Error::Provider { provider, message })
-                if provider.as_str() == PROVIDER_ID
+                if provider == &PROVIDER_ID
                     && message.contains("VFIAX")
                     && message.contains("MUTUALFUND")
         ),

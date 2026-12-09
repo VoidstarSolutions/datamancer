@@ -39,8 +39,7 @@ pub(crate) fn wall_clock_ts() -> Timestamp {
 /// that left it unbuilt: [`Error::ProviderDisabled`] when that read found the
 /// provider disabled, else [`Error::Unauthenticated`].
 #[cfg(feature = "provider-alpaca")]
-pub(super) fn no_rest_client(provider: &'static str, enabled: bool) -> Error {
-    let provider = datamancer_core::ProviderId::from_static(provider);
+pub(super) fn no_rest_client(provider: datamancer_core::ProviderId, enabled: bool) -> Error {
     if enabled {
         Error::Unauthenticated {
             provider,

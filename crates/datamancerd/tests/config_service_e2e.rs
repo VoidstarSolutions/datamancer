@@ -121,7 +121,10 @@ use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, Applied, EnsureConfig};
 use datamancer_client::codes;
 use datamancer_client::spec::SubscriptionSpec;
-use datamancer_core::{ConnectionState, ProviderCredentials};
+use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
+
+/// The provider these tests drive.
+const ALPACA_CRYPTO: ProviderId = ProviderId::from_static("alpaca-crypto");
 
 /// Write a daemon config with **no** provider sections and return the
 /// config/socket paths.
@@ -305,10 +308,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // 3. Without a configured/enabled provider, the daemon requires
     // configure-provider before data flows: subscribing against a disabled
     // provider must fail rather than silently succeed.
-    let btc_usd = datamancer_core::Instrument::from_static(
-        datamancer_core::ProviderId::from_static("alpaca-crypto"),
-        "BTC/USD",
-    );
+    let btc_usd = datamancer_core::Instrument::from_static(ALPACA_CRYPTO, "BTC/USD");
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
     let pre_configure = handle.subscribe(&spec).await;
     match pre_configure {
@@ -327,7 +327,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
         .expect("ALPACA_PAPER_API_SECRET_KEY must be set in the test's own environment");
     handle
         .set_credentials(
-            "alpaca-crypto",
+            &ALPACA_CRYPTO,
             ProviderCredentials::ApiKeyPair {
                 key_id: key_id.clone(),
                 secret: secret.clone(),
@@ -340,7 +340,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // applies live.
     let applied = handle
         .configure_provider(
-            "alpaca-crypto",
+            &ALPACA_CRYPTO,
             serde_json::json!({"account_type": "paper", "venue": "us"}),
         )
         .await
@@ -387,7 +387,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // 8. remove-provider disables it again; stored credentials are left in
     // place (documented, not re-asserted here — see credential_broker_e2e).
     let removed = handle
-        .remove_provider("alpaca-crypto")
+        .remove_provider(&ALPACA_CRYPTO)
         .await
         .expect("remove_provider");
     assert_eq!(removed, Applied::Live);
@@ -402,7 +402,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // A get-credentials round trip still works: remove-provider does not
     // clear the store.
     let creds = handle
-        .get_credentials("alpaca-crypto")
+        .get_credentials(&ALPACA_CRYPTO)
         .await
         .expect("get_credentials must still work after remove-provider");
     assert_eq!(

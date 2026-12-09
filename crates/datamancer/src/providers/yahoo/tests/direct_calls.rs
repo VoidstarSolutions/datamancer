@@ -130,7 +130,7 @@ async fn the_starter_list_holds_well_known_symbols_of_each_class_once_each() {
     assert!(
         entries
             .iter()
-            .all(|e| e.instrument.provider().as_str() == PROVIDER_ID)
+            .all(|e| e.instrument.provider() == &PROVIDER_ID)
     );
 }
 
@@ -294,7 +294,7 @@ fn is_split_only_refusal(err: &Error) -> bool {
     matches!(
         err,
         Error::Provider { provider, message }
-            if provider.as_str() == PROVIDER_ID
+            if provider == &PROVIDER_ID
                 && message.contains("split-adjusted only")
                 && message.contains("Adjustment::Split")
     )
@@ -423,7 +423,7 @@ fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {
     matches!(
         err,
         Error::Provider { provider, message }
-            if provider.as_str() == PROVIDER_ID
+            if provider == &PROVIDER_ID
                 && message.contains(symbol)
                 && message.contains(kind)
                 && message.contains("not served")

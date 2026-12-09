@@ -16,7 +16,7 @@ use datamancer::providers::yahoo::PROVIDER_ID;
 use datamancer::providers::{YahooProvider, YahooProviderConfig};
 use datamancer::{
     Adjustment, AssetClass, BarInterval, EventKind, HistoryRequest, Instrument, MarketEvent,
-    Provider, ProviderId, Quantity, Timestamp,
+    Provider, Quantity, Timestamp,
 };
 
 const DAILY: EventKind = EventKind::Bar(BarInterval::OneDay);
@@ -47,7 +47,7 @@ async fn yahoo_serves_the_floor() {
         (AssetClass::Etf, "SPY"),
         (AssetClass::Crypto, "BTC-USD"),
     ] {
-        let instrument = Instrument::new(ProviderId::from_static(PROVIDER_ID), symbol).unwrap();
+        let instrument = Instrument::new(PROVIDER_ID, symbol).unwrap();
 
         let latest = provider
             .latest(&instrument, DAILY)

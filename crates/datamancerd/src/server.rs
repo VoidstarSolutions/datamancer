@@ -3017,7 +3017,8 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("creds.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, _sources) =
+            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
             Config::parse("").expect("empty config parses to defaults"),
             dir.path().join("config.toml"),
@@ -3089,7 +3090,8 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.join("creds.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, _sources) =
+            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.join("config.toml"));
         Server {
@@ -3371,6 +3373,30 @@ always_on = true
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
         assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    /// The admin ops carry a typed provider id, so a malformed one fails the
+    /// request's decode and is answered `bad_request`, not `unknown_provider`.
+    #[tokio::test]
+    async fn a_set_credentials_naming_a_malformed_provider_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("a malformed provider is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST), "{reply:?}");
         drop(c_write);
         drop(replies);
         task.await.expect("serve_connection task joins");
@@ -3824,7 +3850,7 @@ always_on = true
             (
                 "clear-credentials",
                 Request::ClearCredentials {
-                    provider: "alpaca".to_string(),
+                    provider: datamancer::providers::alpaca::PROVIDER_ID,
                 },
             ),
             ("shutdown", Request::Shutdown),
