@@ -1,7 +1,7 @@
 //! Turso-backed [`HistoricalCache`] (and [`ReplaySource`]).
 //!
 //! Semantics ported 1:1 from the retired prior backend: one table per
-//! kind (`trades`, `quotes`, `bars_1s` … `bars_1d`), a `coverage` table of
+//! kind (`events_{kind}`: `events_trade`, `events_bar1m`, …), a `coverage` table of
 //! merged half-open segments per `(provider, symbol, kind, adjustment)`,
 //! store-claims-exactly-the-key-range (so a fetched-but-empty range is not
 //! re-fetched), adjustment-mode scoping of rows, and replay in `source_ts`
@@ -28,17 +28,17 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, Bar, BarInterval, CacheCatalogEntry, CacheCoverage, CacheKey, Error, EventKind,
-    GapSpan, HistoricalCache, MarketEvent, Price, ProviderId, Quantity, Quote, ReplayRequest,
-    ReplaySource, Result, Seq, Timestamp, Trade,
+    Adjustment, Bar, CacheCatalogEntry, CacheCoverage, CacheKey, Error, EventKind, GapSpan,
+    HistoricalCache, MarketEvent, Price, ProviderId, Quantity, Quote, ReplayRequest, ReplaySource,
+    Result, Seq, Timestamp, Trade,
 };
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::Mutex;
 
 use super::coverage::CoverageDoc;
 use super::turso_common::{
-    ALL_KINDS, DbLocation, asset_class_from_tag, asset_class_tag, connect, event_columns,
-    execute_retry, open_database, preflight_user_version, query_rows, stamp_user_version,
+    ALL_KINDS, DbLocation, connect, event_columns, execute_retry, open_database,
+    preflight_user_version, query_rows, stamp_user_version,
 };
 
 /// `PRAGMA user_version` for this cache's schema. Fresh lineage (no carry-over
@@ -47,7 +47,7 @@ use super::turso_common::{
 /// opened as the wrong store type is refused by the version guard instead of
 /// silently colliding. 11: coverage keyed by real columns instead of a
 /// `|`-joined id string.
-const CACHE_SCHEMA_VERSION: i64 = 11;
+const CACHE_SCHEMA_VERSION: i64 = 12;
 
 /// Where the cache is stored.
 #[derive(Clone, Debug)]
@@ -129,33 +129,10 @@ impl TursoCache {
         })
     }
 
-    pub(crate) fn table_for(kind: EventKind) -> &'static str {
-        match kind {
-            EventKind::Trade => "trades",
-            EventKind::Quote => "quotes",
-            EventKind::Bar(BarInterval::OneSecond) => "bars_1s",
-            EventKind::Bar(BarInterval::OneMinute) => "bars_1m",
-            EventKind::Bar(BarInterval::FiveMinute) => "bars_5m",
-            EventKind::Bar(BarInterval::FifteenMinute) => "bars_15m",
-            EventKind::Bar(BarInterval::OneHour) => "bars_1h",
-            EventKind::Bar(BarInterval::OneDay) => "bars_1d",
-        }
-    }
-
-    /// Inverse of [`table_for`](Self::table_for); `None` for an unrecognized
-    /// token so a malformed coverage id is skipped rather than panicking.
-    pub(crate) fn kind_for(table: &str) -> Option<EventKind> {
-        Some(match table {
-            "trades" => EventKind::Trade,
-            "quotes" => EventKind::Quote,
-            "bars_1s" => EventKind::Bar(BarInterval::OneSecond),
-            "bars_1m" => EventKind::Bar(BarInterval::OneMinute),
-            "bars_5m" => EventKind::Bar(BarInterval::FiveMinute),
-            "bars_15m" => EventKind::Bar(BarInterval::FifteenMinute),
-            "bars_1h" => EventKind::Bar(BarInterval::OneHour),
-            "bars_1d" => EventKind::Bar(BarInterval::OneDay),
-            _ => return None,
-        })
+    /// The table holding `kind`'s rows, named from core's kind text
+    /// (`events_trade`, `events_bar1m`).
+    pub(crate) fn table_for(kind: EventKind) -> String {
+        format!("events_{kind}")
     }
 
     /// Logical bytes per stored row (fixed numeric fields only) — same
@@ -189,7 +166,7 @@ impl TursoCache {
             (
                 key.instrument.provider().as_str(),
                 key.instrument.symbol(),
-                Self::table_for(key.kind),
+                key.kind.to_string(),
                 Self::effective_adjustment(key).as_str(),
             ),
             |row| {
@@ -335,7 +312,7 @@ impl HistoricalCache for TursoCache {
             asset_class,
         ) in rows
         {
-            let Some(kind) = Self::kind_for(&kind_token) else {
+            let Ok(kind) = kind_token.parse::<EventKind>() else {
                 tracing::warn!(provider = %provider, symbol = %symbol, kind = %kind_token,
                     "skipping coverage row with unknown kind token");
                 continue;
@@ -368,7 +345,7 @@ impl HistoricalCache for TursoCache {
                         .collect(),
                     event_count,
                 )
-                .with_asset_class(asset_class.as_deref().and_then(asset_class_from_tag))
+                .with_asset_class(asset_class.as_deref().and_then(|text| text.parse().ok()))
                 .with_est_bytes(est_bytes),
             );
         }
@@ -421,9 +398,11 @@ async fn store_in_tx(
             MarketEvent::Trade(t) => {
                 execute_retry(
                     write,
-                    "INSERT OR REPLACE INTO trades \
-                     (provider, symbol, adjustment, source_ts, rx_ts, price_raw, size_raw) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    &format!(
+                        "INSERT OR REPLACE INTO {table} \
+                         (provider, symbol, adjustment, source_ts, rx_ts, price_raw, size_raw) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    ),
                     (
                         provider,
                         symbol,
@@ -439,10 +418,12 @@ async fn store_in_tx(
             MarketEvent::Quote(q) => {
                 execute_retry(
                     write,
-                    "INSERT OR REPLACE INTO quotes \
-                     (provider, symbol, adjustment, source_ts, rx_ts, \
-                      bid_raw, bid_size_raw, ask_raw, ask_size_raw) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    &format!(
+                        "INSERT OR REPLACE INTO {table} \
+                         (provider, symbol, adjustment, source_ts, rx_ts, \
+                          bid_raw, bid_size_raw, ask_raw, ask_size_raw) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                    ),
                     (
                         provider,
                         symbol,
@@ -507,11 +488,11 @@ async fn store_in_tx(
         (
             provider,
             symbol,
-            table,
+            key.kind.to_string(),
             adj,
             segments_json,
             doc.event_count.cast_signed(),
-            asset_class_tag(key.instrument.asset_class()),
+            key.instrument.asset_class().to_string(),
         ),
     )
     .await?;
@@ -562,10 +543,12 @@ impl ReplaySource for TursoCacheReplaySource {
             EventKind::Trade => {
                 query_rows(
                     &conn,
-                    "SELECT source_ts, rx_ts, price_raw, size_raw FROM trades \
-                     WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
-                     AND source_ts >= ?4 AND source_ts < ?5 \
-                     ORDER BY source_ts ASC",
+                    &format!(
+                        "SELECT source_ts, rx_ts, price_raw, size_raw FROM {table} \
+                         WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
+                         AND source_ts >= ?4 AND source_ts < ?5 \
+                         ORDER BY source_ts ASC"
+                    ),
                     params,
                     |row| {
                         let size_raw: i64 = row.get(3)?;
@@ -584,11 +567,13 @@ impl ReplaySource for TursoCacheReplaySource {
             EventKind::Quote => {
                 query_rows(
                     &conn,
-                    "SELECT source_ts, rx_ts, bid_raw, bid_size_raw, ask_raw, ask_size_raw \
-                     FROM quotes \
-                     WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
-                     AND source_ts >= ?4 AND source_ts < ?5 \
-                     ORDER BY source_ts ASC",
+                    &format!(
+                        "SELECT source_ts, rx_ts, bid_raw, bid_size_raw, ask_raw, ask_size_raw \
+                         FROM {table} \
+                         WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
+                         AND source_ts >= ?4 AND source_ts < ?5 \
+                         ORDER BY source_ts ASC"
+                    ),
                     params,
                     |row| {
                         let bid_size: i64 = row.get(3)?;
@@ -646,6 +631,87 @@ mod tests {
     use super::super::turso_common::{DbLocation, connect, open_database, query_rows};
     use super::super::turso_tap_log::{TursoTapLog, TursoTapLogConfig};
     use super::{TursoCache, TursoCacheConfig};
+    use datamancer_core::{
+        Adjustment, AssetClass, Bar, BarInterval, CacheKey, EventKind, HistoricalCache, Instrument,
+        MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp,
+    };
+
+    fn bar_1m(ts: i64) -> MarketEvent {
+        MarketEvent::Bar(Bar {
+            instrument: Instrument::new(
+                ProviderId::from_static("alpaca"),
+                AssetClass::Equity,
+                "AAPL",
+            ),
+            interval: BarInterval::OneMinute,
+            source_ts: Timestamp(ts),
+            rx_ts: Timestamp(ts),
+            seq: Seq(0),
+            open: Price::from_units(1),
+            high: Price::from_units(1),
+            low: Price::from_units(1),
+            close: Price::from_units(1),
+            volume: Quantity::from_units(1),
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_coverage_stores_core_kind_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        let MarketEvent::Bar(bar) = bar_1m(10) else {
+            unreachable!()
+        };
+        let key = CacheKey {
+            instrument: bar.instrument.clone(),
+            kind: EventKind::Bar(BarInterval::OneMinute),
+            from: Timestamp(0),
+            to: Timestamp(100),
+            adjustment: Adjustment::default(),
+        };
+        cache.store(&key, &[bar_1m(10)]).await.unwrap();
+        drop(cache);
+
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        let kinds: Vec<String> =
+            query_rows(&conn, "SELECT kind FROM coverage", (), |row| row.get(0))
+                .await
+                .unwrap();
+        assert_eq!(kinds, ["bar1m"]);
+        let tables: Vec<String> = query_rows(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE name = 'events_bar1m'",
+            (),
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tables, ["events_bar1m"]);
+    }
+
+    #[tokio::test]
+    async fn an_old_schema_cache_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute("PRAGMA user_version = 11", ()).await.unwrap();
+        }
+        let Err(err) = TursoCache::open(TursoCacheConfig::embedded(&path)).await else {
+            panic!("a schema-11 cache must be refused");
+        };
+        assert!(
+            err.to_string().contains("schema version 11"),
+            "unexpected error: {err}"
+        );
+    }
 
     /// A tap-log file must be refused by the version preflight BEFORE any
     /// DDL: the refusal must not pollute the file with cache tables.
@@ -671,7 +737,7 @@ mod tests {
         let conn = connect(&db).await.unwrap();
         let leaked: Vec<String> = query_rows(
             &conn,
-            "SELECT name FROM sqlite_master WHERE name IN ('coverage', 'trades')",
+            "SELECT name FROM sqlite_master WHERE name IN ('coverage', 'events_trade')",
             (),
             |row| row.get(0),
         )

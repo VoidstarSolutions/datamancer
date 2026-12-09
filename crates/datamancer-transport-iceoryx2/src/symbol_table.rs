@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use datamancer_core::{AssetClass, Instrument, ProviderId};
+use datamancer_core::{Instrument, ProviderId};
 use iceoryx2::prelude::ZeroCopySend;
 
 /// Maximum encoded instrument-tuple length, in bytes, carried in a
@@ -96,16 +96,6 @@ fn encode_instrument(instrument: &Instrument) -> Vec<u8> {
     out
 }
 
-fn parse_asset_class(s: &str) -> Result<AssetClass, SymbolDecodeError> {
-    match s {
-        "equity" => Ok(AssetClass::Equity),
-        "etf" => Ok(AssetClass::Etf),
-        "crypto" => Ok(AssetClass::Crypto),
-        "future" => Ok(AssetClass::Future),
-        _ => Err(SymbolDecodeError::UnknownAssetClass),
-    }
-}
-
 fn decode_instrument(bytes: &[u8]) -> Result<Instrument, SymbolDecodeError> {
     let text = std::str::from_utf8(bytes).map_err(|_| SymbolDecodeError::InvalidUtf8)?;
     let mut parts = text.split('\u{1f}');
@@ -117,7 +107,9 @@ fn decode_instrument(bytes: &[u8]) -> Result<Instrument, SymbolDecodeError> {
     }
     Ok(Instrument::new(
         ProviderId::new(provider),
-        parse_asset_class(asset_class)?,
+        asset_class
+            .parse()
+            .map_err(|_| SymbolDecodeError::UnknownAssetClass)?,
         symbol,
     ))
 }
