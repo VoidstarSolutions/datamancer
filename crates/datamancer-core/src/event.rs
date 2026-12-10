@@ -346,7 +346,10 @@ impl FromStr for Surface {
 /// Every data variant carries three fields whose roles must not be conflated:
 ///
 /// - `source_ts` — when the event happened in the market. The **only**
-///   timestamp engine logic should reason about.
+///   timestamp engine logic should reason about. It is always the
+///   provider's own time, never a placeholder: an event whose provider time a
+///   [`Timestamp`] cannot hold is not delivered, and nothing in the stream
+///   marks its absence (see [`Provider`](crate::Provider)).
 /// - `seq` — datamancer's per-`(instrument, kind)`, source-stamped ordering
 ///   field.
 /// - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine
