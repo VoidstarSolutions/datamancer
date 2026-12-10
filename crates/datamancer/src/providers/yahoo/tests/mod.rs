@@ -165,7 +165,6 @@ fn open(body: impl AsRef<[u8]>) -> Vec<u8> {
     with_session(body, 1_000_000_000, 4_000_000_000)
 }
 
-/// `body` with its `instrumentType` set to `kind`.
 /// `body` as Yahoo would answer it for `symbol`: Yahoo names the symbol it
 /// answered for, and the provider serves only an answer naming the symbol
 /// asked.
@@ -175,6 +174,7 @@ fn answered_for(body: impl AsRef<[u8]>, symbol: &str) -> Vec<u8> {
     })
 }
 
+/// `body` with its `instrumentType` set to `kind`.
 fn with_instrument_type(body: impl AsRef<[u8]>, kind: &str) -> Vec<u8> {
     edited(body, |result| {
         result["meta"]["instrumentType"] = kind.into();
