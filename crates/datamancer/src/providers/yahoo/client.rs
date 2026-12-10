@@ -289,10 +289,8 @@ impl YahooClient {
             Err(_) => return Err(FetchError::Http(status.as_u16())),
         };
         match parse_chart(&body) {
-            // Yahoo answers a symbol in any case with the chart of its own
-            // spelling. Only that spelling is served, so each security is
-            // one instrument; the request is not respelled, which would
-            // key a subscription apart from its events.
+            // Not respelled to Yahoo's spelling: that would key a
+            // subscription apart from its events.
             Ok(chart) if status.is_success() && chart.symbol != symbol => {
                 Err(FetchError::Spelling {
                     asked: symbol.to_string(),
