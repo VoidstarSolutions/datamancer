@@ -21,7 +21,8 @@
 //! spelling, and [`Provider::capabilities`] answers `None` for it. Yahoo is
 //! asked before the refusal, since only its answer names its spelling. The
 //! symbols `.` and `..` cannot be carried in Yahoo's URL and are refused the
-//! same way without asking.
+//! same way, at once and without asking, whatever rate limit holds requests
+//! back.
 //!
 //! Only daily bars are served; trades and quotes are not. Crypto daily bars
 //! carry no volume ([`Quantity::ZERO`](crate::Quantity::ZERO)): Yahoo
@@ -153,7 +154,8 @@
 //! give, and never holds for longer than that constant. Meanwhile
 //! [`LiveHandle::subscribe`], [`Provider::latest`] and
 //! [`Provider::capabilities`] fail at once with the rate-limit error,
-//! without asking Yahoo, and a fetch the hold refuses does not double the
+//! without asking Yahoo (a symbol refused without asking is refused as
+//! such, see What is served), and a fetch the hold refuses does not double the
 //! interval again. The error's text says how many seconds the hold has
 //! left. Each round with a success and no rate limit then halves the
 //! stretched interval, down to the configured one.
@@ -374,6 +376,7 @@ impl YahooProvider {
     /// caller's own: it holds nothing the poller or another call needs. A
     /// provider disabled during the wait is not asked.
     async fn fetch_waiting(&self, symbol: &str, range: Range) -> Result<Chart> {
+        client::askable(symbol)?;
         let mut tries = 1;
         loop {
             self.client.throttle().hold_over().await;

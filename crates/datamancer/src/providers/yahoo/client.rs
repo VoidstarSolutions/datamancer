@@ -173,6 +173,15 @@ impl std::error::Error for FetchError {
     }
 }
 
+/// The refusal of a symbol no request can carry: `.` and `..`, which the URL
+/// builder drops as dot segments.
+pub(crate) fn askable(symbol: &str) -> Result<(), FetchError> {
+    if matches!(symbol, "." | "..") {
+        return Err(FetchError::Unaskable(symbol.to_string()));
+    }
+    Ok(())
+}
+
 /// The body of `response`, refused once it declares or reaches more than
 /// [`MAX_BODY_BYTES`]. Every byte read is counted, of a refused body too.
 async fn read_capped(
@@ -247,9 +256,7 @@ impl YahooClient {
     /// [`FetchError::Spelling`]; `.` and `..` are
     /// [`FetchError::Unaskable`] without asking.
     pub(crate) async fn fetch(&self, symbol: &str, range: Range) -> Result<Chart, FetchError> {
-        if matches!(symbol, "." | "..") {
-            return Err(FetchError::Unaskable(symbol.to_string()));
-        }
+        askable(symbol)?;
         self.throttle
             .pace()
             .await

@@ -766,3 +766,36 @@ async fn a_direct_calls_rate_limit_during_a_round_is_not_eased_by_that_round() {
         "half a second after a rate limit, with no round run since"
     );
 }
+
+/// A symbol refused without asking is refused at once whatever the hold:
+/// `latest` and `capabilities` do not answer it with the rate-limit error,
+/// and history does not wait the hold out first.
+#[tokio::test(start_paused = true)]
+async fn a_dot_symbol_is_refused_at_once_during_a_hold() {
+    let mut script = serve_script(vec![(429, b"Too Many Requests".into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let err = provider.latest(&aapl(), DAILY).await.unwrap_err();
+    assert!(is_rate_limited(&err), "{err:?}");
+    served(&mut script).await;
+    let t0 = Instant::now();
+    let dot = yahoo_instrument(".");
+    let err = provider.latest(&dot, DAILY).await.unwrap_err();
+    assert!(err.to_string().contains("`.`"), "latest: {err:?}");
+    assert!(provider.capabilities(&dot).await.unwrap().is_none());
+    let provider = std::sync::Arc::new(provider);
+    let call = tokio::spawn({
+        let provider = std::sync::Arc::clone(&provider);
+        let (tx, _rx) = mpsc::channel(64);
+        async move {
+            provider
+                .fetch_history(history(dot, DAILY, Adjustment::Split), tx)
+                .await
+        }
+    });
+    settle().await;
+    assert!(call.is_finished(), "history waited out the hold");
+    let err = call.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("`.`"), "history: {err:?}");
+    assert_eq!(Instant::now(), t0, "nothing waited");
+    quiet_until(&mut script, t0 + 30 * SECOND).await;
+}
