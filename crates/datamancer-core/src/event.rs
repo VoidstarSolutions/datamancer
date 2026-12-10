@@ -396,10 +396,19 @@ pub struct Quote {
     pub ask_size: Quantity,
 }
 
+/// One bar, at its [`BarInterval`], for an [`Instrument`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bar {
     pub instrument: Instrument,
     pub interval: BarInterval,
+    /// The start of the bar's period, as its provider places that start;
+    /// datamancer does not move it.
+    ///
+    /// Providers place the start of the same period differently, most of all
+    /// for a day: one may start a stock's day at the session open and another
+    /// at midnight, and a crypto day may start at 00:00 UTC. So one trading
+    /// day can have a different `source_ts` from each provider, and bars from
+    /// two providers are not matched by `source_ts`.
     pub source_ts: Timestamp,
     pub rx_ts: Timestamp,
     pub seq: Seq,
