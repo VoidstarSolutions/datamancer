@@ -2624,7 +2624,6 @@ fn unix_terminate() -> Result<tokio::signal::unix::Signal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datamancer::ProviderId;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -2693,7 +2692,7 @@ mod tests {
     #[ignore = "needs the iceoryx2 runtime"]
     async fn a_pump_waiting_on_a_stalled_reader_ends_when_aborted() {
         use datamancer::transport::DataSubscriber;
-        use datamancer::{Price, Quantity, Seq, Trade};
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
 
         let node = create_node().expect("node");
         let prefix = effective_service_prefix("pump-abort-test").expect("prefix");
@@ -3684,7 +3683,7 @@ always_on = true
     #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_close_cut_off_by_the_limit_still_drops_the_sink_before_the_connection() {
-        use datamancer::{Price, Quantity, Seq, Trade};
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
 
         let published = Arc::new(AtomicBool::new(false));
         let sink: Arc<dyn EventSink> = Arc::new(SlowPublishSink {
