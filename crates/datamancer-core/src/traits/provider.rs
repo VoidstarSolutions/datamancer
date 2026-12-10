@@ -33,6 +33,11 @@ use crate::{
 /// [`ControlKind::fanout_error`](crate::ControlKind::fanout_error), built once
 /// and cloned to each route. An error about one subscription is a
 /// [`ControlKind::subscription_error`](crate::ControlKind::subscription_error).
+///
+/// A provider drops an event whose time a [`Timestamp`] cannot hold, and logs
+/// the drop; it never clamps the time or stamps 0. When it cannot decode the
+/// payload carrying such a time, it may lose more than that one event, and it
+/// documents what it loses.
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
     /// Stable identifier for this provider (e.g. `"alpaca"`). It names the
