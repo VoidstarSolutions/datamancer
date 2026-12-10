@@ -562,8 +562,7 @@ mod tests {
         for symbol in [".", ".."] {
             let err = client.fetch(symbol, Range::Recent).await.unwrap_err();
             assert!(
-                !matches!(err, FetchError::Transport(_))
-                    && err.to_string().contains(&format!("`{symbol}`")),
+                matches!(&err, FetchError::Unaskable(s) if s == symbol),
                 "{symbol}: {err}"
             );
         }
