@@ -102,11 +102,20 @@ impl Seq {
 
 /// A timestamp expressed in nanoseconds since the Unix epoch.
 ///
+/// It holds times from [`Timestamp::MIN`] to [`Timestamp::MAX`].
+///
 /// Used for both `source_ts` (provider-reported) and `rx_ts` (wall-clock at
 /// receipt). The two roles are documented on each event variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Timestamp(pub i64);
+
+impl Timestamp {
+    /// The earliest time a `Timestamp` holds: 1677-09-21T00:12:43.145224192Z.
+    pub const MIN: Timestamp = Timestamp(i64::MIN);
+    /// The latest time a `Timestamp` holds: 2262-04-11T23:47:16.854775807Z.
+    pub const MAX: Timestamp = Timestamp(i64::MAX);
+}
 
 /// Bar interval. Skeletal — extended as additional intervals become first-class.
 ///
