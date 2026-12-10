@@ -103,13 +103,37 @@ async fn subscribe_to_an_unknown_symbol_fails_in_yahoos_words() {
     assert_eq!(bars(&drain(&mut rx)).len(), 1);
 }
 
+/// A symbol Yahoo answers under another spelling is refused at subscribe,
+/// at once and in words, the way an unknown one is: nothing on the sink and
+/// no route to poll.
+#[tokio::test(start_paused = true)]
+async fn subscribe_to_a_symbol_yahoo_answers_under_another_spelling_fails_at_once() {
+    let mut script = serve_script(vec![(200, AAPL.into()), (200, SPY.into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let (handle, mut rx) = live(&provider, 64).await;
+    let t0 = Instant::now();
+    let lower = yahoo_instrument("aapl");
+    let result = handle.subscribe(lower.clone(), DAILY).await;
+    assert!(
+        matches!(&result, Err(err) if is_spelling_refusal(err, "aapl", "AAPL")),
+        "{result:?}"
+    );
+    served(&mut script).await;
+    assert!(drain(&mut rx).is_empty(), "nothing sent for a refused pair");
+    quiet_until(&mut script, t0 + 11 * SECOND).await;
+    handle.unsubscribe(lower, DAILY).await.unwrap();
+}
+
 /// A symbol Yahoo knows, of a type the provider does not serve, is refused
 /// at subscribe the way an unknown one is: with an error, nothing on the
 /// sink, and no route to poll.
 #[tokio::test(start_paused = true)]
 async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_type() {
     let mut script = serve_script(vec![
-        (200, with_instrument_type(AAPL, "MUTUALFUND")),
+        (
+            200,
+            answered_for(with_instrument_type(AAPL, "MUTUALFUND"), "VFIAX"),
+        ),
         (200, SPY.into()),
     ])
     .await;
@@ -1202,8 +1226,13 @@ async fn settings_resent_mid_round(
 /// push the rest of the round back by an interval.
 #[tokio::test(start_paused = true)]
 async fn the_same_settings_sent_again_mid_round_do_not_delay_the_rest_of_it() {
-    let ((handle, _rx), _script, _settings) =
-        settings_resent_mid_round(vec![(200, AAPL.into())]).await;
+    let ((handle, _rx), _script, _settings) = settings_resent_mid_round(vec![
+        (200, AAPL.into()),
+        (200, SPY.into()),
+        (200, AAPL.into()),
+        (200, SPY.into()),
+    ])
+    .await;
     assert!(handle.close().await.is_ok());
 }
 

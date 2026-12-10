@@ -321,7 +321,7 @@ async fn a_starter_stocks_history_refuses_other_adjustments_without_asking() {
 /// the refusal follows its answer.
 #[tokio::test]
 async fn an_unlisted_stocks_history_refuses_other_adjustments_on_yahoos_class() {
-    let mut script = serve_script(vec![(200, AAPL.into())]).await;
+    let mut script = serve_script(vec![(200, answered_for(AAPL, "ZZZZ"))]).await;
     let provider = provider_at(&script.base, 10);
     for inst in [yahoo_instrument("ZZZZ")] {
         for adjustment in [Adjustment::All, Adjustment::Raw, Adjustment::Dividend] {
@@ -357,8 +357,8 @@ async fn crypto_history_takes_any_adjustment() {
 #[tokio::test]
 async fn an_unlisted_symbols_class_is_decided_on_yahoos_answer() {
     let mut script = serve_script(vec![
-        (200, AAPL.into()),
-        (200, AAPL.into()),
+        (200, answered_for(AAPL, "ZZZZ")),
+        (200, answered_for(AAPL, "ZZZZ")),
         (200, BTC.into()),
     ])
     .await;
@@ -427,7 +427,8 @@ fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn latest_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type() {
-    let script = serve_script(vec![(200, with_instrument_type(AAPL, "MUTUALFUND"))]).await;
+    let fund = answered_for(with_instrument_type(AAPL, "MUTUALFUND"), "VFIAX");
+    let script = serve_script(vec![(200, fund)]).await;
     let provider = provider_at(&script.base, 10);
     let fund = yahoo_instrument("VFIAX");
     let result = provider.latest(&fund, DAILY).await;
@@ -442,7 +443,8 @@ async fn latest_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type
 /// the same thing.
 #[tokio::test(start_paused = true)]
 async fn fetch_history_refuses_a_symbol_whose_type_yahoo_does_not_serve_naming_the_type() {
-    let mut script = serve_script(vec![(200, with_instrument_type(AAPL, "INDEX"))]).await;
+    let index = answered_for(with_instrument_type(AAPL, "INDEX"), "^GSPC");
+    let mut script = serve_script(vec![(200, index)]).await;
     let provider = provider_at(&script.base, 10);
     let index = yahoo_instrument("^GSPC");
     for adjustment in [Adjustment::Split, Adjustment::All] {
@@ -597,4 +599,70 @@ async fn the_bytes_of_an_answer_refused_as_too_large_are_counted() {
     assert!(err.to_string().contains("more than"), "{err}");
     let bytes = provider.metrics().expect("yahoo keeps metrics").bytes();
     assert!(bytes > 0, "over 2 MiB was read; counted {bytes}");
+}
+
+/// Yahoo answers `aapl` with the chart of `AAPL`. Served, `yahoo:aapl` and
+/// `yahoo:AAPL` would be two instruments for one security, so the spelling
+/// Yahoo does not use is refused, naming the one it does.
+#[tokio::test]
+async fn latest_refuses_a_symbol_yahoo_answers_under_another_spelling() {
+    let script = serve_script(vec![(200, AAPL.into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let result = provider.latest(&yahoo_instrument("aapl"), DAILY).await;
+    assert!(
+        matches!(&result, Err(err) if is_spelling_refusal(err, "aapl", "AAPL")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fetch_history_refuses_a_symbol_yahoo_answers_under_another_spelling() {
+    let script = serve_script(vec![(200, AAPL.into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let (tx, mut rx) = mpsc::channel(64);
+    let request = HistoryRequest {
+        instrument: yahoo_instrument("aapl"),
+        kind: DAILY,
+        from: Timestamp(1_795_000_000_000_000_000),
+        to: PINNED_NOW,
+        adjustment: Adjustment::Split,
+    };
+    let result = provider.fetch_history(request, tx).await;
+    assert!(
+        matches!(&result, Err(err) if is_spelling_refusal(err, "aapl", "AAPL")),
+        "{result:?}"
+    );
+    assert!(
+        drain(&mut rx).is_empty(),
+        "no bar sent for a refused symbol"
+    );
+}
+
+/// A spelling Yahoo does not use names no instrument, so its capabilities
+/// are unknown, as an unknown symbol's are.
+#[tokio::test]
+async fn capabilities_of_a_symbol_yahoo_answers_under_another_spelling_are_none() {
+    let script = serve_script(vec![(200, AAPL.into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let metadata = provider
+        .capabilities(&yahoo_instrument("aapl"))
+        .await
+        .unwrap();
+    assert!(metadata.is_none(), "{metadata:?}");
+}
+
+/// Yahoo's symbols are not one shape: a symbol Yahoo answers under its own
+/// spelling is served whatever that shape.
+#[tokio::test(start_paused = true)]
+async fn a_symbol_in_yahoos_own_spelling_is_served() {
+    let script = serve_script(vec![(200, AAPL.into()), (200, BTC.into())]).await;
+    let provider = provider_at(&script.base, 10);
+    for instrument in [aapl(), btc()] {
+        let latest = provider.latest(&instrument, DAILY).await;
+        assert!(
+            matches!(&latest, Ok(Some(MarketEvent::Bar(bar))) if bar.instrument == instrument),
+            "{instrument}: {latest:?}"
+        );
+        next_turn().await;
+    }
 }

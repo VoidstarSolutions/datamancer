@@ -13,7 +13,15 @@
 //!
 //! Symbols are Yahoo's own, such as `BRK-B` and `BTC-USD`, and are passed to
 //! Yahoo as given. Another provider's grammar is not translated: Yahoo does
-//! not find `BTC/USD`.
+//! not find `BTC/USD`. Yahoo answers a symbol in another case, such as
+//! `aapl`, with the chart of its own spelling, `AAPL`; only Yahoo's spelling
+//! is served, so one security is one instrument. Any other spelling is
+//! refused by [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
+//! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's
+//! spelling, and [`Provider::capabilities`] answers `None` for it. Yahoo is
+//! asked before the refusal, since only its answer names its spelling. The
+//! symbols `.` and `..` cannot be carried in Yahoo's URL and are refused the
+//! same way without asking.
 //!
 //! Only daily bars are served; trades and quotes are not. Crypto daily bars
 //! carry no volume ([`Quantity::ZERO`](crate::Quantity::ZERO)): Yahoo
@@ -553,7 +561,10 @@ impl Provider for YahooProvider {
             Ok(chart) => Ok(chart
                 .class
                 .map(|class| InstrumentMetadata::default().with_asset_class(class))),
+            // An unknown symbol, or one Yahoo spells otherwise, names no
+            // instrument.
             Err(FetchError::Chart(e)) if e.is_not_found() => Ok(None),
+            Err(FetchError::Spelling { .. } | FetchError::Unaskable(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

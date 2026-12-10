@@ -217,7 +217,8 @@ never gains a credential-source API, and a provider crate stays depending on
 `YahooProvider` (provider id `yahoo`, cargo feature `provider-yahoo`, off by default) is a
 demo source for trying datamancer before a brokerage is connected. It needs no account and
 no key. It serves daily bars only, live and history, for stocks, ETFs and crypto, using
-Yahoo's own symbols (`BRK-B`, `BTC-USD`). Stock and ETF history is split-adjusted only, so
+Yahoo's own symbols (`BRK-B`, `BTC-USD`), in Yahoo's own spelling: a symbol Yahoo answers
+under another spelling (`aapl` for `AAPL`) is refused, naming Yahoo's. Stock and ETF history is split-adjusted only, so
 it needs an instance built with `.adjustment(Adjustment::Split)`.
 
 The provider's full contract (what it serves and refuses, polling and rate limits, the

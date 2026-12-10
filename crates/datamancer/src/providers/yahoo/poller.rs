@@ -716,7 +716,8 @@ impl Poller {
                 }
                 Err(err) => {
                     let rate_limited = matches!(err, FetchError::RateLimited(_));
-                    let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal());
+                    let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal())
+                        || matches!(err, FetchError::Spelling { .. });
                     if rate_limited || refused {
                         tally.reached = true;
                         self.connected().await;

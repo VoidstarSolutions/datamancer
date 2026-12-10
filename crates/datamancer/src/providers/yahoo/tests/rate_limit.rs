@@ -68,10 +68,10 @@ async fn any_rate_limit_ends_the_round_and_only_a_clean_round_eases_the_interval
         (200, AAPL.into()),
         (200, SPY.into()),
         (429, b"Too Many Requests".into()),
-        (200, AAPL.into()),
-        (429, b"Too Many Requests".into()),
-        (200, AAPL.into()),
         (200, SPY.into()),
+        (429, b"Too Many Requests".into()),
+        (200, SPY.into()),
+        (200, AAPL.into()),
         (200, SPY.into()),
         (200, AAPL.into()),
     ])
@@ -468,7 +468,7 @@ async fn a_poll_rate_limit_holds_the_direct_calls_back_too() {
 
 #[tokio::test(start_paused = true)]
 async fn requests_are_spaced_by_the_minimum_gap_whoever_makes_them() {
-    let mut script = serve_script(vec![(200, AAPL.into())]).await;
+    let mut script = serve_script(vec![(200, AAPL.into()), (200, SPY.into())]).await;
     let provider = provider_at(&script.base, 10);
     let t0 = Instant::now();
     provider.latest(&aapl(), DAILY).await.unwrap();
@@ -703,15 +703,15 @@ async fn concurrent_server() -> (String, std::sync::mpsc::Sender<()>) {
             };
             tokio::spawn(async move {
                 let head = read_head(&mut stream).await;
-                let (status, body): (u16, &[u8]) = if head.contains("/LIMIT?") {
-                    (429, b"Too Many Requests")
+                let (status, body) = if head.contains("/LIMIT?") {
+                    (429, b"Too Many Requests".to_vec())
                 } else {
-                    (200, AAPL)
+                    (200, answered_for(AAPL, asked(&head)))
                 };
                 if head.contains("/SLOW?") {
                     tokio::time::sleep(SECOND).await;
                 }
-                answer(&mut stream, status, body).await;
+                answer(&mut stream, status, &body).await;
             });
         }
     });
