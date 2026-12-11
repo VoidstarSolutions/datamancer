@@ -756,7 +756,7 @@ mod tests {
     // `health_fill_sets_backend_alongside_version`) were removed with the
     // client-side reduction: `health()` now sends `Request::Health` and the
     // daemon stamps `version`/`credential_backend` server-side (see
-    // `datamancerd::server::Server::dispatch`'s `Request::Health` arm). The
+    // `datamancerd::server::Server::dispatch`'s `ActorRequest::Health` arm). The
     // actor isn't unit-testable without a live `Datamancer`/iceoryx2
     // runtime (no existing `dispatch` arm has a unit test for the same
     // reason), so the stamping assertions move to the Task 11 daemon e2e

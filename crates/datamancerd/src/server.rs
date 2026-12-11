@@ -28,7 +28,8 @@ use datamancer::transport::{
     Iceoryx2HealthPublisher, ServicePrefix,
 };
 use datamancer::{
-    ClientSession, Datamancer, HealthView, Instrument, Scope, Session, TapLog, traits::EventSink,
+    ClientSession, Datamancer, HealthView, Instrument, ProviderId, Scope, Session, TapLog,
+    traits::EventSink,
 };
 // Named only by the unix `open-client` arm.
 #[cfg(not(windows))]
@@ -47,7 +48,7 @@ use datamancer::ControlKind;
 // (not itself cfg-gated) and now also names the platform-agnostic EOF
 // teardown state (`opened_queries` in `serve_connection`,
 // `ServerCommand::CancelQueries`), so it too is imported unconditionally.
-use datamancer_client::spec::{QueryId, QuerySpec};
+use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
 // pump (`spawn_pump`), which is unix-only (WS has its own pump in `ws/conn.rs`).
 #[cfg(not(windows))]
@@ -64,11 +65,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::control::{Reply, Request, SubscriptionSpec, codes, reply_from_library_error};
-use crate::credentials::CredentialHub;
-// Unix gates each privileged op on the peer uid; Windows uses the pipe's
-// owner-only DACL (connect-time), so this helper is Unix-only.
-#[cfg(unix)]
-use crate::credentials::privileged_op_permitted;
+use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
 use crate::shutdown::{ConnectionHold, DrainClient, DrainRecorder, drain};
 
@@ -387,9 +384,9 @@ struct ClientKey {
 
 /// A command handed to the server actor by a control connection.
 enum ServerCommand {
-    /// A parsed control request plus the channel to reply on.
+    /// A request the actor answers, plus the channel to reply on.
     Request {
-        request: Request,
+        request: ActorRequest,
         reply: oneshot::Sender<Reply>,
         /// With an `open-client`: what the entry of the client it opens
         /// holds as [`ClientEntry::ended`]. Dropped at once if none is opened.
@@ -421,6 +418,182 @@ enum ServerCommand {
 }
 
 use reply_written::{AwaitReplyWritten, ReplyWrite};
+
+/// A control request sorted, once, by what its connection does with it:
+/// answers it itself, gates it on whether the peer is the daemon's owner (see
+/// [`Peer`]) and then handles it, or forwards it to the actor. Answering on
+/// the connection keeps a provider's REST call, the credential store's
+/// blocking I/O and the config hub from stalling the actor.
+#[derive(Debug)]
+enum Route {
+    Instruments {
+        provider: Option<ProviderId>,
+    },
+    Capabilities {
+        instruments: Vec<Instrument>,
+    },
+    /// Ungated: credentials never live in the config, and
+    /// [`ConfigHub::get_config`](crate::config_hub::ConfigHub::get_config)
+    /// redacts its secrets.
+    GetConfig,
+    /// Its op leaves the [`Gated`] only through [`Gated::authorize`].
+    Owner(Gated),
+    /// Answered by the actor (see [`ActorRequest`]).
+    Actor(ActorRequest),
+}
+
+/// An op only the daemon's owner may ask for (see [`Route::Owner`]).
+#[derive(Debug)]
+enum OwnerOp {
+    Credential(CredentialOp),
+    Config(ConfigOp),
+    /// Put to the actor as [`ServerCommand::Shutdown`] once authorized: the
+    /// actor answers it, since ending the run loop is its decision.
+    Shutdown,
+}
+
+/// The owner gate, in a module of its own so that nothing else can take an
+/// [`OwnerOp`] out of a [`Gated`].
+mod owner_gate {
+    use super::{OwnerOp, Peer, Refused, Reply, Route, codes};
+
+    /// An owner-only op not yet checked against its connection's [`Peer`].
+    #[derive(Debug)]
+    pub(super) struct Gated(OwnerOp);
+
+    impl From<OwnerOp> for Route {
+        fn from(op: OwnerOp) -> Self {
+            Self::Owner(Gated(op))
+        }
+    }
+
+    impl Gated {
+        /// The op, if the peer is the daemon's owner; otherwise the
+        /// `permission_denied` reply that refuses it.
+        pub(super) fn authorize(self, peer: Peer) -> Refused<OwnerOp> {
+            if peer.is_owner() {
+                return Ok(self.0);
+            }
+            let message = match self.0 {
+                OwnerOp::Credential(_) => "credential ops require the daemon owner's uid",
+                OwnerOp::Config(_) => "config mutation ops require the daemon owner's uid",
+                OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
+            };
+            Err(Box::new(Reply::error(codes::PERMISSION_DENIED, message)))
+        }
+    }
+}
+
+use owner_gate::Gated;
+
+/// A request the actor answers (see [`Route`]).
+#[derive(Debug)]
+enum ActorRequest {
+    OpenClient {
+        client: String,
+        subscriptions: Vec<SubscriptionSpec>,
+    },
+    Subscribe {
+        client: String,
+        spec: SubscriptionSpec,
+    },
+    Unsubscribe {
+        client: String,
+        spec: UnsubscribeSpec,
+    },
+    CloseClient {
+        client: String,
+    },
+    OpenQuery {
+        spec: QuerySpec,
+    },
+    CancelQuery {
+        query: QueryId,
+    },
+    ListQueries,
+    ListClients,
+    Snapshot,
+    Ping,
+    Health,
+}
+
+/// A credential broker op (see [`OwnerOp::Credential`]).
+#[derive(Debug)]
+enum CredentialOp {
+    Set {
+        provider: ProviderId,
+        credentials: datamancer_core::ProviderCredentials,
+    },
+    Get {
+        provider: ProviderId,
+    },
+    Clear {
+        provider: ProviderId,
+    },
+}
+
+/// A config-hub mutation (see [`OwnerOp::Config`]).
+#[derive(Debug)]
+enum ConfigOp {
+    Configure {
+        provider: ProviderId,
+        settings: serde_json::Value,
+    },
+    Remove {
+        provider: ProviderId,
+    },
+}
+
+impl From<Request> for Route {
+    fn from(request: Request) -> Self {
+        match request {
+            Request::Instruments { provider } => Self::Instruments { provider },
+            Request::Capabilities { instruments } => Self::Capabilities { instruments },
+            Request::GetConfig => Self::GetConfig,
+            Request::SetCredentials {
+                provider,
+                credentials,
+            } => Self::from(OwnerOp::Credential(CredentialOp::Set {
+                provider,
+                credentials,
+            })),
+            Request::GetCredentials { provider } => {
+                Self::from(OwnerOp::Credential(CredentialOp::Get { provider }))
+            }
+            Request::ClearCredentials { provider } => {
+                Self::from(OwnerOp::Credential(CredentialOp::Clear { provider }))
+            }
+            Request::ConfigureProvider { provider, settings } => {
+                Self::from(OwnerOp::Config(ConfigOp::Configure { provider, settings }))
+            }
+            Request::RemoveProvider { provider } => {
+                Self::from(OwnerOp::Config(ConfigOp::Remove { provider }))
+            }
+            Request::Shutdown => Self::from(OwnerOp::Shutdown),
+            Request::OpenClient {
+                client,
+                subscriptions,
+            } => Self::Actor(ActorRequest::OpenClient {
+                client,
+                subscriptions,
+            }),
+            Request::Subscribe { client, spec } => {
+                Self::Actor(ActorRequest::Subscribe { client, spec })
+            }
+            Request::Unsubscribe { client, spec } => {
+                Self::Actor(ActorRequest::Unsubscribe { client, spec })
+            }
+            Request::CloseClient { client } => Self::Actor(ActorRequest::CloseClient { client }),
+            Request::OpenQuery { spec } => Self::Actor(ActorRequest::OpenQuery { spec }),
+            Request::CancelQuery { query } => Self::Actor(ActorRequest::CancelQuery { query }),
+            Request::ListQueries => Self::Actor(ActorRequest::ListQueries),
+            Request::ListClients => Self::Actor(ActorRequest::ListClients),
+            Request::Snapshot => Self::Actor(ActorRequest::Snapshot),
+            Request::Ping => Self::Actor(ActorRequest::Ping),
+            Request::Health => Self::Actor(ActorRequest::Health),
+        }
+    }
+}
 
 /// The handshake by which a connection tells `run` its shutdown reply is out.
 mod reply_written {
@@ -562,13 +735,10 @@ pub struct Server {
     #[cfg(feature = "web-ui")]
     config_state: crate::web::ConfigState,
     /// The credential broker. Held here so `run` can hand a clone to the
-    /// accept loop; credential ops never go through the actor's `dispatch`
-    /// (blocking store I/O runs off-actor in `handle_connection`).
+    /// accept loop, whose connections answer its ops (see [`Route`]).
     hub: Arc<CredentialHub>,
     /// The config service: settings watches, persist-then-apply, hot
-    /// provider ops. Dispatched off-actor in `handle_connection`, same as the
-    /// credential hub (`get-config` ungated, the mutating ops peer-cred
-    /// gated).
+    /// provider ops. Handed to the accept loop like `hub` (see [`Route`]).
     config_hub: Arc<crate::config_hub::ConfigHub>,
     /// The active credential-store backend name (for `ping`); threaded in at
     /// bootstrap so the actor never touches the hub.
@@ -1261,7 +1431,7 @@ impl Server {
     /// provider from a task of their own.
     async fn dispatch(
         &mut self,
-        request: Request,
+        request: ActorRequest,
         reply: oneshot::Sender<Reply>,
         ended: Option<oneshot::Sender<()>>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
@@ -1277,7 +1447,7 @@ impl Server {
             // A subscribe waits on its provider, a cold one's connect
             // included, and a client's other commands wait behind it, so
             // these answer from a task of their own.
-            Request::OpenClient {
+            ActorRequest::OpenClient {
                 client,
                 subscriptions,
             } => {
@@ -1285,13 +1455,15 @@ impl Server {
                     .open_client(client, subscriptions, reply, ended, cmd_tx)
                     .await;
             }
-            Request::Subscribe { client, spec } => return self.subscribe(&client, &spec, reply),
-            Request::Unsubscribe { client, spec } => {
+            ActorRequest::Subscribe { client, spec } => {
+                return self.subscribe(&client, &spec, reply);
+            }
+            ActorRequest::Unsubscribe { client, spec } => {
                 return self.unsubscribe(&client, spec, reply);
             }
             // A snapshot waits on the cache catalog's disk read.
-            Request::Snapshot => return self.snapshot(reply),
-            Request::CloseClient { client } => {
+            ActorRequest::Snapshot => return self.snapshot(reply),
+            ActorRequest::CloseClient { client } => {
                 if self.clients.contains_key(&client) {
                     self.teardown_client(&client);
                     Reply::ok()
@@ -1299,56 +1471,12 @@ impl Server {
                     unknown_client(&client)
                 }
             }
-            Request::ListClients => Reply::clients(self.clients.keys().cloned().collect()),
-            Request::Ping => Reply::pong(env!("CARGO_PKG_VERSION"), self.credential_backend),
-            // Dispatched off-actor in `handle_connection` (a catalog request
-            // awaits live provider REST and must not stall the actor). This
-            // arm only exists for match exhaustiveness / defense in depth —
-            // it should be unreachable in normal operation.
-            Request::Instruments { provider } => {
-                match self.dm.instrument_catalog(provider.as_ref()).await {
-                    Ok(catalog) => Reply::instruments(catalog),
-                    Err(e) => reply_from_library_error(&e),
-                }
-            }
-            // Dispatched off-actor in `handle_connection` (a capabilities
-            // request awaits live provider REST and must not stall the
-            // actor). This arm only exists for match exhaustiveness /
-            // defense in depth — it should be unreachable in normal
-            // operation.
-            Request::Capabilities { instruments } => {
-                dispatch_capabilities(&self.dm, &instruments).await
-            }
-            // Dispatched off-actor in `handle_connection` (blocking store I/O
-            // behind `spawn_blocking`, peer-cred gated there — the gate needs
-            // the connection's peer uid, which never reaches the actor). This
-            // arm only exists for match exhaustiveness / defense in depth —
-            // it should be unreachable in normal operation.
-            Request::SetCredentials { .. }
-            | Request::GetCredentials { .. }
-            | Request::ClearCredentials { .. } => Reply::error(
-                codes::INTERNAL,
-                "credential ops are dispatched off-actor; this arm is unreachable",
-            ),
-            // Dispatched off-actor in `handle_connection` (config-hub state; the
-            // mutating ops and shutdown are peer-cred gated there). These arms only
-            // exist for match exhaustiveness / defense in depth.
-            Request::GetConfig
-            | Request::ConfigureProvider { .. }
-            | Request::RemoveProvider { .. } => Reply::error(
-                codes::INTERNAL,
-                "config ops are dispatched off-actor; this arm is unreachable",
-            ),
-            // A connection sends a shutdown as `ServerCommand::Shutdown`, never
-            // as a request; this arm only exists for match exhaustiveness.
-            Request::Shutdown => Reply::error(
-                codes::INTERNAL,
-                "shutdown is its own command; this arm is unreachable",
-            ),
-            Request::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
-            Request::CancelQuery { query } => self.cancel_query(query),
-            Request::ListQueries => self.list_queries(),
-            Request::Health => {
+            ActorRequest::ListClients => Reply::clients(self.clients.keys().cloned().collect()),
+            ActorRequest::Ping => Reply::pong(env!("CARGO_PKG_VERSION"), self.credential_backend),
+            ActorRequest::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
+            ActorRequest::CancelQuery { query } => self.cancel_query(query),
+            ActorRequest::ListQueries => self.list_queries(),
+            ActorRequest::Health => {
                 let view = stamped_health_view(&self.dm.snapshot_live(), self.credential_backend);
                 Reply::health(view)
             }
@@ -2084,8 +2212,7 @@ async fn accept_loop(
     }
 }
 
-/// Look up per-instrument capabilities. Ungated (a read op, like
-/// `Instruments`); awaits live provider REST, hence dispatched off-actor.
+/// Look up per-instrument capabilities (see [`Route::Capabilities`]).
 async fn dispatch_capabilities(dm: &Datamancer, instruments: &[Instrument]) -> Reply {
     match dm.instrument_capabilities(instruments).await {
         Ok(entries) => Reply::capabilities(entries),
@@ -2098,7 +2225,7 @@ async fn dispatch_capabilities(dm: &Datamancer, instruments: &[Instrument]) -> R
 /// pre-mint the next → serve*, so a client can always queue on a fresh instance
 /// while an earlier one is being served. Every accepted connection is the
 /// daemon owner's (the owner-only DACL enforced that at connect), so the shared
-/// dispatch runs with `privileged = true`. See [`crate::win_control`].
+/// dispatch runs for the owner (see [`Peer`]). See [`crate::win_control`].
 ///
 /// The loop is **resilient and never returns on its own** (mirroring the Unix
 /// `accept_loop`, which logs and continues on accept errors): a failure to mint
@@ -2170,10 +2297,7 @@ async fn win_accept_loop(
                 tokio::spawn(serve_connection(
                     read,
                     write,
-                    // The owner-only pipe DACL enforced same-user at connect, so
-                    // the per-op peer-cred gate (Unix) collapses to
-                    // always-permitted here.
-                    true,
+                    Peer::of_owner_only_pipe(),
                     cmd_tx.clone(),
                     dm.clone(),
                     hub.clone(),
@@ -2221,29 +2345,25 @@ where
     }
 }
 
-/// Route an already-gated credential op to the credential hub.
-async fn dispatch_credential_op(request: Request, hub: &CredentialHub) -> Reply {
-    match request {
-        Request::SetCredentials {
+/// Put an authorized credential op to the credential hub.
+async fn dispatch_credential_op(op: CredentialOp, hub: &CredentialHub) -> Reply {
+    match op {
+        CredentialOp::Set {
             provider,
             credentials,
         } => hub.set(&provider, credentials).await,
-        Request::GetCredentials { provider } => hub.get(&provider).await,
-        Request::ClearCredentials { provider } => hub.clear(&provider).await,
-        // Narrowed by the caller's `matches!`.
-        _ => Reply::error(codes::INTERNAL, "unreachable credential dispatch"),
+        CredentialOp::Get { provider } => hub.get(&provider).await,
+        CredentialOp::Clear { provider } => hub.clear(&provider).await,
     }
 }
 
-/// Route an already-gated config-mutation op to the config hub.
-async fn dispatch_config_op(request: Request, config_hub: &crate::config_hub::ConfigHub) -> Reply {
-    match request {
-        Request::ConfigureProvider { provider, settings } => {
+/// Put an authorized config mutation to the config hub.
+async fn dispatch_config_op(op: ConfigOp, config_hub: &crate::config_hub::ConfigHub) -> Reply {
+    match op {
+        ConfigOp::Configure { provider, settings } => {
             config_hub.configure_provider(&provider, settings).await
         }
-        Request::RemoveProvider { provider } => config_hub.remove_provider(&provider).await,
-        // Narrowed by the caller's `matches!`.
-        _ => Reply::error(codes::INTERNAL, "unreachable config dispatch"),
+        ConfigOp::Remove { provider } => config_hub.remove_provider(&provider).await,
     }
 }
 
@@ -2277,10 +2397,9 @@ where
     }
 }
 
-/// Unix transport arm for one control connection: capture the peer-cred gate
-/// decision (`SO_PEERCRED` vs the daemon's own euid), split the `UnixStream`,
-/// and hand it to the shared [`serve_connection`] dispatch. The full
-/// request-routing and gating contract lives there.
+/// Unix transport arm for one control connection: decide its [`Peer`]
+/// (`SO_PEERCRED` vs the daemon's own euid), split the `UnixStream`, and hand
+/// it to the shared [`serve_connection`] dispatch.
 #[cfg(unix)]
 async fn handle_connection(
     stream: UnixStream,
@@ -2290,15 +2409,10 @@ async fn handle_connection(
     config_hub: Arc<crate::config_hub::ConfigHub>,
     own_euid: u32,
 ) {
-    // Kernel-reported peer credentials; unreadable peer = privileged ops
-    // denied (never defaulted). The UDS is world-openable, so the gate is a
-    // per-connection property computed here and passed into the shared
-    // dispatch. (On Windows the owner-only pipe DACL enforces this at connect,
-    // so that arm passes `privileged = true`; see `win_control`.)
     let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
-    let privileged = privileged_op_permitted(peer_uid, own_euid);
+    let peer = Peer::of_uid(peer_uid, own_euid);
     let (read, write) = stream.into_split();
-    serve_connection(read, write, privileged, cmd_tx, dm, hub, config_hub).await;
+    serve_connection(read, write, peer, cmd_tx, dm, hub, config_hub).await;
 }
 
 /// The EOF-teardown state one request/reply pair may arm or disarm, captured
@@ -2324,9 +2438,9 @@ struct OpenedClient {
 impl TeardownArm {
     /// The arm for `request`, and for an `open-client` the sender its
     /// client's entry holds until it is dropped.
-    fn of(request: &Request) -> (Self, Option<oneshot::Sender<()>>) {
+    fn of(request: &ActorRequest) -> (Self, Option<oneshot::Sender<()>>) {
         let (ended, open_client) = match request {
-            Request::OpenClient { client, .. } => {
+            ActorRequest::OpenClient { client, .. } => {
                 let (tx, rx) = oneshot::channel();
                 (Some(tx), Some((client.clone(), rx)))
             }
@@ -2334,9 +2448,9 @@ impl TeardownArm {
         };
         let arm = Self {
             open_client,
-            is_open_query: matches!(request, Request::OpenQuery { .. }),
+            is_open_query: matches!(request, ActorRequest::OpenQuery { .. }),
             cancelled_query: match request {
-                Request::CancelQuery { query } => Some(*query),
+                ActorRequest::CancelQuery { query } => Some(*query),
                 _ => None,
             },
         };
@@ -2386,26 +2500,16 @@ impl TeardownArm {
 /// halves of a `NamedPipeServer` — so the control vocabulary and its gating
 /// live in exactly one place.
 ///
-/// `privileged` is the per-connection authorization decision (whether the peer
+/// `peer` is the per-connection authorization decision (whether the peer
 /// is the daemon's owner). It is computed once by the transport arm — Unix from
 /// `SO_PEERCRED`, Windows from the connect-time owner-DACL — because it cannot
-/// change over a connection's life. The credential ops, config-mutation ops,
-/// and `shutdown` require it; every other op is ungated. `get-config` is
-/// ungated because credentials never live in the config and the one
-/// secret-shaped field, `[ws].auth_token`, is redacted in its reply (see
-/// `ConfigHub::get_config`).
-///
-/// `Request::Instruments`, the credential ops, and the config-service ops are
-/// dispatched here, off-actor, rather than forwarded to the actor: the first
-/// awaits a live provider REST call and the credential ops do blocking
-/// credential-store I/O (behind `spawn_blocking`) — neither may stall unrelated
-/// control traffic on the single-actor loop. `shutdown` is forwarded to the
-/// actor (a run-loop decision, not hub state) once the gate passes. On EOF, if
-/// this connection had opened a client, an emergency teardown is signalled.
+/// change over a connection's life. [`Route`] says which ops it gates and
+/// which are answered here rather than by the actor. On EOF, if this
+/// connection had opened a client, an emergency teardown is signalled.
 async fn serve_connection<R, W>(
     read: R,
     mut write: W,
-    privileged: bool,
+    peer: Peer,
     cmd_tx: mpsc::Sender<ServerCommand>,
     dm: Datamancer,
     hub: Arc<CredentialHub>,
@@ -2445,61 +2549,45 @@ async fn serve_connection<R, W>(
             Ok(request) => {
                 if let Err(detail) = reject_unknown_keys(&line, &request) {
                     Reply::error(codes::BAD_REQUEST, detail)
-                } else if let Request::Instruments { provider } = &request {
-                    match dm.instrument_catalog(provider.as_ref()).await {
-                        Ok(catalog) => Reply::instruments(catalog),
-                        Err(e) => reply_from_library_error(&e),
-                    }
-                } else if let Request::Capabilities { instruments } = &request {
-                    dispatch_capabilities(&dm, instruments).await
-                } else if matches!(
-                    &request,
-                    Request::SetCredentials { .. }
-                        | Request::GetCredentials { .. }
-                        | Request::ClearCredentials { .. }
-                ) {
-                    if privileged {
-                        dispatch_credential_op(request, &hub).await
-                    } else {
-                        Reply::error(
-                            codes::PERMISSION_DENIED,
-                            "credential ops require the daemon owner's uid",
-                        )
-                    }
-                } else if matches!(&request, Request::GetConfig) {
-                    config_hub.get_config().await
-                } else if matches!(
-                    &request,
-                    Request::ConfigureProvider { .. } | Request::RemoveProvider { .. }
-                ) {
-                    if privileged {
-                        dispatch_config_op(request, &config_hub).await
-                    } else {
-                        Reply::error(
-                            codes::PERMISSION_DENIED,
-                            "config mutation ops require the daemon owner's uid",
-                        )
-                    }
-                } else if matches!(&request, Request::Shutdown) {
-                    if privileged {
-                        match answer_shutdown(&cmd_tx, &mut write).await {
-                            std::ops::ControlFlow::Continue(()) => continue,
-                            std::ops::ControlFlow::Break(()) => break,
+                } else {
+                    match Route::from(request) {
+                        Route::Instruments { provider } => {
+                            match dm.instrument_catalog(provider.as_ref()).await {
+                                Ok(catalog) => Reply::instruments(catalog),
+                                Err(e) => reply_from_library_error(&e),
+                            }
+                        }
+                        Route::Capabilities { instruments } => {
+                            dispatch_capabilities(&dm, &instruments).await
+                        }
+                        Route::GetConfig => config_hub.get_config().await,
+                        Route::Owner(gated) => match gated.authorize(peer) {
+                            Err(refusal) => *refusal,
+                            Ok(OwnerOp::Credential(op)) => dispatch_credential_op(op, &hub).await,
+                            Ok(OwnerOp::Config(op)) => dispatch_config_op(op, &config_hub).await,
+                            Ok(OwnerOp::Shutdown) => {
+                                match answer_shutdown(&cmd_tx, &mut write).await {
+                                    std::ops::ControlFlow::Continue(()) => continue,
+                                    std::ops::ControlFlow::Break(()) => break,
+                                }
+                            }
+                        },
+                        Route::Actor(request) => {
+                            // The next line is read only once this reply is in, so a
+                            // connection's requests are answered in the order sent.
+                            let Some(reply) = ask_actor(
+                                request,
+                                &cmd_tx,
+                                &mut opened_client,
+                                &mut opened_queries,
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            reply
                         }
                     }
-                    Reply::error(
-                        codes::PERMISSION_DENIED,
-                        "shutdown requires the daemon owner's uid",
-                    )
-                } else {
-                    // The next line is read only once this reply is in, so a
-                    // connection's requests are answered in the order sent.
-                    let Some(reply) =
-                        ask_actor(request, &cmd_tx, &mut opened_client, &mut opened_queries).await
-                    else {
-                        break;
-                    };
-                    reply
                 }
             }
             Err(e) => Reply::error(codes::BAD_REQUEST, format!("invalid request: {e}")),
@@ -2527,7 +2615,7 @@ where
 /// Put `request` to the actor and wait for its reply, folding the outcome
 /// into the connection's teardown state. `None` once the actor is gone.
 async fn ask_actor(
-    request: Request,
+    request: ActorRequest,
     cmd_tx: &mpsc::Sender<ServerCommand>,
     opened_client: &mut Option<OpenedClient>,
     opened_queries: &mut Vec<QueryId>,
@@ -2586,7 +2674,7 @@ async fn emergency_teardown(
 /// Spawn the diagnostics ticker: assemble the snapshot on cadence and publish
 /// it on both the diagnostics plane and the health plane (one snapshot feeds
 /// both — the health view is stamped with the daemon version and credential
-/// backend, same as the `Request::Health` dispatch arm). `snapshot()` is
+/// backend, same as the `ActorRequest::Health` dispatch arm). `snapshot()` is
 /// async (the cache catalog does I/O); awaiting it here keeps the ticker off
 /// the actor's critical path. Unix/macOS only — the ticker publishes on the
 /// iceoryx2 planes, which do not exist on Windows (health rides WS instead).
@@ -3117,19 +3205,9 @@ mod tests {
         assert!(took < Duration::from_millis(1200), "the drain ran {took:?}");
     }
 
-    // The peer-cred gate is Unix-only (Windows uses the pipe owner DACL).
-    #[cfg(unix)]
-    #[test]
-    fn privileged_gate_requires_exact_uid_match() {
-        use crate::credentials::privileged_op_permitted;
-        assert!(privileged_op_permitted(Some(501), 501));
-        assert!(!privileged_op_permitted(Some(502), 501));
-        assert!(!privileged_op_permitted(None, 501));
-    }
-
     /// Serve one in-memory connection.
     fn spawn_connection(
-        privileged: bool,
+        peer: Peer,
     ) -> (
         tokio::io::DuplexStream,
         JoinHandle<()>,
@@ -3155,7 +3233,7 @@ mod tests {
         let task = tokio::spawn(serve_connection(
             s_read,
             s_write,
-            privileged,
+            peer,
             cmd_tx,
             dm,
             Arc::new(hub),
@@ -3287,7 +3365,7 @@ mod tests {
             Duration::from_secs(2),
             server.handle(
                 ServerCommand::Request {
-                    request: Request::Snapshot,
+                    request: ActorRequest::Snapshot,
                     reply: snapshot_tx,
                     ended: None,
                 },
@@ -3301,7 +3379,7 @@ mod tests {
         let _ = server
             .handle(
                 ServerCommand::Request {
-                    request: Request::Ping,
+                    request: ActorRequest::Ping,
                     reply: ping_tx,
                     ended: None,
                 },
@@ -3455,7 +3533,7 @@ mod tests {
             let _ = server
                 .handle(
                     ServerCommand::Request {
-                        request: Request::Snapshot,
+                        request: ActorRequest::Snapshot,
                         reply: tx,
                         ended: None,
                     },
@@ -3522,7 +3600,7 @@ always_on = true
     /// decode on the connection, answered `bad_request` naming the symbol.
     #[tokio::test]
     async fn a_capabilities_symbol_with_outer_whitespace_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let line =
@@ -3551,7 +3629,7 @@ always_on = true
 
     #[tokio::test]
     async fn a_subscribe_with_an_untrimmed_symbol_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL ","kind":"trade"}"#;
@@ -3573,7 +3651,7 @@ always_on = true
 
     #[tokio::test]
     async fn a_subscribe_carrying_asset_class_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#;
@@ -3597,7 +3675,7 @@ always_on = true
 
     #[tokio::test]
     async fn a_subscribe_naming_an_invalid_provider_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let line = r#"{"op":"subscribe","client":"exec-1","provider":"Alpaca","symbol":"AAPL","kind":"trade"}"#;
@@ -3621,7 +3699,7 @@ always_on = true
     /// request's decode and is answered `bad_request`, not `unknown_provider`.
     #[tokio::test]
     async fn a_set_credentials_naming_a_malformed_provider_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let line = r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#;
@@ -3643,7 +3721,7 @@ always_on = true
 
     #[tokio::test]
     async fn serve_connection_answers_a_disagreeing_scope_pair_bad_request() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
 
@@ -3693,7 +3771,7 @@ always_on = true
     /// under that name is not torn down.
     #[tokio::test]
     async fn serve_connection_eof_names_the_opened_clients_service() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         // Held as the client's entry would hold it: the client stays open.
@@ -3733,7 +3811,7 @@ always_on = true
         else {
             panic!("open-client reaches the actor");
         };
-        assert!(matches!(request, Request::OpenClient { .. }));
+        assert!(matches!(request, ActorRequest::OpenClient { .. }));
         reply
             .send(Reply::service("svc-1".to_string()))
             .expect("connection waits for the reply");
@@ -3749,7 +3827,7 @@ always_on = true
     /// daemon closes that connection, with the peer still connected.
     #[tokio::test]
     async fn serve_connection_closes_once_its_clients_entry_is_dropped() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
@@ -3778,7 +3856,7 @@ always_on = true
     async fn a_connection_reports_its_shutdown_reply_written() {
         use futures::FutureExt as _;
 
-        let (client, _task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, _task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         c_write
@@ -3807,7 +3885,7 @@ always_on = true
     /// open: it may hold queries, or open another client.
     #[tokio::test]
     async fn a_connection_stays_open_when_its_client_was_closed_by_request() {
-        let (client, _task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, _task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
@@ -3824,7 +3902,7 @@ always_on = true
         let Some(ServerCommand::Request { request, .. }) = cmd_rx.recv().await else {
             panic!("the ping reaches the actor");
         };
-        assert!(matches!(request, Request::Ping));
+        assert!(matches!(request, ActorRequest::Ping));
     }
 
     /// Opens client `name` over `c_write`, the actor answering with
@@ -3858,7 +3936,7 @@ always_on = true
     /// the earlier one, closes for the later one, and asks for no teardown.
     #[tokio::test]
     async fn a_connection_with_two_clients_closes_for_the_last_one_only() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
         let first = open_client_named("a", "svc-a", &mut c_write, &mut replies, &mut cmd_rx).await;
@@ -4096,8 +4174,8 @@ always_on = true
         assert_eq!(gone.await, Ok(()));
     }
 
-    /// The `privileged == false` denial **wiring** (not just the predicate).
-    /// `privileged_gate_requires_exact_uid_match` above proves the decision
+    /// The non-owner denial **wiring** (not just the predicate).
+    /// `credentials::tests::gate_requires_exact_uid_match` proves the decision
     /// function; this proves `serve_connection` actually *honors* it — a gated
     /// op from an unprivileged peer is rejected with `PERMISSION_DENIED` and,
     /// crucially, is never forwarded to the actor. A regression that dispatched
@@ -4107,72 +4185,100 @@ always_on = true
     /// the daemon's own uid, so this is the only coverage of the deny arm).
     #[tokio::test]
     async fn serve_connection_denies_gated_ops_when_unprivileged() {
-        // Bounded reads are unnecessary: `serve_connection` replies
-        // synchronously per line and we close the stream to end it.
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(false);
+        // Every owner-only request, serialized via the `Request` enum so the
+        // wire form can never drift out of sync with `Route::from`.
+        let (labels, requests): (Vec<_>, Vec<_>) = owner_only_requests().into_iter().unzip();
+        let (replies, reached_actor) = exchange(Peer::other(), &requests).await;
 
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        for (label, v) in labels.iter().zip(&replies) {
+            assert_eq!(
+                v["ok"],
+                serde_json::Value::Bool(false),
+                "{label} must be denied for an unprivileged peer: {v}"
+            );
+            assert_eq!(
+                v["code"],
+                serde_json::json!(codes::PERMISSION_DENIED),
+                "{label} must be denied with PERMISSION_DENIED: {v}"
+            );
+        }
+        // The wiring proof: no gated op was forwarded to the actor.
+        assert!(
+            !reached_actor,
+            "an unprivileged gated op must never reach the actor command channel"
+        );
+    }
 
-        // One op per gate arm: clear-credentials (credential arm),
-        // remove-provider (config arm) and shutdown (shutdown arm). Serialized
-        // via the `Request` enum so the wire form can never drift out of sync
-        // with the dispatcher's `matches!`.
-        let gated = [
+    /// Each owner-only request, labelled for assertion messages.
+    fn owner_only_requests() -> [(&'static str, Request); 6] {
+        let provider = || datamancer::providers::alpaca::PROVIDER_ID;
+        [
+            (
+                "set-credentials",
+                Request::SetCredentials {
+                    provider: provider(),
+                    credentials: datamancer_core::ProviderCredentials::ApiKeyPair {
+                        key_id: "TESTKEY".to_string(),
+                        secret: "test-secret".to_string(),
+                    },
+                },
+            ),
+            (
+                "get-credentials",
+                Request::GetCredentials {
+                    provider: provider(),
+                },
+            ),
             (
                 "clear-credentials",
                 Request::ClearCredentials {
-                    provider: datamancer::providers::alpaca::PROVIDER_ID,
+                    provider: provider(),
+                },
+            ),
+            (
+                "configure-provider",
+                Request::ConfigureProvider {
+                    provider: provider(),
+                    settings: serde_json::json!({"account_type": "paper"}),
                 },
             ),
             (
                 "remove-provider",
                 Request::RemoveProvider {
-                    provider: datamancer::providers::alpaca::PROVIDER_ID,
+                    provider: provider(),
                 },
             ),
             ("shutdown", Request::Shutdown),
-        ];
-        for (_, req) in &gated {
-            let mut line = serde_json::to_string(req).expect("serialize request");
+        ]
+    }
+
+    /// Send each request on one connection and return its replies, in order,
+    /// and whether anything reached the actor's command channel. A request
+    /// the actor would answer gets no reply here, since no actor runs, so each
+    /// read is bounded: a mis-route fails rather than hangs.
+    async fn exchange(peer: Peer, requests: &[Request]) -> (Vec<serde_json::Value>, bool) {
+        let (client, task, mut cmd_rx, _dir) = spawn_connection(peer);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(c_read).lines();
+        let mut replies = Vec::new();
+        for request in requests {
+            let mut line = serde_json::to_string(request).expect("serialize request");
             line.push('\n');
             c_write
                 .write_all(line.as_bytes())
                 .await
                 .expect("write request");
-        }
-
-        for (label, _) in &gated {
-            let line = replies
-                .next_line()
+            let reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
                 .await
+                .unwrap_or_else(|_| panic!("no reply to {request:?}: did it reach the actor?"))
                 .expect("read reply")
                 .expect("reply line present");
-            let v: serde_json::Value = serde_json::from_str(&line).expect("parse reply");
-            assert_eq!(
-                v["ok"],
-                serde_json::Value::Bool(false),
-                "{label} must be denied for an unprivileged peer: {line}"
-            );
-            assert_eq!(
-                v["code"],
-                serde_json::json!(codes::PERMISSION_DENIED),
-                "{label} must be denied with PERMISSION_DENIED: {line}"
-            );
+            replies.push(serde_json::from_str(&reply).expect("parse reply"));
         }
-
-        // Close the client so `serve_connection` reads EOF and returns.
         drop(c_write);
-        drop(replies);
+        drop(lines);
         task.await.expect("serve_connection task joins");
-
-        // The wiring proof: neither gated op was forwarded to the actor. (Empty
-        // if the gate held; Disconnected once the task dropped `cmd_tx` — either
-        // way, nothing was ever sent.)
-        assert!(
-            cmd_rx.try_recv().is_err(),
-            "an unprivileged gated op must never reach the actor command channel"
-        );
+        (replies, cmd_rx.try_recv().is_ok())
     }
 
     /// Read a control line as the connection loop does: decode, then refuse
@@ -4297,7 +4403,7 @@ always_on = true
 
     /// `AppHandle::ensure`'s version gate (`datamancer-client`'s
     /// `app::check_version`) requires the daemon's `ping` version
-    /// (`env!("CARGO_PKG_VERSION")`, stamped above in `Request::Ping`) to be
+    /// (`env!("CARGO_PKG_VERSION")`, stamped above in `ActorRequest::Ping`) to be
     /// major.minor-compatible with the client's own `CARGO_PKG_VERSION` —
     /// but `datamancerd` and `datamancer-client` version independently in
     /// this workspace. Nothing else enforces they stay in lockstep, so pin
