@@ -65,6 +65,26 @@ pub enum DaemonError {
     AlreadyRunning { pid: Option<u32>, path: PathBuf },
 }
 
+impl DaemonError {
+    /// This error's text as a client (the web API or the control socket) may
+    /// see it: no variant's text names a secret (`ConfigParse` gives only a
+    /// position; `ConfigInvalid` may name the client's own non-secret values).
+    pub(crate) fn client_message(&self) -> String {
+        match self {
+            Self::ConfigParse { .. }
+            | Self::ConfigRead { .. }
+            | Self::ConfigInvalid(_)
+            | Self::ConfigSerialize(_)
+            | Self::Library(_)
+            | Self::CredentialStore(_)
+            | Self::Io(_)
+            | Self::AlreadyRunning { .. } => self.to_string(),
+            #[cfg(not(windows))]
+            Self::Transport(_) => self.to_string(),
+        }
+    }
+}
+
 /// A place in a config file, as toml's own messages give it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {

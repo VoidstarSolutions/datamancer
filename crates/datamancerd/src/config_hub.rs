@@ -216,13 +216,12 @@ impl ConfigHub {
                 state.current = candidate;
                 Ok(())
             }
-            Err(crate::error::DaemonError::ConfigInvalid(msg)) => Err(Reply::error(
-                codes::BAD_REQUEST,
-                format!("config rejected: {msg}"),
-            )),
+            Err(e @ crate::error::DaemonError::ConfigInvalid(_)) => {
+                Err(Reply::error(codes::BAD_REQUEST, e.client_message()))
+            }
             Err(e) => Err(Reply::error(
                 codes::INTERNAL,
-                format!("config persist failed: {e}"),
+                format!("config persist failed: {}", e.client_message()),
             )),
         }
     }
