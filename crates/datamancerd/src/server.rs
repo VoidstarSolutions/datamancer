@@ -434,7 +434,7 @@ enum Route {
     },
     /// Ungated: credentials never live in the config, and
     /// [`ConfigHub::get_config`](crate::config_hub::ConfigHub::get_config)
-    /// redacts its secrets.
+    /// answers with a [`RedactedConfig`](crate::config::RedactedConfig).
     GetConfig,
     /// Its op leaves the [`Gated`] only through [`Gated::authorize`].
     Owner(Gated),
@@ -871,10 +871,9 @@ impl Server {
         let credential_backend = hub.backend_name();
 
         let (config_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path.clone());
+            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path);
         #[cfg(feature = "web-ui")]
-        let config_state =
-            crate::web::ConfigState::new(config_path.clone(), config.clone(), config_hub.clone());
+        let config_state = crate::web::ConfigState::new(config.clone(), config_hub.clone());
 
         let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
@@ -3332,11 +3331,7 @@ mod tests {
             #[cfg(feature = "ws")]
             ws: None,
             #[cfg(feature = "web-ui")]
-            config_state: crate::web::ConfigState::new(
-                dir.join("config.toml"),
-                config,
-                config_hub.clone(),
-            ),
+            config_state: crate::web::ConfigState::new(config, config_hub.clone()),
             hub: Arc::new(hub),
             config_hub,
             credential_backend: "file",

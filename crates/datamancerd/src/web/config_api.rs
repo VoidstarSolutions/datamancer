@@ -1,9 +1,9 @@
 //! The web layer's handle to the daemon's config file.
 //!
-//! Holds the resolved config path and the exact [`Config`] the daemon booted
-//! with, plus the [`ConfigHub`] that is the daemon's sole hot-path config
-//! writer. `write` delegates the full validate→persist→apply sequence to the
-//! hub — this layer no longer touches the file directly. `restart_required` is
+//! Holds the exact [`Config`] the daemon booted with, plus the [`ConfigHub`]
+//! that is the daemon's sole hot-path config writer and names the file.
+//! `write` delegates the full validate→persist→apply sequence to the hub —
+//! this layer only reads the file. `restart_required` is
 //! `true` when the on-disk file takes a restart against the boot config (a Cold
 //! field differs, or an `always_on` startup session skipped at boot has its
 //! provider enabled and stays unopened), or when the on-disk file differs from
@@ -15,17 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::config::Config;
+use serde::Deserialize;
+
+use crate::config::{Config, REDACTED_SECRET, RedactedConfig};
 use crate::config_class::restart_divergence;
 use crate::config_hub::ConfigHub;
 use crate::error::{DaemonError, Result};
-
-/// Recognized on write as "keep the stored value unchanged".
-///
-/// Defined in `crate::config_hub` (always compiled) rather than here (behind
-/// feature `web-ui`) so the control-socket `get-config` reply and this web
-/// surface redact `[ws].auth_token` with the exact same placeholder.
-pub(crate) use crate::config_hub::REDACTED_SECRET;
 
 /// Cheap-`Clone` (Arc-backed) config-file handle for web handlers.
 #[derive(Clone)]
@@ -34,27 +29,90 @@ pub struct ConfigState {
 }
 
 struct Inner {
-    path: PathBuf,
     boot: Config,
     hub: Arc<ConfigHub>,
     restart_required: AtomicBool,
-    // Serializes read-disk/write so concurrent `PUT /api/config` calls don't
-    // race on the shared `<path>.tmp` sibling file or interleave flag updates.
-    io_lock: tokio::sync::Mutex<()>,
+    file: tokio::sync::Mutex<ConfigFile>,
+}
+
+/// The config file the hub writes, read only through [`ConfigState`]'s lock,
+/// so a read never overlaps a write through that state. The control socket's
+/// provider ops write the file without that lock, by an atomic rename, so a
+/// read still sees a whole file.
+struct ConfigFile {
+    path: PathBuf,
+}
+
+impl ConfigFile {
+    /// Read and parse the on-disk config.
+    ///
+    /// # Errors
+    ///
+    /// [`DaemonError::ConfigRead`] / [`DaemonError::ConfigParse`].
+    async fn read(&self) -> Result<Config> {
+        let text = tokio::fs::read_to_string(&self.path)
+            .await
+            .map_err(|source| DaemonError::ConfigRead {
+                path: self.path.clone(),
+                source,
+            })?;
+        Config::parse(&text)
+    }
+}
+
+/// A whole config a client sent back, in which a secret may be the
+/// [`REDACTED_SECRET`] placeholder it was shown in a [`RedactedConfig`].
+/// Deserialized exactly as a [`Config`]; [`EchoedConfig::unredact`] is the only
+/// way from it to a config the daemon applies, so a client's placeholder never
+/// reaches the hub in place of a secret. Only the web layer's
+/// `PUT /api/config` takes one.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct EchoedConfig(Config);
+
+#[cfg(test)]
+impl From<Config> for EchoedConfig {
+    fn from(config: Config) -> Self {
+        Self(config)
+    }
+}
+
+impl EchoedConfig {
+    /// The config to apply: each secret echoed as the [`REDACTED_SECRET`]
+    /// placeholder replaced by the one in the stored config file, which is
+    /// read only when a secret was echoed. A secret the stored config does not
+    /// hold becomes absent, so a client's placeholder is never kept in place
+    /// of a secret the daemon lacks. A stored secret whose text is itself the
+    /// placeholder is kept as stored.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigFile::read`]'s errors. The caller then applies nothing, rather
+    /// than clearing a secret it could not read.
+    async fn unredact(self, stored: &ConfigFile) -> Result<Config> {
+        let mut config = self.0;
+        if let Some(ws) = config.ws.as_mut()
+            && ws.auth_token.as_deref() == Some(REDACTED_SECRET)
+        {
+            ws.auth_token = stored.read().await?.ws.and_then(|w| w.auth_token);
+        }
+        Ok(config)
+    }
 }
 
 impl ConfigState {
-    /// Build from the resolved config path, the boot-time config, and the
-    /// hub that owns all hot-path writes.
+    /// Build from the boot-time config and the hub that owns all hot-path
+    /// writes. The file it reads is the one the hub writes.
     #[must_use]
-    pub fn new(path: PathBuf, boot: Config, hub: Arc<ConfigHub>) -> Self {
+    pub fn new(boot: Config, hub: Arc<ConfigHub>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                path,
+                file: tokio::sync::Mutex::new(ConfigFile {
+                    path: hub.path().to_path_buf(),
+                }),
                 boot,
                 hub,
                 restart_required: AtomicBool::new(false),
-                io_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -62,7 +120,7 @@ impl ConfigState {
     /// The config file path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.inner.path
+        self.inner.hub.path()
     }
 
     /// The config the daemon booted with.
@@ -85,14 +143,8 @@ impl ConfigState {
     ///
     /// [`DaemonError::ConfigRead`] / [`DaemonError::ConfigParse`] on failure.
     pub async fn read_disk(&self) -> Result<Config> {
-        let _guard = self.inner.io_lock.lock().await;
-        let text = tokio::fs::read_to_string(&self.inner.path)
-            .await
-            .map_err(|source| DaemonError::ConfigRead {
-                path: self.inner.path.clone(),
-                source,
-            })?;
-        let config = Config::parse(&text)?;
+        let file = self.inner.file.lock().await;
+        let config = file.read().await?;
         self.store_disk_flag(&config).await;
         Ok(config)
     }
@@ -100,44 +152,27 @@ impl ConfigState {
     /// Validate and apply `config` via the hub (the sole hot-path writer):
     /// validate → persist → apply, then recompute the restart flag from the
     /// hub's verdict, the rule `get-config` reports. Nothing is written (and
-    /// the flag is unchanged) on failure.
+    /// the flag is unchanged) on failure. Returns the config it persisted:
+    /// `config` with each echoed placeholder put back from the file.
     ///
-    /// Serialized against concurrent `read_disk`/`write` calls: two in-flight
-    /// `PUT /api/config` requests would otherwise race the preserve-on-write
-    /// secret read against each other or interleave restart-flag updates.
+    /// Serialized against concurrent `read_disk`/`write` calls, so the file
+    /// read that restores a secret and the apply that overwrites the file are
+    /// one step.
     ///
     /// # Errors
     ///
-    /// Propagates [`crate::config_hub::ConfigHub::apply_full`] errors.
-    pub async fn write(&self, config: &Config) -> Result<()> {
-        let _guard = self.inner.io_lock.lock().await;
-        let mut config = config.clone();
-        // Preserve-on-write: a caller that echoed back the redacted GET view
-        // sends the placeholder in place of the real token. Restore it from the
-        // current on-disk config (read under the same lock as the write, so it
-        // is consistent with what we are about to overwrite). Read/parse
-        // failures **propagate** — the write aborts rather than silently
-        // clearing the token (which would disable WS auth) just because the
-        // file we are about to overwrite could not be read. A successful parse
-        // that simply has no stored token yields `None` (nothing to preserve),
-        // so the literal placeholder is still never persisted as a secret.
-        if let Some(ws) = config.ws.as_mut()
-            && ws.auth_token.as_deref() == Some(REDACTED_SECRET)
-        {
-            let text = tokio::fs::read_to_string(&self.inner.path)
-                .await
-                .map_err(|source| DaemonError::ConfigRead {
-                    path: self.inner.path.clone(),
-                    source,
-                })?;
-            let current = Config::parse(&text)?;
-            ws.auth_token = current.ws.and_then(|w| w.auth_token);
-        }
-        let restart_required = self.inner.hub.apply_full(config).await?;
+    /// - [`DaemonError::ConfigRead`] / [`DaemonError::ConfigParse`] when a
+    ///   secret was echoed as the placeholder and the stored config cannot be
+    ///   read; nothing is applied then (see `EchoedConfig::unredact`).
+    /// - [`crate::config_hub::ConfigHub::apply_full`]'s errors otherwise.
+    pub async fn write(&self, config: EchoedConfig) -> Result<Config> {
+        let file = self.inner.file.lock().await;
+        let config = config.unredact(&file).await?;
+        let restart_required = self.inner.hub.apply_full(config.clone()).await?;
         self.inner
             .restart_required
             .store(restart_required, Ordering::Relaxed);
-        Ok(())
+        Ok(config)
     }
 
     /// Recompute the restart flag for the `read_disk` (display) path: a hand
@@ -169,7 +204,7 @@ use crate::control::codes;
 /// The `GET`/`PUT /api/config` success payload.
 #[derive(Serialize)]
 struct ConfigView {
-    config: Config,
+    config: RedactedConfig,
     restart_required: bool,
     path: String,
 }
@@ -180,30 +215,43 @@ struct ConfigError {
     message: String,
 }
 
-fn error_response(status: StatusCode, code: &'static str, message: String) -> Response {
-    (status, Json(ConfigError { code, message })).into_response()
+/// A reply with code `bad_request` and fixed text.
+fn bad_request(status: StatusCode, message: &'static str) -> Response {
+    let body = ConfigError {
+        code: codes::BAD_REQUEST,
+        message: message.to_string(),
+    };
+    (status, Json(body)).into_response()
 }
 
-fn view(state: &ConfigState, mut config: Config) -> Response {
-    redact_secrets(&mut config);
+/// A `400` with code `bad_request` for a body that is not a config; its text
+/// quotes only what the client sent.
+fn rejection_response(e: &JsonRejection) -> Response {
+    let body = ConfigError {
+        code: codes::BAD_REQUEST,
+        message: e.to_string(),
+    };
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+/// A [`DaemonError`] as a `config` error reply, in its client-safe text
+/// ([`DaemonError::client_message`]). The only reply that carries a
+/// `DaemonError`'s text.
+fn daemon_error_response(status: StatusCode, e: &DaemonError) -> Response {
+    let body = ConfigError {
+        code: codes::CONFIG,
+        message: e.client_message(),
+    };
+    (status, Json(body)).into_response()
+}
+
+fn view(state: &ConfigState, config: Config) -> Response {
     let body = ConfigView {
         restart_required: state.restart_required(),
         path: state.path().display().to_string(),
-        config,
+        config: config.redacted(),
     };
     (StatusCode::OK, Json(body)).into_response()
-}
-
-/// Replace secret-bearing fields with [`REDACTED_SECRET`] before the config is
-/// serialized to a web client. The real values never leave the process on the
-/// API surface; a caller that echoes the placeholder back on `PUT` has it
-/// restored from disk in [`ConfigState::write`] (preserve-on-write).
-fn redact_secrets(config: &mut Config) {
-    if let Some(ws) = config.ws.as_mut()
-        && ws.auth_token.is_some()
-    {
-        ws.auth_token = Some(REDACTED_SECRET.to_string());
-    }
 }
 
 /// `GET /api/config` — the on-disk config (shows external hand-edits) plus the
@@ -211,11 +259,7 @@ fn redact_secrets(config: &mut Config) {
 pub(crate) async fn get_config(State(state): State<ConfigState>) -> Response {
     match state.read_disk().await {
         Ok(config) => view(&state, config),
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            codes::CONFIG,
-            e.to_string(),
-        ),
+        Err(e) => daemon_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
 
@@ -227,42 +271,30 @@ pub(crate) async fn get_config(State(state): State<ConfigState>) -> Response {
 pub(crate) async fn put_config(
     State(state): State<ConfigState>,
     headers: HeaderMap,
-    payload: std::result::Result<Json<Config>, JsonRejection>,
+    payload: std::result::Result<Json<EchoedConfig>, JsonRejection>,
 ) -> Response {
     if !same_origin_ok(&headers) {
-        return error_response(
+        return bad_request(
             StatusCode::FORBIDDEN,
-            codes::BAD_REQUEST,
-            "cross-origin config writes are not allowed".to_string(),
+            "cross-origin config writes are not allowed",
         );
     }
     let Json(config) = match payload {
         Ok(json) => json,
         Err(JsonRejection::MissingJsonContentType(_)) => {
-            return error_response(
+            return bad_request(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                codes::BAD_REQUEST,
-                "config writes require Content-Type: application/json".to_string(),
+                "config writes require Content-Type: application/json",
             );
         }
-        Err(e) => {
-            return error_response(StatusCode::BAD_REQUEST, codes::BAD_REQUEST, e.to_string());
-        }
+        Err(e) => return rejection_response(&e),
     };
-    match state.write(&config).await {
-        Ok(()) => view(&state, config),
+    match state.write(config).await {
+        Ok(persisted) => view(&state, persisted),
         Err(e @ (DaemonError::ConfigInvalid(_) | DaemonError::ConfigSerialize(_))) => {
-            error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                codes::CONFIG,
-                e.to_string(),
-            )
+            daemon_error_response(StatusCode::UNPROCESSABLE_ENTITY, &e)
         }
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            codes::CONFIG,
-            e.to_string(),
-        ),
+        Err(e) => daemon_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
 
@@ -297,8 +329,8 @@ mod tests {
     const MINIMAL: &str = "[provider.alpaca]\naccount_type = \"paper\"\n";
 
     fn config_state(path: PathBuf, boot: Config) -> ConfigState {
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
-        ConfigState::new(path, boot, hub)
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
+        ConfigState::new(boot, hub)
     }
 
     fn boot_state(dir: &std::path::Path) -> (ConfigState, Config) {
@@ -317,12 +349,12 @@ mod tests {
         // A changed config flips the flag on write.
         let mut changed = boot.clone();
         changed.session.resume_buffer_events = 42;
-        state.write(&changed).await.expect("write");
+        state.write(changed.clone().into()).await.expect("write");
         assert!(state.restart_required());
         assert_eq!(state.read_disk().await.expect("read"), changed);
 
         // Restoring the boot config clears it (parsed equality, not bytes).
-        state.write(&boot).await.expect("restore");
+        state.write(boot.into()).await.expect("restore");
         assert!(!state.restart_required());
     }
 
@@ -349,7 +381,7 @@ mod tests {
             "[cache]\nbackend = \"embedded\"\npath = \"./same.db\"\n\n[tap_log]\nbackend = \"embedded\"\npath = \"./same.db\"\n",
         )
         .expect("parse");
-        state.write(&invalid).await.expect_err("must reject");
+        state.write(invalid.into()).await.expect_err("must reject");
         assert_eq!(state.read_disk().await.expect("read"), boot);
         assert!(!state.restart_required());
     }
@@ -360,21 +392,18 @@ mod tests {
         config.ws.as_ref().and_then(|w| w.auth_token.as_deref())
     }
 
-    #[test]
-    fn redact_secrets_masks_present_token_only() {
-        let mut with = Config::parse(WITH_TOKEN).expect("parse");
-        redact_secrets(&mut with);
-        assert_eq!(token_of(&with), Some(REDACTED_SECRET));
+    /// A hand edit with a typo on the token line, so parsing it fails.
+    const TOKEN_LINE_TYPO: &str = "[ws]\nenabled = true\nauth_token = \"super-secret-token\" x\n";
 
-        // An absent token stays absent (no spurious placeholder).
-        let mut without = Config::parse(MINIMAL).expect("parse");
-        redact_secrets(&mut without);
-        assert_eq!(token_of(&without), None);
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf8")
     }
 
     #[tokio::test]
     async fn get_config_response_never_contains_the_token() {
-        use axum::body::to_bytes;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let boot = Config::parse(WITH_TOKEN).expect("parse");
@@ -382,10 +411,108 @@ mod tests {
         let state = config_state(path, boot);
 
         let resp = get_config(State(state)).await;
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        let text = body_text(resp).await;
         assert!(!text.contains("super-secret-token"), "leaked token: {text}");
         assert!(text.contains(REDACTED_SECRET), "no placeholder: {text}");
+    }
+
+    #[tokio::test]
+    async fn get_config_parse_error_never_contains_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(WITH_TOKEN).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot);
+        std::fs::write(&path, TOKEN_LINE_TYPO).expect("hand edit");
+        let resp = get_config(State(state)).await;
+        let text = body_text(resp).await;
+        assert!(!text.contains("super-secret-token"), "leaked token: {text}");
+    }
+
+    #[tokio::test]
+    async fn put_echo_parse_error_never_contains_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(WITH_TOKEN).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot.clone());
+        std::fs::write(&path, TOKEN_LINE_TYPO).expect("hand edit");
+        let echoed = boot.redacted();
+        let echoed: EchoedConfig =
+            serde_json::from_value(serde_json::to_value(echoed).unwrap()).unwrap();
+        let resp = put_config(State(state), HeaderMap::new(), Ok(Json(echoed))).await;
+        let text = body_text(resp).await;
+        assert!(!text.contains("super-secret-token"), "leaked token: {text}");
+    }
+
+    /// A token saved as a string, then hand-edited to an unquoted number, so
+    /// the parse error's own message names the value.
+    const TOKEN_AS_STRING: &str = "[ws]\nenabled = true\nauth_token = \"987654321987\"\n";
+    const TOKEN_UNQUOTED: &str = "[ws]\nenabled = true\nauth_token = 987654321987\n";
+
+    #[tokio::test]
+    async fn get_config_parse_error_never_names_a_mistyped_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(TOKEN_AS_STRING).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot);
+        std::fs::write(&path, TOKEN_UNQUOTED).expect("hand edit");
+        let text = body_text(get_config(State(state)).await).await;
+        assert!(!text.contains("987654321987"), "leaked token: {text}");
+    }
+
+    #[tokio::test]
+    async fn get_config_parse_error_names_its_line_and_no_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(TOKEN_AS_STRING).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot);
+        std::fs::write(&path, TOKEN_LINE_TYPO).expect("hand edit");
+        let text = body_text(get_config(State(state)).await).await;
+        assert!(text.contains("at line 3"), "no line: {text}");
+        assert!(!text.contains("super-secret-token"), "leaked token: {text}");
+    }
+
+    #[tokio::test]
+    async fn put_echo_parse_error_never_names_a_mistyped_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(TOKEN_AS_STRING).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot.clone());
+        std::fs::write(&path, TOKEN_UNQUOTED).expect("hand edit");
+        let mut echoed = boot;
+        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        let resp = put_config(State(state), HeaderMap::new(), Ok(Json(echoed.into()))).await;
+        let text = body_text(resp).await;
+        assert!(!text.contains("987654321987"), "leaked token: {text}");
+    }
+
+    #[tokio::test]
+    async fn put_reply_shows_the_config_it_persisted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot =
+            Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n\n[ws]\nenabled = true\n")
+                .expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path, boot.clone());
+        let mut echoed = boot.clone();
+        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        let resp = put_config(
+            State(state.clone()),
+            HeaderMap::new(),
+            Ok(Json(echoed.into())),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).expect("json");
+        assert_eq!(token_of(&state.read_disk().await.unwrap()), None);
+        assert!(
+            v["config"]["ws"].get("auth_token").is_none(),
+            "reply claims a token the daemon does not hold: {v}"
+        );
     }
 
     #[tokio::test]
@@ -399,7 +526,7 @@ mod tests {
         // The UI echoes back the redacted view unchanged: token == placeholder.
         let mut echoed = boot.clone();
         echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
-        state.write(&echoed).await.expect("write");
+        state.write(echoed.into()).await.expect("write");
 
         // The real token is restored on disk, and the round-trip is a no-op.
         let disk = state.read_disk().await.expect("read");
@@ -420,7 +547,7 @@ mod tests {
 
         let mut changed = boot.clone();
         changed.ws.as_mut().unwrap().auth_token = Some("rotated-token".to_string());
-        state.write(&changed).await.expect("write");
+        state.write(changed.into()).await.expect("write");
         assert_eq!(
             token_of(&state.read_disk().await.expect("read")),
             Some("rotated-token")
@@ -440,7 +567,7 @@ mod tests {
 
         let mut echoed = boot.clone();
         echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
-        state.write(&echoed).await.expect("write");
+        state.write(echoed.into()).await.expect("write");
         // No token to restore -> cleared, never the literal placeholder.
         assert_eq!(token_of(&state.read_disk().await.expect("read")), None);
     }
@@ -461,7 +588,7 @@ mod tests {
         echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
         // The write must fail loudly, not silently clear auth on save.
         state
-            .write(&echoed)
+            .write(echoed.into())
             .await
             .expect_err("must not silently disable auth");
 
@@ -477,15 +604,15 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
         boot.save(&path).unwrap();
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
-        let state = ConfigState::new(path, boot.clone(), hub.clone());
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
+        let state = ConfigState::new(boot.clone(), hub.clone());
 
         let mut edited = boot.clone();
         edited.provider.alpaca = Some(crate::config::AlpacaSection {
             account_type: crate::config::AccountTypeCfg::Live,
             history_feed: None,
         });
-        state.write(&edited).await.expect("write");
+        state.write(edited.into()).await.expect("write");
         assert!(
             !state.restart_required(),
             "hot-only edit must not require restart"
@@ -504,12 +631,11 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
         boot.save(&path).unwrap();
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
-        let state = ConfigState::new(path, boot.clone(), hub);
+        let state = config_state(path, boot.clone());
 
         let mut edited = boot.clone();
         edited.session.resume_buffer_events = 42;
-        state.write(&edited).await.expect("write");
+        state.write(edited.into()).await.expect("write");
         assert!(state.restart_required());
     }
 }
