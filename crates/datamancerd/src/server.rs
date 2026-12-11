@@ -4289,6 +4289,92 @@ always_on = true
         Ok(request)
     }
 
+    /// The owner's credential and config ops pass the gate, each reaches its
+    /// own handler (seen in a reply only that handler gives), and none goes
+    /// to the actor.
+    #[tokio::test]
+    async fn serve_connection_answers_owner_ops_for_the_owner() {
+        let [set, get, clear, configure, remove, _shutdown] =
+            owner_only_requests().map(|(_, request)| request);
+        let (replies, reached_actor) = exchange(
+            Peer::owner(),
+            &[
+                set,
+                get.clone(),
+                clear,
+                get,
+                configure,
+                Request::GetConfig,
+                remove,
+                Request::GetConfig,
+            ],
+        )
+        .await;
+        let [
+            set,
+            got,
+            cleared,
+            gone,
+            configured,
+            enabled,
+            removed,
+            disabled,
+        ] = &replies[..]
+        else {
+            panic!("eight replies expected: {replies:?}");
+        };
+        assert_eq!(set["ok"], serde_json::Value::Bool(true), "set: {set}");
+        assert_eq!(
+            got["credentials"]["key_id"],
+            serde_json::json!("TESTKEY"),
+            "get returns what set stored: {got}"
+        );
+        assert_eq!(
+            cleared["ok"],
+            serde_json::Value::Bool(true),
+            "clear: {cleared}"
+        );
+        assert_eq!(
+            gone["code"],
+            serde_json::json!(codes::CREDENTIALS_MISSING),
+            "get after clear finds nothing: {gone}"
+        );
+        assert_eq!(
+            configured["applied"],
+            serde_json::json!("live"),
+            "configure-provider is applied by the config hub: {configured}"
+        );
+        assert_eq!(
+            removed["applied"],
+            serde_json::json!("live"),
+            "remove-provider is applied by the config hub: {removed}"
+        );
+        // Both config ops reply alike, so their handlers are told apart by
+        // what each leaves in the config.
+        assert!(
+            enabled["config"]["provider"]["alpaca"].is_object(),
+            "configure-provider enables the provider: {enabled}"
+        );
+        assert!(
+            disabled["config"]["provider"]["alpaca"].is_null(),
+            "remove-provider disables the provider: {disabled}"
+        );
+        assert!(!reached_actor, "an owner op is answered on the connection");
+    }
+
+    /// `get-config` is ungated: a peer other than the owner gets the config.
+    #[tokio::test]
+    async fn serve_connection_answers_get_config_for_any_peer() {
+        let (replies, reached_actor) = exchange(Peer::other(), &[Request::GetConfig]).await;
+        assert_eq!(
+            replies[0]["ok"],
+            serde_json::Value::Bool(true),
+            "{}",
+            replies[0]
+        );
+        assert!(!reached_actor, "get-config is answered on the connection");
+    }
+
     #[test]
     fn reject_unknown_keys_accepts_omitted_settings_on_configure_provider() {
         let line = r#"{"op":"configure-provider","provider":"alpaca"}"#;
