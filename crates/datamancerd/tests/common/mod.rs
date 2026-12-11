@@ -135,14 +135,79 @@ impl Daemon {
         self.guard.kill_abruptly();
     }
 
-    /// Send `shutdown` and wait up to `timeout` for the daemon to exit.
-    /// Returns whether it exited.
-    pub fn shutdown_within(&mut self, timeout: Duration) -> bool {
-        let exited = request_shutdown(self.guard.control_endpoint())
-            && wait_for_exit_within(&mut self.guard.child, timeout);
-        self.guard.reaped |= exited;
-        exited
+    /// Send `shutdown` and wait up to `timeout` for the daemon to exit
+    /// cleanly. The error says which step failed.
+    pub fn shutdown_within(&mut self, timeout: Duration) -> Result<(), ShutdownFailed> {
+        request_shutdown(self.guard.control_endpoint()).map_err(ShutdownFailed::NotAccepted)?;
+        self.exits_cleanly_within(timeout)
+            .map_err(ShutdownFailed::Exit)
     }
+
+    /// Wait up to `timeout` for the daemon to exit on its own, as after a
+    /// shutdown a client asked for, and check it exited cleanly.
+    pub fn exits_cleanly_within(&mut self, timeout: Duration) -> Result<(), ExitFailed> {
+        match wait_for_exit_within(&mut self.guard.child, timeout) {
+            Err(e) => Err(ExitFailed::CouldNotPoll(e)),
+            Ok(None) => Err(ExitFailed::StillRunning),
+            Ok(Some(status)) if !status.success() => Err(ExitFailed::Unclean(status)),
+            Ok(Some(_)) => Ok(()),
+        }
+    }
+}
+
+/// Why [`Daemon::shutdown_within`] failed.
+#[cfg(unix)]
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it; the fields are read through Debug"
+)]
+pub enum ShutdownFailed {
+    /// The daemon did not accept the shutdown.
+    NotAccepted(NotAccepted),
+    /// It accepted, but did not exit cleanly in time.
+    Exit(ExitFailed),
+}
+
+/// Why the daemon did not accept a shutdown.
+#[cfg(unix)]
+#[derive(Debug)]
+#[allow(dead_code, reason = "the fields are read only through Debug")]
+pub enum NotAccepted {
+    /// Reaching it, or sending or reading over the socket, failed, a reply
+    /// that did not come within the read timeout included.
+    Io(std::io::Error),
+    /// It answered with a refusal.
+    Refused {
+        code: Option<String>,
+        message: Option<String>,
+    },
+    /// It sent this instead of a reply: empty if it closed the connection
+    /// without one.
+    NoReply(String),
+}
+
+#[cfg(unix)]
+impl From<std::io::Error> for NotAccepted {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Why [`Daemon::exits_cleanly_within`] failed.
+#[cfg(unix)]
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it; the fields are read through Debug"
+)]
+pub enum ExitFailed {
+    /// It was still running when the time ran out.
+    StillRunning,
+    /// Asking whether it had exited failed.
+    CouldNotPoll(std::io::Error),
+    /// It exited, but not cleanly.
+    Unclean(std::process::ExitStatus),
 }
 
 /// Write a config with the `[provider.*]` sections in `providers`, this
@@ -311,32 +376,27 @@ pub const GRACEFUL_STOP: Duration = Duration::from_secs(15);
 ///
 /// Unix: sends the `shutdown` control op over the control socket and waits up
 /// to `GRACEFUL_STOP` for the process to exit, so the daemon's drain removes
-/// its iceoryx2 services and node before the next test spawns a daemon. Falls
-/// back to a kill, reported on stderr, if the op cannot be sent, is refused,
-/// or the daemon does not exit in time; a drain that stops working then shows
-/// up in the `--nocapture` log instead of silently leaving services behind
-/// with a dead owner.
+/// its iceoryx2 services and node before the next test spawns a daemon. It
+/// waits however the op was answered, since a daemon already stopping refuses
+/// it, and kills, reported on stderr, only a daemon still running then; one
+/// it cannot poll was reaped elsewhere, so its pid is left alone.
+/// Killing one mid-teardown can leave a host-global iceoryx2 service marked
+/// for destruction, failing every later daemon on the host. A drain that stops
+/// working then shows up in the `--nocapture` log instead of silently leaving
+/// services behind with a dead owner.
 ///
 /// Windows: kill. The Windows daemon runs no iceoryx2 node, so there is
 /// nothing for a drain to release between tests.
 pub struct DaemonGuard {
     child: Child,
     control: PathBuf,
-    /// Set once the child has been waited on (`kill_abruptly`, or a
-    /// `shutdown_within` or `try_wait` that saw it exit): `Drop` then has
-    /// nothing to stop.
-    reaped: bool,
 }
 
 impl DaemonGuard {
     /// Take ownership of a spawned daemon and the control endpoint it was
     /// configured with (a UDS path on Unix, a named pipe on Windows).
     pub fn new(child: Child, control: PathBuf) -> Self {
-        Self {
-            child,
-            control,
-            reaped: false,
-        }
+        Self { child, control }
     }
 
     /// The daemon's control endpoint.
@@ -352,15 +412,11 @@ impl DaemonGuard {
     }
 
     /// Non-blocking exit check, for a test that stops the daemon itself and
-    /// asserts on how it exited. Once this reports an exit the guard treats
-    /// the child as reaped and `Drop` does nothing further.
+    /// asserts on how it exited. Once the child has exited, `Drop` does
+    /// nothing further.
     #[allow(dead_code)] // only the SIGTERM test waits on the daemon itself
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            self.reaped = true;
-        }
-        Ok(status)
+        self.child.try_wait()
     }
 
     /// Simulate a crash: kill the daemon outright and reap it, so it never
@@ -373,7 +429,6 @@ impl DaemonGuard {
     pub fn kill_abruptly(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.reaped = true;
     }
 }
 
@@ -381,72 +436,79 @@ impl Drop for DaemonGuard {
     // Nothing here may panic: a panic in `Drop` while a failing test unwinds
     // aborts the process.
     fn drop(&mut self) {
-        if self.reaped {
+        // `Child` keeps the status of a child already waited on, so this is
+        // also how `Drop` learns a test reaped it.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
         #[cfg(unix)]
-        let stopped = request_shutdown(&self.control) && wait_for_exit(&mut self.child);
-        #[cfg(not(unix))]
-        let stopped = false;
-        if !stopped {
-            #[cfg(unix)]
-            eprintln!(
-                "e2e: graceful shutdown failed or timed out after {GRACEFUL_STOP:?}; \
-                 killing the daemon (its iceoryx2 services are left behind)"
-            );
-            let _ = self.child.kill();
+        {
+            let _ = request_shutdown(&self.control);
+            match wait_for_exit_within(&mut self.child, GRACEFUL_STOP) {
+                Ok(Some(_)) => return,
+                Ok(None) => eprintln!(
+                    "e2e: the daemon was still running {GRACEFUL_STOP:?} after a shutdown; \
+                     killing it (its iceoryx2 services are left behind)"
+                ),
+                // Polling fails once something else has reaped the child, so
+                // its pid may be another process's by now: kill nothing.
+                Err(e) => {
+                    eprintln!("e2e: could not poll the daemon ({e}); leaving its pid alone");
+                    return;
+                }
+            }
         }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Send `Request::Shutdown` as one control frame and read the reply if one
-/// arrives. Returns `false` if the daemon could not be reached or refused the
-/// op. A missing reply counts as sent: the daemon replies before it drains,
-/// best-effort. Blocking I/O is fine here: `Drop` is synchronous.
+/// Send `Request::Shutdown` as one control frame and read its reply, which
+/// the daemon writes before it drains. Blocking I/O is fine here: `Drop` is
+/// synchronous.
+///
+/// # Errors
+///
+/// Why the daemon did not accept it.
 #[cfg(unix)]
-fn request_shutdown(socket: &Path) -> bool {
+fn request_shutdown(socket: &Path) -> Result<(), NotAccepted> {
     use datamancer_client::protocol::uds::{Reply, Request};
 
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
-        return false;
-    };
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let Ok(mut frame) = serde_json::to_vec(&Request::Shutdown) else {
-        return false;
-    };
+    let mut frame = serde_json::to_vec(&Request::Shutdown).map_err(std::io::Error::from)?;
     frame.push(b'\n');
-    if stream.write_all(&frame).is_err() {
-        return false;
-    }
+    stream.write_all(&frame)?;
     let mut line = String::new();
-    let _ = std::io::BufReader::new(stream).read_line(&mut line);
+    std::io::BufReader::new(stream).read_line(&mut line)?;
     match serde_json::from_str::<Reply>(&line) {
-        Ok(reply) => reply.ok,
-        Err(_) => true,
+        Ok(reply) if reply.ok => Ok(()),
+        Ok(reply) => Err(NotAccepted::Refused {
+            code: reply.code,
+            message: reply.message,
+        }),
+        Err(_) => Err(NotAccepted::NoReply(line)),
     }
 }
 
-/// Poll `child` until it exits or [`GRACEFUL_STOP`] passes. Returns whether it
-/// exited.
+/// Poll `child` until it exits or `timeout` passes. Returns how it exited, or
+/// `None` if it had not exited by then.
+///
+/// # Errors
+///
+/// The error `try_wait` gave, if polling failed.
 #[cfg(unix)]
-fn wait_for_exit(child: &mut Child) -> bool {
-    wait_for_exit_within(child, GRACEFUL_STOP)
-}
-
-/// Poll `child` until it exits or `timeout` passes. Returns whether it
-/// exited.
-#[cfg(unix)]
-fn wait_for_exit_within(child: &mut Child, timeout: Duration) -> bool {
+fn wait_for_exit_within(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => return false,
+        let status = child.try_wait()?;
+        if status.is_some() || std::time::Instant::now() >= deadline {
+            return Ok(status);
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
