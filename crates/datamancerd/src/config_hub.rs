@@ -78,6 +78,7 @@ impl ConfigHub {
     }
 
     /// The authoritative current config (clones under the lock).
+    #[cfg(any(test, feature = "web-ui"))]
     pub(crate) async fn current(&self) -> Config {
         self.state.lock().await.current.clone()
     }
@@ -171,6 +172,7 @@ impl ConfigHub {
     /// Replace the whole config (the web UI's PUT path). Hot provider
     /// changes apply live; returns whether the config now takes a restart to
     /// fully apply, by the rule `get-config` reports.
+    #[cfg(any(test, feature = "web-ui"))]
     pub(crate) async fn apply_full(&self, new: Config) -> Result<bool> {
         let mut state = self.state.lock().await;
         self.save_to_disk(&new).await?;

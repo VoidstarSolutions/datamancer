@@ -90,6 +90,8 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 arc-swap = "1"
 http-body-util = "0.1"
+# `health_observability_e2e` reads the health push stream with `StreamExt`.
+tokio-stream = { workspace = true }
 # `ws_e2e` graceful-shutdown test sends SIGTERM to the spawned daemon.
 libc = "0.2"
 
