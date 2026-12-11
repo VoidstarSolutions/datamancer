@@ -186,10 +186,10 @@ mod tests {
         let boot =
             crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n").unwrap();
         boot.save(&path).unwrap();
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
         let state = crate::web::AppState {
             snapshots: refreshers.state.clone(),
-            config: crate::web::ConfigState::new(path, boot, hub),
+            config: crate::web::ConfigState::new(boot, hub),
         };
         let app = crate::web::router(state, None);
 

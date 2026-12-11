@@ -28,6 +28,7 @@ use datamancer::{
 use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
+use crate::control::{Reply, codes};
 use crate::error::{DaemonError, Position, Result};
 use crate::provider_entries::{ProviderSeeds, entries};
 
@@ -455,12 +456,64 @@ impl std::fmt::Debug for WsConfig {
             // Presence, never the value.
             .field(
                 "auth_token",
-                &self.auth_token.as_ref().map(|_| "<redacted>"),
+                &self.auth_token.as_ref().map(|_| REDACTED_SECRET),
             )
             .field("channel_depth", &self.channel_depth)
             .field("max_connections", &self.max_connections)
             .field("keepalive_secs", &self.keepalive_secs)
             .finish()
+    }
+}
+
+/// Placeholder a [`RedactedConfig`] puts in place of a real secret. A UI shows
+/// this like a masked password field: submitting it back verbatim means "don't
+/// touch the secret", which `web::config_api::EchoedConfig::unredact` undoes.
+///
+/// The one secret today is `[ws].auth_token`. A new secret is masked in
+/// [`Config::redacted`], put back in `web::config_api::EchoedConfig::unredact`,
+/// and hidden from its section's `Debug`, as [`WsConfig`]'s is.
+pub(crate) const REDACTED_SECRET: &str = "<redacted>";
+
+/// A [`Config`] as it may leave the process: built only by
+/// [`Config::redacted`], which replaces its secrets with [`REDACTED_SECRET`],
+/// and serialized exactly as that config.
+///
+/// The web layer's `GET`/`PUT /api/config` view holds one, so it cannot serve
+/// an unredacted config. The control-socket `get-config` reply is built by
+/// [`RedactedConfig::into_reply`]. The crate's `clippy.toml` refuses any other
+/// call to `Reply::config`, but not a `Reply` whose public `config` field is
+/// set directly (a struct literal or a field write): a config reply built
+/// that way bypasses the redaction, so build none.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct RedactedConfig(Config);
+
+impl RedactedConfig {
+    /// The control-socket reply carrying this config and whether it takes a
+    /// restart to fully apply.
+    pub(crate) fn into_reply(self, restart_required: bool) -> Reply {
+        match serde_json::to_value(self) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the one config reply, built from a RedactedConfig"
+            )]
+            Ok(value) => Reply::config(value, restart_required),
+            Err(e) => Reply::error(codes::INTERNAL, format!("config serialize: {e}")),
+        }
+    }
+}
+
+impl Config {
+    /// This config with each secret replaced by [`REDACTED_SECRET`], ready to
+    /// hand to a client.
+    #[must_use]
+    pub(crate) fn redacted(mut self) -> RedactedConfig {
+        if let Some(ws) = self.ws.as_mut()
+            && ws.auth_token.is_some()
+        {
+            ws.auth_token = Some(REDACTED_SECRET.to_string());
+        }
+        RedactedConfig(self)
     }
 }
 
@@ -1124,6 +1177,21 @@ account_type = "paper"
         ] {
             assert_eq!(parse_error_position(text).line, 2, "{text:?}");
         }
+    }
+
+    #[test]
+    fn redacted_config_masks_a_present_token_only() {
+        let with = Config::parse(
+            "[provider]\n\n[ws]\nenabled = true\nauth_token = \"super-secret-token\"\n",
+        )
+        .expect("parse");
+        let value = serde_json::to_value(with.redacted()).expect("serialize");
+        assert_eq!(value["ws"]["auth_token"], REDACTED_SECRET, "{value}");
+
+        // An absent token stays absent (no spurious placeholder).
+        let without = Config::parse("[provider]\n\n[ws]\nenabled = true\n").expect("parse");
+        let value = serde_json::to_value(without.redacted()).expect("serialize");
+        assert!(value["ws"].get("auth_token").is_none(), "{value}");
     }
 
     #[test]
