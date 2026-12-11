@@ -2766,6 +2766,7 @@ const SHUTDOWN_REPLY_WAIT: Duration = Duration::from_secs(1);
 
 /// The deadline of one bounded web or WS drain step: 5 s from now, or
 /// `steps_deadline` if that comes first.
+#[cfg(any(feature = "web-ui", feature = "ws"))]
 fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
     (tokio::time::Instant::now() + Duration::from_secs(5)).min(steps_deadline)
 }
@@ -3180,6 +3181,7 @@ mod tests {
 
     /// The web and WS steps, which share one deadline, leave the drain at
     /// least half of `shutdown_timeout`.
+    #[cfg(any(feature = "web-ui", feature = "ws"))]
     #[test]
     fn the_web_and_ws_steps_leave_the_drain_half_the_budget() {
         let shutdown_timeout = Duration::from_secs(3);
