@@ -395,6 +395,13 @@ enum ServerCommand {
         /// holds as [`ClientEntry::ended`]. Dropped at once if none is opened.
         ended: Option<oneshot::Sender<()>>,
     },
+    /// A same-uid shutdown asked on a control connection, with what `run`
+    /// waits on to learn its reply is out (see
+    /// [`ExitDeadlines::after_shutdown_reply`]).
+    Shutdown {
+        reply: oneshot::Sender<Reply>,
+        written: AwaitReplyWritten,
+    },
     /// Tear down the client this key names, if that opening of it is still
     /// the one open: its control connection hit EOF (emergency teardown) or
     /// one of its initial subscriptions was refused.
@@ -411,6 +418,62 @@ enum ServerCommand {
     /// `open-query` always fails, so `queries` is always empty there in
     /// practice, but the variant itself must compile on both platforms.
     CancelQueries { queries: Vec<QueryId> },
+}
+
+use reply_written::{AwaitReplyWritten, ReplyWrite};
+
+/// The handshake by which a connection tells `run` its shutdown reply is out.
+mod reply_written {
+    use tokio::sync::oneshot;
+
+    use super::{Reply, write_reply};
+
+    /// A connection's report that the reply to its shutdown is written.
+    /// Dropping it reports that the connection gave up, which ends
+    /// [`AwaitReplyWritten`]'s wait just the same.
+    pub(super) struct ReplyWritten(oneshot::Sender<()>);
+
+    impl ReplyWritten {
+        /// Write `reply` to the peer and, once it is out, report it written.
+        /// A failed write drops the report instead.
+        pub(super) async fn write<W>(self, write: &mut W, reply: &Reply) -> std::io::Result<()>
+        where
+            W: tokio::io::AsyncWrite + Unpin,
+        {
+            write_reply(write, reply).await?;
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    /// `run`'s side of a [`ReplyWritten`].
+    pub(super) struct AwaitReplyWritten(oneshot::Receiver<()>);
+
+    impl AwaitReplyWritten {
+        pub(super) fn pair() -> (ReplyWritten, Self) {
+            let (tx, rx) = oneshot::channel();
+            (ReplyWritten(tx), Self(rx))
+        }
+
+        /// Wait until the report is made or given up on, or `deadline` passes.
+        pub(super) async fn until(self, deadline: tokio::time::Instant) -> ReplyWrite {
+            match tokio::time::timeout_at(deadline, self.0).await {
+                Ok(Ok(())) => ReplyWrite::Written,
+                Ok(Err(_)) => ReplyWrite::GivenUp,
+                Err(_) => ReplyWrite::TimedOut,
+            }
+        }
+    }
+
+    /// How the wait in [`AwaitReplyWritten::until`] ended.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum ReplyWrite {
+        Written,
+        /// The connection could not write the reply.
+        GivenUp,
+        /// The deadline passed first.
+        TimedOut,
+    }
 }
 
 /// Live handles to the embedded web server: its `serve` task, a one-shot
@@ -792,34 +855,38 @@ impl Server {
         let mut terminate = unix_terminate()?;
         #[cfg(windows)]
         let mut terminate = tokio::signal::windows::ctrl_shutdown()?;
-        loop {
+        let shutdown_reply_written = loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("SIGINT received; shutting down");
-                    break;
+                    break None;
                 }
                 _ = terminate.recv() => {
                     #[cfg(unix)]
                     tracing::info!("SIGTERM received; shutting down");
                     #[cfg(windows)]
                     tracing::info!("CTRL_SHUTDOWN received; shutting down");
-                    break;
+                    break None;
                 }
                 maybe = cmd_rx.recv() => {
                     match maybe {
                         Some(cmd) => {
-                            if self.handle(cmd, &cmd_tx).await.is_break() {
-                                break;
+                            if let std::ops::ControlFlow::Break(written) =
+                                self.handle(cmd, &cmd_tx).await
+                            {
+                                break Some(written);
                             }
                         }
-                        None => break,
+                        None => break None,
                     }
                 }
             }
-        }
+        };
 
         self.draining = true;
-        let deadlines = ExitDeadlines::from_now(self.shutdown_timeout);
+        let deadlines =
+            ExitDeadlines::after_shutdown_reply(self.shutdown_timeout, shutdown_reply_written)
+                .await;
         let exit_deadline = deadlines.exit;
 
         // Drain the embedded web server first: stop serving introspection HTTP
@@ -1152,25 +1219,19 @@ impl Server {
         &mut self,
         cmd: ServerCommand,
         cmd_tx: &mpsc::Sender<ServerCommand>,
-    ) -> std::ops::ControlFlow<()> {
+    ) -> std::ops::ControlFlow<AwaitReplyWritten> {
         match cmd {
             ServerCommand::Request {
                 request,
                 reply,
                 ended,
             } => {
-                if matches!(request, Request::Shutdown) && !self.draining {
-                    tracing::info!("shutdown requested via control op");
-                    // Best-effort: this reply is delivered via the oneshot
-                    // before we break the actor loop below, but the
-                    // connection task writes it out to the socket while the
-                    // drain (started by the break) runs concurrently —
-                    // same-host best-effort, not guaranteed to reach the
-                    // caller before drain completes.
-                    let _ = reply.send(Reply::ok());
-                    return std::ops::ControlFlow::Break(());
-                }
                 self.dispatch(request, reply, ended, cmd_tx).await;
+            }
+            ServerCommand::Shutdown { reply, written } => {
+                tracing::info!("shutdown requested via control op");
+                let _ = reply.send(Reply::ok());
+                return std::ops::ControlFlow::Break(written);
             }
             ServerCommand::Disconnect(key) => {
                 if self
@@ -1278,9 +1339,12 @@ impl Server {
                 codes::INTERNAL,
                 "config ops are dispatched off-actor; this arm is unreachable",
             ),
-            // `handle` intercepts Shutdown before dispatch; reaching here means the
-            // daemon is already draining.
-            Request::Shutdown => Reply::error(codes::SHUTTING_DOWN, "daemon is shutting down"),
+            // A connection sends a shutdown as `ServerCommand::Shutdown`, never
+            // as a request; this arm only exists for match exhaustiveness.
+            Request::Shutdown => Reply::error(
+                codes::INTERNAL,
+                "shutdown is its own command; this arm is unreachable",
+            ),
             Request::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
             Request::CancelQuery { query } => self.cancel_query(query),
             Request::ListQueries => self.list_queries(),
@@ -2171,42 +2235,46 @@ async fn dispatch_credential_op(request: Request, hub: &CredentialHub) -> Reply 
     }
 }
 
-/// Route an already-gated config-mutation or shutdown op. `ConfigureProvider`
-/// and `RemoveProvider` run against the config hub; `Shutdown` is forwarded
-/// to the actor (a run-loop decision, not hub state). Returns `None` when the
-/// actor's command channel is closed, signalling the caller should stop
-/// servicing this connection.
-async fn dispatch_config_op(
-    request: Request,
-    config_hub: &crate::config_hub::ConfigHub,
-    cmd_tx: &mpsc::Sender<ServerCommand>,
-) -> Option<Reply> {
-    Some(match request {
+/// Route an already-gated config-mutation op to the config hub.
+async fn dispatch_config_op(request: Request, config_hub: &crate::config_hub::ConfigHub) -> Reply {
+    match request {
         Request::ConfigureProvider { provider, settings } => {
             config_hub.configure_provider(&provider, settings).await
         }
         Request::RemoveProvider { provider } => config_hub.remove_provider(&provider).await,
-        Request::Shutdown => {
-            let (tx, rx) = oneshot::channel();
-            if cmd_tx
-                .send(ServerCommand::Request {
-                    request: Request::Shutdown,
-                    reply: tx,
-                    ended: None,
-                })
-                .await
-                .is_err()
-            {
-                return None;
-            }
-            match rx.await {
-                Ok(reply) => reply,
-                Err(_) => return None,
-            }
-        }
         // Narrowed by the caller's `matches!`.
         _ => Reply::error(codes::INTERNAL, "unreachable config dispatch"),
-    })
+    }
+}
+
+/// Put an already-gated shutdown to the actor and write its reply to the
+/// peer, reporting it written for the drain. Breaks once the connection
+/// should end: the actor is gone or the write failed.
+async fn answer_shutdown<W>(
+    cmd_tx: &mpsc::Sender<ServerCommand>,
+    write: &mut W,
+) -> std::ops::ControlFlow<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let (written_tx, written_rx) = AwaitReplyWritten::pair();
+    let shutdown = ServerCommand::Shutdown {
+        reply: reply_tx,
+        written: written_rx,
+    };
+    if cmd_tx.send(shutdown).await.is_err() {
+        return Break(());
+    }
+    let Ok(reply) = reply_rx.await else {
+        return Break(());
+    };
+    match written_tx.write(write, &reply).await {
+        Ok(()) => Continue(()),
+        Err(_) => Break(()),
+    }
 }
 
 /// Unix transport arm for one control connection: capture the peer-cred gate
@@ -2402,21 +2470,27 @@ async fn serve_connection<R, W>(
                     config_hub.get_config().await
                 } else if matches!(
                     &request,
-                    Request::ConfigureProvider { .. }
-                        | Request::RemoveProvider { .. }
-                        | Request::Shutdown
+                    Request::ConfigureProvider { .. } | Request::RemoveProvider { .. }
                 ) {
                     if privileged {
-                        match dispatch_config_op(request, &config_hub, &cmd_tx).await {
-                            Some(reply) => reply,
-                            None => break,
-                        }
+                        dispatch_config_op(request, &config_hub).await
                     } else {
                         Reply::error(
                             codes::PERMISSION_DENIED,
-                            "config mutation and shutdown ops require the daemon owner's uid",
+                            "config mutation ops require the daemon owner's uid",
                         )
                     }
+                } else if matches!(&request, Request::Shutdown) {
+                    if privileged {
+                        match answer_shutdown(&cmd_tx, &mut write).await {
+                            std::ops::ControlFlow::Continue(()) => continue,
+                            std::ops::ControlFlow::Break(()) => break,
+                        }
+                    }
+                    Reply::error(
+                        codes::PERMISSION_DENIED,
+                        "shutdown requires the daemon owner's uid",
+                    )
                 } else {
                     // The next line is read only once this reply is in, so a
                     // connection's requests are answered in the order sent.
@@ -2430,17 +2504,24 @@ async fn serve_connection<R, W>(
             }
             Err(e) => Reply::error(codes::BAD_REQUEST, format!("invalid request: {e}")),
         };
-        let Ok(mut buf) = serde_json::to_vec(&reply) else {
-            continue;
-        };
-        buf.push(b'\n');
-        if write.write_all(&buf).await.is_err() {
+        if write_reply(&mut write, &reply).await.is_err() {
             break;
         }
     }
 
     let opened_client = opened_client.map(|opened| opened.key);
     emergency_teardown(&cmd_tx, opened_client, opened_queries).await;
+}
+
+/// Write `reply` to the peer as one line. An error means the whole line did
+/// not go out and the connection can take no more.
+async fn write_reply<W>(write: &mut W, reply: &Reply) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
+    buf.push(b'\n');
+    write.write_all(&buf).await
 }
 
 /// Put `request` to the actor and wait for its reply, folding the outcome
@@ -2549,6 +2630,30 @@ struct ExitDeadlines {
 }
 
 impl ExitDeadlines {
+    /// Start the exit's clock, then wait for the asker of a shutdown, if any,
+    /// to have its reply written, for up to [`SHUTDOWN_REPLY_WAIT`] and within
+    /// the steps' half of the budget. Every drain step takes its deadlines
+    /// from here, so none can close the asker's connection before its reply.
+    async fn after_shutdown_reply(
+        shutdown_timeout: Duration,
+        written: Option<AwaitReplyWritten>,
+    ) -> Self {
+        let deadlines = Self::from_now(shutdown_timeout);
+        if let Some(written) = written {
+            let limit = (tokio::time::Instant::now() + SHUTDOWN_REPLY_WAIT).min(deadlines.steps);
+            match written.until(limit).await {
+                ReplyWrite::Written => {}
+                ReplyWrite::GivenUp => {
+                    tracing::debug!("shutdown reply could not be written; the drain goes on");
+                }
+                ReplyWrite::TimedOut => {
+                    tracing::debug!("shutdown reply not written in time; the drain goes on");
+                }
+            }
+        }
+        deadlines
+    }
+
     fn from_now(shutdown_timeout: Duration) -> Self {
         let now = tokio::time::Instant::now();
         Self {
@@ -2567,6 +2672,10 @@ fn deadline_after(now: tokio::time::Instant, timeout: Duration) -> tokio::time::
     now.checked_add(timeout).unwrap_or_else(|| now + FAR)
 }
 
+/// How long the drain waits for the asker of a shutdown to have its reply
+/// written: a local socket write takes far less unless the peer stops reading.
+const SHUTDOWN_REPLY_WAIT: Duration = Duration::from_secs(1);
+
 /// The deadline of one bounded web or WS drain step: 5 s from now, or
 /// `steps_deadline` if that comes first.
 fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
@@ -2577,8 +2686,11 @@ fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
 /// loop is aborted at the start of `drain`, but connection tasks already
 /// spawned may still send a request. Reply `shutting_down` promptly so a
 /// producer never blocks forever on its reply channel (which would otherwise
-/// leave a wedged connection task and could stall a clean exit). Returns
-/// `false` if `deadline` passed first.
+/// leave a wedged connection task and could stall a clean exit). Whatever is
+/// still queued when the drain ends is answered too, so a shutdown that lost
+/// a race with another is handed `shutting_down`; nothing waits for its
+/// connection to write that, so a process ending at once can still close the
+/// connection first. Returns `false` if `deadline` passed first.
 async fn drain_servicing_late_requests(
     drain_fut: impl std::future::Future<Output = ()>,
     cmd_rx: &mut mpsc::Receiver<ServerCommand>,
@@ -2589,28 +2701,44 @@ async fn drain_servicing_late_requests(
         let mut producers_open = true;
         loop {
             tokio::select! {
+                // Biased so a finished drain always ends the loop and every
+                // command still queued reaches the sweep below, which its
+                // test can then hit every time rather than by chance.
+                biased;
                 () = &mut drain_fut => break,
                 maybe = cmd_rx.recv(), if producers_open => match maybe {
-                    Some(ServerCommand::Request { reply, .. }) => {
-                        let _ = reply.send(Reply::error(
-                            codes::SHUTTING_DOWN,
-                            "daemon is shutting down",
-                        ));
-                    }
-                    Some(ServerCommand::Disconnect(_)) => {}
-                    #[cfg(not(windows))]
-                    Some(ServerCommand::QueryFinished { .. }) => {}
-                    // Queries were already aborted up front in `run`'s drain
-                    // setup; a late `CancelQueries` from a connection hitting
-                    // EOF during drain has nothing left to cancel.
-                    Some(ServerCommand::CancelQueries { .. }) => {}
+                    Some(cmd) => answer_late(cmd),
                     None => producers_open = false,
                 },
             }
         }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            answer_late(cmd);
+        }
     })
     .await;
     drained.is_ok()
+}
+
+/// Answer a command that reached the actor's channel after the actor loop
+/// ended: a request or shutdown hears `shutting_down`; the rest have nothing
+/// left to act on.
+fn answer_late(cmd: ServerCommand) {
+    match cmd {
+        ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
+            let _ = reply.send(Reply::error(
+                codes::SHUTTING_DOWN,
+                "daemon is shutting down",
+            ));
+        }
+        ServerCommand::Disconnect(_) => {}
+        #[cfg(not(windows))]
+        ServerCommand::QueryFinished { .. } => {}
+        // Queries were already aborted up front in `run`'s drain setup; a late
+        // `CancelQueries` from a connection hitting EOF during drain has
+        // nothing left to cancel.
+        ServerCommand::CancelQueries { .. } => {}
+    }
 }
 
 /// A SIGTERM stream (Unix). Wrapped so `run` can `select!` on it.
@@ -3191,6 +3319,118 @@ mod tests {
         assert!(snapshot.ok, "{snapshot:?}");
     }
 
+    /// The drain's deadlines come only once the shutdown's asker has its
+    /// reply written, so no drain step can start before the reply is out.
+    #[tokio::test]
+    async fn the_drain_deadlines_come_only_after_the_shutdown_reply_is_written() {
+        let (written_tx, written) = AwaitReplyWritten::pair();
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            written_tx
+                .write(&mut tokio::io::sink(), &Reply::ok())
+                .await
+                .expect("write to a sink");
+        });
+        let deadlines =
+            ExitDeadlines::after_shutdown_reply(Duration::from_secs(10), Some(written)).await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+        // The exit's clock started before the wait, not after it.
+        assert!(
+            deadlines.exit < start + Duration::from_secs(10) + Duration::from_millis(100),
+            "the exit deadline counts from the start of the wait"
+        );
+    }
+
+    /// A command still queued when the drain finishes is answered
+    /// `shutting_down`, not dropped: a shutdown that lost a race with another
+    /// hears the daemon is stopping instead of seeing its connection close.
+    #[tokio::test]
+    async fn a_command_queued_as_the_drain_ends_is_answered_shutting_down() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (_written_tx, written_rx) = AwaitReplyWritten::pair();
+        cmd_tx
+            .send(ServerCommand::Shutdown {
+                reply: reply_tx,
+                written: written_rx,
+            })
+            .await
+            .expect("queue the shutdown");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(drain_servicing_late_requests(std::future::ready(()), &mut cmd_rx, deadline).await);
+        drop(cmd_rx);
+        let answer = reply_rx.await.expect("the queued shutdown is answered");
+        assert_eq!(
+            answer.code.as_deref(),
+            Some(codes::SHUTTING_DOWN),
+            "{answer:?}"
+        );
+    }
+
+    /// The actor answers a shutdown and stops, handing `run` the asker's
+    /// report that the reply is written, for `run` to wait on before the drain.
+    #[tokio::test]
+    async fn the_actor_answers_a_shutdown_and_stops_with_the_askers_report() {
+        let dm = Datamancer::builder().build().expect("build");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<ServerCommand>(4);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (written_tx, written_rx) = AwaitReplyWritten::pair();
+
+        let flow = server
+            .handle(
+                ServerCommand::Shutdown {
+                    reply: reply_tx,
+                    written: written_rx,
+                },
+                &cmd_tx,
+            )
+            .await;
+
+        let std::ops::ControlFlow::Break(written) = flow else {
+            panic!("the actor went on after a shutdown");
+        };
+        let answer = reply_rx.await.expect("the shutdown is answered");
+        assert!(answer.ok, "{answer:?}");
+        written_tx
+            .write(&mut tokio::io::sink(), &answer)
+            .await
+            .expect("write to a sink");
+        let far = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(written.until(far).await, ReplyWrite::Written);
+    }
+
+    /// The report is made only once the whole reply line is out: while the
+    /// peer has not read enough for the line to fit, `run` hears nothing.
+    #[tokio::test]
+    async fn a_shutdown_reply_is_reported_only_once_the_whole_line_is_out() {
+        use futures::FutureExt as _;
+
+        let (written_tx, written) = AwaitReplyWritten::pair();
+        let (mut peer, mut ours) = tokio::io::duplex(4);
+        let reply = Reply::ok();
+        let mut write = Box::pin(written_tx.write(&mut ours, &reply));
+        assert!(
+            (&mut write).now_or_never().is_none(),
+            "the line overfills the pipe"
+        );
+        assert_eq!(
+            written.until(tokio::time::Instant::now()).await,
+            ReplyWrite::TimedOut,
+            "reported written with the line only partly out"
+        );
+        let mut lines = BufReader::new(&mut peer).lines();
+        let (line, sent) = tokio::join!(lines.next_line(), write);
+        sent.expect("the line goes out once the peer reads");
+        line.expect("read").expect("the whole reply line");
+    }
+
     /// Snapshots asked for while one reads the cache catalog share that read:
     /// against a stalled disk they wait on one read rather than queue a read
     /// each.
@@ -3531,6 +3771,38 @@ always_on = true
         );
     }
 
+    /// A connection answers a shutdown and only then tells the actor the
+    /// reply is written, so the drain, which may close the connection or end
+    /// the process, cannot overtake the reply.
+    #[tokio::test]
+    async fn a_connection_reports_its_shutdown_reply_written() {
+        use futures::FutureExt as _;
+
+        let (client, _task, mut cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        c_write
+            .write_all(b"{\"op\":\"shutdown\"}\n")
+            .await
+            .expect("send shutdown");
+        let Some(ServerCommand::Shutdown { reply, written }) = cmd_rx.recv().await else {
+            panic!("the shutdown reaches the actor as a shutdown");
+        };
+        reply
+            .send(Reply::ok())
+            .expect("the connection waits for the reply");
+        let far = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(written.until(far).await, ReplyWrite::Written);
+        let line = replies
+            .next_line()
+            .now_or_never()
+            .expect("the reply is already written when the report arrives")
+            .expect("read reply")
+            .expect("reply line present");
+        let answer: Reply = serde_json::from_str(&line).expect("reply parses");
+        assert!(answer.ok, "{answer:?}");
+    }
+
     /// A connection whose client was closed because someone asked stays
     /// open: it may hold queries, or open another client.
     #[tokio::test]
@@ -3842,13 +4114,20 @@ always_on = true
         let (c_read, mut c_write) = tokio::io::split(client);
         let mut replies = BufReader::new(c_read).lines();
 
-        // One op per gate arm: clear-credentials (credential arm) and shutdown
-        // (config/shutdown arm). Serialized via the `Request` enum so the wire
-        // form can never drift out of sync with the dispatcher's `matches!`.
+        // One op per gate arm: clear-credentials (credential arm),
+        // remove-provider (config arm) and shutdown (shutdown arm). Serialized
+        // via the `Request` enum so the wire form can never drift out of sync
+        // with the dispatcher's `matches!`.
         let gated = [
             (
                 "clear-credentials",
                 Request::ClearCredentials {
+                    provider: datamancer::providers::alpaca::PROVIDER_ID,
+                },
+            ),
+            (
+                "remove-provider",
+                Request::RemoveProvider {
                     provider: datamancer::providers::alpaca::PROVIDER_ID,
                 },
             ),
