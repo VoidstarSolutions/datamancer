@@ -28,7 +28,7 @@ use datamancer::{
 use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DaemonError, Result};
+use crate::error::{DaemonError, Position, Result};
 use crate::provider_entries::{ProviderSeeds, entries};
 
 /// Top-level daemon configuration.
@@ -464,6 +464,34 @@ impl std::fmt::Debug for WsConfig {
     }
 }
 
+/// The 1-based line and column of byte `offset` in `text`, counted exactly
+/// as toml's own messages count them (`toml_edit`'s `translate_position`):
+/// the column counts characters, or bytes when `offset` is inside one, and an
+/// offset at or past the end is placed on the last byte's line, its column
+/// running on past that byte.
+fn position_of(text: &str, offset: usize) -> Position {
+    let bytes = text.as_bytes();
+    let Some(last) = bytes.len().checked_sub(1) else {
+        return Position {
+            line: 1,
+            column: offset + 1,
+        };
+    };
+    let at = offset.min(last);
+    let line_start = bytes[..at]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line = bytes[..line_start].split(|b| *b == b'\n').count() - 1;
+    let column = std::str::from_utf8(&bytes[line_start..=at])
+        .map_or(at - line_start, |s| s.chars().count() - 1)
+        + (offset - at);
+    Position {
+        line: line + 1,
+        column: column + 1,
+    }
+}
+
 fn default_ws_bind() -> String {
     "127.0.0.1".to_string()
 }
@@ -695,7 +723,9 @@ impl Config {
     ///
     /// [`DaemonError::ConfigParse`] if the text is not valid TOML.
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        toml::from_str(text).map_err(|e| DaemonError::ConfigParse {
+            position: e.span().map(|span| position_of(text, span.start)),
+        })
     }
 
     /// Enforce cross-section invariants.
@@ -1029,6 +1059,71 @@ account_type = "paper"
         assert_eq!(ws.channel_depth, 1024);
         assert_eq!(ws.max_connections, 64);
         assert_eq!(ws.keepalive_secs, 30);
+    }
+
+    /// The position `Config::parse` gives for invalid `text`, checked to be
+    /// the one toml's own message names.
+    fn parse_error_position(text: &str) -> Position {
+        let Err(DaemonError::ConfigParse { position }) = Config::parse(text) else {
+            panic!("expected a parse error for {text:?}");
+        };
+        let toml_says = toml::from_str::<Config>(text)
+            .expect_err("not valid TOML")
+            .to_string();
+        let position = position.expect("a position");
+        assert!(
+            toml_says.contains(&format!("at {position}\n")),
+            "{text:?}: ours {position}, toml says {toml_says:?}"
+        );
+        position
+    }
+
+    #[test]
+    fn parse_error_position_is_the_one_toml_names() {
+        for text in [
+            "x = ",
+            "[ws]\nenabled = tru\n",
+            "[ws]\r\nenabled = 1x\r\n",
+            "# caf\u{e9} \u{1F600}\n[ws]\nauth_token = \u{e9}\n",
+            "[server]\nx = [1,\n\n\n",
+            "a = \"\u{e9}\u{e9}",
+            "[ws]\n[ws]\n",
+            "\n\n\n= 1\n",
+        ] {
+            parse_error_position(text);
+        }
+    }
+
+    #[test]
+    fn parse_error_holds_no_text_of_the_file() {
+        let text = "[ws]\nenabled = true\nauth_token = \"super-secret-token\" x\n";
+        let e = Config::parse(text).expect_err("not valid TOML");
+        for shown in [e.to_string(), format!("{e:?}")] {
+            assert!(!shown.contains("super-secret-token"), "leaked: {shown}");
+            assert!(shown.contains('3'), "no line: {shown}");
+        }
+    }
+
+    #[test]
+    fn parse_error_at_eof_names_the_line_toml_names() {
+        for text in [
+            "[ws]\nauth_token = \"\"\"abc\n",
+            "[server]\nx = [1,\n",
+            "[ws]\nauth_token = \"\"\"abc\r\n",
+        ] {
+            assert_eq!(parse_error_position(text).line, 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_error_at_eof_after_a_multibyte_char_names_its_line() {
+        for text in [
+            "[ws]\nauth_token = \"\"\"abc\u{e9}",
+            "[server]\nx = [1, # caf\u{e9}",
+            "[ws]\nauth_token = \"\u{1F600}",
+        ] {
+            assert_eq!(parse_error_position(text).line, 2, "{text:?}");
+        }
     }
 
     #[test]
@@ -1439,9 +1534,11 @@ kind = "trade"
     fn the_session_adjustment_reads_core_text() {
         let config = Config::parse("[session]\nadjustment = \"spinoff\"\n").expect("parse");
         assert_eq!(config.session.adjustment, Adjustment::SpinOff);
-        let err = Config::parse("[session]\nadjustment = \"spin_off\"\n")
-            .expect_err("the old spelling is refused");
-        assert!(err.to_string().contains("spin_off"), "{err}");
+        let refused = parse_error_position("[session]\nadjustment = \"spin_off\"\n");
+        assert_eq!(
+            refused.line, 2,
+            "the old spelling is refused where it stands"
+        );
     }
 
     #[test]
@@ -1453,8 +1550,8 @@ asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
-        let err = Config::parse(text).expect_err("asset_class is no longer a startup_session key");
-        assert!(err.to_string().contains("asset_class"), "{err}");
+        // asset_class is no longer a startup_session key.
+        assert_eq!(parse_error_position(text).line, 2);
     }
 
     #[test]
@@ -1463,8 +1560,7 @@ kind = "trade"
             let text = format!(
                 "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = {symbol:?}\nkind = \"trade\"\n"
             );
-            let err = Config::parse(&text).expect_err("a malformed symbol fails to load");
-            assert!(err.to_string().contains("symbol"), "{symbol:?}: {err}");
+            parse_error_position(&text);
         }
     }
 
@@ -1538,8 +1634,7 @@ provider = "alpaca_crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
-        let err = Config::parse(text).expect_err("a malformed provider id fails to parse");
-        assert!(err.to_string().contains("alpaca_crypto"), "{err}");
+        assert_eq!(parse_error_position(text).line, 2);
     }
 
     #[test]

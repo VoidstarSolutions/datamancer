@@ -18,9 +18,17 @@ pub enum DaemonError {
         source: std::io::Error,
     },
 
-    /// A config file could not be parsed as TOML.
-    #[error("failed to parse config: {0}")]
-    ConfigParse(#[from] toml::de::Error),
+    /// A config file could not be parsed as TOML. It holds only where, never
+    /// the file's text or toml's message: either can quote a secret, such as
+    /// `[ws].auth_token` on the line that failed or a mistyped value.
+    #[error(
+        "failed to parse config: the file is not valid daemon config TOML{}",
+        position.map_or_else(String::new, |p| format!(" at {p}"))
+    )]
+    ConfigParse {
+        /// Where toml failed, when it names a place.
+        position: Option<Position>,
+    },
 
     /// A config file parsed but failed validation.
     #[error("invalid config: {0}")]
@@ -55,6 +63,22 @@ pub enum DaemonError {
         pid.map_or_else(String::new, |p| format!(" (pid {p})"))
     )]
     AlreadyRunning { pid: Option<u32>, path: PathBuf },
+}
+
+/// A place in a config file, as toml's own messages give it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    /// The 1-based line.
+    pub line: usize,
+    /// The 1-based column on that line, as toml counts it (in characters,
+    /// or in bytes when the failure falls inside one).
+    pub column: usize,
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}, column {}", self.line, self.column)
+    }
 }
 
 /// Daemon result alias.
