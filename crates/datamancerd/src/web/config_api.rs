@@ -137,27 +137,29 @@ impl ConfigState {
     }
 
     /// Read and parse the on-disk config (no validation — this is the display
-    /// path and must show external hand-edits). Recomputes the restart flag.
+    /// path and must show external hand-edits), with the restart flag computed
+    /// for it, which is also stored as the latest.
     ///
     /// # Errors
     ///
     /// [`DaemonError::ConfigRead`] / [`DaemonError::ConfigParse`] on failure.
-    pub async fn read_disk(&self) -> Result<Config> {
+    pub async fn read_disk(&self) -> Result<Stored> {
         let file = self.inner.file.lock().await;
         let config = file.read().await?;
-        self.store_disk_flag(&config).await;
-        Ok(config)
+        let restart_required = self.disk_flag(&config).await;
+        Ok(self.record(config, restart_required))
     }
 
     /// Validate and apply `config` via the hub (the sole hot-path writer):
     /// validate → persist → apply, then recompute the restart flag from the
     /// hub's verdict, the rule `get-config` reports. Nothing is written (and
-    /// the flag is unchanged) on failure. Returns the config it persisted:
-    /// `config` with each echoed placeholder put back from the file.
+    /// the flag is unchanged) on failure. Returns the config it persisted
+    /// (`config` with each echoed placeholder put back from the file) and the
+    /// flag computed for it.
     ///
     /// Serialized against concurrent `read_disk`/`write` calls, so the file
     /// read that restores a secret and the apply that overwrites the file are
-    /// one step.
+    /// one step, and the stored flag follows the order of the writes.
     ///
     /// # Errors
     ///
@@ -165,31 +167,44 @@ impl ConfigState {
     ///   secret was echoed as the placeholder and the stored config cannot be
     ///   read; nothing is applied then (see `EchoedConfig::unredact`).
     /// - [`crate::config_hub::ConfigHub::apply_full`]'s errors otherwise.
-    pub async fn write(&self, config: EchoedConfig) -> Result<Config> {
+    pub async fn write(&self, config: EchoedConfig) -> Result<Stored> {
         let file = self.inner.file.lock().await;
         let config = config.unredact(&file).await?;
         let restart_required = self.inner.hub.apply_full(config.clone()).await?;
+        Ok(self.record(config, restart_required))
+    }
+
+    /// Store `restart_required` as the latest flag and pair it with `config`.
+    fn record(&self, config: Config, restart_required: bool) -> Stored {
         self.inner
             .restart_required
             .store(restart_required, Ordering::Relaxed);
-        Ok(config)
+        Stored {
+            config,
+            restart_required,
+        }
     }
 
-    /// Recompute the restart flag for the `read_disk` (display) path: a hand
+    /// The restart flag for the `read_disk` (display) path: a hand
     /// edit is flagged whenever it takes a restart against the boot config (a
     /// Cold field differs, or a skipped `always_on` startup session has its
     /// provider enabled), or whenever it diverges at all from what the hub
     /// currently has applied (an edit the hub hasn't seen — and, being
     /// hot-only-at-boot, never will apply live — still needs a restart to take
     /// effect).
-    async fn store_disk_flag(&self, on_disk: &Config) {
+    async fn disk_flag(&self, on_disk: &Config) -> bool {
         let hub_current = self.inner.hub.current().await;
-        let restart_required =
-            !restart_divergence(&self.inner.boot, on_disk).is_empty() || *on_disk != hub_current;
-        self.inner
-            .restart_required
-            .store(restart_required, Ordering::Relaxed);
+        !restart_divergence(&self.inner.boot, on_disk).is_empty() || *on_disk != hub_current
     }
+}
+
+/// A config as stored, with whether it takes a restart to take effect.
+#[derive(Debug)]
+pub struct Stored {
+    /// The config in the file.
+    pub config: Config,
+    /// Whether `config` takes a restart to take effect.
+    pub restart_required: bool,
 }
 
 use axum::Json;
@@ -245,11 +260,11 @@ fn daemon_error_response(status: StatusCode, e: &DaemonError) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn view(state: &ConfigState, config: Config) -> Response {
+fn view(state: &ConfigState, stored: Stored) -> Response {
     let body = ConfigView {
-        restart_required: state.restart_required(),
+        restart_required: stored.restart_required,
         path: state.path().display().to_string(),
-        config: config.redacted(),
+        config: stored.config.redacted(),
     };
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -258,7 +273,7 @@ fn view(state: &ConfigState, config: Config) -> Response {
 /// restart-required flag and the file path.
 pub(crate) async fn get_config(State(state): State<ConfigState>) -> Response {
     match state.read_disk().await {
-        Ok(config) => view(&state, config),
+        Ok(stored) => view(&state, stored),
         Err(e) => daemon_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
@@ -290,7 +305,7 @@ pub(crate) async fn put_config(
         Err(e) => return rejection_response(&e),
     };
     match state.write(config).await {
-        Ok(persisted) => view(&state, persisted),
+        Ok(stored) => view(&state, stored),
         Err(e @ (DaemonError::ConfigInvalid(_) | DaemonError::ConfigSerialize(_))) => {
             daemon_error_response(StatusCode::UNPROCESSABLE_ENTITY, &e)
         }
@@ -351,7 +366,7 @@ mod tests {
         changed.session.resume_buffer_events = 42;
         state.write(changed.clone().into()).await.expect("write");
         assert!(state.restart_required());
-        assert_eq!(state.read_disk().await.expect("read"), changed);
+        assert_eq!(state.read_disk().await.expect("read").config, changed);
 
         // Restoring the boot config clears it (parsed equality, not bytes).
         state.write(boot.into()).await.expect("restore");
@@ -365,7 +380,7 @@ mod tests {
         // Hand-edit on disk behind the daemon's back.
         std::fs::write(state.path(), "[provider.alpaca]\naccount_type = \"live\"\n")
             .expect("hand edit");
-        let disk = state.read_disk().await.expect("read");
+        let disk = state.read_disk().await.expect("read").config;
         assert_eq!(
             disk.provider.alpaca.expect("alpaca").account_type,
             AccountTypeCfg::Live
@@ -382,7 +397,7 @@ mod tests {
         )
         .expect("parse");
         state.write(invalid.into()).await.expect_err("must reject");
-        assert_eq!(state.read_disk().await.expect("read"), boot);
+        assert_eq!(state.read_disk().await.expect("read").config, boot);
         assert!(!state.restart_required());
     }
 
@@ -508,7 +523,7 @@ mod tests {
         )
         .await;
         let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).expect("json");
-        assert_eq!(token_of(&state.read_disk().await.unwrap()), None);
+        assert_eq!(token_of(&state.read_disk().await.unwrap().config), None);
         assert!(
             v["config"]["ws"].get("auth_token").is_none(),
             "reply claims a token the daemon does not hold: {v}"
@@ -529,7 +544,7 @@ mod tests {
         state.write(echoed.into()).await.expect("write");
 
         // The real token is restored on disk, and the round-trip is a no-op.
-        let disk = state.read_disk().await.expect("read");
+        let disk = state.read_disk().await.expect("read").config;
         assert_eq!(token_of(&disk), Some("super-secret-token"));
         assert!(
             !state.restart_required(),
@@ -549,7 +564,7 @@ mod tests {
         changed.ws.as_mut().unwrap().auth_token = Some("rotated-token".to_string());
         state.write(changed.into()).await.expect("write");
         assert_eq!(
-            token_of(&state.read_disk().await.expect("read")),
+            token_of(&state.read_disk().await.expect("read").config),
             Some("rotated-token")
         );
     }
@@ -569,7 +584,10 @@ mod tests {
         echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
         state.write(echoed.into()).await.expect("write");
         // No token to restore -> cleared, never the literal placeholder.
-        assert_eq!(token_of(&state.read_disk().await.expect("read")), None);
+        assert_eq!(
+            token_of(&state.read_disk().await.expect("read").config),
+            None
+        );
     }
 
     #[tokio::test]
