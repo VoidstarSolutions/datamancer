@@ -6,11 +6,12 @@
 //! `max_concurrent_backfills`, a stalled query's slot and the daemon
 //! answering behind it, the daemon answering while a subscribe waits for a
 //! cold provider, a client's stream ending when its daemon is killed or shut
-//! down, and, with feature `ws`, the backfill seam over WS and
-//! `capabilities` asked by instrument over both transports. The
-//! daemon runs with `[provider.scripted]` as its only provider, a credential
-//! store in the test's tempdir, and no `ALPACA_*` variables, so the suite
-//! needs no network and no credentials.
+//! down, a shutdown a client asks for on its own connection, and, with
+//! feature `ws`, the backfill seam over WS and `capabilities` asked by
+//! instrument over both transports. The daemon runs with
+//! `[provider.scripted]` as its only provider, a credential store in the
+//! test's tempdir, and no `ALPACA_*` variables, so the suite needs no network
+//! and no credentials.
 //!
 //! The daemon tests need a live **iceoryx2 runtime** and are `#[ignore]`d;
 //! they share the daemon's single-instance lock, so run them one at a time:
@@ -724,10 +725,9 @@ fn shutdown_does_not_wait_for_a_query_to_be_attached() {
         "the query must be waiting for its client"
     );
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(4)),
-        "the daemon is still up"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(4))
+        .expect("the daemon shuts down cleanly within 4 s");
 }
 
 /// More trades than a query service's history and its subscriber's buffer
@@ -934,10 +934,9 @@ fn shutdown_exits_with_a_stalled_query_consumer() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(is_listed(&daemon, id), "the query must still be in flight");
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(4)),
-        "the daemon did not exit within 4 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(4))
+        .expect("the daemon shuts down cleanly within 4 s");
 }
 
 /// The next trade on `events`, skipping controls.
@@ -1216,10 +1215,9 @@ fn shutdown_exits_with_a_stalled_client_consumer() {
     // Never poll: let every buffer between the provider and the port fill.
     std::thread::sleep(Duration::from_secs(3));
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(4)),
-        "the daemon did not exit within 4 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(4))
+        .expect("the daemon shuts down cleanly within 4 s");
 }
 
 /// A client whose subscriber holds its port and stops reading leaves no pump
@@ -1523,10 +1521,9 @@ fn shutdown_exits_with_a_subscribe_in_flight() {
     let subscribe = request_in_background(conn, subscribe_line("cold", "AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(8)),
-        "the daemon did not exit within 8 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(8))
+        .expect("the daemon shuts down cleanly within 8 s");
     let (reply, _) = subscribe.join().expect("subscribe thread");
     if let Some(reply) = reply {
         assert!(
@@ -1706,10 +1703,9 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
     .expect("close-client did not answer during the subscribe");
     assert_eq!(reply["ok"], true, "{reply}");
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(9)),
-        "the daemon did not exit within 9 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(9))
+        .expect("the daemon shuts down cleanly within 9 s");
     let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
     let phases = log
         .lines()
@@ -1948,10 +1944,9 @@ async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
     });
     wait_for_subscribes(daemon.socket(), 1);
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(9)),
-        "the daemon did not exit within 9 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(9))
+        .expect("the daemon shuts down cleanly within 9 s");
     let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
     let phases = log
         .lines()
@@ -2002,10 +1997,9 @@ async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
     });
     wait_for_subscribes(daemon.socket(), 1);
 
-    assert!(
-        daemon.shutdown_within(Duration::from_secs(9)),
-        "the daemon did not exit within 9 s of shutdown"
-    );
+    daemon
+        .shutdown_within(Duration::from_secs(9))
+        .expect("the daemon shuts down cleanly within 9 s");
     let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
     assert!(
         !log.contains("shutdown drain exceeded timeout"),
@@ -2630,4 +2624,51 @@ fn a_catalog_request_naming_a_disabled_provider_is_refused() {
     assert_eq!(reply["ok"], true, "{reply}");
     let listed = conn.request(r#"{"op":"instruments","provider":"scripted"}"#);
     assert_eq!(listed["code"], "provider_disabled", "instruments: {listed}");
+}
+
+/// A shutdown asked on a client's own control connection is accepted, and the
+/// daemon unlinks its control socket and exits cleanly. How a shutdown drains
+/// other clients is checked by
+/// `shutdown_ends_a_clients_stream_after_its_session_closing`. The asker's
+/// stream is not checked: `shutdown_daemon` consumes the handle, and dropping
+/// a client ends its stream at once, so whether the daemon's `SessionClosing`
+/// reaches it first depends on timing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exits_cleanly() {
+    use datamancer_client::app::{AppHandle, EnsureConfig};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon =
+        spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "self-stopped");
+    cfg.control_socket = Some(daemon.socket().to_path_buf());
+    cfg.log_path = Some(dir.path().join("ensure.log"));
+    let (mut handle, mut events) = AppHandle::ensure(cfg).await.expect("ensure");
+    let spec: datamancer_client::spec::SubscriptionSpec =
+        serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+            .expect("spec");
+    handle.subscribe(&spec).await.expect("subscribe");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("a trade arrives")
+            .expect("the stream is open");
+        if matches!(event, MarketEvent::Trade(_)) {
+            break;
+        }
+    }
+
+    let reply = tokio::time::timeout(Duration::from_secs(15), handle.shutdown_daemon())
+        .await
+        .expect("the shutdown is answered");
+    reply.expect("the shutdown is accepted");
+    daemon
+        .exits_cleanly_within(common::GRACEFUL_STOP)
+        .expect("the daemon exits cleanly after a shutdown its client asked for");
+    assert!(
+        !daemon.socket().exists(),
+        "the daemon exited without unlinking its control socket"
+    );
 }
