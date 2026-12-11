@@ -112,6 +112,7 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo test -p datamancer-transport-iceoryx2 --all-features -- --ignored --test-threads=1
+          cargo test -p datamancer-client --all-features -- --ignored --test-threads=1
           cargo test -p datamancerd --all-features --bin datamancerd -- --ignored --test-threads=1
 
   features:
