@@ -4,8 +4,8 @@
 //! # Access-control model (why this differs from Unix, review S4)
 //!
 //! On Unix the control socket is world-openable, so every privileged op is
-//! gated per-request on the peer's uid (`SO_PEERCRED`, see
-//! [`crate::credentials::privileged_op_permitted`]). On Windows we instead
+//! gated per-request on the peer's uid (`SO_PEERCRED`, see `Peer::of_uid`,
+//! which exists only on Unix). On Windows we instead
 //! restrict the *pipe object itself* with a discretionary ACL that grants
 //! access to exactly one principal: the daemon's own process-token user SID
 //! (SDDL `O:<sid>D:P(A;;GA;;;<sid>)` — `P` = protected, so no inherited
@@ -15,7 +15,8 @@
 //! same-user **at connect time**: a different user cannot open the pipe at
 //! all. Every connection the daemon accepts is already the owner's, so the
 //! per-op gate collapses to "always permitted" on Windows (the caller passes
-//! `privileged = true` to `server::serve_connection`).
+//! [`Peer::of_owner_only_pipe`](crate::credentials::Peer::of_owner_only_pipe)
+//! to `server::serve_connection`).
 //!
 //! Defense in depth: the client independently verifies the connected pipe's
 //! owner SID equals its own token SID before sending anything privileged
