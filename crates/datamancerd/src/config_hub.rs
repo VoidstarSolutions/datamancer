@@ -102,12 +102,40 @@ impl ConfigHub {
             .into_reply(restart_required)
     }
 
-    /// Enable or re-configure a provider: validate → persist → apply.
+    /// Run `write`, one of the hub's writes, in a task of its own and await
+    /// it. A write holds the hub's lock from its read of `current` to its
+    /// apply; were it polled by its caller, dropping the caller (a client that
+    /// disconnects) while the file is written would leave the file new and
+    /// `current` and the watches old. In its own task it runs to the end.
+    ///
+    /// # Errors
+    ///
+    /// The task's [`JoinError`](tokio::task::JoinError) when it panicked.
+    async fn to_the_end<T, F>(
+        self: &Arc<Self>,
+        write: impl FnOnce(Arc<Self>) -> F,
+    ) -> std::result::Result<T, tokio::task::JoinError>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::spawn(write(Arc::clone(self))).await
+    }
+
+    /// Enable or re-configure a provider: validate → persist → apply, run to
+    /// the end once started.
     pub(crate) async fn configure_provider(
-        &self,
+        self: &Arc<Self>,
         provider: &ProviderId,
         settings: serde_json::Value,
     ) -> Reply {
+        let provider = provider.clone();
+        self.to_the_end(|hub| async move { hub.configure_now(&provider, settings).await })
+            .await
+            .unwrap_or_else(|e| write_failed(&e))
+    }
+
+    async fn configure_now(&self, provider: &ProviderId, settings: serde_json::Value) -> Reply {
         // An omitted/null settings payload means "defaults".
         let settings = if settings.is_null() {
             serde_json::Value::Object(serde_json::Map::new())
@@ -133,8 +161,15 @@ impl ConfigHub {
     }
 
     /// Disable a provider (remove its section; stored credentials are
-    /// untouched — re-enabling reuses them).
-    pub(crate) async fn remove_provider(&self, provider: &ProviderId) -> Reply {
+    /// untouched — re-enabling reuses them), run to the end once started.
+    pub(crate) async fn remove_provider(self: &Arc<Self>, provider: &ProviderId) -> Reply {
+        let provider = provider.clone();
+        self.to_the_end(|hub| async move { hub.remove_now(&provider).await })
+            .await
+            .unwrap_or_else(|e| write_failed(&e))
+    }
+
+    async fn remove_now(&self, provider: &ProviderId) -> Reply {
         let mut state = self.state.lock().await;
         let mut candidate = state.current.clone();
         let Some(entry) = find(&candidate.provider, provider) else {
@@ -161,11 +196,29 @@ impl ConfigHub {
         }
     }
 
-    /// Replace the whole config (the web UI's PUT path). Hot provider
-    /// changes apply live; returns whether the config now takes a restart to
-    /// fully apply, by the rule `get-config` reports.
+    /// Replace the whole config (the web UI's PUT path), run to the end once
+    /// started. Hot provider changes apply live; returns whether the config
+    /// now takes a restart to fully apply, by the rule `get-config` reports.
+    ///
+    /// # Errors
+    ///
+    /// [`DaemonError::ConfigInvalid`](crate::error::DaemonError::ConfigInvalid)
+    /// for a config that fails validation, else an I/O-shaped
+    /// [`DaemonError`](crate::error::DaemonError) (the write's task panicked
+    /// among them).
     #[cfg(any(test, feature = "web-ui"))]
-    pub(crate) async fn apply_full(&self, new: Config) -> Result<bool> {
+    pub(crate) async fn apply_full(self: &Arc<Self>, new: Config) -> Result<bool> {
+        self.to_the_end(|hub| async move { hub.apply_full_now(new).await })
+            .await
+            .map_err(|e| {
+                crate::error::DaemonError::Io(std::io::Error::other(format!(
+                    "config task failed: {e}"
+                )))
+            })?
+    }
+
+    #[cfg(any(test, feature = "web-ui"))]
+    async fn apply_full_now(&self, new: Config) -> Result<bool> {
         let mut state = self.state.lock().await;
         self.save_to_disk(&new).await?;
         state.current = new;
@@ -239,6 +292,11 @@ fn settings_error(e: &serde_json::Error) -> Reply {
     }
 }
 
+/// The reply to a provider op whose write task panicked.
+fn write_failed(e: &tokio::task::JoinError) -> Reply {
+    refuse(Code::Internal, format!("config write failed: {e}"))
+}
+
 fn unknown_provider(provider: &ProviderId) -> Reply {
     refuse(
         Code::UnknownProvider,
@@ -289,6 +347,89 @@ mod tests {
                 "{settings}: must not persist"
             );
         }
+    }
+
+    /// Wait (up to two seconds) for the config file to differ from `before`.
+    async fn file_changed_from(path: &std::path::Path, before: &str) -> bool {
+        for _ in 0..200 {
+            if std::fs::read_to_string(path).unwrap() != before {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A provider op whose caller goes away while the file is being written
+    /// still leaves the file and the running config agreeing (#236).
+    #[tokio::test]
+    async fn a_configure_dropped_mid_write_leaves_file_and_running_config_agreeing() {
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
+        let path = dir.path().join("config.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let id = alpaca::PROVIDER_ID;
+        let mut op =
+            Box::pin(hub.configure_provider(&id, serde_json::json!({"account_type": "live"})));
+        // One poll runs the op up to the file write, which it then awaits.
+        let first = tokio::time::timeout(std::time::Duration::ZERO, &mut op).await;
+        assert!(
+            first.is_err(),
+            "the op finished in one poll; nothing to drop"
+        );
+        drop(op);
+        assert!(
+            file_changed_from(&path, &before).await,
+            "the write never landed"
+        );
+        // Let a committing task (if any) finish.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let on_disk = Config::load(&path).expect("reload");
+        assert_eq!(
+            hub.current().await,
+            on_disk,
+            "file and running config differ"
+        );
+        assert_ne!(
+            alpaca_applied(&hub),
+            "None",
+            "the file's provider is not applied"
+        );
+    }
+
+    /// The same for a whole-config save (the web path).
+    #[tokio::test]
+    async fn a_full_save_dropped_mid_write_leaves_file_and_running_config_agreeing() {
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
+        let path = dir.path().join("config.toml");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut new = hub.current().await;
+        new.provider.alpaca = Some(AlpacaSection {
+            account_type: crate::config::AccountTypeCfg::Live,
+            history_feed: None,
+        });
+        let mut save = Box::pin(hub.apply_full(new));
+        let first = tokio::time::timeout(std::time::Duration::ZERO, &mut save).await;
+        assert!(
+            first.is_err(),
+            "the save finished in one poll; nothing to drop"
+        );
+        drop(save);
+        assert!(
+            file_changed_from(&path, &before).await,
+            "the write never landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let on_disk = Config::load(&path).expect("reload");
+        assert_eq!(
+            hub.current().await,
+            on_disk,
+            "file and running config differ"
+        );
+        assert_ne!(
+            alpaca_applied(&hub),
+            "None",
+            "the file's provider is not applied"
+        );
     }
 
     /// The `Debug` the slot observation reports for these Alpaca settings.

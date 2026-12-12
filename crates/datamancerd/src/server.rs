@@ -2387,7 +2387,7 @@ async fn dispatch_credential_op(op: CredentialOp, hub: &CredentialHub) -> Reply 
 }
 
 /// Put an authorized config mutation to the config hub.
-async fn dispatch_config_op(op: ConfigOp, config_hub: &crate::config_hub::ConfigHub) -> Reply {
+async fn dispatch_config_op(op: ConfigOp, config_hub: &Arc<crate::config_hub::ConfigHub>) -> Reply {
     match op {
         ConfigOp::Configure { provider, settings } => {
             config_hub.configure_provider(&provider, settings).await

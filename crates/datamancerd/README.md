@@ -1004,7 +1004,9 @@ writes the hub's view of the config back to disk and clobbers the hand edit
   `restart_required` after the op, for either cause: a Cold field differs
   from the boot config, or an `always_on` startup session skipped at boot has
   its provider enabled and stays unopened. Otherwise it answers
-  `"applied":"live"`. `settings` is an object (or absent or `null`, for
+  `"applied":"live"`. A write that has started runs to the end even if the
+  asking connection goes away, so the file and the running config never
+  disagree; this holds for the web UI's `PUT` too. `settings` is an object (or absent or `null`, for
   the defaults); an array is `bad_request`, never read field by field.
 - **Disabled-until-configured posture.** Every compiled-in provider is
   constructed at boot (parked, not literally absent) but starts **disabled**
