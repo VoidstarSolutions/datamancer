@@ -16,15 +16,6 @@ use crate::control::{Reply, codes};
 use crate::error::Result;
 use crate::provider_entries::{ProviderSeeds, SettingsSlot, find, start};
 
-/// Placeholder emitted in place of a real secret (currently `[ws].auth_token`)
-/// wherever a full [`Config`] is handed to a client: the control-socket
-/// `get-config` reply (see [`ConfigHub::get_config`]) and the web layer's
-/// `GET`/`PUT /api/config` (see `crate::web::config_api`). Defined here
-/// rather than in the (feature-gated) web module so both call sites can see
-/// it unconditionally. A UI shows this like a masked password field:
-/// submitting it back verbatim means "don't touch the secret".
-pub(crate) const REDACTED_SECRET: &str = "<redacted>";
-
 struct HubState {
     /// The authoritative current config (starts as the boot config; every
     /// accepted mutation updates it in the same critical section as the
@@ -77,7 +68,14 @@ impl ConfigHub {
             .woke()
     }
 
+    /// The config file this hub writes.
+    #[cfg(feature = "web-ui")]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// The authoritative current config (clones under the lock).
+    #[cfg(any(test, feature = "web-ui"))]
     pub(crate) async fn current(&self) -> Config {
         self.state.lock().await.current.clone()
     }
@@ -87,9 +85,9 @@ impl ConfigHub {
     /// session skipped at boot has its provider enabled and stays unopened.
     ///
     /// `get-config` is deliberately ungated (same posture as `snapshot`), so
-    /// the one secret-shaped field, `[ws].auth_token`, is replaced with
-    /// [`REDACTED_SECRET`] before serialization — this reply must never let
-    /// the real token leave the process. Round-trip safety: the only
+    /// the config goes out as a
+    /// [`RedactedConfig`](crate::config::RedactedConfig) — this reply must
+    /// never let the real token leave the process. Round-trip safety: the only
     /// mutating ops that accept a client-supplied config
     /// (`configure-provider`/`remove-provider`) touch only `provider.*`
     /// sections, so a client that echoes this redacted config back through
@@ -97,16 +95,11 @@ impl ConfigHub {
     pub(crate) async fn get_config(&self) -> Reply {
         let state = self.state.lock().await;
         let restart_required = !restart_divergence(&self.boot, &state.current).is_empty();
-        let mut redacted = state.current.clone();
-        if let Some(ws) = redacted.ws.as_mut()
-            && ws.auth_token.is_some()
-        {
-            ws.auth_token = Some(REDACTED_SECRET.to_string());
-        }
-        match serde_json::to_value(&redacted) {
-            Ok(value) => Reply::config(value, restart_required),
-            Err(e) => Reply::error(codes::INTERNAL, format!("config serialize: {e}")),
-        }
+        state
+            .current
+            .clone()
+            .redacted()
+            .into_reply(restart_required)
     }
 
     /// Enable or re-configure a provider: validate → persist → apply.
@@ -171,6 +164,7 @@ impl ConfigHub {
     /// Replace the whole config (the web UI's PUT path). Hot provider
     /// changes apply live; returns whether the config now takes a restart to
     /// fully apply, by the rule `get-config` reports.
+    #[cfg(any(test, feature = "web-ui"))]
     pub(crate) async fn apply_full(&self, new: Config) -> Result<bool> {
         let mut state = self.state.lock().await;
         self.save_to_disk(&new).await?;
@@ -214,13 +208,12 @@ impl ConfigHub {
                 state.current = candidate;
                 Ok(())
             }
-            Err(crate::error::DaemonError::ConfigInvalid(msg)) => Err(Reply::error(
-                codes::BAD_REQUEST,
-                format!("config rejected: {msg}"),
-            )),
+            Err(e @ crate::error::DaemonError::ConfigInvalid(_)) => {
+                Err(Reply::error(codes::BAD_REQUEST, e.client_message()))
+            }
             Err(e) => Err(Reply::error(
                 codes::INTERNAL,
-                format!("config persist failed: {e}"),
+                format!("config persist failed: {}", e.client_message()),
             )),
         }
     }
@@ -256,7 +249,7 @@ fn unknown_provider(provider: &ProviderId) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AlpacaSection, Config};
+    use crate::config::{AlpacaSection, Config, REDACTED_SECRET};
     use datamancer::providers::{
         AccountType, AlpacaHistoryFeed, AlpacaSettings, alpaca, alpaca_crypto,
     };

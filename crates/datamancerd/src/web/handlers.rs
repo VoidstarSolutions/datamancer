@@ -361,8 +361,8 @@ mod tests {
         boot.save(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path.clone());
-        ConfigState::new(path, boot, hub)
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
+        ConfigState::new(boot, hub)
     }
 
     #[tokio::test]

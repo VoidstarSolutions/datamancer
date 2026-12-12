@@ -1,0 +1,18 @@
+# This file replaces the workspace clippy.toml for datamancerd, so it repeats
+# the workspace's entries and adds the daemon's own.
+
+# Under turso 0.6.1 a read dropped before its last row can end the
+# transaction it ran in: the writes after it commit one by one and the
+# closing COMMIT fails. Every read goes through the draining helper in
+# crates/datamancer/src/storage/turso_common.rs.
+disallowed-methods = [
+    { path = "turso::Connection::query", reason = "use turso_common::query_rows, which drains the cursor" },
+    { path = "turso::Statement::query", reason = "use turso_common::query_rows, which drains the cursor" },
+    { path = "turso::Statement::query_row", reason = "use turso_common::query_rows, which drains the cursor" },
+    { path = "turso::Connection::pragma_query", reason = "it stops stepping on the first callback error; use turso_common::query_rows" },
+    # datamancerd only. A control-socket config reply built from a raw Config
+    # would send [ws].auth_token over the ungated get-config op. This catches
+    # the constructor only: Reply's config field is public, so a struct
+    # literal or a field write that sets it is not refused.
+    { path = "datamancer_client::protocol::uds::Reply::config", reason = "build config replies with RedactedConfig::into_reply, which carries no secret" },
+]

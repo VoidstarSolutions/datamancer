@@ -28,7 +28,8 @@ use datamancer::{
 use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{DaemonError, Result};
+use crate::control::{Reply, codes};
+use crate::error::{DaemonError, ParseFault, Position, Result};
 use crate::provider_entries::{ProviderSeeds, entries};
 
 /// Top-level daemon configuration.
@@ -455,12 +456,92 @@ impl std::fmt::Debug for WsConfig {
             // Presence, never the value.
             .field(
                 "auth_token",
-                &self.auth_token.as_ref().map(|_| "<redacted>"),
+                &self.auth_token.as_ref().map(|_| REDACTED_SECRET),
             )
             .field("channel_depth", &self.channel_depth)
             .field("max_connections", &self.max_connections)
             .field("keepalive_secs", &self.keepalive_secs)
             .finish()
+    }
+}
+
+/// Placeholder a [`RedactedConfig`] puts in place of a real secret. A UI shows
+/// this like a masked password field: submitting it back verbatim means "don't
+/// touch the secret", which `web::config_api::EchoedConfig::unredact` undoes.
+///
+/// The one secret today is `[ws].auth_token`. A new secret is masked in
+/// [`Config::redacted`], put back in `web::config_api::EchoedConfig::unredact`,
+/// and hidden from its section's `Debug`, as [`WsConfig`]'s is.
+pub(crate) const REDACTED_SECRET: &str = "<redacted>";
+
+/// A [`Config`] as it may leave the process: built only by
+/// [`Config::redacted`], which replaces its secrets with [`REDACTED_SECRET`],
+/// and serialized exactly as that config.
+///
+/// The web layer's `GET`/`PUT /api/config` view holds one, so it cannot serve
+/// an unredacted config. The control-socket `get-config` reply is built by
+/// [`RedactedConfig::into_reply`]. The crate's `clippy.toml` refuses any other
+/// call to `Reply::config`, but not a `Reply` whose public `config` field is
+/// set directly (a struct literal or a field write): a config reply built
+/// that way bypasses the redaction, so build none.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct RedactedConfig(Config);
+
+impl RedactedConfig {
+    /// The control-socket reply carrying this config and whether it takes a
+    /// restart to fully apply.
+    pub(crate) fn into_reply(self, restart_required: bool) -> Reply {
+        match serde_json::to_value(self) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the one config reply, built from a RedactedConfig"
+            )]
+            Ok(value) => Reply::config(value, restart_required),
+            Err(e) => Reply::error(codes::INTERNAL, format!("config serialize: {e}")),
+        }
+    }
+}
+
+impl Config {
+    /// This config with each secret replaced by [`REDACTED_SECRET`], ready to
+    /// hand to a client.
+    #[must_use]
+    pub(crate) fn redacted(mut self) -> RedactedConfig {
+        if let Some(ws) = self.ws.as_mut()
+            && ws.auth_token.is_some()
+        {
+            ws.auth_token = Some(REDACTED_SECRET.to_string());
+        }
+        RedactedConfig(self)
+    }
+}
+
+/// The 1-based line and column of byte `offset` in `text`, counted exactly
+/// as toml's own messages count them (`toml_edit`'s `translate_position`):
+/// the column counts characters, or bytes when `offset` is inside one, and an
+/// offset at or past the end is placed on the last byte's line, its column
+/// running on past that byte.
+fn position_of(text: &str, offset: usize) -> Position {
+    let bytes = text.as_bytes();
+    let Some(last) = bytes.len().checked_sub(1) else {
+        return Position {
+            line: 1,
+            column: offset + 1,
+        };
+    };
+    let at = offset.min(last);
+    let line_start = bytes[..at]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line = bytes[..line_start].split(|b| *b == b'\n').count() - 1;
+    let column = std::str::from_utf8(&bytes[line_start..=at])
+        .map_or(at - line_start, |s| s.chars().count() - 1)
+        + (offset - at);
+    Position {
+        line: line + 1,
+        column: column + 1,
     }
 }
 
@@ -676,7 +757,7 @@ impl Config {
     /// # Errors
     ///
     /// - [`DaemonError::ConfigRead`] if the file cannot be read.
-    /// - [`DaemonError::ConfigParse`] if it is not valid TOML.
+    /// - [`DaemonError::ConfigParse`] as [`Config::parse`] gives it.
     /// - [`DaemonError::ConfigInvalid`] if it fails validation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -693,9 +774,17 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`DaemonError::ConfigParse`] if the text is not valid TOML.
+    /// [`DaemonError::ConfigParse`] if the text is not TOML, or is TOML but
+    /// not a config the daemon takes.
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        toml::from_str(text).map_err(|e| DaemonError::ConfigParse {
+            fault: if text.parse::<toml::Table>().is_ok() {
+                ParseFault::Schema
+            } else {
+                ParseFault::Syntax
+            },
+            position: e.span().map(|span| position_of(text, span.start)),
+        })
     }
 
     /// Enforce cross-section invariants.
@@ -1029,6 +1118,121 @@ account_type = "paper"
         assert_eq!(ws.channel_depth, 1024);
         assert_eq!(ws.max_connections, 64);
         assert_eq!(ws.keepalive_secs, 30);
+    }
+
+    /// The position `Config::parse` gives for invalid `text`, checked to be
+    /// the one toml's own message names.
+    fn parse_error_position(text: &str) -> Position {
+        let Err(DaemonError::ConfigParse { position, .. }) = Config::parse(text) else {
+            panic!("expected a parse error for {text:?}");
+        };
+        let toml_says = toml::from_str::<Config>(text)
+            .expect_err("not valid TOML")
+            .to_string();
+        let position = position.expect("a position");
+        assert!(
+            toml_says.contains(&format!("at {position}\n")),
+            "{text:?}: ours {position}, toml says {toml_says:?}"
+        );
+        position
+    }
+
+    #[test]
+    fn parse_error_position_is_the_one_toml_names() {
+        for text in [
+            "x = ",
+            "[ws]\nenabled = tru\n",
+            "[ws]\r\nenabled = 1x\r\n",
+            "# caf\u{e9} \u{1F600}\n[ws]\nauth_token = \u{e9}\n",
+            "[server]\nx = [1,\n\n\n",
+            "a = \"\u{e9}\u{e9}",
+            "[ws]\n[ws]\n",
+            "\n\n\n= 1\n",
+        ] {
+            parse_error_position(text);
+        }
+    }
+
+    /// What `Config::parse` says invalid `text` is.
+    fn parse_fault(text: &str) -> ParseFault {
+        let Err(DaemonError::ConfigParse { fault, .. }) = Config::parse(text) else {
+            panic!("expected a parse error for {text:?}");
+        };
+        fault
+    }
+
+    #[test]
+    fn a_parse_error_says_whether_the_file_is_toml() {
+        for text in ["x = ", "[ws]\nenabled = tru\n", "[ws]\n[ws]\n"] {
+            assert_eq!(parse_fault(text), ParseFault::Syntax, "{text:?}");
+            let shown = Config::parse(text).expect_err("not TOML").to_string();
+            assert!(shown.contains("is not valid TOML"), "{shown}");
+        }
+        for text in [
+            "[ws]\nenabled = 1\n",
+            "[ws]\nno_such_key = true\n",
+            "[ws]\nauth_token = 5\n",
+            "[cache]\n",
+        ] {
+            assert_eq!(parse_fault(text), ParseFault::Schema, "{text:?}");
+            let shown = Config::parse(text).expect_err("not a config").to_string();
+            assert!(shown.contains("is TOML but not a daemon config"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_named_among_the_causes() {
+        let shown = Config::parse("[cache]\n")
+            .expect_err("no backend")
+            .to_string();
+        assert!(shown.contains("missing"), "{shown}");
+    }
+
+    #[test]
+    fn parse_error_holds_no_text_of_the_file() {
+        let text = "[ws]\nenabled = true\nauth_token = \"super-secret-token\" x\n";
+        let e = Config::parse(text).expect_err("not valid TOML");
+        for shown in [e.to_string(), format!("{e:?}")] {
+            assert!(!shown.contains("super-secret-token"), "leaked: {shown}");
+            assert!(shown.contains('3'), "no line: {shown}");
+        }
+    }
+
+    #[test]
+    fn parse_error_at_eof_names_the_line_toml_names() {
+        for text in [
+            "[ws]\nauth_token = \"\"\"abc\n",
+            "[server]\nx = [1,\n",
+            "[ws]\nauth_token = \"\"\"abc\r\n",
+        ] {
+            assert_eq!(parse_error_position(text).line, 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn parse_error_at_eof_after_a_multibyte_char_names_its_line() {
+        for text in [
+            "[ws]\nauth_token = \"\"\"abc\u{e9}",
+            "[server]\nx = [1, # caf\u{e9}",
+            "[ws]\nauth_token = \"\u{1F600}",
+        ] {
+            assert_eq!(parse_error_position(text).line, 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn redacted_config_masks_a_present_token_only() {
+        let with = Config::parse(
+            "[provider]\n\n[ws]\nenabled = true\nauth_token = \"super-secret-token\"\n",
+        )
+        .expect("parse");
+        let value = serde_json::to_value(with.redacted()).expect("serialize");
+        assert_eq!(value["ws"]["auth_token"], REDACTED_SECRET, "{value}");
+
+        // An absent token stays absent (no spurious placeholder).
+        let without = Config::parse("[provider]\n\n[ws]\nenabled = true\n").expect("parse");
+        let value = serde_json::to_value(without.redacted()).expect("serialize");
+        assert!(value["ws"].get("auth_token").is_none(), "{value}");
     }
 
     #[test]
@@ -1439,9 +1643,9 @@ kind = "trade"
     fn the_session_adjustment_reads_core_text() {
         let config = Config::parse("[session]\nadjustment = \"spinoff\"\n").expect("parse");
         assert_eq!(config.session.adjustment, Adjustment::SpinOff);
-        let err = Config::parse("[session]\nadjustment = \"spin_off\"\n")
-            .expect_err("the old spelling is refused");
-        assert!(err.to_string().contains("spin_off"), "{err}");
+        let old_spelling = "[session]\nadjustment = \"spin_off\"\n";
+        assert_eq!(parse_fault(old_spelling), ParseFault::Schema);
+        assert_eq!(parse_error_position(old_spelling).line, 2);
     }
 
     #[test]
@@ -1453,8 +1657,9 @@ asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
-        let err = Config::parse(text).expect_err("asset_class is no longer a startup_session key");
-        assert!(err.to_string().contains("asset_class"), "{err}");
+        // asset_class is no longer a startup_session key.
+        assert_eq!(parse_fault(text), ParseFault::Schema);
+        assert_eq!(parse_error_position(text).line, 2);
     }
 
     #[test]
@@ -1463,8 +1668,8 @@ kind = "trade"
             let text = format!(
                 "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = {symbol:?}\nkind = \"trade\"\n"
             );
-            let err = Config::parse(&text).expect_err("a malformed symbol fails to load");
-            assert!(err.to_string().contains("symbol"), "{symbol:?}: {err}");
+            assert_eq!(parse_fault(&text), ParseFault::Schema, "{symbol:?}");
+            parse_error_position(&text);
         }
     }
 
@@ -1538,8 +1743,8 @@ provider = "alpaca_crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
-        let err = Config::parse(text).expect_err("a malformed provider id fails to parse");
-        assert!(err.to_string().contains("alpaca_crypto"), "{err}");
+        assert_eq!(parse_fault(text), ParseFault::Schema);
+        assert_eq!(parse_error_position(text).line, 2);
     }
 
     #[test]

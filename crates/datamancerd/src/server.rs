@@ -434,7 +434,7 @@ enum Route {
     },
     /// Ungated: credentials never live in the config, and
     /// [`ConfigHub::get_config`](crate::config_hub::ConfigHub::get_config)
-    /// redacts its secrets.
+    /// answers with a [`RedactedConfig`](crate::config::RedactedConfig).
     GetConfig,
     /// Its op leaves the [`Gated`] only through [`Gated::authorize`].
     Owner(Gated),
@@ -871,10 +871,9 @@ impl Server {
         let credential_backend = hub.backend_name();
 
         let (config_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path.clone());
+            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path);
         #[cfg(feature = "web-ui")]
-        let config_state =
-            crate::web::ConfigState::new(config_path.clone(), config.clone(), config_hub.clone());
+        let config_state = crate::web::ConfigState::new(config.clone(), config_hub.clone());
 
         let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
@@ -2766,6 +2765,7 @@ const SHUTDOWN_REPLY_WAIT: Duration = Duration::from_secs(1);
 
 /// The deadline of one bounded web or WS drain step: 5 s from now, or
 /// `steps_deadline` if that comes first.
+#[cfg(any(feature = "web-ui", feature = "ws"))]
 fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
     (tokio::time::Instant::now() + Duration::from_secs(5)).min(steps_deadline)
 }
@@ -3180,6 +3180,7 @@ mod tests {
 
     /// The web and WS steps, which share one deadline, leave the drain at
     /// least half of `shutdown_timeout`.
+    #[cfg(any(feature = "web-ui", feature = "ws"))]
     #[test]
     fn the_web_and_ws_steps_leave_the_drain_half_the_budget() {
         let shutdown_timeout = Duration::from_secs(3);
@@ -3330,11 +3331,7 @@ mod tests {
             #[cfg(feature = "ws")]
             ws: None,
             #[cfg(feature = "web-ui")]
-            config_state: crate::web::ConfigState::new(
-                dir.join("config.toml"),
-                config,
-                config_hub.clone(),
-            ),
+            config_state: crate::web::ConfigState::new(config, config_hub.clone()),
             hub: Arc::new(hub),
             config_hub,
             credential_backend: "file",
