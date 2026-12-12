@@ -164,6 +164,12 @@ impl AuthoritativeSession {
         let _ = self.remove_tx.send(id);
     }
 
+    /// Whether the session forwards nothing more: its teardown has begun, or
+    /// its controller is gone.
+    fn is_closed(&self) -> bool {
+        self.stats.ended() || self.cmd_tx.is_closed()
+    }
+
     /// Replace the authoritative session's persistence options. Shared across
     /// all referrers (the tap-log tee is a property of the singleton). On
     /// success the shared copy is updated so every referrer's `persistence()`
@@ -243,6 +249,36 @@ pub(crate) struct NewSubscriber {
     pub(crate) seed_pending: bool,
 }
 
+/// One subscription a client holds.
+pub(crate) struct Held {
+    /// The client's place in the pair's session; dropping it releases it.
+    guard: SubscriberGuard,
+    /// The scope and persistence the subscribe asked for.
+    asked: (LiveScope, PersistenceOptions),
+    /// What the subscribe opened.
+    outcome: Subscribed,
+}
+
+impl Held {
+    /// Whether the pair's shared session has ended under this subscription.
+    fn ended(&self) -> bool {
+        self.guard.authoritative.is_closed()
+    }
+
+    pub(crate) fn new(
+        guard: SubscriberGuard,
+        scope: LiveScope,
+        options: PersistenceOptions,
+        outcome: Subscribed,
+    ) -> Self {
+        Self {
+            guard,
+            asked: (scope, options),
+            outcome,
+        }
+    }
+}
+
 /// One subscriber registered on an [`AuthoritativeSession`].
 pub(crate) struct Attached {
     pub(crate) session: Arc<AuthoritativeSession>,
@@ -290,6 +326,8 @@ pub(crate) struct LiveStats {
     has_gap_rx: AtomicBool,
     last_gap_rx_ts: AtomicI64,
     backfilling: AtomicBool,
+    /// The session has stopped forwarding and is tearing down.
+    ended: AtomicBool,
     /// Live fan-out subscriber count (referrers actually attached). Distinct
     /// from the registry `Arc` strong count, which over-counts (a single
     /// referrer holds several strong `Arc<AuthoritativeSession>`).
@@ -329,6 +367,7 @@ impl LiveStats {
             has_gap_rx: AtomicBool::new(false),
             last_gap_rx_ts: AtomicI64::new(0),
             backfilling: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             subscribers: AtomicU64::new(0),
             connection: std::sync::Mutex::new(StreamConnection::Pending),
         }
@@ -455,6 +494,15 @@ impl LiveStats {
     /// Whether a historical→live backfill is currently in progress.
     pub(crate) fn backfilling(&self) -> bool {
         self.backfilling.load(Ordering::Relaxed)
+    }
+
+    /// Mark the session as forwarding nothing more (set as teardown begins).
+    pub(crate) fn mark_ended(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
     }
 
     /// Mark backfill in progress (set by `run_backfill`, cleared at the seam
@@ -1601,7 +1649,7 @@ struct ClientController {
     streams: StreamMap<(Instrument, EventKind), SubStream>,
     /// One referrer guard per subscription; dropping it releases the
     /// referrer.
-    entries: HashMap<(Instrument, EventKind), SubscriberGuard>,
+    entries: HashMap<(Instrument, EventKind), Held>,
     sink: ClientSink,
     /// Events owed to the sink ahead of the substreams: a drained ring and the
     /// client's own controls. The run loop delivers them as the sink has room.
@@ -1747,8 +1795,22 @@ impl ClientController {
         options: PersistenceOptions,
     ) -> Result<Subscribed> {
         let key = (instrument.clone(), kind);
-        if self.entries.contains_key(&key) {
-            return Err(Error::DuplicateSubscription { instrument, kind });
+        if let Some(held) = self.entries.get(&key) {
+            // The entry outlives its session until the stream has delivered
+            // the pair's last events and its end. Until then the pair is
+            // neither held nor free to open again.
+            if held.ended() {
+                return Err(Error::PairClosed { instrument, kind });
+            }
+            return Err(if held.asked == (scope, options) {
+                Error::DuplicateSubscription {
+                    instrument,
+                    kind,
+                    held: held.outcome,
+                }
+            } else {
+                Error::SubscriptionDiffers { instrument, kind }
+            });
         }
         let Attached {
             guard, rx, outcome, ..
@@ -1756,7 +1818,8 @@ impl ClientController {
             .dm
             .authoritative(instrument.clone(), kind, scope, options, Caller::Client)
             .await?;
-        self.entries.insert(key.clone(), guard);
+        self.entries
+            .insert(key.clone(), Held::new(guard, scope, options, outcome));
         self.streams.insert(key, substream(rx));
         self.sync_subscriptions();
         Ok(outcome)
@@ -1995,13 +2058,9 @@ fn wall_clock_ts() -> Timestamp {
 // Client handle + public ClientSession
 // ---------------------------------------------------------------------------
 
-/// An initial subscription handed to [`spawn_client`]: the pair, its referrer
-/// guard, and the authoritative substream receiver.
-type InitialSubscription = (
-    (Instrument, EventKind),
-    SubscriberGuard,
-    mpsc::Receiver<MarketEvent>,
-);
+/// An initial subscription handed to [`spawn_client`]: the pair, what holds
+/// it, and the authoritative substream receiver.
+type InitialSubscription = ((Instrument, EventKind), Held, mpsc::Receiver<MarketEvent>);
 
 /// The answer to a command a [`ClientSession`] has queued. The command took
 /// its place in the session's order when it was queued, not when this is
@@ -2172,8 +2231,8 @@ pub(crate) fn spawn_client(
     let (cmd_tx, cmd_rx) = mpsc::channel(default_buffer());
     let mut entries = HashMap::new();
     let mut streams = StreamMap::new();
-    if let Some((key, guard, rx)) = initial {
-        entries.insert(key.clone(), guard);
+    if let Some((key, held, rx)) = initial {
+        entries.insert(key.clone(), held);
         streams.insert(key, substream(rx));
     }
     let id = ClientSessionId::next();
@@ -2226,7 +2285,7 @@ impl ClientSession {
     /// A subscribe that creates the session waits up to
     /// [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT) for the pair's previous
     /// session, if one is still tearing down, to finish; past that limit it
-    /// fails with [`Error::Provider`] and can be retried.
+    /// fails with [`Error::TeardownPending`] and can be retried.
     ///
     /// # Cancel safety
     ///
@@ -2238,8 +2297,12 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// - [`Error::DuplicateSubscription`] — `(instrument, kind)` is already in
-    ///   this client's set.
+    /// - [`Error::DuplicateSubscription`] — this client already holds
+    ///   `(instrument, kind)` and asked for it with this `scope` and
+    ///   `options`; the error carries what that subscription opened.
+    /// - [`Error::SubscriptionDiffers`] — this client holds
+    ///   `(instrument, kind)` and asked for it with another `scope` or
+    ///   `options`.
     /// - [`Error::UnknownProvider`] — no registered provider has the
     ///   instrument's [`provider`](Instrument::provider) id.
     /// - [`Error::PersistenceRequired`] — `options` needs a cache or tap log
@@ -2250,6 +2313,8 @@ impl ClientSession {
     /// - [`Error::BackfillFromNotInPast`] — this subscribe would create a
     ///   session whose backfill starts at or past the live edge. A joiner is
     ///   not checked.
+    /// - [`Error::Unauthenticated`] — the provider has no credentials, or
+    ///   rejected the ones it has; new credentials are needed first.
     /// - [`Error::UnsupportedEventKind`] — this subscribe would create a
     ///   session and that provider lacks a surface the scope needs (live, plus
     ///   history under backfill). A joiner is not checked: a
@@ -2258,13 +2323,20 @@ impl ClientSession {
     ///   [`Subscribed::Joined`] with that `Live` session.
     /// - [`Error::ProviderDisabled`] — the session's provider is disabled,
     ///   whether this subscribe would create or join.
-    /// - [`Error::Provider`] — the provider refused or failed the subscribe,
-    ///   or the pair's previous session was still tearing down after
-    ///   [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT); the second can be
-    ///   retried.
-    /// - [`Error::SessionClosed`] — the controller has shut down, or the
-    ///   pair's session tore down each time this subscribe went to join it;
-    ///   the session itself is still usable then, and a retry is safe.
+    /// - [`Error::Provider`] — the provider failed the subscribe; it may
+    ///   succeed later.
+    /// - [`Error::ProviderRefused`] — the provider refused the subscribe for
+    ///   good.
+    /// - [`Error::TeardownPending`] — the pair's previous session was still
+    ///   tearing down after [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT); a
+    ///   retry is safe.
+    /// - [`Error::PairClosed`] — the pair's session tore down each time this
+    ///   subscribe went to join it, or the session behind a subscription this
+    ///   client held has ended and its end is not yet read from the client's
+    ///   stream. This client's session is still usable and a retry is safe;
+    ///   in the second case it succeeds once the stream has delivered the
+    ///   pair's `SubscriptionChanged { active: false }`.
+    /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn subscribe(
         &self,
         instrument: Instrument,

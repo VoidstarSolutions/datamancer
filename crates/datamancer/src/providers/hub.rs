@@ -440,7 +440,7 @@ impl LiveHandle for SharedLiveHandle {
                 pair: (instrument, kind),
                 ..
             } => {
-                return Err(Error::DuplicateSubscription {
+                return Err(Error::HandleInUse {
                     instrument: instrument.clone(),
                     kind: *kind,
                 });
@@ -2658,7 +2658,7 @@ pub(super) mod tests {
         let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![]).await;
         assert!(matches!(
             hub.handle.subscribe(instrument("SPY"), EventKind::Trade).await,
-            Err(Error::DuplicateSubscription { ref instrument, kind: EventKind::Trade })
+            Err(Error::HandleInUse { ref instrument, kind: EventKind::Trade })
                 if instrument.symbol() == "AAPL"
         ));
         assert!(

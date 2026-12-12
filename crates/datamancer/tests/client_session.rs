@@ -489,7 +489,11 @@ async fn a_resubscribe_gives_up_on_an_old_session_that_never_finishes() {
         .await;
 
     assert!(
-        matches!(&stalled, Err(datamancer::Error::Provider { provider, .. }) if provider.as_str() == "fake"),
+        matches!(
+            &stalled,
+            Err(datamancer::Error::TeardownPending { instrument, kind: EventKind::Trade, waited })
+                if instrument.symbol() == "AAPL" && *waited == datamancer::LIVE_TURN_LIMIT
+        ),
         "{stalled:?}"
     );
     assert_eq!(started.elapsed(), Duration::from_secs(30));
@@ -679,9 +683,13 @@ async fn every_subscriber_of_a_stuck_pair_gives_up_at_the_limit() {
     assert!(
         outcomes.iter().all(|(_, waited, answer)| {
             *waited <= Duration::from_secs(30)
-                && matches!(answer, Err(datamancer::Error::Provider { .. }))
+                && matches!(
+                    answer,
+                    Err(datamancer::Error::TeardownPending { instrument, kind: EventKind::Trade, waited })
+                        if instrument.symbol() == "AAPL" && *waited == datamancer::LIVE_TURN_LIMIT
+                )
         }),
-        "not every subscribe failed with Error::Provider at 30 s:\n{}",
+        "not every subscribe failed with Error::TeardownPending at 30 s:\n{}",
         report.join("\n")
     );
     gate.notify_one();
@@ -3952,12 +3960,57 @@ async fn client_subscribe_rejects_duplicate_pair() {
         )
         .await
     {
-        Err(datamancer::Error::DuplicateSubscription { instrument, kind }) => {
+        Err(datamancer::Error::DuplicateSubscription {
+            instrument,
+            kind,
+            held,
+        }) => {
             assert_eq!(instrument.symbol(), "AAPL");
             assert_eq!(kind, EventKind::Trade);
+            assert_eq!(held, Subscribed::created(live()));
         }
         other => panic!("expected DuplicateSubscription, got {other:?}"),
     }
+    let _ = client.close().await;
+}
+
+/// A pair held with one scope or persistence, asked for with another, is not
+/// "already so": the answer says the held subscription differs, and it stays
+/// as it was.
+#[tokio::test]
+async fn a_subscribe_of_a_held_pair_with_another_spec_says_it_differs() {
+    let (provider, _ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    for (scope, options) in [
+        (LiveScope::unseeded(), PersistenceOptions::none()),
+        (live(), PersistenceOptions::none().with_tap_log(true)),
+    ] {
+        let answer = client
+            .subscribe(inst("AAPL"), EventKind::Trade, scope, options)
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(datamancer::Error::SubscriptionDiffers { ref instrument, kind: EventKind::Trade })
+                    if instrument.symbol() == "AAPL"
+            ),
+            "{scope:?} {options:?}: {answer:?}"
+        );
+    }
+    assert_eq!(client.subscriptions().await.len(), 1);
     let _ = client.close().await;
 }
 
@@ -4876,4 +4929,65 @@ async fn an_unsubscribe_after_a_state_heavy_flush_still_emits_its_end() {
         "the unsubscribe's end reaches the reader"
     );
     let _ = client.close().await;
+}
+
+#[tokio::test]
+async fn a_repeat_is_judged_by_what_the_client_asked_not_by_the_pairs_shared_persistence() {
+    struct NullTap;
+    #[async_trait]
+    impl TapLog for NullTap {
+        async fn append(&self, _: &MarketEvent) -> Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+        fn as_replay_source(&self) -> Box<dyn ReplaySource> {
+            unimplemented!("not read in this test")
+        }
+    }
+    let (provider, _ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .tap_log(Box::new(NullTap))
+        .build()
+        .unwrap();
+    let creator = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Live(live()),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let tapped = PersistenceOptions::none().with_tap_log(true);
+    let client = dm.client_session();
+    let joined = client
+        .subscribe(inst("AAPL"), EventKind::Trade, live(), tapped)
+        .await
+        .unwrap();
+    // A joiner's options are not applied to the session it joins.
+    assert_eq!(creator.persistence(), PersistenceOptions::none());
+
+    let again = client
+        .subscribe(inst("AAPL"), EventKind::Trade, live(), tapped)
+        .await;
+    let other = client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await;
+
+    assert!(
+        matches!(&again, Err(datamancer::Error::DuplicateSubscription { held, .. }) if *held == joined),
+        "{again:?}"
+    );
+    assert!(
+        matches!(other, Err(datamancer::Error::SubscriptionDiffers { .. })),
+        "{other:?}"
+    );
 }

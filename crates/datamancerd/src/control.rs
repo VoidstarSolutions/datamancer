@@ -102,6 +102,7 @@ mod tests {
             error_code(&Error::DuplicateSubscription {
                 instrument: inst.clone(),
                 kind: EventKind::Trade,
+                held: datamancer::Subscribed::created(datamancer::LiveScope::live()),
             }),
             codes::DUPLICATE_SUBSCRIPTION
         );

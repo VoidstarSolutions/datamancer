@@ -52,8 +52,8 @@
 
 use crate::accounting::ProviderAccounting;
 use crate::client_session::{
-    Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, LiveStats,
-    SubscriberGuard, SubscriberId, spawn_client,
+    Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, Held,
+    LiveStats, SubscriberGuard, SubscriberId, spawn_client,
 };
 use crate::fetch_locks::{FetchLocks, KeyedLocks};
 
@@ -329,10 +329,14 @@ impl Datamancer {
     ///   the cache. A historical scope that reads the cache opens anyway:
     ///   cached spans are served, every uncached span reports as a `Gap`, and
     ///   the refused fetch reports once in the stream.
-    /// - [`Error::Provider`] — a live open that creates the pair's session:
-    ///   the provider refused or failed the subscribe, or the pair's previous
-    ///   session was still tearing down after [`LIVE_TURN_LIMIT`]; the second
-    ///   can be retried.
+    /// - [`Error::Provider`] or [`Error::ProviderRefused`] — a live open that
+    ///   creates the pair's session: the provider failed the subscribe, or
+    ///   refused it for good.
+    /// - [`Error::TeardownPending`] — a live open that creates the pair's
+    ///   session: the pair's previous session was still tearing down after
+    ///   [`LIVE_TURN_LIMIT`]. It can be retried.
+    /// - [`Error::PairClosed`] — a live open: the pair's session tore down
+    ///   each time this open went to join it. It can be retried.
     ///
     /// # Panics
     ///
@@ -405,14 +409,18 @@ impl Datamancer {
                     session: authoritative,
                     guard,
                     rx,
-                    ..
+                    outcome,
                 } = self
                     .authoritative(instrument.clone(), kind, scope, options, Caller::Operator)
                     .await?;
                 let handle = spawn_client(
                     self.clone(),
                     self.inner.resume_buffer_events,
-                    Some(((instrument.clone(), kind), guard, rx)),
+                    Some((
+                        (instrument.clone(), kind),
+                        Held::new(guard, scope, options, outcome),
+                        rx,
+                    )),
                 );
                 Ok(Session {
                     variant: SessionVariant::Live(LiveSession {
@@ -473,7 +481,7 @@ impl Datamancer {
 
             // Another opener claimed the slot while this one waited for the
             // pair's turn: look again, and join it.
-            let Some(turn) = self.live_turn(&key, &provider.id()).await? else {
+            let Some(turn) = self.live_turn(&key).await? else {
                 continue;
             };
             match self
@@ -485,7 +493,7 @@ impl Datamancer {
                 created => return created,
             }
         }
-        Err(Error::SessionClosed)
+        Err(Error::PairClosed { instrument, kind })
     }
 
     /// Take `key`'s turn at `provider`, waiting up to [`LIVE_TURN_LIMIT`] for
@@ -500,7 +508,6 @@ impl Datamancer {
     async fn live_turn(
         &self,
         key: &(Instrument, EventKind),
-        provider: &ProviderId,
     ) -> Result<Option<OwnedMutexGuard<()>>> {
         let deadline = tokio::time::Instant::now() + LIVE_TURN_LIMIT;
         loop {
@@ -521,13 +528,10 @@ impl Datamancer {
                 turn = self.inner.live_turns.acquire(key) => return Ok(Some(turn)),
                 () = &mut claimed => {}
                 () = tokio::time::sleep_until(deadline) => {
-                    return Err(Error::Provider {
-                        provider: provider.clone(),
-                        message: format!(
-                            "the previous session for {} is still tearing down after {} s",
-                            key.0,
-                            LIVE_TURN_LIMIT.as_secs()
-                        ),
+                    return Err(Error::TeardownPending {
+                        instrument: key.0.clone(),
+                        kind: key.1,
+                        waited: LIVE_TURN_LIMIT,
                     });
                 }
             }
@@ -1598,7 +1602,7 @@ pub(crate) fn default_buffer() -> usize {
 /// ([`ClientSession::subscribe`](crate::ClientSession::subscribe), or
 /// [`Datamancer::session`] with a [`Scope::Live`]) waits for the pair's previous
 /// session to finish tearing down (its provider unsubscribe, then its
-/// tap-log flush) before it fails with [`Error::Provider`].
+/// tap-log flush) before it fails with [`Error::TeardownPending`].
 pub const LIVE_TURN_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many times an opener looks again after meeting a session that tore
@@ -2585,6 +2589,9 @@ impl Controller {
         live: &Arc<Mutex<Option<Box<dyn LiveHandle>>>>,
         provider_rx: mpsc::Receiver<MarketEvent>,
     ) {
+        // The pair's stream is over from here, however long the provider
+        // takes to release.
+        self.stats.mark_ended();
         // Nothing reads the provider channel from here on: let a provider
         // blocked sending into it go, so it can hear the unsubscribe.
         drop(provider_rx);
