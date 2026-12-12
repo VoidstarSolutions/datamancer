@@ -137,7 +137,8 @@ pub enum Error {
     /// A provider-level fault surfaced through the unified error path: the
     /// same request may succeed later. A provider that can tell a permanent
     /// refusal from a fault reports the refusal as
-    /// [`ProviderRefused`](Self::ProviderRefused). The embedded message is
+    /// [`ProviderRefused`](Self::ProviderRefused); one that cannot reports
+    /// both as this, so a retry should be bounded. The embedded message is
     /// provider-defined; structured provider errors should
     /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
     /// entries instead.

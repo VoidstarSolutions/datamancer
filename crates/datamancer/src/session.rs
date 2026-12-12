@@ -329,6 +329,9 @@ impl Datamancer {
     ///   the cache. A historical scope that reads the cache opens anyway:
     ///   cached spans are served, every uncached span reports as a `Gap`, and
     ///   the refused fetch reports once in the stream.
+    /// - [`Error::Unauthenticated`] — a live open that creates the pair's
+    ///   session: the provider has no credentials, or rejected the ones it
+    ///   has; new credentials are needed first.
     /// - [`Error::Provider`] or [`Error::ProviderRefused`] — a live open that
     ///   creates the pair's session: the provider failed the subscribe, or
     ///   refused it for good.
@@ -777,12 +780,14 @@ impl Datamancer {
         let live = match provider.start_live(provider_tx).await {
             Ok(live) => live,
             Err(e) => {
+                let e = closed_is_a_fault(provider.as_ref(), e);
                 accounting.record_open_failure(&e, wall_clock_ts());
                 return Err(e);
             }
         };
         accounting.record_subscribe();
         if let Err(e) = live.subscribe(instrument.clone(), kind).await {
+            let e = closed_is_a_fault(provider.as_ref(), e);
             accounting.record_open_failure(&e, wall_clock_ts());
             return Err(e);
         }
@@ -3264,7 +3269,7 @@ fn data_source_ts(ev: &MarketEvent) -> Option<Timestamp> {
 /// inner message. Other error variants keep their full Display.
 fn provider_error_message(e: &Error) -> String {
     match e {
-        Error::Provider { message, .. } => message.clone(),
+        Error::Provider { message, .. } | Error::ProviderRefused { message, .. } => message.clone(),
         Error::ProviderDisabled { .. } => "provider disabled".to_string(),
         Error::Unauthenticated { message, .. } => format!("unauthenticated: {message}"),
         other => other.to_string(),
@@ -3344,6 +3349,20 @@ async fn confirmed_window(
             release_live(live, instrument, kind, accounting).await;
             Err(e)
         }
+    }
+}
+
+/// To an open that creates a pair's session, a provider handle that is
+/// already closed is a fault of the provider. `SessionClosed` from there
+/// would read as a pair session that tore down under a join, and be retried
+/// as one.
+fn closed_is_a_fault(provider: &dyn Provider, error: Error) -> Error {
+    match error {
+        Error::SessionClosed => Error::Provider {
+            provider: provider.id(),
+            message: "the provider's live connection closed as the pair opened".to_string(),
+        },
+        other => other,
     }
 }
 

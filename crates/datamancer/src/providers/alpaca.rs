@@ -568,7 +568,7 @@ impl Provider for AlpacaProvider {
         sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()> {
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
-            return Err(Error::Provider {
+            return Err(Error::ProviderRefused {
                 provider: PROVIDER_ID,
                 message: format!("{:?} is not an Alpaca symbol", request.instrument.symbol()),
             });
@@ -1723,7 +1723,7 @@ pub(super) mod tests {
                 .await
                 .expect_err("a refused symbol is no history");
             assert!(
-                matches!(&err, Error::Provider { message, .. } if message.contains("not an Alpaca symbol")),
+                matches!(&err, Error::ProviderRefused { message, .. } if message.contains("not an Alpaca symbol")),
                 "fetch_history({symbol}): {err:?}"
             );
         }
@@ -2195,7 +2195,7 @@ pub(super) mod tests {
                 )
                 .await;
             assert!(
-                matches!(served, Err(Error::Provider { .. })),
+                matches!(served, Err(Error::ProviderRefused { .. })),
                 "{symbol}: {served:?}"
             );
         }

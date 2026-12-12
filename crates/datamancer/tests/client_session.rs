@@ -4931,6 +4931,78 @@ async fn an_unsubscribe_after_a_state_heavy_flush_still_emits_its_end() {
     let _ = client.close().await;
 }
 
+/// A provider whose live handle is closed before it can carry a pair.
+struct ClosedProvider {
+    starts: Arc<AtomicUsize>,
+}
+
+struct ClosedHandle;
+
+#[async_trait]
+impl Provider for ClosedProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
+    }
+    fn supports(&self, _: &Instrument, _: EventKind, _: Surface) -> bool {
+        true
+    }
+    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(ClosedHandle))
+    }
+    async fn fetch_history(
+        &self,
+        _request: HistoryRequest,
+        _sink: mpsc::Sender<MarketEvent>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl LiveHandle for ClosedHandle {
+    async fn subscribe(&self, _: Instrument, _: EventKind) -> Result<()> {
+        Err(datamancer::Error::SessionClosed)
+    }
+    async fn unsubscribe(&self, _: Instrument, _: EventKind) -> Result<()> {
+        Ok(())
+    }
+    async fn close(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_provider_handle_that_is_closed_is_a_provider_fault_not_a_closed_pair() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let dm = Datamancer::builder()
+        .provider(Box::new(ClosedProvider {
+            starts: starts.clone(),
+        }))
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+
+    let answer = client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await;
+
+    assert!(
+        matches!(answer, Err(datamancer::Error::Provider { .. })),
+        "no session of the pair ever existed, so the pair did not close: {answer:?}"
+    );
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "the provider is asked once"
+    );
+}
+
 #[tokio::test]
 async fn a_repeat_is_judged_by_what_the_client_asked_not_by_the_pairs_shared_persistence() {
     struct NullTap;

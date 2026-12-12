@@ -7,7 +7,7 @@
 //! decides the class, since an [`Instrument`] carries none. A symbol Yahoo gives any other type, such as a mutual fund, an
 //! index, a future or a currency pair, is refused by
 //! [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
-//! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's type
+//! [`Provider::latest`] with an [`Error::ProviderRefused`] that names Yahoo's type
 //! for it, and [`Provider::capabilities`] answers `None` for it. Yahoo is
 //! asked before the refusal, since only its answer names the type.
 //!
@@ -17,7 +17,7 @@
 //! `aapl`, with the chart of its own spelling, `AAPL`; only Yahoo's spelling
 //! is served, so one security is one instrument. Any other spelling is
 //! refused by [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
-//! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's
+//! [`Provider::latest`] with an [`Error::ProviderRefused`] that names Yahoo's
 //! spelling, and [`Provider::capabilities`] answers `None` for it. Yahoo is
 //! asked before the refusal, since only its answer names its spelling. The
 //! symbols `.` and `..` cannot be carried in Yahoo's URL and are refused the
@@ -100,7 +100,7 @@
 //! Yahoo's daily bars for stocks and ETFs are split-adjusted and nothing
 //! else, so a history request for one is served only at
 //! [`Adjustment::Split`]; any other adjustment, [`Adjustment::All`] (the
-//! default) included, is refused with an [`Error::Provider`] that names the
+//! default) included, is refused with an [`Error::ProviderRefused`] that names the
 //! one to ask with. Crypto has no adjustment and is served at any.
 //!
 //! A session does not choose the adjustment. It is set once for the whole
@@ -412,8 +412,17 @@ fn disabled() -> Error {
     }
 }
 
+/// A fault: the same request may succeed later.
 fn provider_error(message: String) -> Error {
     Error::Provider {
+        provider: PROVIDER_ID,
+        message,
+    }
+}
+
+/// A refusal for good: Yahoo, as it is now, refuses the same request again.
+fn refused(message: String) -> Error {
+    Error::ProviderRefused {
         provider: PROVIDER_ID,
         message,
     }
@@ -424,16 +433,31 @@ fn provider_error(message: String) -> Error {
 /// type.
 fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass> {
     chart.class.ok_or_else(|| {
-        provider_error(format!(
+        refused(format!(
             "{symbol}: Yahoo's instrument type {} is not served; only stocks, ETFs and crypto are",
             chart.instrument_type
         ))
     })
 }
 
+/// A symbol Yahoo does not know, knows under another spelling, or cannot be
+/// asked for is refused for good; every other failure is a fault.
 impl From<FetchError> for Error {
     fn from(err: FetchError) -> Self {
-        provider_error(err.to_string())
+        let permanent = match &err {
+            FetchError::Chart(e) => e.is_not_found(),
+            FetchError::Spelling { .. } | FetchError::Unaskable(_) => true,
+            FetchError::RateLimited(_)
+            | FetchError::HeldBack(_)
+            | FetchError::Http(_)
+            | FetchError::Transport(_)
+            | FetchError::TooLarge => false,
+        };
+        if permanent {
+            refused(err.to_string())
+        } else {
+            provider_error(err.to_string())
+        }
     }
 }
 
@@ -500,7 +524,7 @@ impl Provider for YahooProvider {
             if class == AssetClass::Crypto || request.adjustment == Adjustment::Split {
                 return Ok(());
             }
-            Err(provider_error(format!(
+            Err(refused(format!(
                 "{symbol}: daily bars are split-adjusted only; ask with Adjustment::Split"
             )))
         };
