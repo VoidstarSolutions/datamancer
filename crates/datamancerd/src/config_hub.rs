@@ -253,6 +253,7 @@ mod tests {
     use datamancer::providers::{
         AccountType, AlpacaHistoryFeed, AlpacaSettings, alpaca, alpaca_crypto,
     };
+    use datamancer_client::protocol::uds::Applied;
 
     fn hub_with(toml: &str) -> (std::sync::Arc<ConfigHub>, ProviderSeeds, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -356,7 +357,7 @@ mod tests {
             )
             .await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("live"));
+        assert_eq!(reply.applied(), Some(Applied::Live));
         // Applied live on the watch:
         assert_eq!(alpaca_applied(&hub), alpaca_shown(AccountType::Live, None));
         // Persisted atomically:
@@ -384,7 +385,7 @@ always_on = true
             )
             .await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("restart_required"));
+        assert_eq!(reply.applied(), Some(Applied::RestartRequired));
         assert_ne!(
             alpaca_applied(&hub),
             "None",
@@ -403,7 +404,7 @@ always_on = true
             )
             .await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("live"));
+        assert_eq!(reply.applied(), Some(Applied::Live));
         assert_eq!(hub.get_config().await.restart_required(), Some(false));
     }
 
@@ -422,12 +423,12 @@ always_on = true
         .await;
         let reply = hub.remove_provider(&alpaca_crypto::PROVIDER_ID).await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("restart_required"));
+        assert_eq!(reply.applied(), Some(Applied::RestartRequired));
         assert_eq!(hub.get_config().await.restart_required(), Some(true));
 
         let reply = hub.remove_provider(&alpaca::PROVIDER_ID).await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("live"));
+        assert_eq!(reply.applied(), Some(Applied::Live));
         assert_eq!(hub.get_config().await.restart_required(), Some(false));
     }
 
@@ -462,7 +463,7 @@ always_on = true
         assert_ne!(alpaca_applied(&hub), "None");
         let reply = hub.remove_provider(&alpaca::PROVIDER_ID).await;
         assert!(reply.is_ok(), "{reply:?}");
-        assert_eq!(reply.applied(), Some("live"));
+        assert_eq!(reply.applied(), Some(Applied::Live));
         assert_eq!(alpaca_applied(&hub), "None");
         let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
         assert!(on_disk.provider.alpaca.is_none());

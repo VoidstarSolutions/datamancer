@@ -28,14 +28,7 @@ pub struct DaemonConfig {
     pub restart_required: bool,
 }
 
-/// How a mutating config op took effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Applied {
-    /// Applied to the running daemon.
-    Live,
-    /// Persisted; the daemon's config takes a restart to fully apply.
-    RestartRequired,
-}
+pub use crate::protocol::uds::Applied;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -698,12 +691,10 @@ fn shutdown_outcome(
     }
 }
 
-/// Map an ok config-mutation reply's `applied` field to [`Applied`].
+/// How an ok config-mutation reply says it took effect; a reply that does
+/// not say reads [`Applied::Live`].
 fn applied_from(reply: &Reply) -> Applied {
-    match reply.applied.as_deref() {
-        Some(crate::protocol::uds::APPLIED_RESTART_REQUIRED) => Applied::RestartRequired,
-        _ => Applied::Live,
-    }
+    reply.applied.unwrap_or(Applied::Live)
 }
 
 #[cfg(test)]
@@ -774,8 +765,7 @@ mod tests {
 
     #[test]
     fn applied_from_maps_restart_required() {
-        let mut reply = Reply::ok();
-        reply.applied = Some("restart_required".to_string());
+        let reply = Reply::applied_restart_required();
         assert_eq!(applied_from(&reply), Applied::RestartRequired);
     }
 

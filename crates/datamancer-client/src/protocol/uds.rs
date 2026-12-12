@@ -149,9 +149,21 @@ pub enum Request {
     Health,
 }
 
-/// The `applied` text of a config op that applied to the running daemon and
-/// left a config that takes a restart to fully apply.
-pub const APPLIED_RESTART_REQUIRED: &str = "restart_required";
+/// How a mutating config op took effect.
+///
+/// The set is closed: a way of applying that a later daemon adds reads
+/// [`Live`](Self::Live) here, and a build that knows it is a new version of
+/// this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applied {
+    /// Persisted; the daemon's config takes a restart to fully apply.
+    RestartRequired,
+    /// Applied to the running daemon. Also what a text this build does not
+    /// know reads as.
+    #[serde(other)]
+    Live,
+}
 
 /// A control reply (one per line). `ok` discriminates success from error; the
 /// remaining fields are populated per op. A reply the daemon sends is built
@@ -217,7 +229,7 @@ pub struct Reply {
     pub(crate) restart_required: Option<bool>,
     /// Applied scope for a mutating config op (on config mutations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) applied: Option<String>,
+    pub(crate) applied: Option<Applied>,
     /// The app-facing health view (on `health`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) health: Option<HealthView>,
@@ -475,11 +487,10 @@ impl Reply {
         self.restart_required
     }
 
-    /// Applied scope for a mutating config op: `"live"` or
-    /// [`APPLIED_RESTART_REQUIRED`].
+    /// How a mutating config op took effect (on config mutations).
     #[must_use]
-    pub fn applied(&self) -> Option<&str> {
-        self.applied.as_deref()
+    pub fn applied(&self) -> Option<Applied> {
+        self.applied
     }
 
     /// The health view (on `health`).
@@ -517,7 +528,7 @@ impl Reply {
     #[must_use]
     pub fn applied_live() -> Self {
         Self {
-            applied: Some("live".to_string()),
+            applied: Some(Applied::Live),
             ..Self::ok()
         }
     }
@@ -527,7 +538,7 @@ impl Reply {
     #[must_use]
     pub fn applied_restart_required() -> Self {
         Self {
-            applied: Some(APPLIED_RESTART_REQUIRED.to_string()),
+            applied: Some(Applied::RestartRequired),
             ..Self::ok()
         }
     }
@@ -1049,6 +1060,11 @@ mod tests {
 
         let restart = serde_json::to_value(Reply::applied_restart_required()).unwrap();
         assert_eq!(restart["applied"], "restart_required");
+
+        let later: Reply =
+            serde_json::from_value(serde_json::json!({"ok": true, "applied": "some_new_way"}))
+                .expect("parses");
+        assert_eq!(later.applied(), Some(Applied::Live));
 
         let plain = serde_json::to_value(Reply::ok()).unwrap();
         assert!(plain.get("config").is_none());
