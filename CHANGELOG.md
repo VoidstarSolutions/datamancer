@@ -6,6 +6,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.1...v0.12.0) - 2026-12-12
+
+### Added
+
+- *(datamancer)* Yahoo demo provider serving delayed daily bars
+- *(datamancer)* re-export the text forms' error types
+- [**breaking**] carry data notes once per provider in the instrument catalog
+- *(core)* [**breaking**] say whether a pair's data is real-time, delayed or frozen
+- *(client)* [**breaking**] name futures contracts as an asset class
+- *(core)* a checked text form for provider ids
+- *(core)* text forms for kinds, intervals and asset classes
+- *(core)* exact decimal text for prices and quantities
+- *(datamancerd)* [**breaking**] clear-credentials withdraws the key from the running provider
+
+### Fixed
+
+- *(alpaca)* move to oxidized_alpaca 0.0.12
+- *(core)* a malformed instrument is refused under its own name
+- *(client)* order the control close before the next shm poll
+- *(client)* iceoryx2 streams end when the control connection closes
+- *(daemon)* close a drained client's connection after its sink flush
+
+### Other
+
+- *(yahoo)* the provider's tests run on a pinned clock
+- *(datamancer)* the Yahoo demo provider
+- *(datamancer)* control and clock helpers move to the runtime
+- *(providers)* Disconnected owns the whole wait, the backoff too
+- *(providers)* Disconnected owns the wait on its credentials
+- *(providers)* what a credentials change does to a park and to a backoff
+- *(providers)* a park on missing credentials goes on once the sender goes
+- *(providers)* say on Disconnected what a gone credentials sender does
+- *(core)* derive the shared tuple's Debug
+- *(core)* derive Instrument's serde as transparent
+- *(core)* Instrument shares its contents
+- *(core)* check decimal parsing against a reference reading
+- *(daemon)* say what the stream-ending e2e tests show
+- *(daemon)* build the slow-publish sink off Windows only
+- *(daemon)* run the iceoryx2 pump drain tests off Windows only
+- *(datamancerd)* one helper for the expected Alpaca settings
+- *(datamancerd)* infer the section type in set_from_json
+- *(datamancerd)* import the provider entry list in config.rs
+- *(datamancerd)* ConfigHub::apply no longer explains send_replace
+- *(datamancerd)* a provider section needs only to deserialize
+- *(datamancerd)* the env fallback account defaults to None
+- *(datamancerd)* the built provider follows the hub's settings watch
+- *(datamancerd)* the config hub and runtime iterate the provider entries
+- *(datamancerd)* one list of provider entries for config validation and ids
+- *(datamancerd)* the ws_consumer example prints a pair's data state
+
 ## [0.11.1](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.0...v0.11.1) - 2026-11-27
 
 ### Fixed
