@@ -999,10 +999,11 @@ writes the hub's view of the config back to disk and clobbers the hand edit
 - **`shutdown` runs the full drain.** It is not a bare process exit: the
   same ordered drain described under Shutdown below runs (tap-log flush
   before sink flush before service drop), gated same-uid like the other
-  mutating ops. The `{"ok":true}` reply is sent via a oneshot before the
-  drain starts and is delivered best-effort — the connection task writes it
-  out while the drain runs concurrently, so a slow/interrupted connection
-  may not see it even though the daemon still shuts down cleanly.
+  mutating ops. The `{"ok":true}` reply is written to the asking connection
+  before the drain starts: the drain waits for that write for up to a second
+  (or half of `shutdown_timeout_secs`, if that is less), so only a peer that
+  stops reading its replies can miss it, and the daemon still shuts down
+  cleanly.
 
 ## WebSocket client surface (feature `ws`)
 
