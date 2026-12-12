@@ -29,7 +29,7 @@ use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
 use crate::control::{Reply, codes};
-use crate::error::{DaemonError, Position, Result};
+use crate::error::{DaemonError, ParseFault, Position, Result};
 use crate::provider_entries::{ProviderSeeds, entries};
 
 /// Top-level daemon configuration.
@@ -757,7 +757,7 @@ impl Config {
     /// # Errors
     ///
     /// - [`DaemonError::ConfigRead`] if the file cannot be read.
-    /// - [`DaemonError::ConfigParse`] if it is not valid TOML.
+    /// - [`DaemonError::ConfigParse`] as [`Config::parse`] gives it.
     /// - [`DaemonError::ConfigInvalid`] if it fails validation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -774,9 +774,15 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`DaemonError::ConfigParse`] if the text is not valid TOML.
+    /// [`DaemonError::ConfigParse`] if the text is not TOML, or is TOML but
+    /// not a config the daemon takes.
     pub fn parse(text: &str) -> Result<Self> {
         toml::from_str(text).map_err(|e| DaemonError::ConfigParse {
+            fault: if text.parse::<toml::Table>().is_ok() {
+                ParseFault::Schema
+            } else {
+                ParseFault::Syntax
+            },
             position: e.span().map(|span| position_of(text, span.start)),
         })
     }
@@ -1117,7 +1123,7 @@ account_type = "paper"
     /// The position `Config::parse` gives for invalid `text`, checked to be
     /// the one toml's own message names.
     fn parse_error_position(text: &str) -> Position {
-        let Err(DaemonError::ConfigParse { position }) = Config::parse(text) else {
+        let Err(DaemonError::ConfigParse { position, .. }) = Config::parse(text) else {
             panic!("expected a parse error for {text:?}");
         };
         let toml_says = toml::from_str::<Config>(text)
@@ -1145,6 +1151,41 @@ account_type = "paper"
         ] {
             parse_error_position(text);
         }
+    }
+
+    /// What `Config::parse` says invalid `text` is.
+    fn parse_fault(text: &str) -> ParseFault {
+        let Err(DaemonError::ConfigParse { fault, .. }) = Config::parse(text) else {
+            panic!("expected a parse error for {text:?}");
+        };
+        fault
+    }
+
+    #[test]
+    fn a_parse_error_says_whether_the_file_is_toml() {
+        for text in ["x = ", "[ws]\nenabled = tru\n", "[ws]\n[ws]\n"] {
+            assert_eq!(parse_fault(text), ParseFault::Syntax, "{text:?}");
+            let shown = Config::parse(text).expect_err("not TOML").to_string();
+            assert!(shown.contains("is not valid TOML"), "{shown}");
+        }
+        for text in [
+            "[ws]\nenabled = 1\n",
+            "[ws]\nno_such_key = true\n",
+            "[ws]\nauth_token = 5\n",
+            "[cache]\n",
+        ] {
+            assert_eq!(parse_fault(text), ParseFault::Schema, "{text:?}");
+            let shown = Config::parse(text).expect_err("not a config").to_string();
+            assert!(shown.contains("is TOML but not a daemon config"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_named_among_the_causes() {
+        let shown = Config::parse("[cache]\n")
+            .expect_err("no backend")
+            .to_string();
+        assert!(shown.contains("missing"), "{shown}");
     }
 
     #[test]
@@ -1602,11 +1643,9 @@ kind = "trade"
     fn the_session_adjustment_reads_core_text() {
         let config = Config::parse("[session]\nadjustment = \"spinoff\"\n").expect("parse");
         assert_eq!(config.session.adjustment, Adjustment::SpinOff);
-        let refused = parse_error_position("[session]\nadjustment = \"spin_off\"\n");
-        assert_eq!(
-            refused.line, 2,
-            "the old spelling is refused where it stands"
-        );
+        let old_spelling = "[session]\nadjustment = \"spin_off\"\n";
+        assert_eq!(parse_fault(old_spelling), ParseFault::Schema);
+        assert_eq!(parse_error_position(old_spelling).line, 2);
     }
 
     #[test]
@@ -1619,6 +1658,7 @@ symbol = "BTC/USD"
 kind = "trade"
 "#;
         // asset_class is no longer a startup_session key.
+        assert_eq!(parse_fault(text), ParseFault::Schema);
         assert_eq!(parse_error_position(text).line, 2);
     }
 
@@ -1628,6 +1668,7 @@ kind = "trade"
             let text = format!(
                 "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = {symbol:?}\nkind = \"trade\"\n"
             );
+            assert_eq!(parse_fault(&text), ParseFault::Schema, "{symbol:?}");
             parse_error_position(&text);
         }
     }
@@ -1702,6 +1743,7 @@ provider = "alpaca_crypto"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
+        assert_eq!(parse_fault(text), ParseFault::Schema);
         assert_eq!(parse_error_position(text).line, 2);
     }
 

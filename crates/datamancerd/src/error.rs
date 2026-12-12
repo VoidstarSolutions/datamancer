@@ -18,14 +18,17 @@ pub enum DaemonError {
         source: std::io::Error,
     },
 
-    /// A config file could not be parsed as TOML. It holds only where, never
-    /// the file's text or toml's message: either can quote a secret, such as
-    /// `[ws].auth_token` on the line that failed or a mistyped value.
+    /// A config file could not be parsed. It holds only what kind of fault
+    /// and where, never the file's text or toml's message: either can quote
+    /// a secret, such as `[ws].auth_token` on the line that failed or a
+    /// mistyped value.
     #[error(
-        "failed to parse config: the file is not valid daemon config TOML{}",
+        "failed to parse config: the file {fault}{}",
         position.map_or_else(String::new, |p| format!(" at {p}"))
     )]
     ConfigParse {
+        /// Whether the file is TOML at all.
+        fault: ParseFault,
         /// Where toml failed, when it names a place.
         position: Option<Position>,
     },
@@ -67,8 +70,8 @@ pub enum DaemonError {
 
 impl DaemonError {
     /// This error's text as a client (the web API or the control socket) may
-    /// see it: no variant's text names a secret (`ConfigParse` gives only a
-    /// position; `ConfigInvalid` may name the client's own non-secret values).
+    /// see it: no variant's text names a secret (`ConfigParse` holds none of
+    /// the file; `ConfigInvalid` may name the client's own non-secret values).
     pub(crate) fn client_message(&self) -> String {
         match self {
             Self::ConfigParse { .. }
@@ -82,6 +85,29 @@ impl DaemonError {
             #[cfg(not(windows))]
             Self::Transport(_) => self.to_string(),
         }
+    }
+}
+
+/// What is wrong with a config file that did not parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseFault {
+    /// The file is not TOML.
+    Syntax,
+    /// The file is TOML, but not a config the daemon takes: a key it does
+    /// not know, a key it needs that is missing, or a value of the wrong
+    /// type or spelling.
+    Schema,
+}
+
+impl std::fmt::Display for ParseFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Syntax => "is not valid TOML",
+            Self::Schema => {
+                "is TOML but not a daemon config (an unknown key, a missing key, \
+                 or a value the daemon does not take)"
+            }
+        })
     }
 }
 
