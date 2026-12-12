@@ -85,9 +85,10 @@ use oxidized_alpaca::{
     restful::{
         market_data::TimeFrame,
         market_data::stock::Adjustment as AlpacaAdjustment,
+        market_data::stock::Bar as RestBar,
         market_data::stock::bars::StockBarsRequest,
         market_data::stock::quotes::{StockQuote, StockQuotesRequest},
-        market_data::stock::trades::StockTradesRequest,
+        market_data::stock::trades::{StockTrade, StockTradesRequest},
         trading::assets::{Asset, AssetClass as AlpacaAssetClass, Status as AlpacaAssetStatus},
     },
     streaming::{
@@ -98,7 +99,7 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_ts, instrument_from_text,
+    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_event_ts, instrument_from_text,
     to_alpaca_ts,
 };
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
@@ -389,6 +390,12 @@ struct RestState {
 }
 
 /// Alpaca-backed [`Provider`].
+///
+/// A time Alpaca's client cannot parse fails the whole frame or response
+/// carrying it, and every event in it is lost: a history fetch returns an
+/// error, a subscribe or unsubscribe awaiting its answer is refused, and
+/// otherwise the live connection fails and
+/// [reconnects](crate::providers::alpaca#reconnect).
 pub struct AlpacaProvider {
     cfg: AlpacaProviderConfig,
     rest: std::sync::Mutex<RestState>,
@@ -729,9 +736,9 @@ impl AlpacaStream for StreamingStockClient {
         self.remove_subscriptions(list).await.map(|_| ())
     }
 
-    async fn next_events(
+    async fn next_event(
         &mut self,
-    ) -> std::result::Result<Vec<MarketEvent>, oxidized_alpaca::Error> {
+    ) -> std::result::Result<Option<MarketEvent>, oxidized_alpaca::Error> {
         self.next_message().await.map(translate_stock_message)
     }
 
@@ -771,33 +778,22 @@ fn stock_symbol_lists(list: &mut StockSubscriptionList) -> SymbolLists<'_> {
 // Translation: oxidized_alpaca -> MarketEvent
 // ---------------------------------------------------------------------------
 
-/// Translate one stock streaming message into 0..N `MarketEvent`s.
+/// Translate one stock streaming message into at most one `MarketEvent`.
 ///
 /// Public-in-crate so the unit tests at `tests/alpaca_translation.rs` can
 /// exercise the boundary directly without spinning up the streaming task.
-pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEvent> {
+pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Option<MarketEvent> {
     let rx = wall_clock_ts();
     match msg {
-        // A message whose symbol is refused translates to nothing.
-        StockStreamMessage::Trade(t) => translate_trade(&t, rx)
-            .map(MarketEvent::Trade)
-            .into_iter()
-            .collect(),
-        StockStreamMessage::Quote(q) => translate_quote(&q, rx)
-            .map(MarketEvent::Quote)
-            .into_iter()
-            .collect(),
+        StockStreamMessage::Trade(t) => translate_trade(&t, rx).map(MarketEvent::Trade),
+        StockStreamMessage::Quote(q) => translate_quote(&q, rx).map(MarketEvent::Quote),
         StockStreamMessage::Bar(b) | StockStreamMessage::UpdatedBar(b) => {
-            translate_bar(&b, BarInterval::OneMinute, rx)
-                .map(MarketEvent::Bar)
-                .into_iter()
-                .collect()
+            translate_bar(&b, BarInterval::OneMinute, rx).map(MarketEvent::Bar)
         }
-        StockStreamMessage::DailyBar(b) => translate_bar(&b, BarInterval::OneDay, rx)
-            .map(MarketEvent::Bar)
-            .into_iter()
-            .collect(),
-        StockStreamMessage::Error(err) => vec![MarketEvent::Control(Control {
+        StockStreamMessage::DailyBar(b) => {
+            translate_bar(&b, BarInterval::OneDay, rx).map(MarketEvent::Bar)
+        }
+        StockStreamMessage::Error(err) => Some(MarketEvent::Control(Control {
             source_ts: rx,
             rx_ts: rx,
             seq: Seq(0),
@@ -805,17 +801,17 @@ pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Vec<MarketEven
                 PROVIDER_ID,
                 format!("{:?}: {}", err.code, err.message),
             ),
-        })],
+        })),
         // Control envelopes, subscription confirmations, and the auxiliary
         // stock variants are not part of the canonical event surface.
-        _ => Vec::new(),
+        _ => None,
     }
 }
 
 fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
     Some(Trade {
         instrument: instrument_from_text(&PROVIDER_ID, &t.symbol)?,
-        source_ts: alpaca_ts(t.timestamp),
+        source_ts: alpaca_event_ts(t.timestamp)?,
         rx_ts: rx,
         seq: Seq(0),
         price: Price::from_f64_round(t.price),
@@ -826,7 +822,7 @@ fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
 fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
     Some(Quote {
         instrument: instrument_from_text(&PROVIDER_ID, &q.symbol)?,
-        source_ts: alpaca_ts(q.timestamp),
+        source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
         seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
@@ -842,24 +838,57 @@ fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
 /// request path and carries no symbol, so `instrument` is supplied by the
 /// caller. `seq` is a placeholder; the authoritative controller re-stamps on
 /// delivery.
-fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -> Quote {
-    Quote {
+fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -> Option<Quote> {
+    Some(Quote {
         instrument: instrument.clone(),
-        source_ts: alpaca_ts(q.timestamp),
+        source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
         seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
         bid_size: Quantity::from_units(u64::from(q.bid_size)),
         ask: Price::from_f64_round(q.ask_price),
         ask_size: Quantity::from_units(u64::from(q.ask_size)),
-    }
+    })
+}
+
+/// Map a historical REST trade onto the canonical [`Trade`].
+fn rest_trade_to_trade(t: &StockTrade, instrument: &Instrument, rx: Timestamp) -> Option<Trade> {
+    Some(Trade {
+        instrument: instrument.clone(),
+        source_ts: alpaca_event_ts(t.timestamp)?,
+        rx_ts: rx,
+        seq: Seq(0),
+        price: Price::from_f64_round(t.price),
+        size: Quantity::from_units(u64::from(t.size)),
+    })
+}
+
+/// Map a historical REST bar onto the canonical [`Bar`].
+fn rest_bar_to_bar(
+    b: &RestBar,
+    instrument: &Instrument,
+    interval: BarInterval,
+    rx: Timestamp,
+) -> Option<Bar> {
+    Some(Bar {
+        instrument: instrument.clone(),
+        interval,
+        source_ts: alpaca_event_ts(b.time)?,
+        rx_ts: rx,
+        seq: Seq(0),
+        open: Price::from_f64_round(b.open),
+        high: Price::from_f64_round(b.high),
+        low: Price::from_f64_round(b.low),
+        close: Price::from_f64_round(b.close),
+        volume: Quantity::from_units(b.volume),
+    })
 }
 
 fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
     Some(Bar {
         instrument: instrument_from_text(&PROVIDER_ID, &b.symbol)?,
         interval,
-        source_ts: alpaca_ts(b.timestamp),
+        source_ts: alpaca_event_ts(b.timestamp)?,
         rx_ts: rx,
         seq: Seq(0),
         open: Price::from_f64_round(b.open),
@@ -912,46 +941,23 @@ fn snapshot_to_event(
     rx: Timestamp,
 ) -> Option<MarketEvent> {
     match kind {
-        EventKind::Trade => snap.latest_trade.as_ref().map(|t| {
-            MarketEvent::Trade(Trade {
-                instrument: instrument.clone(),
-                source_ts: alpaca_ts(t.timestamp),
-                rx_ts: rx,
-                seq: Seq(0),
-                price: Price::from_f64_round(t.price),
-                size: Quantity::from_units(u64::from(t.size)),
-            })
-        }),
-        EventKind::Quote => snap.latest_quote.as_ref().map(|q| {
-            MarketEvent::Quote(Quote {
-                instrument: instrument.clone(),
-                source_ts: alpaca_ts(q.timestamp),
-                rx_ts: rx,
-                seq: Seq(0),
-                bid: Price::from_f64_round(q.bid_price),
-                bid_size: Quantity::from_units(u64::from(q.bid_size)),
-                ask: Price::from_f64_round(q.ask_price),
-                ask_size: Quantity::from_units(u64::from(q.ask_size)),
-            })
-        }),
+        EventKind::Trade => snap
+            .latest_trade
+            .as_ref()
+            .and_then(|t| rest_trade_to_trade(t, instrument, rx))
+            .map(MarketEvent::Trade),
+        EventKind::Quote => snap
+            .latest_quote
+            .as_ref()
+            .and_then(|q| rest_quote_to_quote(q, instrument, rx))
+            .map(MarketEvent::Quote),
         EventKind::Bar(interval) => {
             let bar = match interval {
                 BarInterval::OneMinute => snap.minute_bar.as_ref(),
                 BarInterval::OneDay => snap.daily_bar.as_ref(),
                 _ => None,
             }?;
-            Some(MarketEvent::Bar(Bar {
-                instrument: instrument.clone(),
-                interval,
-                source_ts: alpaca_ts(bar.time),
-                rx_ts: rx,
-                seq: Seq(0),
-                open: Price::from_f64_round(bar.open),
-                high: Price::from_f64_round(bar.high),
-                low: Price::from_f64_round(bar.low),
-                close: Price::from_f64_round(bar.close),
-                volume: Quantity::from_units(bar.volume),
-            }))
+            rest_bar_to_bar(bar, instrument, interval, rx).map(MarketEvent::Bar)
         }
     }
 }
@@ -1040,15 +1046,10 @@ async fn fetch_history_via(
                     provider: PROVIDER_ID,
                     message: format!("stock_trades: {e}"),
                 })?;
-            for t in trades {
-                let trade = Trade {
-                    instrument: request.instrument.clone(),
-                    source_ts: alpaca_ts(t.timestamp),
-                    rx_ts: rx,
-                    seq: Seq(0),
-                    price: Price::from_f64_round(t.price),
-                    size: Quantity::from_units(u64::from(t.size)),
-                };
+            for trade in trades
+                .iter()
+                .filter_map(|t| rest_trade_to_trade(t, &request.instrument, rx))
+            {
                 if sink.send(MarketEvent::Trade(trade)).await.is_err() {
                     return Ok(());
                 }
@@ -1062,8 +1063,10 @@ async fn fetch_history_via(
                     provider: PROVIDER_ID,
                     message: format!("stock_quotes: {e}"),
                 })?;
-            for q in &quotes {
-                let quote = rest_quote_to_quote(q, &request.instrument, rx);
+            for quote in quotes
+                .iter()
+                .filter_map(|q| rest_quote_to_quote(q, &request.instrument, rx))
+            {
                 if sink.send(MarketEvent::Quote(quote)).await.is_err() {
                     return Ok(());
                 }
@@ -1099,19 +1102,10 @@ async fn fetch_history_via(
                 provider: PROVIDER_ID,
                 message: format!("stock_bars: {e}"),
             })?;
-            for b in bars {
-                let bar = Bar {
-                    instrument: request.instrument.clone(),
-                    interval,
-                    source_ts: alpaca_ts(b.time),
-                    rx_ts: rx,
-                    seq: Seq(0),
-                    open: Price::from_f64_round(b.open),
-                    high: Price::from_f64_round(b.high),
-                    low: Price::from_f64_round(b.low),
-                    close: Price::from_f64_round(b.close),
-                    volume: Quantity::from_units(b.volume),
-                };
+            for bar in bars
+                .iter()
+                .filter_map(|b| rest_bar_to_bar(b, &request.instrument, interval, rx))
+            {
                 if sink.send(MarketEvent::Bar(bar)).await.is_err() {
                     return Ok(());
                 }
@@ -1243,9 +1237,7 @@ pub(super) mod tests {
     fn translates_trade_message() {
         let json = r#"{"T":"t","S":"AAPL","i":12345,"x":"V","p":150.10,"s":100,"c":["@"],"t":"2024-01-02T15:30:00.123456789Z","z":"C"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        let events = translate_stock_message(msg);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
+        match translate_stock_message(msg).expect("one event") {
             MarketEvent::Trade(t) => {
                 assert_eq!(t.instrument.symbol(), "AAPL");
                 assert_eq!(t.size, Quantity::from_units(100));
@@ -1260,9 +1252,7 @@ pub(super) mod tests {
     fn translates_quote_message() {
         let json = r#"{"T":"q","S":"MSFT","ax":"V","ap":420.10,"as":3,"bx":"V","bp":420.05,"bs":2,"c":["R"],"t":"2024-01-02T15:30:00Z","z":"C"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        let events = translate_stock_message(msg);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
+        match translate_stock_message(msg).expect("one event") {
             MarketEvent::Quote(q) => {
                 assert_eq!(q.instrument.symbol(), "MSFT");
                 assert_eq!(q.bid, Price::from_f64_round(420.05));
@@ -1284,7 +1274,7 @@ pub(super) mod tests {
         let instrument = provider_instrument("MSFT");
         let rx = Timestamp(1_700_000_000_000_000_000);
 
-        let q = rest_quote_to_quote(&rest, &instrument, rx);
+        let q = rest_quote_to_quote(&rest, &instrument, rx).expect("an in-range quote time");
 
         assert_eq!(q.instrument, instrument);
         assert_eq!(q.bid, Price::from_f64_round(420.05));
@@ -1310,19 +1300,65 @@ pub(super) mod tests {
         .unwrap();
         let rx = Timestamp(1_700_000_000_000_000_000);
 
-        let from_rest = rest_quote_to_quote(&rest, &provider_instrument("MSFT"), rx);
-        let from_live = translate_quote(&live, rx).unwrap();
+        let from_rest = rest_quote_to_quote(&rest, &provider_instrument("MSFT"), rx)
+            .expect("an in-range quote time");
+        let from_live = translate_quote(&live, rx);
 
-        assert_eq!(from_rest, from_live);
+        assert_eq!(Some(from_rest), from_live);
+    }
+
+    /// Every stock path drops an event whose time a `Timestamp` cannot hold:
+    /// the stream, the snapshot and the history mappings alike.
+    #[test]
+    fn every_stock_path_drops_an_event_whose_time_cannot_be_held() {
+        use oxidized_alpaca::restful::market_data::stock::snapshots::StockSnapshot;
+
+        let stream = [
+            r#"{"T":"t","S":"AAPL","i":1,"x":"V","p":150.0,"s":10,"c":[],"z":"C","t":"2300-01-02T15:30:00Z"}"#,
+            r#"{"T":"q","S":"AAPL","ax":"V","ap":150.1,"as":3,"bx":"V","bp":150.0,"bs":2,"c":["R"],"z":"C","t":"2300-01-02T15:30:00Z"}"#,
+            r#"{"T":"b","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"vw":150.25,"n":42,"t":"2300-01-02T15:30:00Z"}"#,
+            r#"{"T":"d","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"vw":150.25,"n":42,"t":"2300-01-02T05:00:00Z"}"#,
+            r#"{"T":"u","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"vw":150.25,"n":42,"t":"2300-01-02T15:30:00Z"}"#,
+        ];
+        for json in stream {
+            let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
+            assert!(translate_stock_message(msg).is_none(), "{json}");
+        }
+
+        let trade = r#"{"t":"2300-01-02T15:30:00Z","x":"V","p":150.0,"s":10,"c":[],"z":"C"}"#;
+        let quote = r#"{"t":"2300-01-02T15:30:00Z","bx":"V","bp":150.0,"bs":2,"ax":"V","ap":150.1,"as":3,"c":[],"z":"C"}"#;
+        let bar = r#"{"t":"2300-01-02T15:30:00Z","o":150.0,"c":150.5,"h":151.0,"l":149.5,"v":1000,"n":50,"vw":150.3}"#;
+        let inst = provider_instrument("AAPL");
+        let rx = Timestamp(42);
+        let rest_trade: StockTrade = serde_json::from_str(trade).unwrap();
+        let rest_quote: StockQuote = serde_json::from_str(quote).unwrap();
+        let rest_bar: RestBar = serde_json::from_str(bar).unwrap();
+        assert!(rest_trade_to_trade(&rest_trade, &inst, rx).is_none());
+        assert!(rest_quote_to_quote(&rest_quote, &inst, rx).is_none());
+        assert!(rest_bar_to_bar(&rest_bar, &inst, BarInterval::OneMinute, rx).is_none());
+
+        let snap: StockSnapshot = serde_json::from_str(&format!(
+            r#"{{"latestTrade":{trade},"latestQuote":{quote},"minuteBar":{bar},"dailyBar":{bar},"prevDailyBar":null}}"#
+        ))
+        .unwrap();
+        for kind in [
+            EventKind::Trade,
+            EventKind::Quote,
+            EventKind::Bar(BarInterval::OneMinute),
+            EventKind::Bar(BarInterval::OneDay),
+        ] {
+            assert!(
+                snapshot_to_event(&snap, &inst, kind, rx).is_none(),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
     fn translates_minute_bar() {
         let json = r#"{"T":"b","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"vw":150.25,"n":42,"t":"2024-01-02T15:30:00Z"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        let events = translate_stock_message(msg);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
+        match translate_stock_message(msg).expect("one event") {
             MarketEvent::Bar(b) => {
                 assert_eq!(b.instrument.symbol(), "AAPL");
                 assert_eq!(b.interval, BarInterval::OneMinute);
@@ -1336,8 +1372,7 @@ pub(super) mod tests {
     fn translates_daily_bar() {
         let json = r#"{"T":"d","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"t":"2024-01-02T00:00:00Z"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        let events = translate_stock_message(msg);
-        match &events[0] {
+        match translate_stock_message(msg).expect("one event") {
             MarketEvent::Bar(b) => assert_eq!(b.interval, BarInterval::OneDay),
             other => panic!("expected Bar, got {other:?}"),
         }
@@ -1347,9 +1382,7 @@ pub(super) mod tests {
     fn translates_error_to_provider_error_control() {
         let json = r#"{"T":"error","code":400,"msg":"invalid"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        let events = translate_stock_message(msg);
-        assert_eq!(events.len(), 1);
-        match &events[0] {
+        match translate_stock_message(msg).expect("one event") {
             MarketEvent::Control(Control {
                 kind:
                     ControlKind::ProviderError {
@@ -1360,7 +1393,7 @@ pub(super) mod tests {
                     },
                 ..
             }) => {
-                assert_eq!(provider, &PROVIDER_ID);
+                assert_eq!(provider, PROVIDER_ID);
                 assert!(message.contains("invalid"), "msg={message:?}");
             }
             other => panic!("expected ProviderError control, got {other:?}"),
@@ -1857,7 +1890,7 @@ pub(super) mod tests {
             r#"{"T":"b","S":"MSFT ","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1,"t":"2024-01-02T15:30:00Z","n":1,"vw":1.0}"#,
         ] {
             let msg: StockStreamMessage = serde_json::from_str(json).expect(json);
-            assert!(translate_stock_message(msg).is_empty(), "{json}");
+            assert!(translate_stock_message(msg).is_none(), "{json}");
         }
     }
 
@@ -2022,7 +2055,7 @@ pub(super) mod tests {
         for _ in 0..2 {
             let msg: StockStreamMessage =
                 serde_json::from_str(r#"{"T":"error","code":400,"msg":"invalid"}"#).unwrap();
-            for ev in translate_stock_message(msg) {
+            if let Some(ev) = translate_stock_message(msg) {
                 dispatch_event(&routes, ev).await;
             }
         }
