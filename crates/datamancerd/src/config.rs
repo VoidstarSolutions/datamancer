@@ -516,6 +516,72 @@ impl Config {
     }
 }
 
+/// A `T` read from a client's JSON, refusing a JSON array wherever `T` holds
+/// an object (a struct or a map), at any depth. A derived struct also takes a
+/// sequence, field by field in order, and every field of the daemon's config
+/// has a default, so without this `[]` would read as a config of defaults and
+/// `["live"]` as a provider's settings. Every config struct the daemon reads
+/// from a client's JSON is read here.
+///
+/// `T` is read as serde reads it, then written back to JSON and walked beside
+/// the input: where the written form has an object, the input must have one
+/// too. Arrays that are real fields are walked element by element.
+///
+/// # Errors
+///
+/// `T`'s own deserialize errors, or one naming the path of the first array
+/// found where an object belongs (`provider.alpaca`; `.` for the whole
+/// value).
+pub(crate) fn from_json_object<T>(value: &serde_json::Value) -> serde_json::Result<T>
+where
+    T: serde::de::DeserializeOwned + Serialize,
+{
+    use serde::de::Error as _;
+    let read = T::deserialize(value)?;
+    let written = serde_json::to_value(&read)?;
+    match array_for_object(value, &written, &mut Vec::new()) {
+        None => Ok(read),
+        Some(path) => Err(serde_json::Error::custom(format!(
+            "expected an object, found an array at {path}"
+        ))),
+    }
+}
+
+/// The path of the first array in `input` where `written` (the same value as
+/// read and written back) has an object.
+fn array_for_object<'a>(
+    input: &'a serde_json::Value,
+    written: &serde_json::Value,
+    path: &mut Vec<std::borrow::Cow<'a, str>>,
+) -> Option<String> {
+    use serde_json::Value;
+    match (input, written) {
+        (Value::Array(_), Value::Object(_)) => Some(if path.is_empty() {
+            ".".to_string()
+        } else {
+            path.join(".")
+        }),
+        (Value::Object(input), Value::Object(written)) => input.iter().find_map(|(key, value)| {
+            let inner = written.get(key)?;
+            path.push(key.as_str().into());
+            let found = array_for_object(value, inner, path);
+            path.pop();
+            found
+        }),
+        (Value::Array(input), Value::Array(written)) => input
+            .iter()
+            .zip(written)
+            .enumerate()
+            .find_map(|(i, (value, inner))| {
+                path.push(i.to_string().into());
+                let found = array_for_object(value, inner, path);
+                path.pop();
+                found
+            }),
+        _ => None,
+    }
+}
+
 /// The 1-based line and column of byte `offset` in `text`, counted exactly
 /// as toml's own messages count them (`toml_edit`'s `translate_position`):
 /// the column counts characters, or bytes when `offset` is inside one, and an
@@ -2020,6 +2086,40 @@ always_on = true
         let text = toml::to_string_pretty(&config).expect("serialize");
         let back = Config::parse(&text).expect("reparse");
         assert_eq!(config, back);
+    }
+
+    /// Every section of a full config, `[ws]` and its token and the
+    /// `startup_session` array among them, reads back from its own JSON: the
+    /// array check refuses only an array where an object belongs.
+    #[test]
+    fn a_full_config_reads_back_from_its_json() {
+        let mut config = Config::parse(FULL).expect("parse");
+        config.ws = Some(
+            Config::parse("[ws]\nenabled = true\nauth_token = \"t\"\n")
+                .expect("parse ws")
+                .ws
+                .expect("ws"),
+        );
+        let json = serde_json::to_value(&config).expect("to json");
+        let back: Config = from_json_object(&json).expect("read back");
+        assert_eq!(back, config);
+    }
+
+    #[test]
+    fn an_array_where_an_object_belongs_is_refused_by_its_path() {
+        let refused = |value: serde_json::Value| {
+            from_json_object::<Config>(&value)
+                .expect_err("an array where an object belongs")
+                .to_string()
+        };
+        assert!(
+            refused(serde_json::json!([])).contains("at ."),
+            "whole value"
+        );
+        assert!(
+            refused(serde_json::json!({"provider": {"alpaca": ["live"]}}))
+                .contains("at provider.alpaca")
+        );
     }
 
     #[test]

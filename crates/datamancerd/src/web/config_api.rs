@@ -62,13 +62,24 @@ impl ConfigFile {
 
 /// A whole config a client sent back, in which a secret may be the
 /// [`REDACTED_SECRET`] placeholder it was shown in a [`RedactedConfig`].
-/// Deserialized exactly as a [`Config`]; [`EchoedConfig::unredact`] is the only
-/// way from it to a config the daemon applies, so a client's placeholder never
-/// reaches the hub in place of a secret. Only the web layer's
-/// `PUT /api/config` takes one.
-#[derive(Debug, Deserialize)]
-#[serde(transparent)]
+/// Read as a [`Config`] is from a client's JSON
+/// ([`from_json_object`](crate::config::from_json_object)), so an array is not
+/// one; [`EchoedConfig::unredact`] is the only way from it to a config the
+/// daemon applies, so a client's placeholder never reaches the hub in place of
+/// a secret. Only the web layer's `PUT /api/config` takes one.
+#[derive(Debug)]
 pub struct EchoedConfig(Config);
+
+impl<'de> Deserialize<'de> for EchoedConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        crate::config::from_json_object(&value)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 #[cfg(test)]
 impl From<Config> for EchoedConfig {
@@ -655,5 +666,53 @@ mod tests {
         edited.session.resume_buffer_events = 42;
         state.write(edited.into()).await.expect("write");
         assert!(state.restart_required());
+    }
+
+    /// `PUT /api/config` with `body`, through axum's own `Json` extractor.
+    async fn put_body(state: &ConfigState, body: &'static str) -> StatusCode {
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let payload =
+            <Json<EchoedConfig> as axum::extract::FromRequest<()>>::from_request(request, &())
+                .await;
+        put_config(State(state.clone()), HeaderMap::new(), payload)
+            .await
+            .status()
+    }
+
+    /// A body that is a JSON array is not a config, and neither is an array
+    /// where a section is expected (#237).
+    #[tokio::test]
+    async fn put_of_an_array_where_an_object_is_expected_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = Config::parse(WITH_TOKEN).expect("parse");
+        boot.save(&path).expect("seed");
+        let state = config_state(path.clone(), boot.clone());
+        let before = std::fs::read_to_string(&path).unwrap();
+        for body in [
+            "[]",
+            "[{}]",
+            "[[]]",
+            "[{}, null, null]",
+            r#"{"provider": {"alpaca": ["live"]}}"#,
+            r#"{"provider": []}"#,
+        ] {
+            let status = put_body(&state, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                before,
+                "{body}: file changed"
+            );
+            assert_eq!(
+                state.inner.hub.current().await,
+                boot,
+                "{body}: running config changed"
+            );
+        }
     }
 }

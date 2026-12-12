@@ -370,8 +370,9 @@ rewrites the file and returns the same envelope shape with the recomputed
 `restart_required`. On failure nothing is written and the file is untouched.
 Errors are `{"code": "...", "message": "..."}` with stable codes: `config`
 (read/parse/validate/serialize failures, `422`/`500`) and `bad_request`
-(missing/invalid JSON content-type → `415`, malformed JSON → `400`,
-cross-origin write → `403`). A parse failure's message says whether the file is
+(missing/invalid JSON content-type → `415`, malformed JSON → `400`, a JSON
+array where the config or one of its sections is an object, such as `[]` →
+`400`, cross-origin write → `403`). A parse failure's message says whether the file is
 not TOML or is TOML the daemon does not take, and the line and column it
 failed at, never the file's text or toml's own message, since either can
 quote `[ws].auth_token`; the daemon's startup log says the same.
@@ -1003,7 +1004,8 @@ writes the hub's view of the config back to disk and clobbers the hand edit
   `restart_required` after the op, for either cause: a Cold field differs
   from the boot config, or an `always_on` startup session skipped at boot has
   its provider enabled and stays unopened. Otherwise it answers
-  `"applied":"live"`.
+  `"applied":"live"`. `settings` is an object (or absent or `null`, for
+  the defaults); an array is `bad_request`, never read field by field.
 - **Disabled-until-configured posture.** Every compiled-in provider is
   constructed at boot (parked, not literally absent) but starts **disabled**
   unless its `[provider.*]` section is present; a scaffolded/empty config

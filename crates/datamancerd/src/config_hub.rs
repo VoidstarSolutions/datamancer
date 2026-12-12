@@ -264,6 +264,33 @@ mod tests {
         (hub, seeds, dir)
     }
 
+    /// Provider settings that are a JSON array are not settings: a struct
+    /// would take them by position (#237).
+    #[tokio::test]
+    async fn configure_provider_refuses_settings_that_are_an_array() {
+        let (hub, _seeds, dir) = hub_with("[provider]\n");
+        for settings in [
+            serde_json::json!(["live"]),
+            serde_json::json!([]),
+            serde_json::json!([{}]),
+        ] {
+            let reply = hub
+                .configure_provider(&alpaca::PROVIDER_ID, settings.clone())
+                .await;
+            assert_eq!(
+                reply.code(),
+                Some(Code::BadRequest),
+                "{settings}: {reply:?}"
+            );
+            assert_eq!(alpaca_applied(&hub), "None", "{settings}: must not apply");
+            let on_disk = Config::load(dir.path().join("config.toml")).expect("reload");
+            assert!(
+                on_disk.provider.alpaca.is_none(),
+                "{settings}: must not persist"
+            );
+        }
+    }
+
     /// The `Debug` the slot observation reports for these Alpaca settings.
     fn alpaca_shown(account_type: AccountType, history_feed: Option<AlpacaHistoryFeed>) -> String {
         format!(
