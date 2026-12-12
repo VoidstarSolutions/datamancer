@@ -12,7 +12,8 @@ use datamancer_core::{
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::StreamErrorCode;
 
-use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream, control_event};
+use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream};
+use super::runtime::control_event;
 
 /// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
 /// (before 1677 or after 2262) reads as the epoch, as it did under chrono.

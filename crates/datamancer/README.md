@@ -212,6 +212,21 @@ Keeping these on the provider rather than on the builder is deliberate: the orch
 never gains a credential-source API, and a provider crate stays depending on
 `datamancer-core` alone.
 
+## Yahoo (demo)
+
+`YahooProvider` (provider id `yahoo`, cargo feature `provider-yahoo`, off by default) is a
+demo source for trying datamancer before a brokerage is connected. It needs no account and
+no key. It serves daily bars only, live and history, for stocks, ETFs and crypto, using
+Yahoo's own symbols (`BRK-B`, `BTC-USD`). Stock and ETF history is split-adjusted only, so
+it needs an instance built with `.adjustment(Adjustment::Split)`.
+
+The provider's full contract (what it serves and refuses, polling and rate limits, the
+rollover hold at the start of each day, history around the rollover, faults and freshness)
+is its rustdoc: `datamancer::providers::yahoo`.
+
+This is a demo source, not a market-data feed. The endpoint is unofficial and can change or
+stop without notice. Do not use it for trading decisions.
+
 ## Instrument Identity
 
 `Instrument` is the qualifying tuple `(provider, asset_class, symbol)`. The triple is what
