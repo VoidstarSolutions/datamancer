@@ -11,8 +11,8 @@ disallowed-methods = [
     { path = "turso::Statement::query_row", reason = "use turso_common::query_rows, which drains the cursor" },
     { path = "turso::Connection::pragma_query", reason = "it stops stepping on the first callback error; use turso_common::query_rows" },
     # datamancerd only. A control-socket config reply built from a raw Config
-    # would send [ws].auth_token over the ungated get-config op. This catches
-    # the constructor only: Reply's config field is public, so a struct
-    # literal or a field write that sets it is not refused.
-    { path = "datamancer_client::protocol::uds::Reply::config", reason = "build config replies with RedactedConfig::into_reply, which carries no secret" },
+    # would send [ws].auth_token over the ungated get-config op. The
+    # constructor is the only way to put a config in a Reply, whose fields are
+    # not public.
+    { path = "datamancer_client::protocol::uds::Reply::from_config", reason = "build config replies with RedactedConfig::into_reply, which carries no secret" },
 ]

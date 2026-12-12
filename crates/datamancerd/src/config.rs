@@ -28,7 +28,7 @@ use datamancer::{
 use datamancer_core::ScopeName;
 use serde::{Deserialize, Serialize};
 
-use crate::control::{Reply, codes};
+use crate::control::{Code, Reply, refuse};
 use crate::error::{DaemonError, ParseFault, Position, Result};
 use crate::provider_entries::{ProviderSeeds, entries};
 
@@ -481,9 +481,8 @@ pub(crate) const REDACTED_SECRET: &str = "<redacted>";
 /// The web layer's `GET`/`PUT /api/config` view holds one, so it cannot serve
 /// an unredacted config. The control-socket `get-config` reply is built by
 /// [`RedactedConfig::into_reply`]. The crate's `clippy.toml` refuses any other
-/// call to `Reply::config`, but not a `Reply` whose public `config` field is
-/// set directly (a struct literal or a field write): a config reply built
-/// that way bypasses the redaction, so build none.
+/// call to `Reply::from_config`, and that constructor is the only way to put a
+/// config in a `Reply`: its fields are not public.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 pub(crate) struct RedactedConfig(Config);
@@ -497,8 +496,8 @@ impl RedactedConfig {
                 clippy::disallowed_methods,
                 reason = "the one config reply, built from a RedactedConfig"
             )]
-            Ok(value) => Reply::config(value, restart_required),
-            Err(e) => Reply::error(codes::INTERNAL, format!("config serialize: {e}")),
+            Ok(value) => Reply::from_config(value, restart_required),
+            Err(e) => refuse(Code::Internal, format!("config serialize: {e}")),
         }
     }
 }

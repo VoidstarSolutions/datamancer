@@ -44,8 +44,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::DaemonGuard;
+use datamancer_client::codes::{Code, Refusal, Verdict};
 use datamancer_client::spec::{SubscriptionSpec, UnsubscribeSpec};
-use datamancer_client::{Client, ClientError, codes};
+use datamancer_client::{Client, ClientError};
 use datamancer_core::{ControlKind, MarketEvent};
 use futures::StreamExt as _;
 use tokio::sync::Mutex;
@@ -253,8 +254,9 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
 
     // Duplicate subscribe surfaces the stable code — identically per transport.
     match client.subscribe(&spec).await {
-        Err(ClientError::Control { code, .. }) => {
-            assert_eq!(code, codes::DUPLICATE_SUBSCRIPTION);
+        Err(ClientError::Refused(Refusal { code, verdict, .. })) => {
+            assert_eq!(code, Code::DuplicateSubscription);
+            assert_eq!(verdict, Verdict::AlreadySo);
         }
         other => panic!("expected duplicate_subscription, got {other:?}"),
     }

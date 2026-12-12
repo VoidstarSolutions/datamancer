@@ -11,7 +11,7 @@ use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
 use tokio::sync::watch;
 
-use crate::control::{Reply, codes};
+use crate::control::{Code, Reply, refuse};
 use crate::error::{DaemonError, Result};
 
 /// Whether a control connection's peer is the daemon's owner: the one
@@ -91,7 +91,7 @@ fn to_alpaca(creds: &ProviderCredentials) -> Option<AlpacaCredentials> {
 /// A store failure as a stable-coded reply. `CredentialError` messages carry
 /// no secret material (a crate-level contract).
 fn backend_error(e: &CredentialError) -> Reply {
-    Reply::error(codes::CREDENTIAL_BACKEND_UNAVAILABLE, e.to_string())
+    refuse(Code::CredentialBackendUnavailable, e.to_string())
 }
 
 /// The deprecated env-var fallback pair for an account type. Reads values;
@@ -200,8 +200,8 @@ impl CredentialHub {
             return unknown_provider(provider);
         };
         let Some(alpaca) = to_alpaca(&creds) else {
-            return Reply::error(
-                codes::BAD_REQUEST,
+            return refuse(
+                Code::BadRequest,
                 format!(
                     "provider {:?} takes an api_key_pair credential",
                     provider.as_str()
@@ -229,13 +229,10 @@ impl CredentialHub {
         let store = Arc::clone(&self.store);
         let id = provider.clone();
         match tokio::task::spawn_blocking(move || store.get(id.as_str())).await {
-            Ok(Ok(Some(creds))) => Reply::credentials(creds),
-            Ok(Ok(None)) => Reply::error(
-                codes::CREDENTIALS_MISSING,
-                format!("no stored credentials for provider {:?}", provider.as_str()),
-            ),
+            Ok(Ok(Some(creds))) => Reply::from_credentials(creds),
+            Ok(Ok(None)) => Reply::ok(),
             Ok(Err(e)) => backend_error(&e),
-            Err(e) => Reply::error(codes::INTERNAL, format!("credential task failed: {e}")),
+            Err(e) => refuse(Code::Internal, format!("credential task failed: {e}")),
         }
     }
 
@@ -283,14 +280,14 @@ impl CredentialHub {
                 Reply::ok()
             }
             Ok(Err(e)) => backend_error(&e),
-            Err(e) => Reply::error(codes::INTERNAL, format!("credential task failed: {e}")),
+            Err(e) => refuse(Code::Internal, format!("credential task failed: {e}")),
         }
     }
 }
 
 fn unknown_provider(provider: &ProviderId) -> Reply {
-    Reply::error(
-        codes::UNKNOWN_PROVIDER,
+    refuse(
+        Code::UnknownProvider,
         format!("no configured provider {:?}", provider.as_str()),
     )
 }
@@ -330,7 +327,7 @@ mod tests {
             secret: "s".to_string(),
         };
         let reply = hub.set(&alpaca::PROVIDER_ID, creds.clone()).await;
-        assert!(reply.ok, "set failed: {reply:?}");
+        assert!(reply.is_ok(), "set failed: {reply:?}");
         // Hot-apply: the provider-side watch sees the new value.
         assert_eq!(
             rx.borrow().as_ref().map(|c| c.key_id.clone()),
@@ -338,14 +335,13 @@ mod tests {
         );
         // get round-trips from the STORE (single source of truth).
         let got = hub.get(&alpaca::PROVIDER_ID).await;
-        assert_eq!(got.credentials, Some(creds));
+        assert_eq!(got.credentials(), Some(&creds));
         // clear: store emptied, and the running provider's watch withdrawn.
         rx.mark_unchanged();
-        assert!(hub.clear(&alpaca::PROVIDER_ID).await.ok);
-        assert_eq!(
-            hub.get(&alpaca::PROVIDER_ID).await.code.as_deref(),
-            Some("credentials_missing")
-        );
+        assert!(hub.clear(&alpaca::PROVIDER_ID).await.is_ok());
+        let gone = hub.get(&alpaca::PROVIDER_ID).await;
+        assert!(gone.is_ok(), "none stored is an answer: {gone:?}");
+        assert_eq!(gone.credentials(), None);
         assert!(
             rx.has_changed().expect("watch open"),
             "clear must notify the running provider"
@@ -404,12 +400,12 @@ mod tests {
             key_id: "AKID".to_string(),
             secret: "s".to_string(),
         };
-        assert!(hub.set(&alpaca::PROVIDER_ID, creds).await.ok);
+        assert!(hub.set(&alpaca::PROVIDER_ID, creds).await.is_ok());
         rx.mark_unchanged();
         let reply = hub.clear(&alpaca::PROVIDER_ID).await;
         assert_eq!(
-            reply.code.as_deref(),
-            Some("credential_backend_unavailable"),
+            reply.code(),
+            Some(Code::CredentialBackendUnavailable),
             "clear should fail: {reply:?}"
         );
         assert!(!rx.has_changed().expect("watch open"));
@@ -433,9 +429,8 @@ mod tests {
         assert_eq!(
             hub.set(&ProviderId::from_static("nope"), creds)
                 .await
-                .code
-                .as_deref(),
-            Some("unknown_provider")
+                .code(),
+            Some(Code::UnknownProvider)
         );
         let gateway = ProviderCredentials::Gateway {
             host: "h".to_string(),
@@ -443,8 +438,8 @@ mod tests {
             client_id: 1,
         };
         assert_eq!(
-            hub.set(&alpaca::PROVIDER_ID, gateway).await.code.as_deref(),
-            Some("bad_request")
+            hub.set(&alpaca::PROVIDER_ID, gateway).await.code(),
+            Some(Code::BadRequest)
         );
     }
 }

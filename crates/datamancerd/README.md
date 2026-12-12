@@ -506,6 +506,7 @@ One JSON object per line; one reply line per request.
   -> {"ok":true}
 {"op":"get-credentials","provider":"alpaca-crypto"}
   -> {"ok":true,"credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
+     (with none stored: {"ok":true})
 {"op":"clear-credentials","provider":"alpaca-crypto"}
   -> {"ok":true}
 {"op":"get-config"}
@@ -534,8 +535,8 @@ the catalog gets that read's answer rather than reading again.
 - The reply comes once the provider has the pair, which on a provider not yet
   connected includes its connect. If the pair's previous session is still
   tearing down (unsubscribing at the provider, then flushing its tap log),
-  the subscribe waits for it, and after 30 s answers `provider`; it can be
-  retried. While a client's subscribe waits, for the connect or for that
+  the subscribe waits for it, and after 30 s answers `teardown_pending`; it
+  can be retried. While a client's subscribe waits, for the connect or for that
   teardown, the client's session forwards none
   of its other subscriptions' events: a busy one fills its channel and the
   rest becomes a `Gap`, and the client's teardown after a `close-client`
@@ -836,15 +837,33 @@ stale.)
 config-service ops (spec cycle 3); see the dedicated section below for
 gating, classification, and semantics.
 
-Errors reply `{"ok":false,"code":"…","message":"…"}` with **stable codes**
+Errors reply `{"ok":false,"code":"…","verdict":"…","message":"…"}`. The
+**verdict** says what the refusal calls for, and is what a client acts on:
+`already_so` (the state asked for already holds: a `subscribe` of a pair the
+client holds as asked, which also carries what the held subscription opened; an
+`unsubscribe` of a pair not held; a `cancel-query` of an id not in flight),
+`relink` (the session is finished; connect again: `session_closed`,
+`shutting_down`, `events_already_taken`), `later` (the same request may
+succeed later: `pair_closed`, `teardown_pending`, `session_busy`,
+`service_cap_exceeded`, `provider`, `storage`, `internal`,
+`credential_backend_unavailable`, `duplicate_client`, and `unknown_client`
+for a client whose `open-client` has not finished) or `refused` (the same
+request will be refused again by the daemon as it is now: every other code).
+The **stable codes** say why
 (`unsupported_event_kind`, `persistence_required`, `backfill_not_in_past`,
-`backfill_too_old`, `duplicate_subscription`, `not_subscribed`,
+`backfill_too_old`, `duplicate_subscription`, `subscription_differs` (the
+client holds the pair with another scope or persistence), `pair_closed` (the
+pair's shared session tore down under the subscribe, or ended under a
+subscription the client held and its end is not yet read from the stream), `teardown_pending` (the
+pair's previous session was still tearing down), `not_subscribed`,
+`unauthenticated` (the provider has no usable credentials), `provider_refused`
+(the provider refused for good, such as a symbol it does not list),
 `unknown_provider`, `provider_disabled` (from `subscribe`, creating or joining,
 `open-client` subscriptions, `open-query` under a policy that does not read the
 cache, `instruments` filtered to that provider, and `capabilities`),
 `unknown_client`, `duplicate_client`, `service_cap_exceeded`, `session_busy`,
 `bad_request`,
-`shutting_down`, `credentials_missing`, `credential_backend_unavailable`,
+`shutting_down`, `credential_backend_unavailable`,
 `permission_denied`, `unknown_config_field`, `unknown_query` (`cancel-query`
 named an id that is not in flight), `unsupported_on_windows` (the query ops
 on a Windows daemon, which has no iceoryx2 node), …). These are an operator
@@ -887,7 +906,7 @@ Nothing credential-shaped lives in the config file.
   stream connection that all its live sessions share. When the provider
   rejects the stored keys, the stream stops retrying until `set-credentials`
   delivers new ones or `configure-provider` changes its settings; meanwhile a
-  subscribe that opens a new pair answers `provider`. The exact rules,
+  subscribe that opens a new pair answers `unauthenticated`. The exact rules,
   including the cases that do not park, are in the `datamancer` crate's
   `providers::alpaca` docs ("Rejected credentials").
 - **Clear withdraws the key.** `clear-credentials` empties the store, then
@@ -1143,8 +1162,8 @@ field has a default, so a pre-0.8.0 payload now fails to parse rather than
 silently deserializing as "supports nothing." `datamancer-client` and
 `datamancerd` bump in lockstep and the `ping` version gate rejects the skew.
 
-Errors reuse the **same stable `codes` table** as the UDS control surface
-(`{"id":5,"ok":false,"code":"unsupported_event_kind","message":"…"}`). Event
+Errors reuse the **same stable codes and verdicts** as the UDS control surface
+(`{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}`). Event
 frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/
 `subscription_changed`/`market_data_state`/`session_closing`) and control replies share the one
 outbound socket, ordered by a single per-connection writer task — a client

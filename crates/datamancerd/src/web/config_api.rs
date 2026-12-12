@@ -214,7 +214,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use crate::control::codes;
+use crate::control::Code;
 
 /// The `GET`/`PUT /api/config` success payload.
 #[derive(Serialize)]
@@ -226,14 +226,14 @@ struct ConfigView {
 
 #[derive(Serialize)]
 struct ConfigError {
-    code: &'static str,
+    code: Code,
     message: String,
 }
 
 /// A reply with code `bad_request` and fixed text.
 fn bad_request(status: StatusCode, message: &'static str) -> Response {
     let body = ConfigError {
-        code: codes::BAD_REQUEST,
+        code: Code::BadRequest,
         message: message.to_string(),
     };
     (status, Json(body)).into_response()
@@ -243,7 +243,7 @@ fn bad_request(status: StatusCode, message: &'static str) -> Response {
 /// quotes only what the client sent.
 fn rejection_response(e: &JsonRejection) -> Response {
     let body = ConfigError {
-        code: codes::BAD_REQUEST,
+        code: Code::BadRequest,
         message: e.to_string(),
     };
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
@@ -254,7 +254,7 @@ fn rejection_response(e: &JsonRejection) -> Response {
 /// `DaemonError`'s text.
 fn daemon_error_response(status: StatusCode, e: &DaemonError) -> Response {
     let body = ConfigError {
-        code: codes::CONFIG,
+        code: Code::Config,
         message: e.client_message(),
     };
     (status, Json(body)).into_response()

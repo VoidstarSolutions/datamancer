@@ -533,7 +533,109 @@ fn subscribe_refuses_an_unowned_id_and_a_disabled_provider() {
         ));
         assert_eq!(reply["ok"], false, "{reply}");
         assert_eq!(reply["code"], code, "{reply}");
+        assert_eq!(reply["verdict"], "refused", "{reply}");
     }
+}
+
+/// Each refusal says what it calls for. A second `subscribe` of a pair the
+/// client holds as asked is `already_so` and says what the held subscription
+/// opened; one with another scope is refused as `subscription_differs`; an
+/// `unsubscribe` of a pair not held is `already_so`.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_repeated_subscribe_is_answered_by_whether_it_asks_for_what_is_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("iceoryx2 node");
+    let mut conn = Conn::connect(daemon.socket());
+    let _subscriber = conn.open_client("again", &node);
+
+    let first = conn.request(&subscribe_line("again", "AAPL"));
+    assert_eq!(first["ok"], true, "{first}");
+
+    let same = conn.request(&subscribe_line("again", "AAPL"));
+    assert_eq!(same["ok"], false, "{same}");
+    assert_eq!(same["code"], "duplicate_subscription", "{same}");
+    assert_eq!(same["verdict"], "already_so", "{same}");
+    assert_eq!(first["scope"], "live", "{first}");
+    assert_eq!(same["scope"], first["scope"], "{same} against {first}");
+
+    let other = conn.request(
+        r#"{"op":"subscribe","client":"again","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
+    );
+    assert_eq!(other["ok"], false, "{other}");
+    assert_eq!(other["code"], "subscription_differs", "{other}");
+    assert_eq!(other["verdict"], "refused", "{other}");
+
+    let unheld = conn.request(
+        r#"{"op":"unsubscribe","client":"again","provider":"scripted","symbol":"MSFT","kind":"trade"}"#,
+    );
+    assert_eq!(unheld["ok"], false, "{unheld}");
+    assert_eq!(unheld["code"], "not_subscribed", "{unheld}");
+    assert_eq!(unheld["verdict"], "already_so", "{unheld}");
+
+    // A held unseeded pair says so when asked again.
+    let unseeded = r#"{"op":"subscribe","client":"again","provider":"scripted","symbol":"MSFT","kind":"trade","seed":false}"#;
+    let first = conn.request(unseeded);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["seed"], false, "{first}");
+    let same = conn.request(unseeded);
+    assert_eq!(same["verdict"], "already_so", "{same}");
+    for field in ["scope", "seed"] {
+        assert_eq!(same[field], first[field], "{field}: {same} against {first}");
+    }
+}
+
+/// An `open-client` that names a pair twice opens no client, so it is not
+/// answered "already so": it is a `bad_request`, refused.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn open_client_naming_a_pair_twice_is_a_bad_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let mut conn = Conn::connect(daemon.socket());
+
+    let reply = conn.request(
+        r#"{"op":"open-client","client":"twice","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"},{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#,
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], "bad_request", "{reply}");
+    assert_eq!(reply["verdict"], "refused", "{reply}");
+    assert!(reply.get("scope").is_none(), "{reply}");
+    let listed = conn.request(r#"{"op":"list-clients"}"#);
+    assert_eq!(listed["clients"], serde_json::json!([]), "{listed}");
+}
+
+/// A command for a client whose `open-client` is still making its
+/// subscriptions is refused for now: the same command is taken once the open
+/// has finished, so its verdict is `later`.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_command_for_a_client_still_opening_is_refused_for_now() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_cold_daemon(dir.path());
+    // The opener's connection is kept, so its end does not close the client.
+    let mut opener = Conn::connect(daemon.socket());
+    let open = std::thread::spawn(move || {
+        let reply = opener.request(
+            r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#,
+        );
+        (opener, reply)
+    });
+    wait_for_subscribes(daemon.socket(), 1);
+
+    let line = subscribe_line("cold", "MSFT");
+    let early =
+        request_within(daemon.socket(), &line, Duration::from_secs(1)).expect("answered at once");
+    assert_eq!(early["code"], "unknown_client", "{early}");
+    assert_eq!(early["verdict"], "later", "{early}");
+
+    let (_opener, reply) = open.join().expect("open-client thread");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let late = request_within(daemon.socket(), &line, Duration::from_secs(10)).expect("answered");
+    assert_eq!(late["ok"], true, "{late}");
 }
 
 /// A `live_backfill` start older than `[session] max_backfill_days` is refused
@@ -841,6 +943,7 @@ fn a_cancelled_stalled_query_frees_its_slot_at_once() {
     assert!(!is_listed(&daemon, id), "a cancelled query is still listed");
     let again = conn.request(&cancel);
     assert_eq!(again["code"], "unknown_query", "{again}");
+    assert_eq!(again["verdict"], "already_so", "{again}");
     assert_no_publisher_soon(publishers);
 
     let (_, service) = open_trade_query(&mut conn, "MSFT");
@@ -2599,7 +2702,12 @@ async fn typed_clients_ask_capabilities_by_instrument_on_both_transports() {
         expected
     );
     match uds.capabilities(&unknown).await {
-        Err(ClientError::Control { code, .. }) => assert_eq!(code, "unknown_provider"),
+        Err(ClientError::Refused(refusal)) => {
+            assert_eq!(
+                refusal.code,
+                datamancer_client::codes::Code::UnknownProvider
+            );
+        }
         other => panic!("expected unknown_provider, got {other:?}"),
     }
 
@@ -2609,7 +2717,12 @@ async fn typed_clients_ask_capabilities_by_instrument_on_both_transports() {
         expected
     );
     match ws.capabilities(&unknown).await {
-        Err(ClientError::Control { code, .. }) => assert_eq!(code, "unknown_provider"),
+        Err(ClientError::Refused(refusal)) => {
+            assert_eq!(
+                refusal.code,
+                datamancer_client::codes::Code::UnknownProvider
+            );
+        }
         other => panic!("expected unknown_provider, got {other:?}"),
     }
 }

@@ -7,11 +7,23 @@
 
 pub use datamancer_client::protocol::ws::{WsHealthPush, WsReply, WsRequest};
 
-use crate::control::{error_code, error_message};
+use crate::control::{error_message, refusal_from_library_error};
 
-/// An error reply derived from a library error (stable code + message, see
-/// [`error_message`]), echoing the request `id`.
+/// A refusal reply derived from a library error, for any operation, echoing
+/// the request `id`.
 #[must_use]
 pub fn ws_reply_from_library_error(id: u64, err: &datamancer::Error) -> WsReply {
-    WsReply::error(id, error_code(err), error_message(err))
+    WsReply::refused(id, refusal_from_library_error(err))
+}
+
+/// The reply to a `subscribe` the session refused. A subscribe of a pair
+/// held as asked is "already so", and says what the held subscription opened.
+#[must_use]
+pub fn ws_subscribe_refused(id: u64, err: &datamancer::Error) -> WsReply {
+    match err {
+        datamancer::Error::DuplicateSubscription { held, .. } => {
+            WsReply::already_subscribed(id, error_message(err), *held)
+        }
+        _ => ws_reply_from_library_error(id, err),
+    }
 }

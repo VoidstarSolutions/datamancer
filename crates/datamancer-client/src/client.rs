@@ -18,8 +18,10 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   `(instrument, kind, seq)`; per-instrument demux is the consumer's concern.
 /// - The timestamp triple (`source_ts`, `seq`, `rx_ts`) crosses verbatim;
 ///   `rx_ts` is observability-only and never synthesized client-side.
-/// - Control rejections surface as [`ClientError::Control`] with the stable
-///   [`crate::codes`] strings — identical across transports.
+/// - A refused request surfaces as [`ClientError::Refused`] with a
+///   [`Refusal`](crate::codes::Refusal): its [`Code`](crate::codes::Code) and
+///   the daemon's [`Verdict`](crate::codes::Verdict), identical across
+///   transports.
 /// - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
 ///   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
 ///   consumer is disconnected — the stream ends — and on an event frame of a
@@ -37,7 +39,7 @@ pub trait Client: Sized + Send {
     /// Per-transport connection parameters (URL/token vs socket-path/name).
     type Config;
     /// Transport-layer failure type. Control rejections are **not** this —
-    /// they are [`ClientError::Control`]. `Sync` so generic consumers can
+    /// they are [`ClientError::Refused`]. `Sync` so generic consumers can
     /// convert into `anyhow::Error`/`Box<dyn Error + Send + Sync>`.
     type Error: std::error::Error + Send + Sync + 'static;
     /// The multiplexed event stream, yielded in delivery order. `'static` so
@@ -62,14 +64,29 @@ pub trait Client: Sized + Send {
     /// other than the one asked for, and [`ClientError::Transport`] for a
     /// reply that cannot be read, each after a best-effort unsubscribe;
     /// [`ClientError::Transport`] for a failed connection, with no
-    /// unsubscribe; [`ClientError::Control`] for a refusal. An implementation
+    /// unsubscribe; [`ClientError::Refused`] for a refusal. An implementation
     /// of this trait makes these checks itself.
+    ///
+    /// A subscribe of a pair this client already holds as asked is a
+    /// refusal too: [`Code::DuplicateSubscription`](crate::codes::Code::DuplicateSubscription)
+    /// with [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
+    /// caller may treat as success. The held subscription's [`Subscribed`]
+    /// is not returned on that path.
     fn subscribe(
         &mut self,
         spec: &SubscriptionSpec,
     ) -> impl Future<Output = Result<Subscribed, ClientError<Self::Error>>> + Send;
 
     /// Remove a subscription from this client's set.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
+    /// for a failed connection. An unsubscribe of a pair this client does
+    /// not hold is a refusal too:
+    /// [`Code::NotSubscribed`](crate::codes::Code::NotSubscribed) with
+    /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
+    /// caller may treat as success.
     fn unsubscribe(
         &mut self,
         spec: &UnsubscribeSpec,
@@ -158,12 +175,16 @@ pub trait Client: Sized + Send {
         spec: &QuerySpec,
     ) -> impl Future<Output = Result<(QueryId, Self::Query), ClientError<Self::Error>>> + Send;
 
-    /// Abort an in-flight query. Answering `unknown_query` means it had already
-    /// finished or been cancelled — which is not an error for most callers.
+    /// Abort an in-flight query.
     ///
     /// # Errors
     ///
-    /// `unknown_query` when the daemon has no such query in flight.
+    /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
+    /// for a failed connection. A cancel of a query the daemon has not in
+    /// flight (it had already finished or been cancelled) is a refusal too:
+    /// [`Code::UnknownQuery`](crate::codes::Code::UnknownQuery) with
+    /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
+    /// caller may treat as success.
     fn cancel_query(
         &mut self,
         query: QueryId,
@@ -173,6 +194,7 @@ pub trait Client: Sized + Send {
 #[cfg(test)]
 mod tests {
     use super::Client;
+    use crate::codes::{Code, Refusal, Verdict};
     use crate::error::ClientError;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{
@@ -207,10 +229,11 @@ mod tests {
             &mut self,
             _spec: &UnsubscribeSpec,
         ) -> Result<(), ClientError<Self::Error>> {
-            Err(ClientError::Control {
-                code: crate::codes::NOT_SUBSCRIBED.to_string(),
-                message: "not subscribed".to_string(),
-            })
+            Err(ClientError::Refused(Refusal::new(
+                Code::NotSubscribed,
+                Verdict::AlreadySo,
+                "not subscribed",
+            )))
         }
         async fn snapshot(&mut self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
             Err(ClientError::Transport(NeverError))
@@ -245,17 +268,19 @@ mod tests {
             &mut self,
             _spec: &QuerySpec,
         ) -> Result<(QueryId, Self::Query), ClientError<Self::Error>> {
-            Err(ClientError::Control {
-                code: crate::codes::UNSUPPORTED_TRANSPORT.to_string(),
-                message: "historical queries are not available on this transport".to_string(),
-            })
+            Err(ClientError::Refused(Refusal::new(
+                Code::UnsupportedTransport,
+                Verdict::Refused,
+                "historical queries are not available on this transport",
+            )))
         }
 
         async fn cancel_query(&mut self, _query: QueryId) -> Result<(), ClientError<Self::Error>> {
-            Err(ClientError::Control {
-                code: crate::codes::UNSUPPORTED_TRANSPORT.to_string(),
-                message: "historical queries are not available on this transport".to_string(),
-            })
+            Err(ClientError::Refused(Refusal::new(
+                Code::UnsupportedTransport,
+                Verdict::Refused,
+                "historical queries are not available on this transport",
+            )))
         }
     }
 
@@ -284,10 +309,10 @@ mod tests {
             )
             .await
         {
-            Err(ClientError::Control { code, .. }) => {
-                assert_eq!(code, crate::codes::NOT_SUBSCRIBED);
+            Err(ClientError::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::NotSubscribed);
             }
-            other => panic!("expected Control error, got {other:?}"),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
@@ -303,16 +328,16 @@ mod tests {
         .expect("parse");
         let mut client = FakeClient;
         match client.query(&spec).await {
-            Err(ClientError::Control { code, .. }) => {
-                assert_eq!(code, crate::codes::UNSUPPORTED_TRANSPORT);
+            Err(ClientError::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::UnsupportedTransport);
             }
-            other => panic!("expected an unsupported-transport control error, got {other:?}"),
+            other => panic!("expected an unsupported-transport refusal, got {other:?}"),
         }
         match client.cancel_query(1).await {
-            Err(ClientError::Control { code, .. }) => {
-                assert_eq!(code, crate::codes::UNSUPPORTED_TRANSPORT);
+            Err(ClientError::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::UnsupportedTransport);
             }
-            other => panic!("expected an unsupported-transport control error, got {other:?}"),
+            other => panic!("expected an unsupported-transport refusal, got {other:?}"),
         }
     }
 }

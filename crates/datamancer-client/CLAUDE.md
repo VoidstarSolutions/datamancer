@@ -23,8 +23,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   compile-time choice. Runtime selection is a consumer-side enum, deferred.
 - **`connect` returns a split `(handle, events)` pair** so control calls and
   stream draining never contend.
-- **Two-layer errors.** Daemon rejections → `ClientError::Control` with a
-  stable code (identical across transports); only transport failures are the
+- **Two-layer errors.** Daemon rejections → `ClientError::Refused` with a
+  stable code and the daemon's verdict (identical across transports); only transport failures are the
   per-impl `Error` type.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
   `Control::Gap`. WS: stream end. Graceful close is marked by a terminal

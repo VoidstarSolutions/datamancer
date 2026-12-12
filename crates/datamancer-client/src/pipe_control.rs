@@ -21,7 +21,7 @@ use crate::protocol::uds::{Reply, Request};
 /// Failure talking to the daemon over the control pipe. Surfaced as the
 /// `AdminError` transport type by the Windows hybrid [`crate::app::AppHandle`]
 /// (`ClientError::Transport(PipeControlError)`); daemon rejections are mapped
-/// to `ClientError::Control` at the facade, not represented here.
+/// to `ClientError::Refused` at the facade, not represented here.
 #[derive(Debug, thiserror::Error)]
 pub enum PipeControlError {
     #[error("control pipe I/O: {0}")]

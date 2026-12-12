@@ -64,7 +64,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::control::{Reply, Request, SubscriptionSpec, codes, reply_from_library_error};
+use crate::control::{
+    Code, Refusal, Reply, Request, SubscriptionSpec, Verdict, refuse, reply_from_library_error,
+    subscribe_refused, unsubscribe_refusal,
+};
 use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
 use crate::shutdown::{ConnectionHold, DrainClient, DrainRecorder, drain};
@@ -135,10 +138,13 @@ impl ClientEntry {
     /// refusal if the client is still opening or already closing.
     fn open_session(&self) -> Refused<&ClientSession> {
         if !self.opened.load(Ordering::Acquire) {
-            return Err(Box::new(Reply::error(
-                codes::UNKNOWN_CLIENT,
+            // The open ends by itself, and the same command is then taken
+            // or answered for good.
+            return Err(Box::new(Reply::refused(Refusal::new(
+                Code::UnknownClient,
+                Verdict::Later,
                 format!("client {:?} is still opening", self.name),
-            )));
+            ))));
         }
         self.session
             .as_ref()
@@ -161,9 +167,9 @@ impl ClientEntry {
             .map(|spec| self.queue_subscribe(session, spec))
             .collect::<Refused<Vec<_>>>()
             .map_err(|refusal| {
-                if refusal.code.as_deref() == Some(codes::SESSION_BUSY) {
-                    Box::new(Reply::error(
-                        codes::BAD_REQUEST,
+                if refusal.code() == Some(Code::SessionBusy) {
+                    Box::new(refuse(
+                        Code::BadRequest,
                         format!(
                             "open-client has {} initial subscriptions, more than a session \
                              queues; open with fewer and subscribe the rest",
@@ -455,7 +461,7 @@ enum OwnerOp {
 /// The owner gate, in a module of its own so that nothing else can take an
 /// [`OwnerOp`] out of a [`Gated`].
 mod owner_gate {
-    use super::{OwnerOp, Peer, Refused, Reply, Route, codes};
+    use super::{Code, OwnerOp, Peer, Refused, Route, refuse};
 
     /// An owner-only op not yet checked against its connection's [`Peer`].
     #[derive(Debug)]
@@ -479,7 +485,7 @@ mod owner_gate {
                 OwnerOp::Config(_) => "config mutation ops require the daemon owner's uid",
                 OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
             };
-            Err(Box::new(Reply::error(codes::PERMISSION_DENIED, message)))
+            Err(Box::new(refuse(Code::PermissionDenied, message)))
         }
     }
 }
@@ -1436,10 +1442,7 @@ impl Server {
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.draining {
-            let _ = reply.send(Reply::error(
-                codes::SHUTTING_DOWN,
-                "daemon is shutting down",
-            ));
+            let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
             return;
         }
         let response = match request {
@@ -1470,14 +1473,16 @@ impl Server {
                     unknown_client(&client)
                 }
             }
-            ActorRequest::ListClients => Reply::clients(self.clients.keys().cloned().collect()),
+            ActorRequest::ListClients => {
+                Reply::from_clients(self.clients.keys().cloned().collect())
+            }
             ActorRequest::Ping => Reply::pong(env!("CARGO_PKG_VERSION"), self.credential_backend),
             ActorRequest::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
             ActorRequest::CancelQuery { query } => self.cancel_query(query),
             ActorRequest::ListQueries => self.list_queries(),
             ActorRequest::Health => {
                 let view = stamped_health_view(&self.dm.snapshot_live(), self.credential_backend);
-                Reply::health(view)
+                Reply::from_health(view)
             }
         };
         let _ = reply.send(response);
@@ -1498,8 +1503,8 @@ impl Server {
     ) {
         // On Windows the control plane is the admin surface only; data rides the
         // WS-loopback transport, so there is no iceoryx2 data service to open.
-        let _ = reply.send(Reply::error(
-            codes::UNSUPPORTED_ON_WINDOWS,
+        let _ = reply.send(refuse(
+            Code::UnsupportedOnWindows,
             "open-client (iceoryx2 data plane) is unavailable on Windows; use the WS data surface",
         ));
     }
@@ -1518,8 +1523,8 @@ impl Server {
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.clients.contains_key(&client) {
-            let _ = reply.send(Reply::error(
-                codes::DUPLICATE_CLIENT,
+            let _ = reply.send(refuse(
+                Code::DuplicateClient,
                 format!("client {client:?} already open"),
             ));
             return;
@@ -1541,7 +1546,7 @@ impl Server {
         let sink = match Iceoryx2DataSink::new(&self.node, name) {
             Ok(sink) => sink,
             Err(e) => {
-                let _ = reply.send(Reply::error(codes::INTERNAL, format!("data sink: {e:?}")));
+                let _ = reply.send(refuse(Code::Internal, format!("data sink: {e:?}")));
                 return;
             }
         };
@@ -1582,7 +1587,7 @@ impl Server {
         self.next_client_id += 1;
         self.clients.insert(client.clone(), entry);
         if initial.is_empty() {
-            let _ = reply.send(Reply::service(service));
+            let _ = reply.send(Reply::from_service(service));
             return;
         }
 
@@ -1608,13 +1613,13 @@ impl Server {
                                 service,
                             }))
                             .await;
-                        let _ = reply.send(reply_from_library_error(&e));
+                        let _ = reply.send(initial_subscription_refused(&e));
                         return;
                     }
                 }
             }
             opened.store(true, Ordering::Release);
-            let _ = reply.send(Reply::service(service));
+            let _ = reply.send(Reply::from_service(service));
         });
     }
 
@@ -1662,7 +1667,7 @@ impl Server {
             Ok(sink) => sink,
             Err(e) => {
                 close_query_session(session);
-                return Reply::error(codes::INTERNAL, format!("query data sink: {e:?}"));
+                return refuse(Code::Internal, format!("query data sink: {e:?}"));
             }
         };
         let service = sink.data_service_name().to_string();
@@ -1686,7 +1691,7 @@ impl Server {
                 service: service.clone(),
             },
         );
-        Reply::query(id, service)
+        Reply::from_query(id, service)
     }
 
     /// Windows: historical queries also ride the iceoryx2 data plane, which
@@ -1698,8 +1703,8 @@ impl Server {
         _spec: QuerySpec,
         _cmd_tx: &mpsc::Sender<ServerCommand>,
     ) -> Reply {
-        Reply::error(
-            codes::UNSUPPORTED_ON_WINDOWS,
+        refuse(
+            Code::UnsupportedOnWindows,
             "historical queries ride the iceoryx2 data plane, which has no Windows node",
         )
     }
@@ -1712,10 +1717,12 @@ impl Server {
             tracing::debug!(query, "query cancelled");
             Reply::ok()
         } else {
-            Reply::error(
-                codes::UNKNOWN_QUERY,
+            // The query the cancel wants gone is gone.
+            Reply::refused(Refusal::new(
+                Code::UnknownQuery,
+                Verdict::AlreadySo,
                 format!("no in-flight query {query} (already finished or cancelled)"),
-            )
+            ))
         }
     }
 
@@ -1724,15 +1731,15 @@ impl Server {
     fn list_queries(&self) -> Reply {
         let mut ids: Vec<QueryId> = self.queries.keys().copied().collect();
         ids.sort_unstable();
-        Reply::queries(ids)
+        Reply::from_queries(ids)
     }
 
     /// Windows has no iceoryx2 node, so no query can ever be in flight.
     #[cfg(windows)]
     #[allow(clippy::unused_self)] // symmetric with the unix arm's `&mut self`
     fn cancel_query(&mut self, _query: QueryId) -> Reply {
-        Reply::error(
-            codes::UNSUPPORTED_ON_WINDOWS,
+        refuse(
+            Code::UnsupportedOnWindows,
             "historical queries are unavailable on Windows",
         )
     }
@@ -1741,7 +1748,7 @@ impl Server {
     #[cfg(windows)]
     #[allow(clippy::unused_self)] // symmetric with the unix arm's `&self`
     fn list_queries(&self) -> Reply {
-        Reply::queries(Vec::new())
+        Reply::from_queries(Vec::new())
     }
 
     /// Abort every in-flight query on shutdown. In-flight queries are aborted,
@@ -1773,7 +1780,7 @@ impl Server {
         let dm = self.dm.clone();
         tokio::spawn(async move {
             let answer = match dm.snapshot().await {
-                Ok(snapshot) => Reply::snapshot(snapshot),
+                Ok(snapshot) => Reply::from_snapshot(snapshot),
                 Err(e) => reply_from_library_error(&e),
             };
             read.answer(&answer);
@@ -1790,7 +1797,7 @@ impl Server {
         let queued = self
             .open_client_entry(client)
             .and_then(|(entry, session)| entry.queue_subscribe(session, spec));
-        answer_from_task(queued, reply, Reply::from_subscribed);
+        answer_from_task(queued, reply, Reply::from_subscribed, subscribe_refused);
     }
 
     /// Queue `client`'s unsubscribe on its session, then answer from a task
@@ -1805,7 +1812,12 @@ impl Server {
         let queued = self
             .open_client_entry(client)
             .and_then(|(entry, session)| entry.queue_unsubscribe(session, spec));
-        answer_from_task(queued, reply, |()| Reply::ok());
+        answer_from_task(
+            queued,
+            reply,
+            |()| Reply::ok(),
+            |e| Reply::refused(unsubscribe_refusal(e)),
+        );
     }
 
     /// `client`'s entry and session, or the refusal for a client that is
@@ -1852,7 +1864,7 @@ fn client_cap_refusal(max: usize, open: usize, closing: usize) -> Option<Reply> 
             "service cap {max} exceeded: {closing} closed clients still hold their slots until their closes end"
         ),
     };
-    Some(Reply::error(codes::SERVICE_CAP_EXCEEDED, message))
+    Some(refuse(Code::ServiceCapExceeded, message))
 }
 
 /// The longest the drain waits for the WS surface's sessions to end.
@@ -1932,21 +1944,38 @@ impl SnapshotRead {
 
 impl Drop for SnapshotRead {
     fn drop(&mut self) {
-        self.finish(&Reply::error(
-            codes::INTERNAL,
+        self.finish(&refuse(
+            Code::Internal,
             "the snapshot read ended without an answer",
         ));
     }
 }
 
+/// The reply to an `open-client` one of whose subscriptions failed. The
+/// client is not opened, so a pair the request names twice is a fault in the
+/// request, not a state that already holds.
+#[cfg(not(windows))]
+fn initial_subscription_refused(err: &datamancer::Error) -> Reply {
+    match err {
+        datamancer::Error::DuplicateSubscription {
+            instrument, kind, ..
+        }
+        | datamancer::Error::SubscriptionDiffers { instrument, kind } => refuse(
+            Code::BadRequest,
+            format!("open-client names {kind} on {instrument} more than once"),
+        ),
+        _ => reply_from_library_error(err),
+    }
+}
+
 /// The reply to a request on a client that is being torn down.
 fn session_closing() -> Reply {
-    Reply::error(codes::SESSION_CLOSED, "client session is closing")
+    refuse(Code::SessionClosed, "client session is closing")
 }
 
 /// The reply to a request that names a client the daemon does not have open.
 fn unknown_client(client: &str) -> Reply {
-    Reply::error(codes::UNKNOWN_CLIENT, format!("no such client {client:?}"))
+    refuse(Code::UnknownClient, format!("no such client {client:?}"))
 }
 
 /// Send `reply` the refusal, or spawn a task that sends it the queued
@@ -1955,6 +1984,7 @@ fn answer_from_task<T: Send + 'static>(
     queued: Refused<InFlight<T>>,
     reply: oneshot::Sender<Reply>,
     answered: fn(T) -> Reply,
+    refused: fn(&datamancer::Error) -> Reply,
 ) {
     match queued {
         Err(refusal) => {
@@ -1965,7 +1995,7 @@ fn answer_from_task<T: Send + 'static>(
                 let response = match command.answer().await {
                     None => session_closing(),
                     Some(Ok(answer)) => answered(answer),
-                    Some(Err(e)) => reply_from_library_error(&e),
+                    Some(Err(e)) => refused(&e),
                 };
                 let _ = reply.send(response);
             });
@@ -1988,14 +2018,14 @@ fn validate_query_open(
     max: usize,
 ) -> Option<Reply> {
     if from > to {
-        return Some(Reply::error(
-            codes::BAD_REQUEST,
+        return Some(refuse(
+            Code::BadRequest,
             format!("inverted query range: from={from:?} > to={to:?}"),
         ));
     }
     if in_flight >= max {
-        return Some(Reply::error(
-            codes::SERVICE_CAP_EXCEEDED,
+        return Some(refuse(
+            Code::ServiceCapExceeded,
             format!("query cap {max} exceeded"),
         ));
     }
@@ -2009,8 +2039,8 @@ fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<
         .iter()
         .find(|spec| !matches!(spec.scope, LiveScope::Live { .. }))
         .map(|spec| {
-            Reply::error(
-                codes::BAD_REQUEST,
+            refuse(
+                Code::BadRequest,
                 format!(
                     "open-client subscription {} is not live; subscribe after opening to backfill",
                     spec.instrument.symbol()
@@ -2214,7 +2244,7 @@ async fn accept_loop(
 /// Look up per-instrument capabilities (see [`Route::Capabilities`]).
 async fn dispatch_capabilities(dm: &Datamancer, instruments: &[Instrument]) -> Reply {
     match dm.instrument_capabilities(instruments).await {
-        Ok(entries) => Reply::capabilities(entries),
+        Ok(entries) => Reply::from_capabilities(entries),
         Err(e) => reply_from_library_error(&e),
     }
 }
@@ -2336,7 +2366,7 @@ async fn reject_connection<W>(mut write: W, message: String)
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let reply = Reply::error(crate::control::codes::INTEGRITY_REJECTED, message);
+    let reply = refuse(crate::control::Code::IntegrityRejected, message);
     if let Ok(mut line) = serde_json::to_vec(&reply) {
         line.push(b'\n');
         let _ = write.write_all(&line).await;
@@ -2466,16 +2496,20 @@ impl TeardownArm {
         // Arm teardown only after a *successful* open, so a rejected open
         // (e.g. duplicate-name) never causes the EOF path to tear down the
         // existing client/query it did not actually create.
-        if reply.ok {
-            if let (Some((name, ended)), Some(service)) = (self.open_client, reply.service.clone())
+        if reply.is_ok() {
+            if let Some((name, ended)) = self.open_client
+                && let Some(service) = reply.service()
             {
                 *opened_client = Some(OpenedClient {
-                    key: ClientKey { name, service },
+                    key: ClientKey {
+                        name,
+                        service: service.to_owned(),
+                    },
                     ended,
                 });
             }
             if self.is_open_query
-                && let Some(id) = reply.query
+                && let Some(id) = reply.query()
             {
                 opened_queries.push(id);
             }
@@ -2486,7 +2520,7 @@ impl TeardownArm {
         // too: it means the id is definitively no longer in flight (already
         // completed, reaped or cancelled).
         if let Some(id) = self.cancelled_query
-            && (reply.ok || reply.code.as_deref() == Some(codes::UNKNOWN_QUERY))
+            && (reply.is_ok() || reply.code() == Some(Code::UnknownQuery))
         {
             opened_queries.retain(|open| *open != id);
         }
@@ -2547,12 +2581,12 @@ async fn serve_connection<R, W>(
         let reply = match serde_json::from_str::<Request>(&line) {
             Ok(request) => {
                 if let Err(detail) = reject_unknown_keys(&line, &request) {
-                    Reply::error(codes::BAD_REQUEST, detail)
+                    refuse(Code::BadRequest, detail)
                 } else {
                     match Route::from(request) {
                         Route::Instruments { provider } => {
                             match dm.instrument_catalog(provider.as_ref()).await {
-                                Ok(catalog) => Reply::instruments(catalog),
+                                Ok(catalog) => Reply::from_instruments(catalog),
                                 Err(e) => reply_from_library_error(&e),
                             }
                         }
@@ -2589,7 +2623,7 @@ async fn serve_connection<R, W>(
                     }
                 }
             }
-            Err(e) => Reply::error(codes::BAD_REQUEST, format!("invalid request: {e}")),
+            Err(e) => refuse(Code::BadRequest, format!("invalid request: {e}")),
         };
         if write_reply(&mut write, &reply).await.is_err() {
             break;
@@ -2814,10 +2848,7 @@ async fn drain_servicing_late_requests(
 fn answer_late(cmd: ServerCommand) {
     match cmd {
         ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
-            let _ = reply.send(Reply::error(
-                codes::SHUTTING_DOWN,
-                "daemon is shutting down",
-            ));
+            let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
         }
         ServerCommand::Disconnect(_) => {}
         #[cfg(not(windows))]
@@ -3384,14 +3415,14 @@ mod tests {
             )
             .await;
         let pong = ping_rx.await.expect("ping answered");
-        assert!(pong.ok, "{pong:?}");
+        assert!(pong.is_ok(), "{pong:?}");
 
         release.notify_one();
         let snapshot = tokio::time::timeout(Duration::from_secs(5), snapshot_rx)
             .await
             .expect("snapshot answered once the catalog returns")
             .expect("reply sent");
-        assert!(snapshot.ok, "{snapshot:?}");
+        assert!(snapshot.is_ok(), "{snapshot:?}");
     }
 
     /// The drain's deadlines come only once the shutdown's asker has its
@@ -3440,11 +3471,7 @@ mod tests {
         assert!(drain_servicing_late_requests(std::future::ready(()), &mut cmd_rx, deadline).await);
         drop(cmd_rx);
         let answer = reply_rx.await.expect("the queued shutdown is answered");
-        assert_eq!(
-            answer.code.as_deref(),
-            Some(codes::SHUTTING_DOWN),
-            "{answer:?}"
-        );
+        assert_eq!(answer.code(), Some(Code::ShuttingDown), "{answer:?}");
     }
 
     /// The actor answers a shutdown and stops, handing `run` the asker's
@@ -3472,7 +3499,7 @@ mod tests {
             panic!("the actor went on after a shutdown");
         };
         let answer = reply_rx.await.expect("the shutdown is answered");
-        assert!(answer.ok, "{answer:?}");
+        assert!(answer.is_ok(), "{answer:?}");
         written_tx
             .write(&mut tokio::io::sink(), &answer)
             .await
@@ -3550,7 +3577,7 @@ mod tests {
                 .await
                 .expect("every waiting snapshot answered by the one read")
                 .expect("reply sent");
-            assert!(snapshot.ok, "{snapshot:?}");
+            assert!(snapshot.is_ok(), "{snapshot:?}");
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
@@ -3612,10 +3639,10 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST), "{reply:?}");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
         assert!(
             reply
-                .message
+                .message()
                 .unwrap_or_default()
                 .contains("invalid symbol `AAPL `")
         );
@@ -3640,7 +3667,7 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert_eq!(reply.code(), Some(Code::BadRequest));
         drop(c_write);
         drop(replies);
         task.await.expect("serve_connection task joins");
@@ -3662,8 +3689,8 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
-        let detail = reply.message.unwrap_or_default();
+        assert_eq!(reply.code(), Some(Code::BadRequest));
+        let detail = reply.message().unwrap_or_default();
         assert!(detail.contains("asset_class"), "{detail}");
         drop(c_write);
         drop(replies);
@@ -3686,7 +3713,7 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert_eq!(reply.code(), Some(Code::BadRequest));
         drop(c_write);
         drop(replies);
         task.await.expect("serve_connection task joins");
@@ -3710,7 +3737,7 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST), "{reply:?}");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
         drop(c_write);
         drop(replies);
         task.await.expect("serve_connection task joins");
@@ -3749,8 +3776,8 @@ always_on = true
                 .expect("read reply")
                 .expect("reply line present");
             let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
-            assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
-            let detail = reply.message.expect("message");
+            assert_eq!(reply.code(), Some(Code::BadRequest));
+            let detail = reply.message().expect("message");
             assert!(detail.contains(message), "{detail}");
         }
 
@@ -3810,7 +3837,7 @@ always_on = true
         };
         assert!(matches!(request, ActorRequest::OpenClient { .. }));
         reply
-            .send(Reply::service("svc-1".to_string()))
+            .send(Reply::from_service("svc-1".to_string()))
             .expect("connection waits for the reply");
         replies
             .next_line()
@@ -3875,7 +3902,7 @@ always_on = true
             .expect("read reply")
             .expect("reply line present");
         let answer: Reply = serde_json::from_str(&line).expect("reply parses");
-        assert!(answer.ok, "{answer:?}");
+        assert!(answer.is_ok(), "{answer:?}");
     }
 
     /// A connection whose client was closed because someone asked stays
@@ -3919,7 +3946,7 @@ always_on = true
             panic!("open-client reaches the actor");
         };
         reply
-            .send(Reply::service(service.to_string()))
+            .send(Reply::from_service(service.to_string()))
             .expect("connection waits for the reply");
         replies
             .next_line()
@@ -4195,7 +4222,7 @@ always_on = true
             );
             assert_eq!(
                 v["code"],
-                serde_json::json!(codes::PERMISSION_DENIED),
+                serde_json::json!(Code::PermissionDenied),
                 "{label} must be denied with PERMISSION_DENIED: {v}"
             );
         }
@@ -4332,8 +4359,8 @@ always_on = true
             "clear: {cleared}"
         );
         assert_eq!(
-            gone["code"],
-            serde_json::json!(codes::CREDENTIALS_MISSING),
+            *gone,
+            serde_json::json!({"ok": true}),
             "get after clear finds nothing: {gone}"
         );
         assert_eq!(
@@ -4393,7 +4420,7 @@ always_on = true
 
         let backfill = live.clone().with_backfill_from(Timestamp(7));
         let reply = validate_initial_subscriptions(&[live, backfill]).expect("refused");
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert_eq!(reply.code(), Some(Code::BadRequest));
     }
 
     #[test]
@@ -4540,8 +4567,8 @@ always_on = true
     fn validate_query_open_rejects_an_inverted_range() {
         let reply = validate_query_open(Timestamp(2), Timestamp(1), 0, 2)
             .expect("inverted range must be rejected");
-        assert!(!reply.ok);
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert!(!reply.is_ok());
+        assert_eq!(reply.code(), Some(Code::BadRequest));
     }
 
     #[cfg(not(windows))]
@@ -4549,8 +4576,8 @@ always_on = true
     fn validate_query_open_rejects_at_the_cap() {
         let reply =
             validate_query_open(Timestamp(1), Timestamp(2), 2, 2).expect("at-cap must be rejected");
-        assert!(!reply.ok);
-        assert_eq!(reply.code.as_deref(), Some(codes::SERVICE_CAP_EXCEEDED));
+        assert!(!reply.is_ok());
+        assert_eq!(reply.code(), Some(Code::ServiceCapExceeded));
     }
 
     /// The wait for the WS surface's sessions ends as soon as the ones it
@@ -4600,8 +4627,8 @@ always_on = true
         );
         read.answer(&Reply::ok());
 
-        assert!(first_rx.await.expect("first answer").ok);
-        assert!(second_rx.await.expect("second answer").ok);
+        assert!(first_rx.await.expect("first answer").is_ok());
+        assert!(second_rx.await.expect("second answer").is_ok());
         let (third_tx, _third_rx) = oneshot::channel();
         assert!(
             waiters.join(third_tx).is_some(),
@@ -4623,7 +4650,7 @@ always_on = true
             .await
             .expect("answered on drop")
             .expect("reply sent");
-        assert_eq!(reply.code.as_deref(), Some(codes::INTERNAL));
+        assert_eq!(reply.code(), Some(Code::Internal));
         let (next_tx, _next_rx) = oneshot::channel();
         assert!(waiters.join(next_tx).is_some(), "the wait ended");
     }
@@ -4636,13 +4663,13 @@ always_on = true
         assert!(client_cap_refusal(2, 1, 0).is_none());
 
         let full = client_cap_refusal(2, 2, 0).expect("at the cap");
-        assert_eq!(full.code.as_deref(), Some(codes::SERVICE_CAP_EXCEEDED));
-        assert_eq!(full.message.as_deref(), Some("service cap 2 exceeded"));
+        assert_eq!(full.code(), Some(Code::ServiceCapExceeded));
+        assert_eq!(full.message(), Some("service cap 2 exceeded"));
 
         let closing = client_cap_refusal(2, 1, 1).expect("at the cap");
-        assert_eq!(closing.code.as_deref(), Some(codes::SERVICE_CAP_EXCEEDED));
+        assert_eq!(closing.code(), Some(Code::ServiceCapExceeded));
         assert_eq!(
-            closing.message.as_deref(),
+            closing.message(),
             Some(
                 "service cap 2 exceeded: 1 closed client still holds its slot until its close ends"
             )

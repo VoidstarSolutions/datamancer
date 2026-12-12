@@ -8,6 +8,18 @@ pub mod ws;
 use datamancer_core::{LiveScope, Subscribed};
 use serde::{Deserialize, Serialize};
 
+use crate::codes::{Code, Refusal, Verdict};
+
+/// The refusal a reply that is not `ok` carries, in both framings: an absent
+/// code reads [`Code::Unknown`], an absent verdict [`Verdict::Refused`].
+fn refusal_read(code: Option<Code>, verdict: Option<Verdict>, message: Option<String>) -> Refusal {
+    Refusal::new(
+        code.unwrap_or(Code::Unknown),
+        verdict.unwrap_or_default(),
+        message.unwrap_or_default(),
+    )
+}
+
 /// The fields a `subscribe` reply adds to a control reply, in both framings.
 /// An absent `scope` means live; the fields must agree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +32,17 @@ pub(crate) struct SubscribedFields {
     backfill_in_flight: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     seed_pending: bool,
+}
+
+impl SubscribedFields {
+    /// What a reply with these fields says a subscribe opened, given the
+    /// reply's `ok` and `code`: a success says it, and so does a
+    /// [`Code::DuplicateSubscription`] refusal that carries the fields at
+    /// all. One built from a [`Subscribed`] always states its scope.
+    fn said(&self, ok: bool, code: Option<Code>) -> Option<Subscribed> {
+        let held = code == Some(Code::DuplicateSubscription) && self.scope.is_some();
+        (ok || held).then(|| self.into())
+    }
 }
 
 impl From<Subscribed> for SubscribedFields {

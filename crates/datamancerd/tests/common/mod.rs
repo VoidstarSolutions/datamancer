@@ -178,10 +178,7 @@ pub enum NotAccepted {
     /// that did not come within the read timeout included.
     Io(std::io::Error),
     /// It answered with a refusal.
-    Refused {
-        code: Option<String>,
-        message: Option<String>,
-    },
+    Refused(datamancer_client::codes::Refusal),
     /// It sent this instead of a reply: empty if it closed the connection
     /// without one.
     NoReply(String),
@@ -482,12 +479,9 @@ fn request_shutdown(socket: &Path) -> Result<(), NotAccepted> {
     stream.write_all(&frame)?;
     let mut line = String::new();
     std::io::BufReader::new(stream).read_line(&mut line)?;
-    match serde_json::from_str::<Reply>(&line) {
-        Ok(reply) if reply.ok => Ok(()),
-        Ok(reply) => Err(NotAccepted::Refused {
-            code: reply.code,
-            message: reply.message,
-        }),
+    match serde_json::from_str::<Reply>(&line).map(Reply::into_result) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(refusal)) => Err(NotAccepted::Refused(refusal)),
         Err(_) => Err(NotAccepted::NoReply(line)),
     }
 }

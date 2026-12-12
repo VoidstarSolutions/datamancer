@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::client::Client;
+use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
 use crate::protocol::ws::{WsHealthPush, WsReply, WsRequest};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
@@ -273,14 +274,7 @@ impl WsClient {
             .await
             .map_err(|_| ClientError::Transport(WsClientError::ConnectionClosed))?
             .map_err(|message| ClientError::Transport(WsClientError::Protocol(message)))?;
-        if reply.ok {
-            Ok(reply)
-        } else {
-            Err(ClientError::Control {
-                code: reply.code.unwrap_or_default(),
-                message: reply.message.unwrap_or_default(),
-            })
-        }
+        reply.into_result().map_err(ClientError::Refused)
     }
 
     fn next_id(&mut self) -> u64 {
@@ -382,7 +376,7 @@ impl Client for WsClient {
             spec: spec.clone(),
         };
         let subscribed = match self.request(&req).await {
-            Ok(reply) => reply.subscribed(),
+            Ok(reply) => reply.opened(),
             // The daemon answered, but the reply cannot be read, so it may
             // hold the subscription.
             Err(e @ ClientError::Transport(WsClientError::Protocol(_))) => {
@@ -469,24 +463,27 @@ impl Client for WsClient {
         &mut self,
         _spec: &QuerySpec,
     ) -> Result<(QueryId, Self::Query), ClientError<Self::Error>> {
-        Err(ClientError::Control {
-            code: crate::codes::UNSUPPORTED_TRANSPORT.to_string(),
-            message: "historical queries are not available over the WebSocket transport"
-                .to_string(),
-        })
+        Err(queries_unsupported())
     }
 
     async fn cancel_query(&mut self, _query: QueryId) -> Result<(), ClientError<Self::Error>> {
-        Err(ClientError::Control {
-            code: crate::codes::UNSUPPORTED_TRANSPORT.to_string(),
-            message: "historical queries are not available over the WebSocket transport"
-                .to_string(),
-        })
+        Err(queries_unsupported())
     }
+}
+
+/// The client's own refusal of a historical-query op, which this transport
+/// does not carry.
+fn queries_unsupported() -> ClientError<WsClientError> {
+    ClientError::Refused(Refusal::new(
+        Code::UnsupportedTransport,
+        Verdict::Refused,
+        "historical queries are not available over the WebSocket transport",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::codes::{Code, Refusal, Verdict};
     #[test]
     fn ws_config_new_sets_defaults() {
         let cfg = super::WsConfig::new("ws://127.0.0.1:9001");
@@ -728,10 +725,13 @@ mod tests {
             };
             let req: WsRequest = serde_json::from_str(&text).unwrap();
             ws.send(Message::Text(
-                serde_json::to_string(&WsReply::error(
+                serde_json::to_string(&WsReply::refused(
                     req.id(),
-                    crate::codes::DUPLICATE_SUBSCRIPTION,
-                    "already subscribed",
+                    Refusal::new(
+                        Code::DuplicateSubscription,
+                        Verdict::AlreadySo,
+                        "already subscribed",
+                    ),
                 ))
                 .unwrap()
                 .into(),
@@ -748,10 +748,10 @@ mod tests {
         )
         .unwrap();
         match client.subscribe(&spec).await {
-            Err(ClientError::Control { code, .. }) => {
-                assert_eq!(code, crate::codes::DUPLICATE_SUBSCRIPTION);
+            Err(ClientError::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::DuplicateSubscription);
             }
-            other => panic!("expected Control error, got {other:?}"),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
