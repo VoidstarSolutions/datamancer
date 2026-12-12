@@ -371,9 +371,10 @@ rewrites the file and returns the same envelope shape with the recomputed
 Errors are `{"code": "...", "message": "..."}` with stable codes: `config`
 (read/parse/validate/serialize failures, `422`/`500`) and `bad_request`
 (missing/invalid JSON content-type → `415`, malformed JSON → `400`,
-cross-origin write → `403`). A parse failure's message gives only the line
-and column it failed at, never the file's text or toml's own message, since
-either can quote `[ws].auth_token`; the daemon's startup log says the same.
+cross-origin write → `403`). A parse failure's message says whether the file is
+not TOML or is TOML the daemon does not take, and the line and column it
+failed at, never the file's text or toml's own message, since either can
+quote `[ws].auth_token`; the daemon's startup log says the same.
 
 **`restart_required` semantics:** the daemon's runtime is immutable after boot
 (apply-on-restart, no hot reload) — `Server::bootstrap` is handed an owned
