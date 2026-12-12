@@ -358,7 +358,7 @@ mod tests {
         let providers = (0..provider_count)
             .map(|i| {
                 ProviderSnapshot::new(
-                    ProviderId::new(format!("alpaca-{i}")),
+                    ProviderId::try_from(format!("alpaca-{i}")).expect("well formed"),
                     ConnectionState::Connected,
                     1,
                     0,

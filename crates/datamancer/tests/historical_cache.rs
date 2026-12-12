@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Adjustment, AssetClass, Bar, BarInterval, CacheKey, ControlKind, Datamancer, EventKind,
-    HistoricalCache, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider,
-    ProviderId, Result, Scope, Seq, Timestamp,
+    Adjustment, Bar, BarInterval, CacheKey, ControlKind, Datamancer, EventKind, HistoricalCache,
+    Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result,
+    Scope, Seq, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -30,7 +30,7 @@ type FetchLog = Arc<Mutex<Vec<(i64, i64)>>>;
 /// it returns an error upon reaching the first event whose `source_ts >= ts`
 /// (that event and everything after it is NOT sent).
 struct RecordingProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
     fetched: FetchLog,
     fail_at: Option<i64>,
@@ -38,11 +38,11 @@ struct RecordingProvider {
 }
 
 impl RecordingProvider {
-    fn new(id: &str, data: Vec<MarketEvent>) -> (Self, FetchLog) {
+    fn new(id: &'static str, data: Vec<MarketEvent>) -> (Self, FetchLog) {
         let fetched = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 data,
                 fetched: fetched.clone(),
                 fail_at: None,
@@ -66,8 +66,8 @@ impl RecordingProvider {
 
 #[async_trait]
 impl Provider for RecordingProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn enabled(&self) -> bool {
         !self.disabled
@@ -128,8 +128,8 @@ struct ParkableProvider {
 
 #[async_trait]
 impl Provider for ParkableProvider {
-    fn id(&self) -> &'static str {
-        "rec"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("rec")
     }
     fn enabled(&self) -> bool {
         let enabled = self.enabled.load(Ordering::SeqCst);
@@ -178,7 +178,7 @@ impl LiveHandle for NoopLive {
 // --- helpers ----------------------------------------------------------------
 
 fn inst() -> Instrument {
-    Instrument::new(ProviderId::from_static("rec"), AssetClass::Equity, "AAPL")
+    Instrument::from_static(ProviderId::from_static("rec"), "AAPL")
 }
 
 fn bar(ts: i64, close: f64) -> MarketEvent {
@@ -1005,7 +1005,7 @@ async fn refresh_refetches_whole_range_despite_coverage() {
 /// so a test can guarantee multiple sessions are contending before the winner
 /// finishes. Serves the same dataset filtered to the requested range.
 struct GatedProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
@@ -1014,8 +1014,8 @@ struct GatedProvider {
 
 #[async_trait]
 impl Provider for GatedProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1059,7 +1059,7 @@ async fn concurrent_identical_requests_fetch_once() {
     let (release_tx, release_rx) = watch::channel(false);
 
     let provider = GatedProvider {
-        id: "rec".to_string(),
+        id: ProviderId::from_static("rec"),
         data,
         calls: calls.clone(),
         started: started.clone(),
@@ -1227,7 +1227,7 @@ async fn distinct_ranges_each_fetch() {
 /// winner store its prefix and FAIL, dropping the guard — so the test proves
 /// the slot is released on the failure path of a *same-process* fetch.
 struct GatedFailingProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
     fetched: FetchLog,
     calls: Arc<AtomicUsize>,
@@ -1238,8 +1238,8 @@ struct GatedFailingProvider {
 
 #[async_trait]
 impl Provider for GatedFailingProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1298,7 +1298,7 @@ async fn same_registry_failed_fetch_releases_slot_for_waiter() {
     let (release_tx, release_rx) = watch::channel(false);
 
     let provider = GatedFailingProvider {
-        id: "rec".to_string(),
+        id: ProviderId::from_static("rec"),
         data,
         fetched: fetched.clone(),
         calls: calls.clone(),

@@ -2,10 +2,10 @@
 //! to the in-process [`crypto_ticker`](./crypto_ticker.rs) example.
 //!
 //! Connects to an **already-running** daemon's WS surface, subscribes to one
-//! `(provider, asset_class, symbol, kind)`, and prints each live event frame the
+//! `(provider, symbol, kind)`, and prints each live event frame the
 //! daemon serves. This is the exact path validated in the Windows live bring-up:
 //! the daemon boots WS-only on Windows and serves real market data to an
-//! external client over the `datamancer.v2` subprotocol.
+//! external client over the `datamancer.v3` subprotocol.
 //!
 //! Requires the `ws` feature. Run against a daemon started with `--features ws`
 //! and `[ws] enabled = true` (see the "Live bring-up (WS)" section of
@@ -21,20 +21,15 @@
 //! ```
 //!
 //! Prices and sizes cross the wire as raw `i64`/`u64` in datamancer-core's
-//! fixed-point `1e9` scale; this example divides to render decimals. Exits after
+//! fixed-point `1e9` scale; this example reads them back as `Price` and
+//! `Quantity` and prints their exact decimal `Display`. Exits after
 //! `--count` frames (default 20) or on Ctrl-C.
 
-// The wire carries fixed-point `i64`/`u64`; rendering them as decimals is an
-// intentional lossy display cast (values here are far within f64's exact range).
-#![allow(clippy::cast_precision_loss)]
-
+use datamancer::{Price, Quantity};
 use futures::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-
-/// datamancer-core `Price`/`Quantity` fixed-point scale.
-const SCALE: f64 = 1_000_000_000.0;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,7 +51,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "id": 1,
         "op": "subscribe",
         "provider": cfg.provider,
-        "asset_class": cfg.asset_class,
         "symbol": cfg.symbol,
         "kind": cfg.kind,
     });
@@ -97,16 +91,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match frame.get("type").and_then(serde_json::Value::as_str) {
             Some("trade") => {
                 let sym = frame["instrument"]["symbol"].as_str().unwrap_or("?");
-                let price = frame["price"].as_i64().unwrap_or(0) as f64 / SCALE;
-                let size = frame["size"].as_u64().unwrap_or(0) as f64 / SCALE;
+                let price = Price::from_raw(frame["price"].as_i64().unwrap_or(0));
+                let size = Quantity::from_raw(frame["size"].as_u64().unwrap_or(0));
                 let seq = frame["seq"].as_u64().unwrap_or(0);
                 println!("trade  {sym:<10}  ${price:>12.2}  size={size:<12}  seq={seq}");
                 seen += 1;
             }
             Some("quote") => {
                 let sym = frame["instrument"]["symbol"].as_str().unwrap_or("?");
-                let bid = frame["bid"].as_i64().unwrap_or(0) as f64 / SCALE;
-                let ask = frame["ask"].as_i64().unwrap_or(0) as f64 / SCALE;
+                let bid = Price::from_raw(frame["bid"].as_i64().unwrap_or(0));
+                let ask = Price::from_raw(frame["ask"].as_i64().unwrap_or(0));
                 let seq = frame["seq"].as_u64().unwrap_or(0);
                 println!("quote  {sym:<10}  bid ${bid:>12.2}  ask ${ask:>12.2}  seq={seq}");
                 seen += 1;
@@ -143,7 +137,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 struct Args {
     port: u16,
     provider: String,
-    asset_class: String,
     symbol: String,
     kind: String,
     count: usize,
@@ -154,7 +147,6 @@ impl Args {
         let mut cfg = Self {
             port: 9001,
             provider: "alpaca-crypto".to_string(),
-            asset_class: "crypto".to_string(),
             symbol: "BTC/USD".to_string(),
             kind: "trade".to_string(),
             count: 20,
@@ -166,13 +158,12 @@ impl Args {
             match args[i].as_str() {
                 "--port" => cfg.port = value.parse().unwrap_or(cfg.port),
                 "--provider" => cfg.provider = value,
-                "--asset-class" => cfg.asset_class = value,
                 "--symbol" => cfg.symbol = value,
                 "--kind" => cfg.kind = value,
                 "--count" => cfg.count = value.parse().unwrap_or(cfg.count),
                 "-h" | "--help" => {
                     eprintln!(
-                        "usage: ws_consumer [--port N] [--provider P] [--asset-class C] \
+                        "usage: ws_consumer [--port N] [--provider P] \
                          [--symbol S] [--kind trade|quote|bar] [--count N (0 = unbounded)]"
                     );
                     std::process::exit(0);

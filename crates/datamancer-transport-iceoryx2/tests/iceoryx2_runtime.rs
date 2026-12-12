@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datamancer_core::{
-    AssetClass, CacheSnapshot, ConnectionState, Control, ControlKind, EventSink, HealthView,
-    Instrument, MarketEvent, Price, ProviderId, ProviderSnapshot, Quantity, Seq, SystemSnapshot,
-    Timestamp, Trade,
+    CacheSnapshot, ConnectionState, Control, ControlKind, EventSink, HealthView, Instrument,
+    MarketEvent, Price, ProviderId, ProviderSnapshot, Quantity, Seq, SystemSnapshot, Timestamp,
+    Trade,
 };
 use datamancer_transport_iceoryx2::{
     DataServiceName, DataSubscriber, Iceoryx2DataSink, Iceoryx2DiagnosticsPublisher,
@@ -57,11 +57,7 @@ fn node() -> Node<ipc_threadsafe::Service> {
 fn trade(symbol: &str, seq: u64, price: i64) -> MarketEvent {
     let ts = i64::try_from(seq).unwrap();
     MarketEvent::Trade(Trade {
-        instrument: Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Crypto,
-            symbol,
-        ),
+        instrument: Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap(),
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts + 1),
         seq: Seq(seq),
@@ -385,30 +381,6 @@ async fn a_sample_whose_symbol_was_announced_before_the_attach_stays_held_at_clo
 
     while sub.poll().expect("poll") != Polled::Closed {}
     assert_eq!(sub.held_len(), 2);
-}
-
-#[tokio::test]
-#[ignore = "needs the iceoryx2 runtime"]
-async fn a_poll_that_fails_on_an_announcement_keeps_the_data_it_drained() {
-    let client = unique_client_id();
-    let node = node();
-    let sink = Iceoryx2DataSink::new(&node, name(client)).expect("sink");
-    let mut sub = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
-    // A symbol holding the tuple's field separator announces a malformed tuple.
-    sink.publish(trade("GOOD", 0, 100)).await;
-    sink.publish(trade("BAD\u{1f}X", 1, 100)).await;
-
-    let failed = sub.poll();
-    assert!(
-        matches!(failed, Err(TransportError::Interning(_))),
-        "{failed:?}"
-    );
-
-    let delivered = arrived(&mut sub);
-    assert!(
-        matches!(delivered.as_slice(), [MarketEvent::Trade(t)] if t.seq.0 == 0),
-        "{delivered:?}"
-    );
 }
 
 #[tokio::test]

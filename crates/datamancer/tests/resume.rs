@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Adjustment, AssetClass, CacheKey, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache,
-    Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId,
-    ReplayRequest, Result, Scope, Seq, TapLog, Timestamp, Trade,
+    Adjustment, CacheKey, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache, Instrument,
+    LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest,
+    Result, Scope, Seq, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -32,7 +32,7 @@ struct FakeState {
 /// tests can push live events mid-backfill); `fail_at` aborts the fetch upon
 /// reaching the first event with `source_ts >= fail_at`.
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     state: Arc<Mutex<FakeState>>,
     fetched: Arc<StdMutex<Vec<(i64, i64)>>>,
     gate: Option<Arc<Notify>>,
@@ -51,13 +51,13 @@ struct FakeHandles {
 }
 
 impl FakeProvider {
-    fn new(id: &str) -> (Self, FakeHandles) {
+    fn new(id: &'static str) -> (Self, FakeHandles) {
         let state = Arc::new(Mutex::new(FakeState::default()));
         let fetched = Arc::new(StdMutex::new(Vec::new()));
         let acked_at = Arc::new(StdMutex::new(None));
         (
             Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 state: state.clone(),
                 fetched: fetched.clone(),
                 gate: None,
@@ -118,8 +118,8 @@ impl FakeHandles {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -192,7 +192,7 @@ impl LiveHandle for FakeLiveHandle {
 // --- helpers ------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 /// The wall clock as epoch nanoseconds, the way the session samples its
@@ -437,10 +437,7 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
     let remaining = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
         remaining,
-        vec![GapSpan {
-            from_source_ts: Timestamp(901),
-            to_source_ts: Timestamp(1000),
-        }]
+        vec![GapSpan::new(Timestamp(901), Timestamp(1000))]
     );
     let _ = session.close().await;
 }
@@ -538,10 +535,7 @@ async fn failed_backfill_gaps_to_the_live_edge_and_live_continues() {
     let remaining = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
         remaining,
-        vec![GapSpan {
-            from_source_ts: Timestamp(601),
-            to_source_ts: Timestamp(1000),
-        }]
+        vec![GapSpan::new(Timestamp(601), Timestamp(1000))]
     );
     let _ = session.close().await;
 }

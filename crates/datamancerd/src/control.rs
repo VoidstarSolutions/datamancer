@@ -31,15 +31,35 @@ pub fn error_code(err: &datamancer::Error) -> &'static str {
         Error::Storage(_) => codes::STORAGE,
         Error::Config(_) => codes::CONFIG,
         Error::Provider { .. } | Error::Unauthenticated { .. } | Error::Io(_) => codes::PROVIDER,
+        // A per-instrument lookup answers its provider's error's code; the
+        // message names the instrument.
+        Error::InstrumentLookup { source, .. } => error_code(source),
         // `Error` is `#[non_exhaustive]`; any future variant maps to internal.
         _ => codes::INTERNAL,
     }
 }
 
-/// An error reply derived from a library error (stable code + display).
+/// A library error's reply message: its display, then each error in its
+/// [`source`](std::error::Error::source) chain, joined by `": "` (a failed
+/// capabilities lookup reads `lookup of alpaca:AAPL failed: provider alpaca:
+/// …`).
+#[must_use]
+pub fn error_message(err: &datamancer::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(e) = source {
+        message.push_str(": ");
+        message.push_str(&e.to_string());
+        source = e.source();
+    }
+    message
+}
+
+/// An error reply derived from a library error (stable code + message, see
+/// [`error_message`]).
 #[must_use]
 pub fn reply_from_library_error(err: &datamancer::Error) -> Reply {
-    Reply::error(error_code(err), err.to_string())
+    Reply::error(error_code(err), error_message(err))
 }
 
 #[cfg(test)]
@@ -48,12 +68,8 @@ mod tests {
 
     #[test]
     fn subscribe_error_maps_to_json_code() {
-        use datamancer::{AssetClass, Error, EventKind, Instrument, ProviderId};
-        let inst = Instrument::new(
-            ProviderId::from_static("alpaca-crypto"),
-            AssetClass::Crypto,
-            "BTC/USD",
-        );
+        use datamancer::{Error, EventKind, Instrument, ProviderId};
+        let inst = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
 
         assert_eq!(
             error_code(&Error::UnsupportedEventKind {
@@ -97,12 +113,12 @@ mod tests {
             codes::NOT_SUBSCRIBED
         );
         assert_eq!(
-            error_code(&Error::UnknownProvider("x".to_string())),
+            error_code(&Error::UnknownProvider(ProviderId::from_static("x"))),
             codes::UNKNOWN_PROVIDER
         );
         assert_eq!(
             error_code(&Error::ProviderDisabled {
-                provider: "x".to_string()
+                provider: ProviderId::from_static("x")
             }),
             codes::PROVIDER_DISABLED
         );
@@ -115,10 +131,42 @@ mod tests {
         assert_eq!(error_code(&Error::Config("c".into())), codes::CONFIG);
         assert_eq!(
             error_code(&Error::Provider {
-                provider: "p".into(),
+                provider: ProviderId::from_static("p"),
                 message: "m".into()
             }),
             codes::PROVIDER
         );
+    }
+
+    #[test]
+    fn a_failed_lookup_answers_its_providers_code_and_names_the_instrument() {
+        use datamancer::{Error, Instrument, ProviderId};
+        let instrument = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+        for (source, code) in [
+            (
+                Error::Provider {
+                    provider: ProviderId::from_static("alpaca"),
+                    message: "Trading client not initialized".into(),
+                },
+                codes::PROVIDER,
+            ),
+            (
+                Error::ProviderDisabled {
+                    provider: ProviderId::from_static("alpaca"),
+                },
+                codes::PROVIDER_DISABLED,
+            ),
+        ] {
+            let source_text = source.to_string();
+            let err = Error::InstrumentLookup {
+                instrument: instrument.clone(),
+                source: Box::new(source),
+            };
+            assert_eq!(error_code(&err), code);
+            assert_eq!(
+                error_message(&err),
+                format!("lookup of alpaca:AAPL failed: {source_text}")
+            );
+        }
     }
 }

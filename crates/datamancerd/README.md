@@ -128,7 +128,7 @@ path = "/var/lib/datamancerd/taplog.db"  # optional; default: <data dir>/taplog.
 
 [session]
 resume_buffer_events = 65536
-adjustment = "all"                # raw | split | dividend | spin_off | all
+adjustment = "all"                # raw | split | dividend | spinoff | all
 query_persistence = "cached"      # none | cached | cached_with_tap | read_only | refresh | tap_only
 max_backfill_days = 7             # oldest start a client's live_backfill may ask for
 
@@ -170,7 +170,6 @@ cache_catalog_cadence_ms = 30000  # slow cadence: cache-catalog swap (/api/cache
 # Boot-time authoritative sessions held as lifecycle anchors.
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"            # equity | crypto | future
 symbol = "BTC/USD"
 kind = "trade"                    # trade | quote | bar1s | bar1m | bar5m | bar15m | bar1h | bar1d
 scope = "live"                    # live | live_backfill
@@ -476,28 +475,28 @@ One JSON object per line; one reply line per request.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v4/data/0"}
-{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
+  -> {"ok":true,"service":"datamancerd/1729600000-4321/v5/data/0"}
+{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
-{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
+{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
   -> {"ok":true,"scope":"live","seed":false}
-{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":<t>,"persistence":"cached"}
+{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":<t>,"persistence":"cached"}
   -> {"ok":true,"scope":"live_backfill","backfill_from":<t>}
-{"op":"subscribe","client":"exec-2","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m"}
+{"op":"subscribe","client":"exec-2","provider":"alpaca","symbol":"AAPL","kind":"bar1m"}
   -> {"ok":true,"scope":"live_backfill","backfill_from":<t>,"joined":true}
-{"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}
+{"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
-{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v4/data/0"}
+{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v5/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}
 {"op":"list-clients"}  -> {"ok":true,"clients":["exec-1"]}
 {"op":"snapshot"}      -> {"ok":true,"snapshot":{ /* SystemSnapshot */ }}
 {"op":"instruments","provider":"alpaca-crypto"}
-  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
+  -> {"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
 {"op":"instruments"}  -> {"ok":true,"instruments":[ /* full catalog across enabled providers */ ]}
-{"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
+{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca","symbol":"MSFT"}]}
   -> {"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
 {"op":"ping"}          -> {"ok":true,"version":"<crate version>","credential_backend":"keychain"}
 {"op":"set-credentials","provider":"alpaca-crypto","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
@@ -515,8 +514,13 @@ One JSON object per line; one reply line per request.
 {"op":"shutdown"}
   -> {"ok":true}
 {"op":"health"}
-  -> {"ok":true,"health":{ /* HealthView, schema_version 3, daemon-stamped */ }}
+  -> {"ok":true,"health":{ /* HealthView, schema_version 4, daemon-stamped */ }}
 ```
+
+The credential ops and `configure-provider`/`remove-provider` carry
+`provider` as a provider id: one that is not well formed fails the request's
+decode and is answered `bad_request`; a well-formed id no provider owns is
+`unknown_provider`.
 
 `snapshot` reads the cache catalog, which can wait on the disk; the daemon
 answers other requests meanwhile. A `snapshot` asked while another is reading
@@ -551,7 +555,8 @@ the catalog gets that read's answer rather than reading again.
   answers `session_closed`; the client's stream ends with `SessionClosing`
   once the provider's connect returns.
 - `provider` is a provider id, and only that provider serves the subscription.
-  An id no provider owns is `unknown_provider`, here and on `open-query`.
+  An id no provider owns is `unknown_provider`, here and on `open-query`; an
+  id that is not a well-formed provider id is refused as `bad_request`.
 - `scope` is `live` (the default) or `live_backfill`.
 - `<t>` in the examples above is a start within `[session] max_backfill_days`.
 - `backfill_from` (epoch nanoseconds, inclusive) is required under
@@ -674,31 +679,50 @@ etc. traffic on other connections.
 Beside the rows, the reply may carry `notes`: each asked provider's short
 disclosures, such as a feed that covers only part of the market, stated once
 per provider rather than on every row. A consumer finds a row's note by the
-row's provider and asset class, a kind and a surface. The form is
-`"notes":[{"provider":"alpaca","notes":[{"asset_class":"Equity","kind":"Trade","surface":"Live","text":"..."}]}]`.
-`kind` and `surface` use the same form as `live_kinds`; a bar kind is
-`{"Bar":"OneDay"}` and the history surface is `"History"`. A note may describe
+row's provider, a kind and a surface: a note with no `asset_class` applies to
+every row of its provider, and one with an `asset_class` applies to rows whose
+`asset_class` (catalog metadata, present when the provider knows it) is that
+class. The form is
+`"notes":[{"provider":"alpaca","notes":[{"kind":"trade","surface":"live","text":"..."}]}]`.
+`kind` uses the same text as `live_kinds` (a daily bar is `"bar1d"`); the
+history surface is `"history"`. A note may describe
 a kind a row does not list, and then explains why it is absent. A provider with
 nothing to disclose has no table, and the key is absent when none has one.
 
 `capabilities` looks up on-demand, per-instrument order/fractional
 capabilities (`InstrumentCapabilities`: things like fractionable, min order
-size, supported order types/time-in-force) for a provider's symbols; `provider`
-is required, `symbols` names the instruments to enrich. Like `instruments`, it
+size, supported order types/time-in-force) for the instruments it names.
+`instruments` is a list of instruments, each nested as
+`{"provider":"alpaca","symbol":"AAPL"}` (the shape events, snapshots and the
+catalog carry; `subscribe`, `unsubscribe` and `open-query` instead flatten
+the instrument's `provider` and `symbol` keys into the request, as a
+`[[startup_session]]` table does), and each is asked of its own provider,
+so one request may mix providers; the reply has one entry per instrument, in
+request order. A malformed symbol (empty, longer than 128 bytes, a control
+character, or outer whitespace) or a key an instrument does not declare fails
+the request's decode and is answered `bad_request`; an instrument whose
+provider is unknown or disabled fails the whole request with
+`unknown_provider` or `provider_disabled`, and a disabled provider is never
+asked. Every instrument's provider is resolved and checked before any is
+asked, so an unknown provider anywhere in a mixed request wins, then a
+disabled one anywhere; otherwise the first instrument, in request order,
+whose lookup fails names the error. That reply carries the code of the
+provider's error (usually `provider`) and a message that names the
+instrument by its key, then gives the provider's error:
+`lookup of alpaca:AAPL failed: provider alpaca: …`. Like `instruments`, it
 is an **ungated** read op and, because it awaits a live provider REST call, is
 dispatched off the single-actor control loop so it cannot stall unrelated
 traffic on other connections. The reply is a list of `InstrumentEntry`
 (instrument + optional capabilities) — an absent/`None` field anywhere in a
 capabilities block means **unknown**, never "unsupported" or "false"; a
 provider that doesn't populate a field simply omits it rather than asserting
-`false`. The lookup is keyed by provider + symbol, not by asset class: the
-daemon builds each lookup with a placeholder `asset_class`, but a provider that
-resolves the symbol **corrects it** on the returned `instrument`, so the echoed
-`asset_class` is authoritative whenever capabilities come back populated (Alpaca
-returns the real class — `crypto` for a crypto pair, `equity` for an equity). A
-provider with no reference-data surface returns nothing to correct, so its rows
-echo the placeholder class unchanged; treat the class as authoritative only
-alongside populated capabilities.
+`false`. Each entry carries the instrument exactly as asked; the provider
+supplies only metadata, so its reply cannot rename the instrument. A provider
+that resolves the symbol adds the instrument's `asset_class` (Alpaca returns
+`crypto` for a crypto pair, `equity` for an equity); for a provider with no
+reference-data surface the entry has no `asset_class`. Alpaca resolves only
+its own listed spelling of a symbol (`AAPL`, `BTC/USD`): an asset id, or
+`BTCUSD` for `BTC/USD`, is not found and comes back as asked.
 
 `ping` needs no registered client and reports the daemon's crate version plus
 the active credential-store backend; the app facade uses it for
@@ -992,7 +1016,7 @@ It is one of two worked client-transport examples alongside the iceoryx2 data
 plane; see `crates/datamancer-transport-ws/README.md` for the wire format.
 
 Clients must offer the event-frame wire version as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v2`); the handshake is rejected with 400
+(`Sec-WebSocket-Protocol: datamancer.v3`); the handshake is rejected with 400
 otherwise, and the daemon echoes the token on acceptance. This is what keeps a
 client built against a different wire version from silently misreading the
 raw fixed-point size/volume fields (see the transport README for the version
@@ -1081,21 +1105,21 @@ correlation `id` that the reply echoes (there is no `client` field — the
 connection identifies the client):
 
 ```jsonc
-{"id":1,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
+{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"id":1,"ok":true,"scope":"live"}
 {"id":2,"op":"snapshot"}
   -> {"id":2,"ok":true,"snapshot":{ /* SystemSnapshot */ }}
-{"id":3,"op":"unsubscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}
+{"id":3,"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"id":4,"op":"close-client"}
   -> {"id":4,"ok":true}
 {"id":5,"op":"instruments","provider":"alpaca-crypto"}
-  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["Trade"],"history_kinds":[]}]}
-{"id":6,"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}
+  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
+{"id":6,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca","symbol":"MSFT"}]}
   -> {"id":6,"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
 ```
 
 Like on the UDS surface, `instruments` (optional `provider` filter) and
-`capabilities` (required `provider` + `symbols`) are dispatched per-connection
+`capabilities` (an `instruments` list) are dispatched per-connection
 rather than through any shared actor, so they never block other connections
 while they await a live provider REST call.
 
@@ -1124,13 +1148,18 @@ distinguishes them by the presence of `type` vs. `id`/`ok`. Connection-scoped
 controls (provider connect/disconnect/error) are **not** carried on the event
 stream; read connectivity via the `snapshot` reply instead.
 
+A `gap` or `subscription_changed` frame names its provider only inside its
+`instrument`:
+`{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"seq":…,"source_ts":…,"rx_ts":…,"from_source_ts":…,"to_source_ts":…}`,
+`{"type":"subscription_changed","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","active":true,"seq":…,"source_ts":…,"rx_ts":…}`.
+
 A `market_data_state` frame says whether the data the instrument's provider
 sends for one pair is `Realtime`, `Delayed` (lagging, still updating), `Frozen`
 (not lagging by design, no longer updating), `DelayedFrozen` (lagging and no
 longer updating, for example a delayed feed after the close) or `Unknown`, and names
 the pair by `instrument` and `kind` (in the same form as
 `subscription_changed`'s `kind`):
-`{"type":"market_data_state","instrument":{…},"kind":"Trade","seq":…,"source_ts":…,"rx_ts":…,"state":"Delayed"}`.
+`{"type":"market_data_state","instrument":{…},"kind":"trade","seq":…,"source_ts":…,"rx_ts":…,"state":"Delayed"}`.
 Each subscribed pair gets its own, sent when the pair's state is first known on
 a connection and whenever it changes, including after the provider reconnects
 and re-subscribes; hold the last one per pair. A state holds for the provider

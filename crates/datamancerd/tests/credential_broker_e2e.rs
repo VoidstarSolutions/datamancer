@@ -11,7 +11,10 @@ use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, EnsureConfig};
 use datamancer_client::codes;
 use datamancer_client::spec::SubscriptionSpec;
-use datamancer_core::{ConnectionState, ProviderCredentials};
+use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
+
+/// The provider these tests drive.
+const ALPACA_CRYPTO: ProviderId = ProviderId::from_static("alpaca-crypto");
 
 /// Minimal daemon config in a tempdir; socket path returned alongside.
 /// Same shape as `app_facade_e2e.rs`'s fixture.
@@ -140,7 +143,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
 
     // 3. Without any credentials provisioned (env scrubbed, nothing in the
     //    store yet), get-credentials must fail with credentials_missing.
-    match handle.get_credentials("alpaca-crypto").await {
+    match handle.get_credentials(&ALPACA_CRYPTO).await {
         Err(ClientError::Control { code, .. }) => {
             assert_eq!(code, codes::CREDENTIALS_MISSING);
         }
@@ -158,20 +161,15 @@ async fn broker_provisions_credentials_and_provider_connects() {
         secret: secret.clone(),
     };
     handle
-        .set_credentials("alpaca-crypto", creds.clone())
+        .set_credentials(&ALPACA_CRYPTO, creds.clone())
         .await
         .expect("set_credentials");
 
     // 5. Subscribe BTC/USD trades; within a bounded wait, the provider
     //    transitions to Connected: the watch seeded None, set hot-applied,
     //    the streaming task connected with the brokered credentials.
-    let btc_usd = datamancer_core::Instrument::new(
-        datamancer_core::ProviderId::from_static("alpaca-crypto"),
-        datamancer_core::AssetClass::Crypto,
-        "BTC/USD",
-    );
-    let spec = SubscriptionSpec::new(&btc_usd, datamancer_core::EventKind::Trade)
-        .expect("crypto is on the wire");
+    let btc_usd = datamancer_core::Instrument::from_static(ALPACA_CRYPTO, "BTC/USD");
+    let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
     handle.subscribe(&spec).await.expect("subscribe");
 
     assert!(
@@ -183,17 +181,17 @@ async fn broker_provisions_credentials_and_provider_connects() {
     //    second get is credentials_missing again, and the running provider
     //    has the key withdrawn: it ends unauthenticated and parks.
     let got = handle
-        .get_credentials("alpaca-crypto")
+        .get_credentials(&ALPACA_CRYPTO)
         .await
         .expect("get_credentials");
     assert_eq!(got, creds);
 
     handle
-        .clear_credentials("alpaca-crypto")
+        .clear_credentials(&ALPACA_CRYPTO)
         .await
         .expect("clear_credentials");
 
-    match handle.get_credentials("alpaca-crypto").await {
+    match handle.get_credentials(&ALPACA_CRYPTO).await {
         Err(ClientError::Control { code, .. }) => {
             assert_eq!(code, codes::CREDENTIALS_MISSING);
         }

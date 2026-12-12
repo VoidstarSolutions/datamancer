@@ -716,7 +716,8 @@ impl Poller {
                 }
                 Err(err) => {
                     let rate_limited = matches!(err, FetchError::RateLimited(_));
-                    let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal());
+                    let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal())
+                        || matches!(err, FetchError::Spelling { .. });
                     if rate_limited || refused {
                         tally.reached = true;
                         self.connected().await;
@@ -774,7 +775,7 @@ impl Poller {
         let text = err.to_string();
         if route.failing.replace(kind).is_none() {
             tracing::warn!(
-                provider = PROVIDER_ID,
+                provider = %PROVIDER_ID,
                 symbol = instrument.symbol(),
                 error = %text,
                 "symbol failing"
@@ -785,7 +786,6 @@ impl Poller {
         self.tell(
             owner,
             control_event(ControlKind::subscription_error(
-                PROVIDER_ID,
                 instrument.clone(),
                 DAILY,
                 text,
@@ -806,7 +806,7 @@ impl Poller {
         route.pending = None;
         if route.failing.take().is_some() {
             tracing::info!(
-                provider = PROVIDER_ID,
+                provider = %PROVIDER_ID,
                 symbol = instrument.symbol(),
                 "symbol recovered"
             );
@@ -832,7 +832,7 @@ impl Poller {
     async fn connected(&mut self) {
         self.failed_rounds = 0;
         if matches!(self.link, Link::Down(_)) {
-            tracing::info!(provider = PROVIDER_ID, "provider back up");
+            tracing::info!(provider = %PROVIDER_ID, "provider back up");
         }
         self.link = Link::Connected;
         let routed = self.routed_owners();
@@ -844,7 +844,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderConnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: PROVIDER_ID,
                 }))
                 .await;
         }
@@ -858,9 +858,9 @@ impl Poller {
             return;
         }
         if cause == DisconnectCause::Error {
-            tracing::warn!(provider = PROVIDER_ID, %reason, "provider down");
+            tracing::warn!(provider = %PROVIDER_ID, %reason, "provider down");
         } else {
-            tracing::info!(provider = PROVIDER_ID, ?cause, "provider down");
+            tracing::info!(provider = %PROVIDER_ID, ?cause, "provider down");
         }
         self.link = Link::Down(cause);
         let routed = self.routed_owners();
@@ -874,7 +874,7 @@ impl Poller {
             let _ = owner
                 .sink
                 .send(control_event(ControlKind::ProviderDisconnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: PROVIDER_ID,
                     reason: reason.clone(),
                     cause,
                 }))
@@ -955,7 +955,6 @@ impl Poller {
 
 fn subscription_changed(instrument: Instrument, active: bool) -> MarketEvent {
     control_event(ControlKind::SubscriptionChanged {
-        provider: PROVIDER_ID.to_string(),
         instrument,
         kind: DAILY,
         active,

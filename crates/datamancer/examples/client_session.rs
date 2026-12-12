@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use datamancer::{
-    AssetClass, ControlKind, Datamancer, EventKind, Instrument, LiveScope, MarketEvent,
-    PersistenceOptions, ProviderId,
+    ControlKind, Datamancer, EventKind, Instrument, LiveScope, MarketEvent, PersistenceOptions,
+    ProviderId,
     providers::{
         AccountType, AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings,
         AlpacaCryptoVenue, SettingsSource,
@@ -54,11 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for sym in SYMBOLS {
         client
             .subscribe(
-                Instrument::new(
-                    ProviderId::from_static("alpaca-crypto"),
-                    AssetClass::Crypto,
-                    *sym,
-                ),
+                Instrument::from_static(ProviderId::from_static("alpaca-crypto"), sym),
                 EventKind::Trade,
                 LiveScope::default(),
                 PersistenceOptions::none(),
@@ -74,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "{:<9} trade {:>12.2} (seq {})",
                         t.instrument.symbol(),
-                        t.price.to_f64(),
+                        t.price,
                         t.seq.0
                     );
                 }

@@ -22,7 +22,7 @@
 pub mod config_api;
 pub mod handlers;
 pub mod refresh;
-mod settings;
+pub(crate) mod settings;
 pub mod state;
 mod ui;
 

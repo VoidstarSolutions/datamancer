@@ -72,6 +72,12 @@ pub(crate) enum Range {
 pub(crate) enum FetchError {
     /// Yahoo answered, but with a refusal or a body that is not a chart.
     Chart(ChartError),
+    /// Yahoo answered for `asked` with the chart of `answered`, its own
+    /// spelling of the symbol, such as `AAPL` for `aapl`. Served, the two
+    /// spellings would be two instruments for one security.
+    Spelling { asked: String, answered: String },
+    /// Not asked: `.` and `..` are not path segments a URL can carry.
+    Unaskable(String),
     /// Yahoo answered 429. Carries when the hold it began ends, once the
     /// throttle has been told of it.
     RateLimited(Option<Instant>),
@@ -93,6 +99,8 @@ pub(crate) enum FetchError {
 pub(crate) enum FailureKind {
     /// Yahoo's own refusal or the decoder's complaint, each told apart.
     Chart(ChartError),
+    Spelling,
+    Unaskable,
     RateLimited,
     Http(u16),
     Transport,
@@ -103,6 +111,8 @@ impl FetchError {
     pub(crate) fn kind(&self) -> FailureKind {
         match self {
             Self::Chart(e) => FailureKind::Chart(e.clone()),
+            Self::Spelling { .. } => FailureKind::Spelling,
+            Self::Unaskable(_) => FailureKind::Unaskable,
             Self::RateLimited(_) | Self::HeldBack(_) => FailureKind::RateLimited,
             Self::Http(status) => FailureKind::Http(*status),
             Self::Transport(_) => FailureKind::Transport,
@@ -115,6 +125,13 @@ impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Chart(e) => write!(f, "yahoo chart: {e}"),
+            Self::Spelling { asked, answered } => write!(
+                f,
+                "yahoo knows `{asked}` only as `{answered}`; ask for `{answered}`"
+            ),
+            Self::Unaskable(symbol) => {
+                write!(f, "`{symbol}` is not a symbol yahoo can be asked for")
+            }
             Self::RateLimited(held_until) => write_rate_limit(f, *held_until),
             Self::HeldBack(held_until) => write_rate_limit(f, Some(*held_until)),
             Self::Http(status) => write!(f, "yahoo answered HTTP {status}"),
@@ -146,9 +163,23 @@ impl std::error::Error for FetchError {
         match self {
             Self::Chart(e) => Some(e),
             Self::Transport(e) => Some(e),
-            Self::RateLimited(_) | Self::HeldBack(_) | Self::Http(_) | Self::TooLarge => None,
+            Self::Spelling { .. }
+            | Self::Unaskable(_)
+            | Self::RateLimited(_)
+            | Self::HeldBack(_)
+            | Self::Http(_)
+            | Self::TooLarge => None,
         }
     }
+}
+
+/// The refusal of a symbol no request can carry: `.` and `..`, which the URL
+/// builder drops as dot segments.
+pub(crate) fn askable(symbol: &str) -> Result<(), FetchError> {
+    if matches!(symbol, "." | "..") {
+        return Err(FetchError::Unaskable(symbol.to_string()));
+    }
+    Ok(())
 }
 
 /// The body of `response`, refused once it declares or reaches more than
@@ -220,7 +251,12 @@ impl YahooClient {
     /// asked, is reported to the throttle, and either error carries when
     /// the hold ends. A caller that would rather wait the hold out waits at
     /// [`Throttle::hold_over`] first.
+    ///
+    /// An answer for another spelling of `symbol` is
+    /// [`FetchError::Spelling`]; `.` and `..` are
+    /// [`FetchError::Unaskable`] without asking.
     pub(crate) async fn fetch(&self, symbol: &str, range: Range) -> Result<Chart, FetchError> {
+        askable(symbol)?;
         self.throttle
             .pace()
             .await
@@ -253,6 +289,14 @@ impl YahooClient {
             Err(_) => return Err(FetchError::Http(status.as_u16())),
         };
         match parse_chart(&body) {
+            // Not respelled to Yahoo's spelling: that would key a
+            // subscription apart from its events.
+            Ok(chart) if status.is_success() && chart.symbol != symbol => {
+                Err(FetchError::Spelling {
+                    asked: symbol.to_string(),
+                    answered: chart.symbol,
+                })
+            }
             Ok(chart) if status.is_success() => Ok(chart),
             Err(e) if status.is_success() => Err(FetchError::Chart(e)),
             // Yahoo explains a refusal in the body of a client-error status,
@@ -298,7 +342,7 @@ mod tests {
 
     use super::super::YahooSettings;
     use super::super::test_support::{
-        AAPL, NOT_FOUND, hold_the_clock, pinned_clock, serve, serve_unsized,
+        AAPL, BTC, NOT_FOUND, hold_the_clock, pinned_clock, serve, serve_unsized,
     };
     use super::*;
     use crate::providers::runtime::SettingsSource;
@@ -488,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_request_carries_the_generic_user_agent_and_the_symbol() {
-        let (base, head) = serve(200, AAPL).await;
+        let (base, head) = serve(200, BTC).await;
         client(&base).get("BTC-USD", Range::Recent).await.unwrap();
         let head = head.await.unwrap();
         let lower = head.to_ascii_lowercase();
@@ -496,6 +540,32 @@ mod tests {
         assert!(lower.contains("\r\nuser-agent: mozilla/5.0\r\n"), "{head}");
         let request_line = head.lines().next().unwrap();
         assert!(request_line.contains("interval=1d"), "{head}");
+    }
+
+    /// A symbol is one path segment however it is spelled: a `/` in it is
+    /// escaped, so a path-shaped symbol asks for nothing outside the chart
+    /// path.
+    #[tokio::test]
+    async fn a_path_shaped_symbol_stays_one_segment_of_the_chart_path() {
+        let (base, head) = serve(404, NOT_FOUND).await;
+        let _ = client(&base).get("../x", Range::Recent).await;
+        let head = head.await.unwrap();
+        assert!(head.starts_with("GET /v8/finance/chart/..%2Fx?"), "{head}");
+    }
+
+    /// The URL builder drops a `.` or `..` segment, so either symbol would
+    /// ask for the chart path itself. Neither is asked for.
+    #[tokio::test]
+    async fn a_dot_segment_symbol_is_refused_without_asking() {
+        // Nothing listens here: a request would fail as unreachable.
+        let client = client("http://127.0.0.1:1");
+        for symbol in [".", ".."] {
+            let err = client.fetch(symbol, Range::Recent).await.unwrap_err();
+            assert!(
+                matches!(&err, FetchError::Unaskable(s) if s == symbol),
+                "{symbol}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datamancer::{
-    AssetClass, ControlKind, Datamancer, EventKind, Instrument, MarketEvent, PersistenceOptions,
-    Price, ProviderId, Scope, Session, Timestamp,
+    ControlKind, Datamancer, EventKind, Instrument, MarketEvent, PersistenceOptions, Price,
+    ProviderId, Scope, Session, Timestamp,
     providers::{
         AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings, AlpacaCryptoVenue,
         SettingsSource,
@@ -73,11 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for kind in [EventKind::Trade, EventKind::Quote] {
             let session = dm
                 .session(
-                    Instrument::new(
-                        ProviderId::from_static("alpaca-crypto"),
-                        AssetClass::Crypto,
-                        *sym,
-                    ),
+                    Instrument::from_static(ProviderId::from_static("alpaca-crypto"), sym),
                     kind,
                     Scope::live(),
                     PersistenceOptions::none(),
@@ -162,20 +158,12 @@ fn render_table(state: &HashMap<String, Ticker>) {
     println!("{}\x1b[K", "-".repeat(78));
     for sym in SYMBOLS {
         let t = state.get(*sym).copied().unwrap_or_default();
-        let last = t
-            .last_trade
-            .map(price_to_f64)
-            .map_or_else(|| "-".into(), fmt_price);
-        let bid = t
-            .bid
-            .map(price_to_f64)
-            .map_or_else(|| "-".into(), fmt_price);
-        let ask = t
-            .ask
-            .map(price_to_f64)
-            .map_or_else(|| "-".into(), fmt_price);
+        let show = |p: Option<Price>| p.map_or_else(|| "-".into(), fmt_price);
+        let last = show(t.last_trade);
+        let bid = show(t.bid);
+        let ask = show(t.ask);
         let spread = match (t.bid, t.ask) {
-            (Some(b), Some(a)) => fmt_price(price_to_f64(a) - price_to_f64(b)),
+            (Some(b), Some(a)) => fmt_price(a - b),
             _ => "-".into(),
         };
         let updated = latest_ts(&t).map_or_else(|| "-".into(), format_local_time);
@@ -183,21 +171,21 @@ fn render_table(state: &HashMap<String, Ticker>) {
     }
 }
 
-fn price_to_f64(p: Price) -> f64 {
-    p.to_f64()
-}
-
-fn fmt_price(v: f64) -> String {
-    // Format with thousands separators and 2-4 fractional digits depending
-    // on magnitude. Crypto prices span ~$0.01 (memecoins) to ~$100k (BTC).
-    let frac = if v.abs() >= 100.0 {
+fn fmt_price(p: Price) -> String {
+    // Through `Price`'s exact `Display`, with thousands separators and at
+    // least 2-4 fractional digits depending on magnitude (the precision is a
+    // minimum: digits the price holds are never cut). Crypto prices span
+    // ~$0.01 (memecoins) to ~$100k (BTC).
+    const ONE: u64 = 1_000_000_000; // raw units in 1.0
+    let magnitude = p.raw().unsigned_abs();
+    let frac = if magnitude >= 100 * ONE {
         2
-    } else if v.abs() >= 1.0 {
+    } else if magnitude >= ONE {
         3
     } else {
         4
     };
-    let formatted = format!("{v:.frac$}");
+    let formatted = format!("{p:.frac$}");
     let (int_part, frac_part) = match formatted.split_once('.') {
         Some((i, f)) => (i, Some(f)),
         None => (formatted.as_str(), None),

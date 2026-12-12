@@ -145,7 +145,7 @@ fn subscribe_refuses_persistence_the_daemon_has_no_backend_for() {
         let reply = round_trip(
             daemon.socket(),
             &format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"{persistence}"}}"#
+                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"{persistence}"}}"#
             ),
         );
         assert_eq!(reply["ok"], serde_json::Value::Bool(false), "{reply}");
@@ -170,7 +170,7 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
 
     let reply = round_trip(
         daemon.socket(),
-        r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
+        r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
     );
     assert_eq!(reply["code"], "backfill_too_old", "{reply}");
 }
@@ -324,7 +324,7 @@ fn open_query_nobody_attaches_to_is_reaped_after_the_grace() {
 
     writer
         .write_all(
-            br#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
+            br#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
         )
         .expect("write");
     writer.write_all(b"\n").expect("nl");
@@ -408,7 +408,7 @@ fn open_query_delivers_bars_to_a_subscriber_then_closes() {
     let mut reader = BufReader::new(stream);
     writer
         .write_all(
-            br#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
+            br#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
         )
         .expect("write");
     writer.write_all(b"\n").expect("nl");
@@ -480,7 +480,7 @@ fn open_query_rejects_an_inverted_range_and_an_unserved_pair() {
 
     let inverted = round_trip(
         daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":200,"to":100}"#,
+        r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":200,"to":100}"#,
     );
     assert_eq!(inverted["ok"], false);
     assert_eq!(inverted["code"], "bad_request");
@@ -489,7 +489,7 @@ fn open_query_rejects_an_inverted_range_and_an_unserved_pair() {
     // any session opens.
     let crypto = round_trip(
         daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","asset_class":"crypto","symbol":"BTC/USD","kind":"bar1d","from":100,"to":200}"#,
+        r#"{"op":"open-query","provider":"alpaca","symbol":"BTC/USD","kind":"bar1d","from":100,"to":200}"#,
     );
     assert_eq!(crypto["ok"], false);
     assert_eq!(crypto["code"], "unsupported_event_kind");
@@ -510,7 +510,7 @@ fn open_query_on_a_disabled_provider_is_refused_at_open_without_a_cache() {
 
     let reply = round_trip(
         daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":100,"to":200}"#,
+        r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":100,"to":200}"#,
     );
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "provider_disabled", "{reply}");
@@ -534,7 +534,7 @@ fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {
     // `dropping_the_control_connection_aborts_its_queries` exercises below —
     // which would silently free the cap slot before the next open landed and
     // let all three succeed.
-    let open = r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#;
+    let open = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#;
     let mut conns = Vec::new();
     let mut replies = Vec::new();
     for _ in 0..3 {
@@ -586,7 +586,7 @@ fn dropping_the_control_connection_aborts_its_queries() {
     // opens is torn down when it returns.
     let opened = round_trip(
         daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
+        r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
     );
     assert_eq!(opened["ok"], true, "{opened}");
 

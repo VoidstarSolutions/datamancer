@@ -34,7 +34,8 @@ impl HoldBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`SymbolDecodeError`] if the announcement tuple is malformed; the
+    /// Returns [`SymbolDecodeError`] if the announcement is not an instrument
+    /// key; the
     /// held buffer is left unchanged in that case.
     pub fn apply_announcement(
         &mut self,
@@ -172,7 +173,7 @@ mod runtime {
         ///
         /// # Errors
         ///
-        /// Returns [`TransportError::Interning`] on a malformed announcement,
+        /// Returns [`TransportError::Announcement`] on a malformed announcement,
         /// which is consumed: a later call carries on past it. Returns
         /// [`TransportError::Receive`] on an iceoryx2 receive failure, which
         /// nothing here clears, so a later call may fail the same way. Either
@@ -198,7 +199,7 @@ mod runtime {
                 let resolved = self
                     .buffer
                     .apply_announcement(&sample)
-                    .map_err(|e| TransportError::Interning(e.to_string()))?;
+                    .map_err(TransportError::Announcement)?;
                 self.ready.extend(resolved);
             }
             for sample in self.received.drain(..) {
@@ -224,17 +225,13 @@ mod tests {
     use crate::payload::{ControlTag, PayloadKind, to_pod};
     use crate::symbol_table::SymbolTable;
     use datamancer_core::{
-        AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
+        Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
     };
 
     fn trade(symbol: &str, seq: u64) -> MarketEvent {
         let ts = i64::try_from(seq).unwrap();
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(
-                ProviderId::from_static("alpaca"),
-                AssetClass::Crypto,
-                symbol,
-            ),
+            instrument: Instrument::new(ProviderId::from_static("alpaca"), symbol).unwrap(),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts + 1),
             seq: Seq(seq),
@@ -250,7 +247,7 @@ mod tests {
     fn an_unknown_control_tag_is_skipped_not_fatal() {
         let mut table = SymbolTable::new();
         let mut buffer = HoldBuffer::new();
-        let mut unknown = to_pod(&trade("BTC/USD", 1), &mut table).unwrap().unwrap();
+        let mut unknown = to_pod(&trade("BTC/USD", 1), &mut table).unwrap();
         unknown.kind = PayloadKind::Control as u8;
         unknown.control_tag = ControlTag::MarketDataState as u8 + 1;
         let announcement = table.announcement(unknown.symbol).unwrap();
@@ -262,7 +259,7 @@ mod tests {
         );
         assert_eq!(buffer.held_len(), 0, "nor is it held");
         let next = trade("BTC/USD", 2);
-        let pod = to_pod(&next, &mut table).unwrap().unwrap();
+        let pod = to_pod(&next, &mut table).unwrap();
         assert_eq!(buffer.offer(pod), vec![next], "the stream goes on");
     }
 
@@ -270,7 +267,7 @@ mod tests {
     fn data_before_announcement_resolves() {
         let mut table = SymbolTable::new();
         let ev = trade("BTC/USD", 5);
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         let announcement = table.announcement(pod.symbol).unwrap();
 
         let mut buffer = HoldBuffer::new();
@@ -289,7 +286,7 @@ mod tests {
     fn announcement_first_resolves_immediately() {
         let mut table = SymbolTable::new();
         let ev = trade("ETH/USD", 1);
-        let pod = to_pod(&ev, &mut table).unwrap().unwrap();
+        let pod = to_pod(&ev, &mut table).unwrap();
         let announcement = table.announcement(pod.symbol).unwrap();
 
         let mut buffer = HoldBuffer::new();
@@ -303,8 +300,8 @@ mod tests {
         let mut table = SymbolTable::new();
         let e0 = trade("BTC/USD", 0);
         let e1 = trade("BTC/USD", 1);
-        let p0 = to_pod(&e0, &mut table).unwrap().unwrap();
-        let p1 = to_pod(&e1, &mut table).unwrap().unwrap();
+        let p0 = to_pod(&e0, &mut table).unwrap();
+        let p1 = to_pod(&e1, &mut table).unwrap();
         let announcement = table.announcement(p0.symbol).unwrap();
 
         let mut buffer = HoldBuffer::new();

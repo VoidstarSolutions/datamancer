@@ -28,16 +28,21 @@ mod sessions;
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// A `yahoo` instrument from a test's literal symbol.
+fn yahoo_instrument(symbol: &'static str) -> Instrument {
+    Instrument::from_static(PROVIDER_ID, symbol)
+}
+
 fn aapl() -> Instrument {
-    yahoo_instrument(AssetClass::Equity, "AAPL")
+    yahoo_instrument("AAPL")
 }
 
 fn spy() -> Instrument {
-    yahoo_instrument(AssetClass::Etf, "SPY")
+    yahoo_instrument("SPY")
 }
 
 fn btc() -> Instrument {
-    yahoo_instrument(AssetClass::Crypto, "BTC-USD")
+    yahoo_instrument("BTC-USD")
 }
 
 /// `body` decoded, its bars as live polling sends them at [`PINNED_NOW`].
@@ -160,11 +165,32 @@ fn open(body: impl AsRef<[u8]>) -> Vec<u8> {
     with_session(body, 1_000_000_000, 4_000_000_000)
 }
 
+/// `body` as Yahoo would answer it for `symbol`: Yahoo names the symbol it
+/// answered for, and the provider serves only an answer naming the symbol
+/// asked.
+fn answered_for(body: impl AsRef<[u8]>, symbol: &str) -> Vec<u8> {
+    edited(body, |result| {
+        result["meta"]["symbol"] = symbol.into();
+    })
+}
+
 /// `body` with its `instrumentType` set to `kind`.
 fn with_instrument_type(body: impl AsRef<[u8]>, kind: &str) -> Vec<u8> {
     edited(body, |result| {
         result["meta"]["instrumentType"] = kind.into();
     })
+}
+
+/// Whether `err` is the refusal of `asked`, a symbol Yahoo answered for
+/// under its own spelling `answered`.
+fn is_spelling_refusal(err: &Error, asked: &str, answered: &str) -> bool {
+    matches!(
+        err,
+        Error::Provider { provider, message }
+            if provider == &PROVIDER_ID
+                && message.contains(&format!("`{asked}`"))
+                && message.contains(&format!("`{answered}`"))
+    )
 }
 
 /// A session's handle and the receiving end of its sink.
@@ -274,7 +300,7 @@ fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
                 subscription: Some(sub),
                 ..
             }) => {
-                assert_eq!(provider, PROVIDER_ID);
+                assert_eq!(provider, &PROVIDER_ID);
                 assert_eq!(sub.kind, DAILY);
                 Some((sub.instrument.symbol().to_string(), message.clone()))
             }

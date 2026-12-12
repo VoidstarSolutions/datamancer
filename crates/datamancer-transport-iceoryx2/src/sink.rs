@@ -217,8 +217,9 @@ impl Iceoryx2DataSink {
     }
 
     /// Convert to POD (interning + announce-if-new), then publish on the data
-    /// plane. Returns `Ok(true)` if delivered (or deliberately suppressed),
-    /// `Ok(false)` if the transport refused it (caller should buffer).
+    /// plane. Returns `Ok(true)` if delivered or deliberately suppressed (a
+    /// connection-scoped control), `Ok(false)` if the transport refused it
+    /// (caller should buffer).
     ///
     /// While a subscriber is connected and refuses the sample because its
     /// queue is full, the same sample is sent again after a sleep that starts
@@ -239,9 +240,7 @@ impl Iceoryx2DataSink {
     ) -> Result<bool> {
         let (pod, pending_announcement) = {
             let mut state = self.state.lock().expect("sink state poisoned");
-            let Some(pod) = to_pod(ev, &mut state.table)
-                .map_err(|e| TransportError::Interning(e.to_string()))?
-            else {
+            let Some(pod) = to_pod(ev, &mut state.table) else {
                 // `to_pod` returns `None` for two reasons, which must not be
                 // conflated. A `Control` is *intentional* suppression
                 // (connection-scoped controls ride the diagnostics plane) —
@@ -354,13 +353,14 @@ mod tests {
     use std::sync::Mutex;
 
     use datamancer_core::{
-        AssetClass, EventSink, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq,
+        EventSink, Instrument, MarketEvent, ParseInstrumentError, Price, ProviderId, Quantity, Seq,
         Timestamp, Trade,
     };
-    use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
+    use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
     use super::Iceoryx2DataSink;
-    use crate::{DataServiceName, DataSubscriber, Polled, ServicePrefix};
+    use crate::symbol_table::{SymbolAnnouncement, SymbolDecodeError, SymbolId};
+    use crate::{DataServiceName, DataSubscriber, Polled, ServicePrefix, TransportError};
 
     /// The `seq` of each trade one poll of an open service returned.
     fn trade_seqs(subscriber: &mut DataSubscriber) -> Vec<u64> {
@@ -379,13 +379,56 @@ mod tests {
     fn trade(seq: u64) -> MarketEvent {
         let ts = i64::try_from(seq).expect("small");
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL"),
+            instrument: Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
             seq: Seq(seq),
             price: Price(100),
             size: Quantity::from_raw(1),
         })
+    }
+
+    /// A sink on a service of its own, named after `test`, and a subscriber
+    /// to it.
+    fn sink_and_subscriber(
+        node: &Node<ipc_threadsafe::Service>,
+        test: &str,
+    ) -> (Iceoryx2DataSink, DataSubscriber) {
+        let prefix = ServicePrefix::new(test)
+            .expect("prefix")
+            .boot_scoped(0, std::process::id())
+            .expect("fits");
+        let sink = Iceoryx2DataSink::new(node, DataServiceName::new(&prefix, 1)).expect("sink");
+        let subscriber = DataSubscriber::open(node, sink.data_service_name()).expect("open");
+        (sink, subscriber)
+    }
+
+    /// A poll that fails on a malformed announcement keeps the data it
+    /// drained: the next poll returns it. No sink sends such an
+    /// announcement, so the test sends one on the sink's service directly.
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_poll_that_fails_on_an_announcement_keeps_the_data_it_drained() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-malformed-test");
+        sink.publish(trade(0)).await;
+        // Text with no `:` is not an instrument key.
+        sink.send_announcement(SymbolAnnouncement::from_raw(SymbolId(1), b"p-BAD"))
+            .expect("send");
+
+        let failed = subscriber.poll();
+        assert!(
+            matches!(
+                failed,
+                Err(TransportError::Announcement(SymbolDecodeError::InvalidKey(
+                    ParseInstrumentError::MissingSeparator
+                )))
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(trade_seqs(&mut subscriber), vec![0]);
     }
 
     /// A subscriber that attaches between a sample's first send and the

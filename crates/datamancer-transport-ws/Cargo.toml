@@ -10,7 +10,10 @@ datamancer-core = { path = "../datamancer-core", version = "0.11.1" }
 async-trait = "0.1"
 futures = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# raw_value: decode reads a `type` value as its raw text, so no value of
+# valid JSON (deeply nested, or a number past f64) fails the read.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = "0.29.0"
 

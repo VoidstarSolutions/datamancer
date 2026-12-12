@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
-    Adjustment, CredentialsSource, Datamancer, Instrument, LiveScope, PersistenceOptions,
-    ProviderId, Timestamp,
+    Adjustment, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
+    PersistenceOptions, ProviderId, Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
@@ -230,7 +230,9 @@ pub struct SessionConfig {
     #[serde(default = "default_resume_buffer")]
     pub resume_buffer_events: usize,
     #[serde(default)]
-    pub adjustment: AdjustmentCfg,
+    /// Corporate-action adjustment for history, spelled as core's text
+    /// ([`Adjustment::as_str`]).
+    pub adjustment: Adjustment,
     /// Cache policy for daemon-served historical queries. Queries carry no
     /// per-request persistence selector — this is the daemon's policy for all
     /// of them.
@@ -245,7 +247,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_buffer_events: default_resume_buffer(),
-            adjustment: AdjustmentCfg::default(),
+            adjustment: Adjustment::default(),
             query_persistence: default_query_persistence(),
             max_backfill_days: default_max_backfill_days(),
         }
@@ -262,30 +264,6 @@ const fn default_resume_buffer() -> usize {
 
 const fn default_query_persistence() -> PersistenceCfg {
     PersistenceCfg::Cached
-}
-
-/// Corporate-action adjustment mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdjustmentCfg {
-    Raw,
-    Split,
-    Dividend,
-    SpinOff,
-    #[default]
-    All,
-}
-
-impl From<AdjustmentCfg> for Adjustment {
-    fn from(value: AdjustmentCfg) -> Self {
-        match value {
-            AdjustmentCfg::Raw => Adjustment::Raw,
-            AdjustmentCfg::Split => Adjustment::Split,
-            AdjustmentCfg::Dividend => Adjustment::Dividend,
-            AdjustmentCfg::SpinOff => Adjustment::SpinOff,
-            AdjustmentCfg::All => Adjustment::All,
-        }
-    }
 }
 
 /// Control surface + iceoryx2 naming.
@@ -507,13 +485,16 @@ const fn default_ws_keepalive() -> u64 {
 }
 
 /// A boot-time authoritative session held as a lifecycle anchor.
+///
+/// Its TOML form spells the instrument as flat `provider` and `symbol` keys;
+/// loading checks the symbol as [`Instrument::new`] does and refuses any
+/// unknown key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StartupSession {
-    pub provider: String,
-    pub asset_class: AssetClassCfg,
-    pub symbol: String,
-    pub kind: EventKindCfg,
+    /// The anchored instrument.
+    #[serde(flatten)]
+    pub instrument: Instrument,
+    pub kind: EventKind,
     #[serde(default)]
     pub scope: ScopeName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,9 +509,12 @@ pub struct StartupSession {
     /// `false` (default) is refcount-driven warmth.
     #[serde(default)]
     pub always_on: bool,
+    #[serde(flatten)]
+    no_other_keys: NoOtherKeys,
 }
 
-pub use datamancer_client::spec::{AssetClassCfg, EventKindCfg, PersistenceCfg};
+use datamancer_client::spec::NoOtherKeys;
+pub use datamancer_client::spec::PersistenceCfg;
 
 /// Map a persistence preset to the library [`PersistenceOptions`]. Lives here
 /// (not on the moved enum) because the target type is the orchestrator's.
@@ -567,16 +551,6 @@ pub fn resolve_query_persistence(config: &Config) -> PersistenceOptions {
 }
 
 impl StartupSession {
-    /// The resolved [`Instrument`] for this anchor.
-    #[must_use]
-    pub fn instrument(&self) -> Instrument {
-        Instrument::new(
-            ProviderId::new(self.provider.clone()),
-            self.asset_class.into(),
-            self.symbol.clone(),
-        )
-    }
-
     /// Resolve the [`LiveScope`], rejecting `live_backfill` without
     /// `backfill_from` or with a `seed`, `live` with a `backfill_from`, and an
     /// unparseable timestamp.
@@ -593,16 +567,13 @@ impl StartupSession {
                 parse_rfc3339_nanos(raw).ok_or_else(|| {
                     DaemonError::ConfigInvalid(format!(
                         "startup_session {} backfill_from {raw:?} is not an RFC3339 timestamp",
-                        self.symbol
+                        self.instrument
                     ))
                 })
             })
             .transpose()?;
         LiveScope::from_parts(self.scope, backfill_from, self.seed).map_err(|e| {
-            DaemonError::ConfigInvalid(format!(
-                "startup_session {}/{}: {e}",
-                self.symbol, self.provider
-            ))
+            DaemonError::ConfigInvalid(format!("startup_session {}: {e}", self.instrument))
         })
     }
 }
@@ -692,7 +663,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 /// per entry (cycle-3 revision: fixed compiled-in set, runtime
 /// enable/disable).
 #[must_use]
-pub fn compiled_provider_ids() -> Vec<&'static str> {
+pub fn compiled_provider_ids() -> Vec<ProviderId> {
     entries(&ProviderConfig::default())
         .iter()
         .map(|e| e.id())
@@ -750,23 +721,29 @@ impl Config {
         }
         let compiled = compiled_provider_ids();
         for s in &self.startup_session {
-            if !compiled.contains(&s.provider.as_str()) {
+            if !compiled.contains(s.instrument.provider()) {
                 return Err(DaemonError::ConfigInvalid(format!(
-                    "startup_session {} names provider {:?}, which is not one of {compiled:?}",
-                    s.symbol, s.provider
+                    "startup_session {} names provider {}, which is not one of {}",
+                    s.instrument,
+                    s.instrument.provider(),
+                    compiled
+                        .iter()
+                        .map(ProviderId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )));
             }
             let options = persistence_options(s.persistence);
             if options.uses_cache() && self.cache.is_none() {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} uses a cache persistence preset but no [cache] is configured",
-                    s.symbol
+                    s.instrument
                 )));
             }
             if options.write_tap_log && self.tap_log.is_none() {
                 return Err(DaemonError::ConfigInvalid(format!(
                     "startup_session {} writes the tap log but no [tap_log] is configured",
-                    s.symbol
+                    s.instrument
                 )));
             }
             s.resolve_scope()?;
@@ -854,7 +831,7 @@ impl Config {
     /// exact ids the providers register via `Provider::id()`. This is what
     /// the credential hub seeds its per-provider watch channels from.
     #[must_use]
-    pub fn configured_providers(&self) -> Vec<(&'static str, AccountType)> {
+    pub fn configured_providers(&self) -> Vec<(ProviderId, AccountType)> {
         entries(&self.provider)
             .iter()
             .filter_map(|e| {
@@ -867,7 +844,7 @@ impl Config {
     /// The ids of the providers whose section is present, in the order of the
     /// provider entry list (`provider_entries::entries`).
     #[must_use]
-    pub fn provider_ids(&self) -> Vec<&'static str> {
+    pub fn provider_ids(&self) -> Vec<ProviderId> {
         entries(&self.provider)
             .iter()
             .filter(|e| e.enabled(&self.provider))
@@ -888,7 +865,7 @@ impl Config {
     /// Propagates storage-open and builder errors as [`DaemonError`].
     pub async fn build_runtime(
         self,
-        sources: &HashMap<String, CredentialsSource>,
+        sources: &HashMap<ProviderId, CredentialsSource>,
         seeds: ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
@@ -905,14 +882,14 @@ impl Config {
                     },
                 )?,
             )
-            .adjustment(self.session.adjustment.into());
+            .adjustment(self.session.adjustment);
 
         // Cycle 3: every compiled-in provider is constructed and registered,
         // parked unless its settings watch carries a value. Presence of a
         // `[provider.*]` section is enablement, applied through the watch —
         // not through conditional construction.
         for seed in seeds {
-            let credentials = sources.get(seed.id()).cloned().unwrap_or_default();
+            let credentials = sources.get(&seed.id()).cloned().unwrap_or_default();
             builder = builder.provider(seed.build(credentials));
         }
 
@@ -1020,6 +997,12 @@ account_type = "paper"
 "#;
 
     #[test]
+    fn the_shipped_example_config_loads() {
+        let text = include_str!("../../../datamancerd.toml");
+        Config::parse(text).expect("the repo's example datamancerd.toml must load");
+    }
+
+    #[test]
     fn config_parses_minimal_toml() {
         let config = Config::parse(MINIMAL).expect("parse");
         config.validate().expect("validate");
@@ -1123,43 +1106,28 @@ account_type = "paper"
         storage_to_tap_config(&cfg).expect("tap config resolves without explicit path");
     }
 
-    /// Pins the `EventKindCfg` wire form consumed by the `/config` settings
-    /// page's JS `KINDS` constant (`crates/datamancerd/src/web/settings.rs`):
-    /// `snake_case` does **not** insert an underscore before a leading digit.
+    /// The page's JS `KINDS` constant (`crates/datamancerd/src/web/settings.rs`)
+    /// lists core's kind text; a startup session reads exactly that text.
     #[test]
-    fn event_kind_wire_values() {
+    fn a_startup_session_kind_reads_core_text() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca"
+symbol = "AAPL"
+kind = "bar5m"
+"#;
+        let config = Config::parse(text).expect("parse");
         assert_eq!(
-            serde_json::to_string(&EventKindCfg::Trade).unwrap(),
-            "\"trade\""
+            config.startup_session[0].kind,
+            EventKind::Bar(BarInterval::FiveMinute)
         );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Quote).unwrap(),
-            "\"quote\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1s).unwrap(),
-            "\"bar1s\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1m).unwrap(),
-            "\"bar1m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar5m).unwrap(),
-            "\"bar5m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar15m).unwrap(),
-            "\"bar15m\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1h).unwrap(),
-            "\"bar1h\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EventKindCfg::Bar1d).unwrap(),
-            "\"bar1d\""
-        );
+        for kind in EventKind::enumerate() {
+            let text = kind.to_string();
+            assert!(
+                crate::web::settings::JS.contains(&format!("'{text}'")),
+                "{text} is not offered by the settings page"
+            );
+        }
     }
 
     #[test]
@@ -1363,7 +1331,6 @@ venue = "us"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live"
@@ -1385,7 +1352,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 persistence = "tap_only"
@@ -1406,7 +1372,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1459,16 +1424,122 @@ backfill_from = "2200-01-01T00:00:00Z"
     fn config_rejects_a_startup_session_naming_an_unknown_provider() {
         let text = r#"
 [[startup_session]]
-provider = "alpaca_crypto"
-asset_class = "crypto"
+provider = "nosuch"
 symbol = "BTC/USD"
 kind = "trade"
 "#;
         let config = Config::parse(text).expect("parse");
         match config.validate().expect_err("must reject") {
-            DaemonError::ConfigInvalid(m) => assert!(m.contains("alpaca_crypto"), "{m}"),
+            DaemonError::ConfigInvalid(m) => assert!(m.contains("nosuch"), "{m}"),
             other => panic!("wrong error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_session_adjustment_reads_core_text() {
+        let config = Config::parse("[session]\nadjustment = \"spinoff\"\n").expect("parse");
+        assert_eq!(config.session.adjustment, Adjustment::SpinOff);
+        let err = Config::parse("[session]\nadjustment = \"spin_off\"\n")
+            .expect_err("the old spelling is refused");
+        assert!(err.to_string().contains("spin_off"), "{err}");
+    }
+
+    #[test]
+    fn a_startup_session_with_asset_class_fails_to_load() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca-crypto"
+asset_class = "crypto"
+symbol = "BTC/USD"
+kind = "trade"
+"#;
+        let err = Config::parse(text).expect_err("asset_class is no longer a startup_session key");
+        assert!(err.to_string().contains("asset_class"), "{err}");
+    }
+
+    #[test]
+    fn config_refuses_a_startup_session_with_a_malformed_symbol() {
+        for symbol in ["", " BTC/USD", "BTC/USD "] {
+            let text = format!(
+                "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = {symbol:?}\nkind = \"trade\"\n"
+            );
+            let err = Config::parse(&text).expect_err("a malformed symbol fails to load");
+            assert!(err.to_string().contains("symbol"), "{symbol:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_startup_session_holds_its_instrument() {
+        let text = "[[startup_session]]\nprovider = \"alpaca-crypto\"\nsymbol = \"BTC/USD\"\nkind = \"trade\"\n";
+        let config = Config::parse(text).unwrap();
+        assert_eq!(
+            config.startup_session[0].instrument,
+            Instrument::from_static(
+                datamancer::ProviderId::from_static("alpaca-crypto"),
+                "BTC/USD"
+            )
+        );
+    }
+
+    #[test]
+    fn startup_session_errors_name_the_instrument_by_its_key() {
+        let session = |provider: &str, extra: &str| {
+            format!(
+                "[provider.alpaca_crypto]\naccount_type = \"paper\"\n\n\
+                 [[startup_session]]\nprovider = \"{provider}\"\nsymbol = \"BTC/USD\"\n\
+                 kind = \"trade\"\n{extra}"
+            )
+        };
+        for (text, key) in [
+            (session("nope", ""), "nope:BTC/USD"),
+            (
+                session("alpaca-crypto", "persistence = \"cached\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session("alpaca-crypto", "persistence = \"tap_only\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session("alpaca-crypto", "backfill_from = \"yesterday\"\n"),
+                "alpaca-crypto:BTC/USD",
+            ),
+            (
+                session(
+                    "alpaca-crypto",
+                    "scope = \"live\"\nbackfill_from = \"2026-01-01T00:00:00Z\"\n",
+                ),
+                "alpaca-crypto:BTC/USD",
+            ),
+        ] {
+            let err = Config::parse(&text)
+                .expect("parse")
+                .validate()
+                .expect_err("refused");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("startup_session {key}")), "{msg}");
+        }
+        let err = Config::parse(&session("nope", ""))
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("names provider nope, which is not one of alpaca"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn config_refuses_a_startup_session_with_a_malformed_provider_id() {
+        let text = r#"
+[[startup_session]]
+provider = "alpaca_crypto"
+symbol = "BTC/USD"
+kind = "trade"
+"#;
+        let err = Config::parse(text).expect_err("a malformed provider id fails to parse");
+        assert!(err.to_string().contains("alpaca_crypto"), "{err}");
     }
 
     #[test]
@@ -1479,7 +1550,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live"
@@ -1502,7 +1572,7 @@ backfill_from = "2024-01-01T00:00:00Z"
         let session = |seed: &str| {
             let text = format!(
                 "[provider.alpaca_crypto]\naccount_type = \"paper\"\n\n\
-                 [[startup_session]]\nprovider = \"alpaca-crypto\"\nasset_class = \"crypto\"\n\
+                 [[startup_session]]\nprovider = \"alpaca-crypto\"\n\
                  symbol = \"BTC/USD\"\nkind = \"trade\"\n{seed}"
             );
             let config = Config::parse(&text).expect("parse");
@@ -1526,7 +1596,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1548,7 +1617,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1590,20 +1658,6 @@ scope = "live_backfill"
     }
 
     #[test]
-    fn event_kind_maps() {
-        assert_eq!(EventKind::from(EventKindCfg::Trade), EventKind::Trade);
-        assert_eq!(EventKind::from(EventKindCfg::Quote), EventKind::Quote);
-        assert_eq!(
-            EventKind::from(EventKindCfg::Bar1m),
-            EventKind::Bar(BarInterval::OneMinute)
-        );
-        assert_eq!(
-            EventKind::from(EventKindCfg::Bar1d),
-            EventKind::Bar(BarInterval::OneDay)
-        );
-    }
-
-    #[test]
     fn startup_session_resolves_scope_and_instrument() {
         let text = r#"
 [provider.alpaca_crypto]
@@ -1611,7 +1665,6 @@ account_type = "paper"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -1621,7 +1674,7 @@ persistence = "none"
         let config = Config::parse(text).expect("parse");
         config.validate().expect("validate");
         let s = &config.startup_session[0];
-        let inst = s.instrument();
+        let inst = s.instrument.clone();
         assert_eq!(inst.symbol(), "BTC/USD");
         assert_eq!(inst.provider().as_str(), "alpaca-crypto");
         // 2026-06-01T00:00:00Z in epoch nanos.
@@ -1747,7 +1800,6 @@ format = "json"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"

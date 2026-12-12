@@ -10,11 +10,11 @@
 
 use std::marker::PhantomData;
 
-use datamancer::CredentialsSource;
 use datamancer::providers::{
     AccountType, AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings,
     AlpacaProvider, AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
+use datamancer::{CredentialsSource, ProviderId};
 use tokio::sync::watch;
 
 use crate::config::{AlpacaCryptoSection, AlpacaSection, ProviderConfig};
@@ -23,7 +23,7 @@ use crate::error::Result;
 /// One compiled-in provider, described at the type level.
 pub(crate) trait DaemonProvider: 'static {
     /// The id the provider registers via `Provider::id()`.
-    const ID: &'static str;
+    const ID: ProviderId;
     /// The provider's `[provider.*]` config section.
     type Section: serde::de::DeserializeOwned;
     /// The runtime settings the provider is built from.
@@ -65,7 +65,7 @@ pub(crate) trait DaemonProvider: 'static {
 /// Object-safe view of a [`DaemonProvider`] for the entry list.
 pub(crate) trait ProviderEntry: Send + Sync {
     /// The provider id.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> ProviderId;
     /// Whether the provider's section is present.
     fn enabled(&self, p: &ProviderConfig) -> bool;
     /// The env-fallback account type, when the section is present and the
@@ -98,7 +98,7 @@ pub(crate) trait ProviderEntry: Send + Sync {
 pub(crate) trait SettingsSlot: Send + Sync {
     /// The provider id (the hub looks slots up by it in tests).
     #[cfg(test)]
-    fn id(&self) -> &'static str;
+    fn id(&self) -> ProviderId;
     /// Push the provider's settings from `p` (or `None` when its section is
     /// absent) when they differ from the watch's value; an equal value wakes
     /// no receiver.
@@ -115,7 +115,7 @@ pub(crate) trait SettingsSlot: Send + Sync {
 /// The runtime's end of one provider's settings watch, consumed to build it.
 pub(crate) trait ProviderSeed: Send {
     /// The provider id.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> ProviderId;
     /// Build the provider on its watch and `credentials`.
     fn build(self: Box<Self>, credentials: CredentialsSource) -> Box<dyn datamancer::Provider>;
 }
@@ -144,7 +144,7 @@ pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, Provider
 pub(crate) struct AlpacaEntry;
 
 impl DaemonProvider for AlpacaEntry {
-    const ID: &'static str = alpaca::PROVIDER_ID;
+    const ID: ProviderId = alpaca::PROVIDER_ID;
     type Section = AlpacaSection;
     type Settings = AlpacaSettings;
 
@@ -183,7 +183,7 @@ impl DaemonProvider for AlpacaEntry {
 pub(crate) struct AlpacaCryptoEntry;
 
 impl DaemonProvider for AlpacaCryptoEntry {
-    const ID: &'static str = alpaca_crypto::PROVIDER_ID;
+    const ID: ProviderId = alpaca_crypto::PROVIDER_ID;
     type Section = AlpacaCryptoSection;
     type Settings = AlpacaCryptoSettings;
 
@@ -222,7 +222,7 @@ impl DaemonProvider for AlpacaCryptoEntry {
 struct Entry<P>(PhantomData<fn() -> P>);
 
 impl<P: DaemonProvider> ProviderEntry for Entry<P> {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> ProviderId {
         P::ID
     }
 
@@ -273,7 +273,7 @@ struct Slot<P: DaemonProvider> {
 
 impl<P: DaemonProvider> SettingsSlot for Slot<P> {
     #[cfg(test)]
-    fn id(&self) -> &'static str {
+    fn id(&self) -> ProviderId {
         P::ID
     }
 
@@ -308,7 +308,7 @@ struct Seed<P: DaemonProvider> {
 }
 
 impl<P: DaemonProvider> ProviderSeed for Seed<P> {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> ProviderId {
         P::ID
     }
 
@@ -318,8 +318,8 @@ impl<P: DaemonProvider> ProviderSeed for Seed<P> {
 }
 
 /// The entry for provider `id`, if one is compiled in.
-pub(crate) fn find(p: &ProviderConfig, id: &str) -> Option<Box<dyn ProviderEntry>> {
-    entries(p).into_iter().find(|e| e.id() == id)
+pub(crate) fn find(p: &ProviderConfig, id: &ProviderId) -> Option<Box<dyn ProviderEntry>> {
+    entries(p).into_iter().find(|e| e.id() == *id)
 }
 
 /// Tie one list element to its field's type.

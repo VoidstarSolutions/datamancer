@@ -207,10 +207,9 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
 
     // Subscribe to the same (provider, symbol, kind) the existing e2e tests
     // use against the real paper-crypto feed.
-    let spec: SubscriptionSpec = serde_json::from_str(
-        r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
-    )
-    .unwrap();
+    let spec: SubscriptionSpec =
+        serde_json::from_str(r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#)
+            .unwrap();
     client.subscribe(&spec).await.expect("subscribe");
 
     // An event arrives with the timestamp triple verbatim. This is a REAL
@@ -260,10 +259,9 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
         other => panic!("expected duplicate_subscription, got {other:?}"),
     }
 
-    let unspec: UnsubscribeSpec = serde_json::from_str(
-        r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
-    )
-    .unwrap();
+    let unspec: UnsubscribeSpec =
+        serde_json::from_str(r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#)
+            .unwrap();
     client.unsubscribe(&unspec).await.expect("unsubscribe");
 
     // Graceful close: terminal SessionClosing, then the stream ends. Bounded
@@ -309,10 +307,10 @@ async fn ws_client_passes_the_exercise() {
     let daemon = spawn_daemon(dir.path(), 19021).await;
 
     exercise::<datamancer_client::ws::WsClient>(
-        datamancer_client::ws::WsConfig {
-            url: daemon.ws_url(),
-            auth_token: None,
-            event_buffer: 256,
+        {
+            let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url());
+            config.event_buffer = 256;
+            config
         },
         false,
     )
@@ -327,11 +325,14 @@ async fn iceoryx2_client_passes_the_exercise() {
     let daemon = spawn_daemon(dir.path(), 19022).await;
 
     exercise::<datamancer_client::iceoryx2::Iceoryx2Client>(
-        datamancer_client::iceoryx2::Iceoryx2Config {
-            control_socket: daemon.uds_path(),
-            client_name: "exercise-iceoryx2".to_string(),
-            poll_interval: Duration::from_millis(5),
-            event_buffer: 256,
+        {
+            let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(
+                daemon.uds_path(),
+                "exercise-iceoryx2",
+            );
+            config.poll_interval = Duration::from_millis(5);
+            config.event_buffer = 256;
+            config
         },
         true,
     )

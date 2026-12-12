@@ -491,7 +491,8 @@ mod tests {
             "hot-only edit must not require restart"
         );
         assert_ne!(
-            hub.slot_applied("alpaca").as_deref(),
+            hub.slot_applied(&datamancer::providers::alpaca::PROVIDER_ID)
+                .as_deref(),
             Some("None"),
             "hot edit applies live"
         );

@@ -6,7 +6,8 @@
 //! `max_concurrent_backfills`, a stalled query's slot and the daemon
 //! answering behind it, the daemon answering while a subscribe waits for a
 //! cold provider, a client's stream ending when its daemon is killed or shut
-//! down, and, with feature `ws`, the backfill seam over WS. The
+//! down, and, with feature `ws`, the backfill seam over WS and
+//! `capabilities` asked by instrument over both transports. The
 //! daemon runs with `[provider.scripted]` as its only provider, a credential
 //! store in the test's tempdir, and no `ALPACA_*` variables, so the suite
 //! needs no network and no credentials.
@@ -158,7 +159,7 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
     let from = now_nanos() - 60_000_000_000;
     let subscribed_at = now_nanos();
     let reply = first.request(&format!(
-        r#"{{"op":"subscribe","client":"backfill-1","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+        r#"{{"op":"subscribe","client":"backfill-1","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
     ));
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
     assert_eq!(reply["scope"], "live_backfill", "{reply}");
@@ -176,7 +177,7 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
     let mut second = Conn::connect(daemon.socket());
     let _second_subscriber = second.open_client("live-2", &node);
     let reply = second.request(
-        r#"{"op":"subscribe","client":"live-2","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
+        r#"{"op":"subscribe","client":"live-2","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
     );
     assert_eq!(reply["ok"], true, "second subscribe rejected: {reply}");
     assert_eq!(reply["scope"], "live_backfill", "{reply}");
@@ -279,7 +280,7 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
     let from = now_nanos() - 60_000_000_000;
     let subscribed_at = now_nanos();
     let reply = conn.request(&format!(
-        r#"{{"op":"subscribe","client":"cold","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+        r#"{{"op":"subscribe","client":"cold","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
     ));
     let replied_at = now_nanos();
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
@@ -359,7 +360,7 @@ fn subscribe_live_seeds_from_the_latest_knob() {
         let mut conn = Conn::connect(daemon.socket());
         let mut subscriber = conn.open_client("seeded", &node);
         let reply = conn.request(
-            r#"{"op":"subscribe","client":"seeded","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
+            r#"{"op":"subscribe","client":"seeded","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
         );
         assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
         assert_eq!(reply["scope"], "live", "{reply}");
@@ -387,7 +388,7 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
     let mut unseeded = Conn::connect(daemon.socket());
     let mut unseeded_sub = unseeded.open_client("unseeded", &node);
     let reply = unseeded.request(
-        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","seed":false}"#,
+        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live","seed":false}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["scope"], "live", "{reply}");
@@ -396,7 +397,7 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
     let mut joiner = Conn::connect(daemon.socket());
     let _joiner_sub = joiner.open_client("joiner", &node);
     let reply = joiner.request(
-        r#"{"op":"subscribe","client":"joiner","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","seed":true}"#,
+        r#"{"op":"subscribe","client":"joiner","provider":"scripted","symbol":"AAPL","kind":"trade","seed":true}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["joined"], true, "{reply}");
@@ -411,7 +412,7 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
     let mut seeded = Conn::connect(daemon.socket());
     let mut seeded_sub = seeded.open_client("seeded", &node);
     let reply = seeded.request(
-        r#"{"op":"subscribe","client":"seeded","provider":"scripted","asset_class":"equity","symbol":"MSFT","kind":"trade","seed":true}"#,
+        r#"{"op":"subscribe","client":"seeded","provider":"scripted","symbol":"MSFT","kind":"trade","seed":true}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
@@ -444,7 +445,7 @@ fn a_seed_false_joiner_of_a_seeding_anchor_starts_at_a_live_print() {
     let daemon = spawn_scripted_daemon(
         dir.path(),
         "latest = true\nlatest_delay_ms = 5000\nlive_interval_ms = 8000\n",
-        "[[startup_session]]\nprovider = \"scripted\"\nasset_class = \"equity\"\nsymbol = \"AAPL\"\nkind = \"trade\"\nalways_on = true\n",
+        "[[startup_session]]\nprovider = \"scripted\"\nsymbol = \"AAPL\"\nkind = \"trade\"\nalways_on = true\n",
     );
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
@@ -452,7 +453,7 @@ fn a_seed_false_joiner_of_a_seeding_anchor_starts_at_a_live_print() {
     let mut conn = Conn::connect(daemon.socket());
     let mut subscriber = conn.open_client("unseeded", &node);
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","seed":false}"#,
+        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["joined"], true, "{reply}");
@@ -483,7 +484,7 @@ fn open_client_subscriptions_carry_seed_false_to_the_session() {
 
     let mut opener = Conn::connect(daemon.socket());
     let reply = opener.request(
-        r#"{"op":"open-client","client":"opener","subscriptions":[{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","seed":false}]}"#,
+        r#"{"op":"open-client","client":"opener","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}]}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     let service: datamancer::transport::DataServiceName = reply["service"]
@@ -502,7 +503,7 @@ fn open_client_subscriptions_carry_seed_false_to_the_session() {
     let mut joiner = Conn::connect(daemon.socket());
     let _joiner_sub = joiner.open_client("joiner", &node);
     let reply = joiner.request(
-        r#"{"op":"subscribe","client":"joiner","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
+        r#"{"op":"subscribe","client":"joiner","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["joined"], true, "{reply}");
@@ -527,7 +528,7 @@ fn subscribe_refuses_an_unowned_id_and_a_disabled_provider() {
         ("alpaca", "provider_disabled"),
     ] {
         let reply = conn.request(&format!(
-            r#"{{"op":"subscribe","client":"refused","provider":"{provider}","asset_class":"equity","symbol":"AAPL","kind":"trade"}}"#
+            r#"{{"op":"subscribe","client":"refused","provider":"{provider}","symbol":"AAPL","kind":"trade"}}"#
         ));
         assert_eq!(reply["ok"], false, "{reply}");
         assert_eq!(reply["code"], code, "{reply}");
@@ -548,7 +549,7 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
     let _subscriber = conn.open_client("aged", &node);
 
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"aged","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
+        r#"{"op":"subscribe","client":"aged","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
     );
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "backfill_too_old", "{reply}");
@@ -557,7 +558,7 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
 /// An `open-query` request for `symbol`'s trades over a fixed window.
 fn trade_query(symbol: &str) -> String {
     format!(
-        r#"{{"op":"open-query","provider":"scripted","asset_class":"equity","symbol":"{symbol}","kind":"trade","from":1000000000,"to":2000000000}}"#
+        r#"{{"op":"open-query","provider":"scripted","symbol":"{symbol}","kind":"trade","from":1000000000,"to":2000000000}}"#
     )
 }
 
@@ -974,11 +975,8 @@ async fn connect_ws(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let config = WsConfig {
-            url: format!("ws://127.0.0.1:{port}/"),
-            auth_token: None,
-            event_buffer: 256,
-        };
+        let mut config = WsConfig::new(format!("ws://127.0.0.1:{port}/"));
+        config.event_buffer = 256;
         match WsClient::connect(config).await {
             Ok(connected) => return connected,
             Err(_) if Instant::now() < deadline => {
@@ -997,9 +995,7 @@ async fn connect_ws(
 #[cfg(feature = "ws")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
-    use datamancer::{
-        AssetClass, EventKind, Instrument, LiveScope, ProviderId, Subscribed, Timestamp,
-    };
+    use datamancer::{EventKind, Instrument, LiveScope, ProviderId, Subscribed, Timestamp};
     use datamancer_client::Client as _;
     use datamancer_client::spec::SubscriptionSpec;
 
@@ -1011,12 +1007,8 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         "history_prints = 3\nhistory_delay_ms = 200\nlive_interval_ms = 50\n",
         &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
     );
-    let instrument = Instrument::new(
-        ProviderId::from_static("scripted"),
-        AssetClass::Equity,
-        "AAPL",
-    );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let from = Timestamp(now_nanos() - 60_000_000_000);
     let backfill = LiveScope::backfill(from);
 
@@ -1045,7 +1037,7 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
 /// Subscribe `client` pure-live to scripted `AAPL` trades on `conn`.
 fn subscribe_aapl(conn: &mut Conn, client: &str) {
     let reply = conn.request(&format!(
-        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}}"#
+        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","symbol":"AAPL","kind":"trade"}}"#
     ));
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
 }
@@ -1300,7 +1292,7 @@ fn spawn_cold_daemon(dir: &Path) -> Daemon {
 /// A `subscribe` of `client` to scripted `symbol` trades.
 fn subscribe_line(client: &str, symbol: &str) -> String {
     format!(
-        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","asset_class":"equity","symbol":"{symbol}","kind":"trade"}}"#
+        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
     )
 }
 
@@ -1438,7 +1430,7 @@ fn open_client_with_a_cold_subscription_leaves_the_actor_answering() {
     let conn = Conn::connect(daemon.socket());
     let open = request_in_background(
         conn,
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}]}"#
+        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
             .to_string(),
     );
     wait_for_subscribes(daemon.socket(), 1);
@@ -1468,7 +1460,7 @@ fn a_client_still_opening_takes_no_other_command() {
     let daemon = spawn_cold_daemon(dir.path());
     let open = request_in_background(
         Conn::connect(daemon.socket()),
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}]}"#
+        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
             .to_string(),
     );
     wait_for_subscribes(daemon.socket(), 1);
@@ -1505,7 +1497,7 @@ fn a_refused_initial_subscription_leaves_no_client() {
     let mut conn = Conn::connect(daemon.socket());
 
     let reply = conn.request(
-        r#"{"op":"open-client","client":"refused","subscriptions":[{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"},{"provider":"nobody","asset_class":"equity","symbol":"AAPL","kind":"trade"}]}"#,
+        r#"{"op":"open-client","client":"refused","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"},{"provider":"nobody","symbol":"AAPL","kind":"trade"}]}"#,
     );
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "unknown_provider", "{reply}");
@@ -1591,7 +1583,7 @@ fn a_client_closed_behind_a_queued_unsubscribe_reports_session_closed() {
     wait_for_subscribes(daemon.socket(), 1);
     let unsubscribe = request_in_background(
         Conn::connect(daemon.socket()),
-        r#"{"op":"unsubscribe","client":"x","provider":"scripted","asset_class":"equity","symbol":"MSFT","kind":"trade"}"#
+        r#"{"op":"unsubscribe","client":"x","provider":"scripted","symbol":"MSFT","kind":"trade"}"#
             .to_string(),
     );
     // Nothing reports an unsubscribe queued behind the subscribe.
@@ -1627,7 +1619,7 @@ fn ping_answers_while_an_unsubscribe_waits_behind_a_cold_subscribe() {
     wait_for_subscribes(daemon.socket(), 1);
     let unsubscribe = request_in_background(
         Conn::connect(daemon.socket()),
-        r#"{"op":"unsubscribe","client":"x","provider":"scripted","asset_class":"equity","symbol":"MSFT","kind":"trade"}"#
+        r#"{"op":"unsubscribe","client":"x","provider":"scripted","symbol":"MSFT","kind":"trade"}"#
             .to_string(),
     );
     std::thread::sleep(Duration::from_millis(300));
@@ -1668,7 +1660,7 @@ fn logged_command(config_path: &Path) -> std::process::Command {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
     use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
-    use datamancer::{AssetClass, EventKind, Instrument, ProviderId, ReplayRequest, TapLog as _};
+    use datamancer::{EventKind, Instrument, ProviderId, ReplayRequest, TapLog as _};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let tap_path = dir.path().join("taplog.db");
@@ -1689,7 +1681,7 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
     let mut conn = Conn::connect(daemon.socket());
     let mut tapped = conn.open_client("tapped", &node);
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"tapped","provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade","persistence":"tap_only"}"#,
+        r#"{"op":"subscribe","client":"tapped","provider":"scripted","symbol":"AAPL","kind":"trade","persistence":"tap_only"}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
@@ -1742,9 +1734,8 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
             let mut events = log
                 .as_replay_source()
                 .open(ReplayRequest {
-                    instruments: vec![Instrument::new(
+                    instruments: vec![Instrument::from_static(
                         ProviderId::from_static("scripted"),
-                        AssetClass::Equity,
                         "AAPL",
                     )],
                     kinds: vec![EventKind::Trade],
@@ -1863,7 +1854,7 @@ fn a_client_closed_during_its_cold_open_ends_with_session_closing() {
     let service = second_client_service(&daemon);
     let open = request_in_background(
         Conn::connect(daemon.socket()),
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}]}"#
+        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
             .to_string(),
     );
     wait_for_subscribes(daemon.socket(), 1);
@@ -1933,7 +1924,7 @@ fn a_connection_eof_leaves_a_client_reopened_under_its_name() {
 #[cfg(feature = "ws")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
-    use datamancer::{AssetClass, EventKind, Instrument, ProviderId};
+    use datamancer::{EventKind, Instrument, ProviderId};
     use datamancer_client::Client as _;
     use datamancer_client::spec::SubscriptionSpec;
 
@@ -1948,12 +1939,8 @@ async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
         &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
         logged_command,
     );
-    let instrument = Instrument::new(
-        ProviderId::from_static("scripted"),
-        AssetClass::Equity,
-        "AAPL",
-    );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let (mut client, _events) = connect_ws(PORT).await;
     let _subscribing = tokio::spawn(async move {
         let _ = client.subscribe(&spec).await;
@@ -1984,7 +1971,7 @@ async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
 #[cfg(feature = "ws")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
-    use datamancer::{AssetClass, EventKind, Instrument, ProviderId};
+    use datamancer::{EventKind, Instrument, ProviderId};
     use datamancer_client::Client as _;
     use datamancer_client::spec::SubscriptionSpec;
 
@@ -2006,12 +1993,8 @@ async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
     let mut conn = Conn::connect(daemon.socket());
     let _subscriber = conn.open_client("idle", &node);
 
-    let instrument = Instrument::new(
-        ProviderId::from_static("scripted"),
-        AssetClass::Equity,
-        "AAPL",
-    );
-    let spec = SubscriptionSpec::new(&instrument, EventKind::Trade).expect("spec");
+    let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
+    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
     let (mut client, _events) = connect_ws(PORT).await;
     let _subscribing = tokio::spawn(async move {
         let _ = client.subscribe(&spec).await;
@@ -2069,7 +2052,7 @@ fn a_third_backfill_waits_for_one_of_two_to_finish() {
     let started = Instant::now();
     for symbol in ["AAPL", "MSFT", "NVDA"] {
         let reply = conn.request(&format!(
-            r#"{{"op":"subscribe","client":"capped","provider":"scripted","asset_class":"equity","symbol":"{symbol}","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+            r#"{{"op":"subscribe","client":"capped","provider":"scripted","symbol":"{symbol}","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
         ));
         assert_eq!(reply["ok"], true, "{symbol} refused: {reply}");
     }
@@ -2149,11 +2132,7 @@ fn ping_during_a_wide_cold_open(count: usize) -> (bool, Option<serde_json::Value
 /// the comma-separated body of an `open-client`'s `subscriptions` array.
 fn trade_subscriptions(count: usize) -> String {
     (0..count)
-        .map(|i| {
-            format!(
-                r#"{{"provider":"scripted","asset_class":"equity","symbol":"S{i}","kind":"trade"}}"#
-            )
-        })
+        .map(|i| format!(r#"{{"provider":"scripted","symbol":"S{i}","kind":"trade"}}"#))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -2315,20 +2294,16 @@ async fn streaming_client(
     use datamancer_client::Client as _;
     use futures::StreamExt as _;
 
-    let (mut client, mut events) = datamancer_client::iceoryx2::Iceoryx2Client::connect(
-        datamancer_client::iceoryx2::Iceoryx2Config {
-            control_socket: daemon.socket().to_path_buf(),
-            client_name: name.to_string(),
-            poll_interval: Duration::from_millis(1),
-            event_buffer: 256,
-        },
-    )
+    let (mut client, mut events) = datamancer_client::iceoryx2::Iceoryx2Client::connect({
+        let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(daemon.socket(), name);
+        config.event_buffer = 256;
+        config
+    })
     .await
     .expect("connect");
-    let spec: datamancer_client::spec::SubscriptionSpec = serde_json::from_str(
-        r#"{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
-    )
-    .expect("spec");
+    let spec: datamancer_client::spec::SubscriptionSpec =
+        serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+            .expect("spec");
     client.subscribe(&spec).await.expect("subscribe");
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.next())
@@ -2389,4 +2364,270 @@ async fn shutdown_ends_a_clients_stream_after_its_session_closing() {
     .await;
     assert!(ended.is_ok(), "the stream outlived the shutdown");
     assert!(saw_closing, "the stream ended without its SessionClosing");
+}
+
+/// The longest symbol `Instrument::new` accepts, all of it outside ASCII:
+/// `MAX_SYMBOL_LEN` bytes of two-byte characters.
+fn longest_non_ascii_symbol() -> String {
+    let symbol = "\u{c4}".repeat(datamancer::Instrument::MAX_SYMBOL_LEN / 2);
+    assert_eq!(symbol.len(), datamancer::Instrument::MAX_SYMBOL_LEN);
+    symbol
+}
+
+/// A non-ASCII symbol and a symbol of `Instrument::MAX_SYMBOL_LEN` bytes
+/// travel the iceoryx2 plane like any other: the subscriber resolves the
+/// instrument and receives its trades, and the client's other subscription
+/// keeps flowing beside it.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_non_ascii_or_longest_symbol_is_delivered_beside_other_subscriptions() {
+    let longest = longest_non_ascii_symbol();
+    for symbol in ["\u{c4}APL", longest.as_str()] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = spawn_scripted_daemon(dir.path(), "live_interval_ms = 20\n", "");
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("iceoryx2 node");
+        let mut conn = Conn::connect(daemon.socket());
+        let mut subscriber = conn.open_client("probe", &node);
+        let reply = conn.request(
+            r#"{"op":"subscribe","client":"probe","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
+        );
+        assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
+        let before = collect(&mut subscriber, 3, Duration::from_secs(10));
+        assert!(before.len() >= 3, "AAPL never flowed: {before:?}");
+
+        let reply = conn.request(&format!(
+            r#"{{"op":"subscribe","client":"probe","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
+        ));
+        assert_eq!(reply["ok"], true, "{symbol:?}: subscribe rejected: {reply}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut theirs, mut aapl) = (0, 0);
+        while (theirs < 3 || aapl < 3) && Instant::now() < deadline {
+            for event in arrived(&mut subscriber) {
+                let MarketEvent::Trade(trade) = event else {
+                    continue;
+                };
+                assert_eq!(trade.instrument.provider().as_str(), "scripted");
+                match trade.instrument.symbol() {
+                    "AAPL" => aapl += 1,
+                    s if s == symbol => theirs += 1,
+                    other => panic!("a trade for an unsubscribed symbol {other:?}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            theirs >= 3,
+            "{symbol:?}: {theirs} of its trades arrived in 10s"
+        );
+        assert!(
+            aapl >= 3,
+            "{symbol:?}: AAPL stopped beside it: {aapl} trades in 10s"
+        );
+    }
+}
+
+/// A query for a non-ASCII symbol and for a symbol of
+/// `Instrument::MAX_SYMBOL_LEN` bytes delivers all its trades, then the
+/// `SessionClosing` that says the result is complete.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_query_for_a_non_ascii_or_longest_symbol_delivers_every_trade() {
+    let longest = longest_non_ascii_symbol();
+    for symbol in ["\u{c4}APL", longest.as_str()] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = spawn_query_daemon(dir.path(), 5);
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let mut conn = Conn::connect(daemon.socket());
+        let (_, service) = open_trade_query(&mut conn, symbol);
+        let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
+        assert_eq!(
+            drain_trade_query(&mut subscriber),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            "{symbol:?}"
+        );
+    }
+}
+
+/// One raw control frame over WS, and the reply carrying its id.
+#[cfg(feature = "ws")]
+async fn ws_raw_request(port: u16, id: u64, frame: &str) -> serde_json::Value {
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let mut request = format!("ws://127.0.0.1:{port}/")
+        .into_client_request()
+        .expect("build request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        datamancer::transport_ws::WS_SUBPROTOCOL
+            .parse()
+            .expect("header"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ws = loop {
+        match tokio_tungstenite::connect_async(request.clone()).await {
+            Ok((ws, _)) => break ws,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("ws never became ready: {e}"),
+        }
+    };
+    ws.send(Message::text(frame)).await.expect("send");
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("a reply arrives")
+            .expect("the socket is open")
+            .expect("ws error");
+        if let Message::Text(text) = message {
+            let value: serde_json::Value = serde_json::from_str(&text).expect("json frame");
+            if value["id"] == id {
+                return value;
+            }
+        }
+    }
+}
+
+/// `capabilities` names its instruments as `{provider, symbol}` objects on
+/// both transports: the daemon answers one entry per instrument, in order
+/// (the scripted provider has no reference data, so each comes back as
+/// asked), and a malformed symbol fails the request's decode, answered
+/// `bad_request`.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "ws")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn capabilities_answers_instruments_and_refuses_a_malformed_symbol_on_both_transports() {
+    const PORT: u16 = 19043;
+    const INSTRUMENTS: &str =
+        r#"[{"provider":"scripted","symbol":"AAPL"},{"provider":"scripted","symbol":"MSFT"}]"#;
+    const MALFORMED: &str = r#"[{"provider":"scripted","symbol":" AAPL"}]"#;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(
+        dir.path(),
+        "",
+        &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
+    );
+    let expected: serde_json::Value = serde_json::from_str(INSTRUMENTS).expect("json");
+    let entries = |reply: &serde_json::Value| -> Vec<serde_json::Value> {
+        reply["capabilities"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no capabilities: {reply}"))
+            .iter()
+            .map(|entry| entry["instrument"].clone())
+            .collect()
+    };
+
+    let uds = common::round_trip(
+        daemon.socket(),
+        &format!(r#"{{"op":"capabilities","instruments":{INSTRUMENTS}}}"#),
+    );
+    assert_eq!(uds["ok"], true, "{uds}");
+    assert_eq!(serde_json::Value::from(entries(&uds)), expected);
+
+    let ws = ws_raw_request(
+        PORT,
+        3,
+        &format!(r#"{{"id":3,"op":"capabilities","instruments":{INSTRUMENTS}}}"#),
+    )
+    .await;
+    assert_eq!(ws["ok"], true, "{ws}");
+    assert_eq!(serde_json::Value::from(entries(&ws)), expected);
+
+    let uds = common::round_trip(
+        daemon.socket(),
+        &format!(r#"{{"op":"capabilities","instruments":{MALFORMED}}}"#),
+    );
+    let ws = ws_raw_request(
+        PORT,
+        4,
+        &format!(r#"{{"id":4,"op":"capabilities","instruments":{MALFORMED}}}"#),
+    )
+    .await;
+    for reply in [uds, ws] {
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["code"], "bad_request", "{reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("invalid symbol")),
+            "{reply}"
+        );
+    }
+}
+
+/// The typed clients send `capabilities` as instruments on both transports
+/// and read one entry per instrument, in order; an instrument of a provider
+/// the daemon does not run fails the request with `unknown_provider`.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "ws")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn typed_clients_ask_capabilities_by_instrument_on_both_transports() {
+    use datamancer::{Instrument, InstrumentEntry, ProviderId};
+    use datamancer_client::{Client as _, ClientError};
+
+    const PORT: u16 = 19044;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(
+        dir.path(),
+        "",
+        &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
+    );
+    let scripted = ProviderId::from_static("scripted");
+    let instruments = [
+        Instrument::from_static(scripted.clone(), "MSFT"),
+        Instrument::from_static(scripted, "AAPL"),
+    ];
+    let expected: Vec<InstrumentEntry> = instruments
+        .iter()
+        .cloned()
+        .map(InstrumentEntry::bare)
+        .collect();
+    let unknown = [
+        instruments[0].clone(),
+        Instrument::from_static(ProviderId::from_static("nowhere"), "AAPL"),
+    ];
+
+    let (mut uds, _uds_events) = datamancer_client::iceoryx2::Iceoryx2Client::connect(
+        datamancer_client::iceoryx2::Iceoryx2Config::new(daemon.socket(), "caps"),
+    )
+    .await
+    .expect("connect");
+    assert_eq!(
+        uds.capabilities(&instruments).await.expect("capabilities"),
+        expected
+    );
+    match uds.capabilities(&unknown).await {
+        Err(ClientError::Control { code, .. }) => assert_eq!(code, "unknown_provider"),
+        other => panic!("expected unknown_provider, got {other:?}"),
+    }
+
+    let (mut ws, _ws_events) = connect_ws(PORT).await;
+    assert_eq!(
+        ws.capabilities(&instruments).await.expect("capabilities"),
+        expected
+    );
+    match ws.capabilities(&unknown).await {
+        Err(ClientError::Control { code, .. }) => assert_eq!(code, "unknown_provider"),
+        other => panic!("expected unknown_provider, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_catalog_request_naming_a_disabled_provider_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let mut conn = Conn::connect(daemon.socket());
+    let reply = conn.request(r#"{"op":"remove-provider","provider":"scripted"}"#);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let listed = conn.request(r#"{"op":"instruments","provider":"scripted"}"#);
+    assert_eq!(listed["code"], "provider_disabled", "instruments: {listed}");
 }

@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Datamancer, EventKind, Instrument,
-    LiveHandle, LiveScope, MarketEvent, PersistenceOptions, Price, Provider, ProviderId,
-    ReplayRequest, Result, Scope, Seq, Subscribed, TapLog, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, Datamancer, EventKind, Instrument, LiveHandle,
+    LiveScope, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest, Result,
+    Scope, Seq, Subscribed, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -41,17 +41,17 @@ struct FakeProviderState {
 }
 
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     state: Arc<Mutex<FakeProviderState>>,
     closed: Arc<AtomicBool>,
 }
 
 impl FakeProvider {
-    fn new(id: &str) -> (Arc<Self>, FakeController) {
+    fn new(id: &'static str) -> (Arc<Self>, FakeController) {
         let state = Arc::new(Mutex::new(FakeProviderState::default()));
         let closed = Arc::new(AtomicBool::new(false));
         let provider = Arc::new(Self {
-            id: id.to_string(),
+            id: ProviderId::from_static(id),
             state: state.clone(),
             closed: closed.clone(),
         });
@@ -100,8 +100,8 @@ impl FakeController {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -182,7 +182,7 @@ impl LiveHandle for FakeLiveHandle {
 /// throughout this suite. Tests can name a symbol without re-spelling the
 /// full qualifying tuple at every callsite.
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn trade(symbol: &str, ts: i64, price: f64) -> MarketEvent {
@@ -214,6 +214,23 @@ fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn the_builder_refuses_two_providers_with_one_id() {
+    let (first, _first_ctrl) = FakeProvider::new("fake");
+    let (second, _second_ctrl) = FakeProvider::new("fake");
+    let Err(err) = Datamancer::builder()
+        .provider_arc(first)
+        .provider_arc(second)
+        .build()
+    else {
+        panic!("two providers sharing an id must be refused");
+    };
+    assert!(
+        matches!(&err, datamancer::Error::Config(why) if why.contains("duplicate provider id: fake")),
+        "{err}"
+    );
+}
 
 #[tokio::test]
 async fn live_session_assigns_monotonic_seq_and_passes_events_through() {
@@ -986,7 +1003,7 @@ async fn connect_control_does_not_cancel_seed() {
         rx_ts: Timestamp(50),
         seq: Seq(0),
         kind: ControlKind::ProviderConnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
         },
     }))
     .await;
@@ -1231,7 +1248,7 @@ fn connected() -> MarketEvent {
         rx_ts: Timestamp(50),
         seq: Seq(0),
         kind: ControlKind::ProviderConnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
         },
     })
 }
@@ -1391,7 +1408,6 @@ fn subscription_ack() -> MarketEvent {
         rx_ts: Timestamp(60),
         seq: Seq(0),
         kind: ControlKind::SubscriptionChanged {
-            provider: "fake".to_string(),
             instrument: inst("AAPL"),
             kind: EventKind::Trade,
             active: true,

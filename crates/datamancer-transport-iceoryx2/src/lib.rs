@@ -44,6 +44,6 @@ pub use payload::{ControlTag, DataPayload, FromPodError, PayloadKind, from_pod, 
 pub use sink::Iceoryx2DataSink;
 pub use subscriber::{DataSubscriber, HoldBuffer, Polled};
 pub use symbol_table::{
-    InstrumentTooLong, SYMBOL_STRING_CAPACITY, SymbolAnnouncement, SymbolDecodeError, SymbolId,
-    SymbolResolver, SymbolTable,
+    INSTRUMENT_KEY_CAPACITY, SymbolAnnouncement, SymbolDecodeError, SymbolId, SymbolResolver,
+    SymbolTable,
 };

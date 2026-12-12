@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use datamancer_core::{
-    ControlKind, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
-    SystemSnapshot,
+    ControlKind, Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId,
+    Subscribed, SystemSnapshot,
 };
 use datamancer_transport_iceoryx2::{DataServiceName, DataSubscriber, Polled, TransportError};
 use futures::Stream;
@@ -39,6 +39,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`Iceoryx2Client`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Iceoryx2Config {
     /// Path to datamancerd's UDS control socket.
     pub control_socket: PathBuf,
@@ -51,8 +52,35 @@ pub struct Iceoryx2Config {
     pub event_buffer: usize,
 }
 
+impl Iceoryx2Config {
+    /// The sleep between empty shm polls a new config starts with.
+    pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+    /// The event buffer bound a new config starts with.
+    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+
+    /// A config for `client_name` on `control_socket`, polling every
+    /// [`Self::DEFAULT_POLL_INTERVAL`] with a
+    /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `control_socket` - the daemon's control socket.
+    /// * `client_name` - the name the daemon knows this client by.
+    #[must_use]
+    pub fn new(control_socket: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
+        Self {
+            control_socket: control_socket.into(),
+            client_name: client_name.into(),
+            poll_interval: Self::DEFAULT_POLL_INTERVAL,
+            event_buffer: Self::DEFAULT_EVENT_BUFFER,
+        }
+    }
+}
+
 /// Transport-layer failures for [`Iceoryx2Client`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Iceoryx2ClientError {
     /// Control socket I/O failure.
     #[error("control socket i/o: {0}")]
@@ -120,7 +148,7 @@ type Forwarded = Result<MarketEvent, StreamEnd>;
 /// `poll_interval` after an empty poll, until `stop` is set, the consumer
 /// drops its receiver, or the service's stream ends. How it ended is forwarded
 /// last; whatever `wrap` maps to `None` is not forwarded. Every `poll` error
-/// ends the stream, [`TransportError::Interning`] included.
+/// ends the stream, [`TransportError::Announcement`] included.
 ///
 /// A killed daemon never ends its service, so the stream also ends once
 /// `control_closed` is set and a poll begun after that comes back empty,
@@ -440,7 +468,7 @@ enum QueryState {
 /// [`ControlKind::SessionClosing`]. If the query does not get that far, the
 /// last item is the error that ended it: [`ClientError::QueryDropped`], or
 /// [`ClientError::Transport`] when receiving failed or an announcement was
-/// malformed ([`TransportError::Interning`]). A query whose control
+/// malformed ([`TransportError::Announcement`]). A query whose control
 /// connection closes, a killed daemon's included, first yields what was
 /// already published and then ends the same way: cleanly if that held its
 /// terminal event, with [`ClientError::QueryDropped`] if not.
@@ -671,7 +699,7 @@ impl Client for Iceoryx2Client {
         let reply = self
             .control
             .request(&Request::Instruments {
-                provider: provider.map(|p| p.as_str().to_string()),
+                provider: provider.cloned(),
             })
             .await
             .map_err(ClientError::Transport)?;
@@ -689,14 +717,12 @@ impl Client for Iceoryx2Client {
 
     async fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let reply = self
             .control
             .request(&Request::Capabilities {
-                provider: provider.as_str().to_string(),
-                symbols: symbols.to_vec(),
+                instruments: instruments.to_vec(),
             })
             .await
             .map_err(ClientError::Transport)?;
@@ -848,6 +874,15 @@ impl Iceoryx2Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn iceoryx2_config_new_sets_defaults() {
+        let cfg = super::Iceoryx2Config::new("/tmp/d.sock", "me");
+        assert_eq!(cfg.control_socket, std::path::PathBuf::from("/tmp/d.sock"));
+        assert_eq!(cfg.client_name, "me");
+        assert_eq!(cfg.poll_interval, std::time::Duration::from_millis(1));
+        assert_eq!(cfg.event_buffer, 8192);
+    }
+
     #[cfg(unix)]
     use super::Iceoryx2ClientError;
     #[cfg(unix)]
@@ -864,7 +899,7 @@ mod tests {
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]
-    use datamancer_transport_iceoryx2::{Polled, TransportError};
+    use datamancer_transport_iceoryx2::{Polled, SymbolDecodeError, TransportError};
     #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
@@ -954,7 +989,7 @@ mod tests {
             closed: false,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -1019,7 +1054,7 @@ mod tests {
             closed: false,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -1032,7 +1067,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert!(
-            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }] if spec.symbol == "BTC/USD"),
+            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }] if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {sent:?}"
         );
     }
@@ -1231,7 +1266,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_malformed_announcement_ends_the_stream_though_poll_could_carry_on() {
-        let malformed = TransportError::Interning("bad announcement".to_string());
+        let malformed = TransportError::Announcement(SymbolDecodeError::InvalidKey(
+            datamancer_core::Instrument::from_key("no-separator").unwrap_err(),
+        ));
         let received = forward(
             vec![
                 Err(malformed.clone()),
@@ -1807,9 +1844,8 @@ mod tests {
     /// The one instrument the fake daemon of `closed_connection_run` trades.
     #[cfg(unix)]
     fn fake_instrument() -> datamancer_core::Instrument {
-        datamancer_core::Instrument::new(
+        datamancer_core::Instrument::from_static(
             datamancer_core::ProviderId::from_static("fake"),
-            datamancer_core::AssetClass::Equity,
             "AAPL",
         )
     }
@@ -1921,12 +1957,11 @@ mod tests {
         .await
         .expect("connect");
         let spec = crate::spec::QuerySpec::new(
-            &fake_instrument(),
+            fake_instrument(),
             EventKind::Trade,
             Timestamp(0),
             Timestamp(1_000),
-        )
-        .unwrap();
+        );
         let (_id, mut queried) = client.query(&spec).await.expect("query");
 
         let reading = async {
