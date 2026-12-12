@@ -1324,6 +1324,7 @@ kind = "bar5m"
             config.startup_session[0].kind,
             EventKind::Bar(BarInterval::FiveMinute)
         );
+        #[cfg(feature = "web-ui")]
         for kind in EventKind::enumerate() {
             let text = kind.to_string();
             assert!(
