@@ -1,6 +1,6 @@
 //! The wire a launcher and the daemon share, pinned value by value.
 
-use datamancer_provider::{Mode, ProviderId};
+use datamancer_provider::{Mode, ProviderId, Secret};
 use serde::Deserialize;
 use serde::de::value::{self, BytesDeserializer};
 
@@ -23,6 +23,53 @@ fn mode_has_two_wire_names() {
     }
     for bad in [r#""sandbox""#, r#""Live""#, "1"] {
         assert!(serde_json::from_str::<Mode>(bad).is_err(), "{bad}");
+    }
+}
+
+fn secret(text: &str) -> Secret {
+    Secret::new(text.to_owned())
+}
+
+#[test]
+fn secret_is_a_plain_string_on_the_wire() {
+    #[derive(serde::Serialize)]
+    struct Written(#[serde(serialize_with = "Secret::serialize_exposed")] Secret);
+    assert_eq!(
+        serde_json::to_string(&Written(secret("s3cret"))).expect("json"),
+        r#""s3cret""#
+    );
+    let read: Secret = serde_json::from_str(r#""s3cret""#).expect("parse");
+    assert_eq!(read, secret("s3cret"));
+    assert_eq!(read.expose(), "s3cret");
+}
+
+#[test]
+fn secret_debug_never_shows_it() {
+    assert!(!format!("{:?}", secret("s3cret")).contains("s3cret"));
+}
+
+#[test]
+fn secrets_are_equal_only_when_every_byte_is() {
+    assert_eq!(secret("abc"), secret("abc"));
+    assert_ne!(secret("abc"), secret("abd"));
+    assert_ne!(secret("abc"), secret("abcd"));
+}
+
+#[test]
+fn a_secret_that_is_not_a_string_is_refused_without_quoting_it() {
+    for json in [
+        "42424242",
+        "true",
+        r#"{"k":"v-777"}"#,
+        r#"["v-777"]"#,
+        "-9.5",
+    ] {
+        let error = serde_json::from_str::<Secret>(json)
+            .expect_err(json)
+            .to_string();
+        for leak in ["42424242", "v-777", "9.5"] {
+            assert!(!error.contains(leak), "{json} -> {error}");
+        }
     }
 }
 

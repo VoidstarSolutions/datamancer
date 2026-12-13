@@ -9,3 +9,4 @@ other datamancer crate it depends on is `datamancer-core`.
 | --- | --- |
 | `ProviderId` | A plain string. Core's own type, re-exported, so its rule is core's: see `datamancer_core::ProviderId`. |
 | `Mode` | `"paper"` or `"live"`. |
+| `Secret` | A plain string. Redacted, cleared and compared as its type documentation says. |
