@@ -12,7 +12,10 @@ subtle = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+rmp = "0.8"
+rmp-serde = "1"
 serde_json = { workspace = true }
+toml = "0.9"
 
 [lints]
 workspace = true
