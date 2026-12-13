@@ -423,11 +423,15 @@ impl WebUiConfig {
         if addr.ip().is_loopback() {
             Ok(addr)
         } else {
-            Err(DaemonError::ConfigInvalid(format!(
-                "web bind {addr} is not a loopback address; the web UI is same-host only"
-            )))
+            Err(DaemonError::ConfigInvalid(not_loopback(addr)))
         }
     }
+}
+
+/// Why a web bind at `addr` is refused: it is not a loopback address.
+#[cfg(feature = "web-ui")]
+pub(crate) fn not_loopback(addr: std::net::SocketAddr) -> String {
+    format!("web bind {addr} is not a loopback address; the web UI is same-host only")
 }
 
 fn default_web_bind() -> String {

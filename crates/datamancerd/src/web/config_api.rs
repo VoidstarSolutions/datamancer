@@ -168,7 +168,7 @@ pub(crate) async fn put_config(
         Err(JsonRejection::BytesRejection(e)) => {
             return error_reply(e.status(), Code::BadRequest, e.body_text());
         }
-        // A body that is not a config; the text quotes only what the client sent.
+        // A body that is not a config.
         Err(e) => return error_reply(StatusCode::BAD_REQUEST, Code::BadRequest, e.to_string()),
     };
     match hub.replace(config, precondition).await {
@@ -282,26 +282,39 @@ where
     }
 }
 
-/// `true` when `Origin` (if present) and `Host` (if present) are loopback.
+/// `true` when every `Origin` and every `Host` the request carries (none
+/// counts) is loopback.
 /// The UI is same-origin on a loopback bind, so any non-loopback value means a
 /// cross-site request that slipped past content-type preflighting.
 fn same_origin_ok(headers: &HeaderMap) -> bool {
+    /// A `host[:port]` whose host is `localhost` or a loopback address
+    /// (IPv6 in brackets): what a browser sends as the host of a page served
+    /// on a loopback bind.
     fn loopback_host(hostport: &str) -> bool {
-        // `[::1]:8080`, `[::1]`, `127.0.0.1:8080`, `localhost` forms.
-        let host = hostport
-            .strip_prefix('[')
-            .and_then(|rest| rest.split(']').next())
-            .map_or_else(|| hostport.split(':').next().unwrap_or(""), |v6| v6);
-        host == "127.0.0.1" || host == "localhost" || host == "::1"
+        let (host, tail) = match hostport.strip_prefix('[') {
+            Some(rest) => match rest.split_once(']') {
+                Some(split) => split,
+                None => return false,
+            },
+            None => hostport.split_at(hostport.find(':').unwrap_or(hostport.len())),
+        };
+        let port_ok = tail
+            .strip_prefix(':')
+            .map_or(tail.is_empty(), |p| p.bytes().all(|b| b.is_ascii_digit()));
+        port_ok
+            && (host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()))
     }
-    let origin_ok = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|origin| origin.strip_prefix("http://").is_some_and(loopback_host));
+    let origin_ok = headers.get_all(header::ORIGIN).iter().all(|v| {
+        v.to_str()
+            .is_ok_and(|origin| origin.strip_prefix("http://").is_some_and(loopback_host))
+    });
     let host_ok = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(loopback_host);
+        .get_all(header::HOST)
+        .iter()
+        .all(|v| v.to_str().is_ok_and(loopback_host));
     origin_ok && host_ok
 }
 

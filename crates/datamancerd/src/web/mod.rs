@@ -136,7 +136,7 @@ pub async fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> 
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("web bind {addr} is not a loopback address; the web UI is same-host only"),
+            crate::config::not_loopback(addr),
         ));
     }
     tokio::net::TcpListener::bind(addr).await
@@ -340,6 +340,40 @@ mod tests {
         }
     }
 
+    /// A page served on any loopback bind saves from its own origin, in every
+    /// form a client writes a loopback host; a host that only looks like one
+    /// does not.
+    #[tokio::test]
+    async fn config_put_follows_the_bind_on_what_loopback_is() {
+        let body = r#"{"provider": {"alpaca": {"account_type": "live"}}}"#;
+        let cases = [
+            ("127.0.0.2:8080", "http://127.0.0.2:8080", StatusCode::OK),
+            (
+                "[0:0:0:0:0:0:0:1]:8080",
+                "http://[0:0:0:0:0:0:0:1]:8080",
+                StatusCode::OK,
+            ),
+            ("LOCALHOST", "http://localhost", StatusCode::OK),
+            (
+                "[::1]evil.example",
+                "http://[::1]:8080",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1.evil.example",
+                "http://127.0.0.1:8080",
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for (host, origin, expected) in cases {
+            let mut req = put_lines(body, &["*"]);
+            req.headers_mut().insert("host", host.parse().unwrap());
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+            let resp = router(state(), None).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), expected, "{host} / {origin}");
+        }
+    }
+
     /// A key given twice in one object is refused, at any depth, as serde
     /// refuses it when it reads a config straight from text.
     #[tokio::test]
@@ -487,6 +521,32 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(v["code"], "bad_request");
+    }
+
+    /// An `Origin` or `Host` that is not ASCII text, or a second value of
+    /// either that is not loopback, is not loopback: `403`, nothing written.
+    #[tokio::test]
+    async fn config_put_with_an_unreadable_or_second_origin_is_rejected() {
+        let body = r#"{"provider": {"alpaca": {"account_type": "live"}}}"#;
+        let cases: [&[(&str, &[u8])]; 4] = [
+            &[("origin", b"http://evil.example\xff")],
+            &[("host", b"evil.example\xff")],
+            &[
+                ("origin", b"http://127.0.0.1:8080"),
+                ("origin", b"http://evil.example"),
+            ],
+            &[("host", b"127.0.0.1:8080"), ("host", b"evil.example")],
+        ];
+        for headers in cases {
+            let mut req = put_lines(body, &["*"]);
+            req.headers_mut().remove("host");
+            for (name, value) in headers {
+                req.headers_mut()
+                    .append(*name, axum::http::HeaderValue::from_bytes(value).unwrap());
+            }
+            let resp = router(state(), None).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{headers:?}");
+        }
     }
 
     #[tokio::test]

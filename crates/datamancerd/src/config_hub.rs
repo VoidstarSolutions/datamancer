@@ -293,6 +293,10 @@ mod locked {
         /// Run `step` (a write, or a read that stores the restart flag) in a
         /// task of its own, under the hub's lock, and await it: once started
         /// it runs to the end, whether or not its caller is still waiting.
+        /// `step` reads the state through its [`Locked`], never through a hub
+        /// method that takes the lock ([`current`](ConfigHub::current),
+        /// `get_config`, `admits`): the lock is not reentrant, so that call
+        /// would wait on itself and every later config op behind it.
         ///
         /// # Errors
         ///
