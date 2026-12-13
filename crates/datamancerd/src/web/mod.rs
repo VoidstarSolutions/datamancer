@@ -7,11 +7,12 @@
 //!
 //! # Security posture
 //!
-//! - **Loopback bind only** (`127.0.0.1`); auth is deferred (single operator,
-//!   no network exposure).
+//! - **Loopback bind only** (any loopback address, `127.0.0.1` by default);
+//!   auth is deferred (single operator, no network exposure).
 //! - **One mutating route**: `PUT /api/config` (validated, atomic, loopback +
-//!   same-origin + JSON-content-type guarded) writes the config *file*;
-//!   apply-on-restart, the running daemon is never mutated. Everything else is
+//!   same-origin + JSON-content-type guarded) writes the config file through
+//!   the config hub, which applies provider changes live; the rest waits for a
+//!   restart. Everything else is
 //!   `GET`-only (guarded by `web_router_single_mutating_route`).
 //! - **Single-origin, no CORS**: the UI and JSON API share one loopback origin,
 //!   so no CORS layer is added — never a permissive `Any` origin (guarded by
@@ -35,6 +36,7 @@ mod testdata;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::FromRef;
@@ -45,14 +47,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
-pub use config_api::ConfigState;
 pub use state::WebState;
 
 /// Combined router state: snapshot reads plus the config-file handle.
 #[derive(Clone)]
 pub struct AppState {
     pub snapshots: WebState,
-    pub config: ConfigState,
+    pub(crate) config: Arc<crate::config_hub::ConfigHub>,
 }
 
 impl FromRef<AppState> for WebState {
@@ -61,7 +62,7 @@ impl FromRef<AppState> for WebState {
     }
 }
 
-impl FromRef<AppState> for ConfigState {
+impl FromRef<AppState> for Arc<crate::config_hub::ConfigHub> {
     fn from_ref(state: &AppState) -> Self {
         state.config.clone()
     }
@@ -188,10 +189,10 @@ mod tests {
         boot.save(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot, path);
         AppState {
             snapshots: WebState::fixed(testdata::snapshot(), testdata::snapshot()),
-            config: ConfigState::new(boot, hub),
+            config: hub,
         }
     }
 
@@ -284,22 +285,183 @@ mod tests {
             "session": {"resume_buffer_events": 128, "adjustment": "all"}
         })
         .to_string();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/api/config")
-                    .header("content-type", "application/json")
-                    .header("host", "127.0.0.1:8080")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = app.oneshot(put(&body, Some("*"))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(v["restart_required"], Value::Bool(true));
         assert_eq!(v["config"]["provider"]["alpaca"]["account_type"], "live");
+    }
+
+    /// `PUT /api/config` with `body` and, when given, `If-Match`.
+    fn put(body: &str, if_match: Option<&str>) -> Request<Body> {
+        put_lines(body, if_match.as_slice())
+    }
+
+    /// A same-origin JSON `PUT /api/config` with one `If-Match` field line
+    /// per entry of `if_match`.
+    fn put_lines(body: &str, if_match: &[&str]) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri("/api/config")
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:8080");
+        for line in if_match {
+            req = req.header("if-match", *line);
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// `GET /api/config`.
+    fn get_config() -> Request<Body> {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/config")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn etag(resp: &axum::response::Response) -> String {
+        resp.headers()
+            .get("etag")
+            .expect("an ETag")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// `If-Match` is judged before the body: a save with no
+    /// `If-Match` is `428` whatever its body, as the README says.
+    #[tokio::test]
+    async fn config_put_without_if_match_is_428_whatever_its_body() {
+        for body in ["{", "[]"] {
+            let app = router(state(), None);
+            let resp = app.oneshot(put(body, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PRECONDITION_REQUIRED, "{body}");
+        }
+    }
+
+    /// A key given twice in one object is refused, at any depth, as serde
+    /// refuses it when it reads a config straight from text.
+    #[tokio::test]
+    async fn config_put_with_a_key_given_twice_is_bad_request() {
+        for body in [
+            r#"{"provider": {"alpaca": {"account_type": "paper", "account_type": "live"}}}"#,
+            r#"{"provider": {}, "provider": {"alpaca": {"account_type": "live"}}}"#,
+        ] {
+            let resp = router(state(), None)
+                .oneshot(put(body, Some("*")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+
+    /// A save from a stale view is `412` whatever its body: the precondition
+    /// is judged before the content (RFC 9110 13.2.1).
+    #[tokio::test]
+    async fn config_put_from_a_stale_view_is_412_whatever_its_body() {
+        for body in ["{", "[]"] {
+            let resp = router(state(), None)
+                .oneshot(put(body, Some("\"0-0\"")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED, "{body}");
+        }
+    }
+
+    /// A save names the revision it was made from: `GET`'s `ETag`, the only
+    /// answer that carries one. A save without one is `428`; one made from a revision no longer current is
+    /// `412` `config_changed` and writes nothing (#233).
+    #[tokio::test]
+    async fn config_put_names_the_revision_it_was_made_from() {
+        let app = router(state(), None);
+        let body = r#"{"provider": {"alpaca": {"account_type": "live"}}}"#;
+        let first = app.clone().oneshot(get_config()).await.unwrap();
+        let seen = etag(&first);
+
+        let resp = app.clone().oneshot(put(body, None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_REQUIRED);
+        let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(v["code"], "bad_request");
+
+        let resp = app.clone().oneshot(put(body, Some(&seen))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // RFC 9110 9.3.4: the saved config is not the body sent (an echoed
+        // secret restored, comments dropped), so a save answers no ETag.
+        assert_eq!(resp.headers().get("etag"), None, "a save answers no ETag");
+        let resp = app.clone().oneshot(get_config()).await.unwrap();
+        let saved = etag(&resp);
+        assert_ne!(saved, seen, "GET answers the save's new revision");
+
+        let other = r#"{"provider": {"alpaca": {"account_type": "paper"}}}"#;
+        let resp = app.clone().oneshot(put(other, Some(&seen))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+        let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(v["code"], "config_changed");
+        let resp = app.clone().oneshot(get_config()).await.unwrap();
+        let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(
+            v["config"]["provider"]["alpaca"]["account_type"], "live",
+            "a refused save writes nothing"
+        );
+
+        for weak_or_listed in [format!("W/{saved}"), format!("\"x\", {saved}")] {
+            let resp = app
+                .clone()
+                .oneshot(put(body, Some(&weak_or_listed)))
+                .await
+                .unwrap();
+            let expected = if weak_or_listed.starts_with('W') {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(resp.status(), expected, "If-Match: {weak_or_listed}");
+        }
+    }
+
+    /// An `If-Match` that is neither `*` nor a list of entity tags is the
+    /// client's mistake, not a stale view: `400`, never `412`
+    /// `config_changed`, which would tell it to read again and retry.
+    #[tokio::test]
+    async fn config_put_with_a_malformed_if_match_is_a_bad_request() {
+        let app = router(state(), None);
+        let body = r#"{"provider": {"alpaca": {"account_type": "live"}}}"#;
+        let first = app.clone().oneshot(get_config()).await.unwrap();
+        let unquoted = etag(&first).trim_matches('"').to_string();
+        for malformed in [unquoted.as_str(), "garbage", "\"open"] {
+            let resp = app
+                .clone()
+                .oneshot(put(body, Some(malformed)))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "If-Match: {malformed}"
+            );
+            let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(v["code"], "bad_request", "If-Match: {malformed}");
+        }
+    }
+
+    /// `If-Match` sent on several field lines is one list, as if joined by
+    /// commas (RFC 9110 5.3): a list naming the current revision on its
+    /// second line admits it, and `*` with a tag is malformed however it is
+    /// split.
+    #[tokio::test]
+    async fn config_put_reads_if_match_over_every_field_line() {
+        let app = router(state(), None);
+        let body = r#"{"provider": {"alpaca": {"account_type": "live"}}}"#;
+        let seen = etag(&app.clone().oneshot(get_config()).await.unwrap());
+        for (lines, expected) in [
+            (vec!["*", "\"x\""], StatusCode::BAD_REQUEST),
+            (vec!["\"stale\"", "*"], StatusCode::BAD_REQUEST),
+            (vec!["\"x\"", seen.as_str()], StatusCode::OK),
+        ] {
+            let resp = app.clone().oneshot(put_lines(body, &lines)).await.unwrap();
+            assert_eq!(resp.status(), expected, "If-Match lines: {lines:?}");
+        }
     }
 
     #[tokio::test]
@@ -307,7 +469,10 @@ mod tests {
         // Cache and tap log sharing one embedded path -> validation failure
         // with the stable `config` code.
         let body = r#"{"cache": {"backend": "embedded", "path": "./same.db"}, "tap_log": {"backend": "embedded", "path": "./same.db"}}"#;
-        let resp = send_json(Method::PUT, "/api/config", body, None).await;
+        let resp = router(state(), None)
+            .oneshot(put(body, Some("*")))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(v["code"], "config");
@@ -315,7 +480,10 @@ mod tests {
 
     #[tokio::test]
     async fn config_put_malformed_json_is_bad_request() {
-        let resp = send_json(Method::PUT, "/api/config", "{not json", None).await;
+        let resp = router(state(), None)
+            .oneshot(put("{not json", Some("*")))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(v["code"], "bad_request");
@@ -344,12 +512,79 @@ mod tests {
                     .uri("/api/config")
                     .header("content-type", "text/plain")
                     .header("host", "127.0.0.1:8080")
+                    .header("if-match", "*")
                     .body(Body::from("x=1"))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    /// A body that is not JSON is `415` whatever the save's `If-Match`
+    /// (RFC 9110 13.2.1: a precondition is not evaluated when the request
+    /// would fail without it): a stale or missing tag does not hide it.
+    #[tokio::test]
+    async fn config_put_wrong_content_type_is_415_whatever_its_if_match() {
+        for if_match in [Some("\"stale\""), None] {
+            let app = router(state(), None);
+            let mut req = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header("content-type", "text/plain")
+                .header("host", "127.0.0.1:8080");
+            if let Some(tag) = if_match {
+                req = req.header("if-match", tag);
+            }
+            let resp = app
+                .oneshot(req.body(Body::from("x=1")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "If-Match: {if_match:?}"
+            );
+        }
+    }
+
+    /// A content type is JSON for the head check exactly when it is for the
+    /// body's reader: one the reader refuses is `415` before `If-Match`,
+    /// never a `412` for its tag or a `400`.
+    #[tokio::test]
+    async fn config_put_content_type_the_body_reader_refuses_is_415() {
+        for content_type in [
+            "application/json ; charset=utf-8",
+            "application/json;;",
+            "application/json; charset",
+            "application/+json",
+        ] {
+            let app = router(state(), None);
+            let req = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header("content-type", content_type)
+                .header("host", "127.0.0.1:8080")
+                .header("if-match", "\"stale\"")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type:?}"
+            );
+        }
+    }
+
+    /// A body over the size limit is `413`, not `400`: the client's body is
+    /// too large, not malformed.
+    #[tokio::test]
+    async fn config_put_over_the_size_limit_is_413() {
+        let app = router(state(), None);
+        let body = format!("{{\"x\": \"{}\"}}", "a".repeat(3 * 1024 * 1024));
+        let resp = app.oneshot(put(&body, Some("*"))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

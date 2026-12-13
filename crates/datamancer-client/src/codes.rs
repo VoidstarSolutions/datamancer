@@ -128,6 +128,16 @@ codes! {
     /// The provider refused the request for good, such as a symbol it does not
     /// list.
     ProviderRefused => "provider_refused",
+    /// A whole-config save was not made from the config as it now stands:
+    /// its tag names no current revision (another write was accepted since,
+    /// the daemon restarted, or the tag is not the strong `ETag` this daemon
+    /// issued), or it keeps a secret the config file no longer holds (a hand
+    /// edit, which moves no revision, removed it). Nothing was written; read
+    /// the config again and make the change on it, secrets included, naming
+    /// its `ETag`. Sent only by the daemon web UI's `PUT /api/config`, never
+    /// on the control socket, so a [`Client`](crate::Client) does not receive
+    /// it.
+    ConfigChanged => "config_changed",
 }
 
 /// What a refusal calls for. The daemon decides it for each operation and
@@ -272,6 +282,7 @@ mod tests {
                 "subscription_differs",
                 "unauthenticated",
                 "provider_refused",
+                "config_changed",
             ]
         );
     }

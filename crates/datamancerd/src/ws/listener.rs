@@ -3,7 +3,6 @@
 //! this surface is mutating and network-reachable.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,15 +14,33 @@ use tokio::task::JoinSet;
 use crate::config::WsConfig;
 use crate::ws::conn::handle_connection;
 
-/// Serve the WS client surface until `shutdown` resolves. New accepts stop once
+/// Bind the WS client surface's listener on `cfg`'s address. Boot binds it
+/// before it starts serving, so a port already taken refuses boot rather than
+/// leaving the daemon up without WS.
+///
+/// # Errors
+///
+/// `InvalidInput` when `cfg` makes no address; otherwise the bind error, with
+/// the address it was for.
+pub async fn bind(cfg: &WsConfig) -> std::io::Result<TcpListener> {
+    let addr = cfg
+        .address()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    TcpListener::bind(addr)
+        .await
+        .map_err(|e| std::io::Error::new(e.kind(), format!("[ws] cannot bind {addr}: {e}")))
+}
+
+/// Serve the WS client surface on `listener` until `shutdown` resolves. New accepts stop once
 /// shutdown fires; in-flight connections are then signalled to tear down (each
 /// runs its `session.close()` → tap-log flush → clean WS Close), and their tasks
 /// are drained under a bound shorter than the supervisor's own drain timeout.
 ///
 /// # Errors
 ///
-/// Propagates the bind error.
+/// Propagates the listener's address error.
 pub async fn serve(
+    listener: TcpListener,
     dm: Datamancer,
     cfg: WsConfig,
     credential_backend: &'static str,
@@ -31,13 +48,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
     sessions: super::WsSessions,
 ) -> std::io::Result<()> {
-    let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("ws bind address: {e}"),
-        )
-    })?;
-    let listener = TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
 
     if cfg.auth_token.is_none() {
         if addr.ip().is_loopback() {

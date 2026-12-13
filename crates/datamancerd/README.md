@@ -144,7 +144,9 @@ max_backfill_days = 7             # oldest start a client's live_backfill may as
 # Prefix of every per-client iceoryx2 service name
 # (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}`); daemons with
 # different prefixes never share a service, and the per-process boot id keeps
-# a restart off its predecessor's names. Non-empty, checked at boot.
+# a restart off its predecessor's names. Non-empty and short enough that every
+# name fits with the widest boot id (about 190 characters at most), checked at
+# boot and on a settings save.
 service_prefix = "datamancerd"
 # Seconds the whole exit may take after SIGTERM/SIGINT, every drain step
 # included. At least 1; the web and WS drains take at most half of it.
@@ -362,17 +364,40 @@ masked password field). On `PUT`, a body that submits the placeholder verbatim
 **keeps the stored token unchanged** — the real value is restored from disk
 before the write, so a UI round-trip (GET → edit → PUT) never clobbers the
 secret and never flags a spurious restart. Submitting a different value rotates
-the token; the literal placeholder is never persisted as a token.
+the token; the literal placeholder is never persisted as a token. When the
+stored file no longer holds the token (a hand edit removed it since the page
+loaded), a save that submits the placeholder is `412` (`config_changed`) and
+nothing is written: read the config again and decide on the token there.
 
 `PUT /api/config` takes a full `Config` JSON body, validates it (the same
 `Config::validate` the daemon runs at boot), and — on success — atomically
 rewrites the file and returns the same envelope shape with the recomputed
 `restart_required`. On failure nothing is written and the file is untouched.
+
+**A save names the config it was made from.** `GET` answers an `ETag`: the
+revision of the config the daemon runs, which every accepted write moves on
+(this `PUT`, `configure-provider`, `remove-provider`). It names that
+revision, not the body, so the answer carries `Cache-Control: no-store`. A
+successful `PUT` answers no `ETag`, since what it saved is not the body sent
+(an echoed secret is restored): `GET` again for the next revision. A `PUT`
+carries the tag back in `If-Match`. Without
+`If-Match` it is `428` (`bad_request`); when it names no revision that is
+current (another write was accepted since, the daemon restarted, or the tag
+is not the strong `ETag` it was given: a weak tag never matches), it is `412`
+with code `config_changed` and nothing is written: read the config again
+and make the change on it. `If-Match: *` replaces whatever is current; an
+`If-Match` that is neither `*` nor a list of entity tags is `400`
+(`bad_request`). So a
+save made from an old view never undoes a provider change made meanwhile
+over the control socket. The page does this itself: on `412` it says so and
+reloads.
 Errors are `{"code": "...", "message": "..."}` with stable codes: `config`
 (read/parse/validate/serialize failures, `422`/`500`) and `bad_request`
-(missing/invalid JSON content-type → `415`, malformed JSON → `400`, a JSON
+(missing/invalid JSON content-type → `415`, whatever the `If-Match`; a body
+over the size limit → `413`, malformed JSON → `400`, a value of
+the wrong type, such as a negative port, → `400`, a JSON
 array where the config or one of its sections is an object, such as `[]` →
-`400`, cross-origin write → `403`). A parse failure's message says whether the file is
+`400`, a key given twice in one object → `400`, cross-origin write → `403`). A parse failure's message says whether the file is
 not TOML or is TOML the daemon does not take, and the line and column it
 failed at, never the file's text or toml's own message, since either can
 quote `[ws].auth_token`; the daemon's startup log says the same.
@@ -395,10 +420,11 @@ live over `GET /api/stream`'s SSE envelope:
 ```
 
 so the `/config` settings page (and any other client watching the stream) can
-show a restart banner without polling. The flag is only recomputed by
-`GET`/`PUT /api/config`, not by the SSE stream itself: external hand-edits are
-reflected after the next settings-page load (`GET /api/config`); the stream
-does not re-stat the file itself.
+show a restart banner without polling. The flag is recomputed by every
+accepted config write (`PUT /api/config`, `configure-provider`,
+`remove-provider`) and by `GET /api/config`, not by the SSE stream itself:
+external hand-edits are reflected after the next settings-page load
+(`GET /api/config`); the stream does not re-stat the file itself.
 
 **UI saves drop TOML comments.** The `/config` page's save button `PUT`s the
 full validated config back; `Config::save` re-serializes it, so hand-written
@@ -616,7 +642,7 @@ a refusal the client is closed and the reply carries the refusal; the client
 keeps its `max_clients` slot until that close ends. A client that wants a
 backfill subscribes after opening. An unknown key in a control frame, in an
 `open-client` `subscriptions` element, or in any WS request frame is
-`bad_request`.
+`bad_request`, and so is a key given twice in one object of any of them.
 
 How a backfill seams into the live tail is in the
 [library README](../datamancer/README.md#subscriptions).
@@ -865,7 +891,10 @@ cache, `instruments` filtered to that provider, and `capabilities`),
 `unknown_client`, `duplicate_client`, `service_cap_exceeded`, `session_busy`,
 `bad_request`,
 `shutting_down`, `credential_backend_unavailable`,
-`permission_denied`, `unknown_config_field`, `unknown_query` (`cancel-query`
+`permission_denied`, `unknown_config_field`, `config_changed` (a web UI
+config save not made from the config as it now stands: it names no current
+revision, or keeps a secret the file no longer holds; see the web UI's
+`PUT /api/config`), `unknown_query` (`cancel-query`
 named an id that is not in flight), `unsupported_on_windows` (the query ops
 on a Windows daemon, which has no iceoryx2 node), …). These are an operator
 contract and are regression-guarded. (`restart_required` is not an error code
@@ -960,7 +989,8 @@ restart: it is silently **at risk of being overwritten**. The hub persists
 candidates derived from its own in-memory state, not from the file, so the
 next mutating op (`configure-provider`/`remove-provider`/the web UI's `PUT`)
 writes the hub's view of the config back to disk and clobbers the hand edit
-(last-write-wins, by design). Only a restart picks up a hand edit safely.
+(last-write-wins, by design; a hand edit does not move the revision the web
+UI's `PUT` checks). Only a restart picks up a hand edit safely.
 
 > **Provider id vs. section key.** The ops' `provider` field takes the
 > provider *id* (`alpaca`, `alpaca-crypto`), while the config JSON/TOML
@@ -1008,6 +1038,13 @@ writes the hub's view of the config back to disk and clobbers the hand edit
   asking connection goes away, so the file and the running config never
   disagree; this holds for the web UI's `PUT` too. `settings` is an object (or absent or `null`, for
   the defaults); an array is `bad_request`, never read field by field.
+  A key given twice in one object, `settings` included, is `bad_request`,
+  as the web `PUT` refuses one (`400`).
+  An op that changes nothing, in the running config or the file, writes
+  nothing: the file is not rewritten and its revision does not move.
+  Settings holding the `"<redacted>"` placeholder as any value are
+  `bad_request`: a provider op has no stored value to put back, so it never
+  saves the placeholder in place of a secret.
 - **Disabled-until-configured posture.** Every compiled-in provider is
   constructed at boot (parked, not literally absent) but starts **disabled**
   unless its `[provider.*]` section is present; a scaffolded/empty config
@@ -1052,7 +1089,7 @@ history and the 64-bit-integer parsing requirement).
 ```toml
 [ws]                               # optional; requires the `ws` feature (off by default)
 enabled = false                    # off unless explicitly enabled
-bind = "127.0.0.1"                 # loopback default; can be bound off-loopback
+bind = "127.0.0.1"                 # an IP address (not a host name); loopback default; can be bound off-loopback
 port = 9001
 auth_token = "change-me"           # optional shared bearer token; omit to disable auth
 channel_depth = 1024               # bounded per-connection outbound channel; must be > 0
@@ -1069,6 +1106,13 @@ keepalive_secs = 30                # reserved; see caveat below
 > access). TLS is **out of scope**: terminate it at a reverse proxy if the
 > deployment needs it. This is a worked example of a remote client surface,
 > not yet a hardened public endpoint.
+
+When the section is enabled, a `bind` and `port` that do not make an
+address (a host name such as `localhost`, say) are a config error: the
+daemon refuses to start, and a settings save refuses them, rather than
+running without the WS listener. So is an enabled web UI on the same port.
+A port another process already holds on the same address refuses boot too,
+as the web UI's does.
 
 > **Operational note:** run at most **one** `datamancerd` per host. Two
 > daemons on the same host collide on the host-global diagnostics iceoryx2

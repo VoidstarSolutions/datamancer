@@ -26,7 +26,7 @@ use futures::StreamExt as _;
 use serde::Serialize;
 use tokio_stream::wrappers::WatchStream;
 
-use crate::web::config_api::ConfigState;
+use crate::config_hub::ConfigHub;
 use crate::web::state::WebState;
 
 /// `GET /api/snapshot` — the entire live-state [`SystemSnapshot`] as JSON.
@@ -119,14 +119,14 @@ struct StreamEvent<'a> {
 /// Factored out of the SSE handler so it can be unit-tested without HTTP.
 pub(crate) fn live_json_stream(
     state: &WebState,
-    config: ConfigState,
+    config: Arc<ConfigHub>,
 ) -> impl Stream<Item = String> + use<> {
     let state = state.clone();
     WatchStream::new(state.live_version()).map(move |_version| {
         let snap = state.live_snapshot();
         let event = StreamEvent {
             snapshot: &snap,
-            restart_required: config.restart_required(),
+            restart_required: config.restart_owed(),
         };
         serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string())
     })
@@ -135,7 +135,7 @@ pub(crate) fn live_json_stream(
 /// `GET /api/stream` — SSE of the live-state envelope, one event per refresh.
 pub(crate) async fn stream(
     State(state): State<WebState>,
-    State(config): State<ConfigState>,
+    State(config): State<Arc<ConfigHub>>,
 ) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
     let events = live_json_stream(&state, config).map(|json| Ok(Event::default().data(json)));
     Sse::new(events).keep_alive(KeepAlive::default())
@@ -144,7 +144,6 @@ pub(crate) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::config_api::ConfigState;
     use crate::web::testdata;
     use arc_swap::ArcSwap;
     use datamancer::{ConnectionState, ProviderId, ProviderState, Timestamp};
@@ -353,7 +352,7 @@ mod tests {
         assert!(!env.ready);
     }
 
-    fn config_state() -> ConfigState {
+    fn config_hub() -> Arc<ConfigHub> {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let boot = crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n")
@@ -361,8 +360,7 @@ mod tests {
         boot.save(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
-        ConfigState::new(boot, hub)
+        crate::config_hub::ConfigHub::bootstrap(boot, path).0
     }
 
     #[tokio::test]
@@ -371,7 +369,7 @@ mod tests {
         let cache = Arc::new(ArcSwap::from_pointee(testdata::snapshot()));
         let (tx, rx) = watch::channel(0u64);
         let state = WebState::new(live.clone(), cache, rx, "keychain");
-        let config = config_state();
+        let config = config_hub();
 
         let mut stream = Box::pin(live_json_stream(&state, config));
 
