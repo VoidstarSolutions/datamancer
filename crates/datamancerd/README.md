@@ -107,6 +107,20 @@ unchanged. Config-file writes (scaffolding and UI saves) are atomic: the new
 contents land in a sibling `<path>.tmp` file that is fsynced then renamed over
 the target, so a reader never observes a torn file.
 
+### Hosted start (`--hosted`)
+
+`--hosted` is the signal a launcher will use to start the daemon as hosted,
+with the launcher rather than the daemon's own store providing the
+credentials and the live/paper mode. It is **not available yet**: the daemon
+prints `hosted start is not available yet` to stderr, whatever `[log]` or
+`RUST_LOG` say, and exits with a failure status before it sets up logging,
+takes the single-instance lock or reads or writes any file, so a refused
+hosted start never stands in the way of a standalone daemon. A command line
+that asks for `--help`, or that does not parse (`--hosted` given twice, say),
+is answered by the argument parser as for any start, before this check.
+Without the flag (a bare start, or `--config` alone) the daemon starts
+standalone, as it always has.
+
 ## Config (TOML)
 
 ```toml
