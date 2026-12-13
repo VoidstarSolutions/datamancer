@@ -4,6 +4,7 @@ members = [
     "crates/datamancer-client",
     "crates/datamancer-core",
     "crates/datamancer-credentials",
+    "crates/datamancer-provider",
     "crates/datamancer-transport-iceoryx2",
     "crates/datamancer-transport-ws",
     "crates/datamancer-winsec",

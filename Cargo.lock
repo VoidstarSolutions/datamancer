@@ -988,6 +988,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "datamancer-provider"
+version = "0.11.1"
+dependencies = [
+ "datamancer-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "datamancer-transport-iceoryx2"
 version = "0.11.1"
 dependencies = [
