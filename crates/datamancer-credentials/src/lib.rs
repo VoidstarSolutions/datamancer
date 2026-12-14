@@ -133,14 +133,14 @@ impl CredentialStore {
     /// [`CredentialError::Backend`] when neither backend is possible (no
     /// keychain and no derivable home directory for the file path).
     pub fn open_default() -> Result<Self, CredentialError> {
-        Self::open_default_with_lookup(|var| std::env::var(var).ok())
+        Self::open_default_with_lookup(|var| std::env::var_os(var))
     }
 
     /// [`Self::open_default`] with the env lookup injected — the selection
     /// logic is testable without mutating process environment (which is
     /// `unsafe` and this crate forbids unsafe code).
     fn open_default_with_lookup(
-        lookup: impl Fn(&str) -> Option<String>,
+        lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, CredentialError> {
         if let Some(path) = lookup(CREDENTIALS_FILE_ENV).filter(|p| !p.is_empty()) {
             return Ok(Self::with_backend(Box::new(FileBackend::new(
@@ -294,7 +294,8 @@ mod tests {
         // exercises the real env-var read end-to-end.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("override.json");
-        let lookup = |var: &str| (var == CREDENTIALS_FILE_ENV).then(|| path.display().to_string());
+        let lookup =
+            |var: &str| (var == CREDENTIALS_FILE_ENV).then(|| path.clone().into_os_string());
         let store = CredentialStore::open_default_with_lookup(lookup).expect("override store");
         assert_eq!(store.backend_name(), "file");
         let creds = ProviderCredentials::ApiKeyPair {
@@ -305,13 +306,30 @@ mod tests {
         assert_eq!(store.get("p").unwrap(), Some(creds));
         assert!(path.exists(), "override path must hold the file backend");
         // An empty value does not divert to a file at "".
-        let empty = CredentialStore::open_default_with_lookup(|_| Some(String::new()));
+        let empty = CredentialStore::open_default_with_lookup(|_| Some(std::ffi::OsString::new()));
         if let Ok(s) = empty {
             assert!(
                 ["keychain", "secret-service", "credential-manager", "file"]
                     .contains(&s.backend_name())
             );
         }
+    }
+
+    /// A path that is not UTF-8 is still the override: the file backend,
+    /// never a fall through to the keychain.
+    #[cfg(unix)]
+    #[test]
+    fn open_default_env_override_takes_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut path = dir.path().to_path_buf().into_os_string().into_vec();
+        path.extend_from_slice(b"/creds-\xff.json");
+        let path = std::ffi::OsString::from_vec(path);
+        let store = CredentialStore::open_default_with_lookup(|var| {
+            (var == CREDENTIALS_FILE_ENV).then(|| path.clone())
+        })
+        .expect("override store");
+        assert_eq!(store.backend_name(), "file");
     }
 
     #[test]
