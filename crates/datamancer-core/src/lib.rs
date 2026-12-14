@@ -38,7 +38,8 @@ pub use event::{
     UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 pub use health::{
-    DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
+    DaemonHealth, HealthView, LatencySummary, Liveness, ModeFrom, ProviderHealth, ProviderState,
+    StreamHealth, Switch,
 };
 pub use instrument::{
     AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,

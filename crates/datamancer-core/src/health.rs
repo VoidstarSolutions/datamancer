@@ -71,6 +71,101 @@ pub struct DaemonHealth {
     pub credential_backend: Option<String>,
     /// Wall-clock at snapshot assembly (observability).
     pub captured_at: Timestamp,
+    /// The daemon's live/paper [`Switch`]. `None` out of the pure reduction —
+    /// the daemon stamps it — and from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<Switch>,
+}
+
+/// The daemon's live/paper switch: which mode the whole daemon runs in, and
+/// who set it.
+///
+/// A mode is carried as its wire name (the name a `datamancer-provider`
+/// `Mode` writes), not as a closed type, so a daemon that adds a third mode
+/// never fails an older reader's whole view; a reader that acts on the mode
+/// matches the names it knows and decides for itself what to do with any
+/// other.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Switch {
+    /// Started standalone: the daemon's own owner sets the mode. Built with
+    /// [`Switch::standalone`]; a later version may add fields, which a reader
+    /// skips with `..`.
+    #[non_exhaustive]
+    Standalone {
+        /// The mode's wire name.
+        mode: String,
+        /// Where the mode came from.
+        from: ModeFrom,
+    },
+    /// Started by a launcher that has not yet said which mode to run in.
+    HostedWaiting,
+    /// Started by a launcher, which set the mode. Built with
+    /// [`Switch::hosted`]; a later version may add fields, which a reader skips
+    /// with `..`.
+    #[non_exhaustive]
+    Hosted {
+        /// The mode's wire name.
+        mode: String,
+    },
+    /// A state from a daemon newer than this reader.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Switch {
+    /// Started standalone, in the mode named `mode`, which came `from` where
+    /// it says.
+    ///
+    /// # Arguments
+    ///
+    /// - `mode`: the mode's wire name.
+    /// - `from`: where the mode came from.
+    #[must_use]
+    pub fn standalone(mode: impl Into<String>, from: ModeFrom) -> Self {
+        Self::Standalone {
+            mode: mode.into(),
+            from,
+        }
+    }
+
+    /// Started by a launcher, which set the mode named `mode`.
+    ///
+    /// # Arguments
+    ///
+    /// - `mode`: the mode's wire name.
+    #[must_use]
+    pub fn hosted(mode: impl Into<String>) -> Self {
+        Self::Hosted { mode: mode.into() }
+    }
+
+    /// The mode's wire name, when this state carries one.
+    #[must_use]
+    pub fn mode(&self) -> Option<&str> {
+        match self {
+            Self::Standalone { mode, .. } | Self::Hosted { mode } => Some(mode),
+            Self::HostedWaiting | Self::Unknown => None,
+        }
+    }
+}
+
+/// Where a standalone daemon's mode came from.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeFrom {
+    /// The owner chose it, and the daemon read the choice at start or took it
+    /// since.
+    Chosen,
+    /// Nothing was chosen, so the daemon runs paper.
+    Default,
+    /// A choice was stored but could not be read, so the daemon runs paper
+    /// until the owner chooses again.
+    Unreadable,
+    /// A source from a daemon newer than this reader.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One provider's connection health.
@@ -242,6 +337,7 @@ impl HealthView {
                 version: None,
                 credential_backend: None,
                 captured_at: snapshot.captured_at,
+                switch: None,
             },
             providers,
             streams,
@@ -319,6 +415,82 @@ fn fault_since(s: &AuthoritativeSessionSnapshot) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::{HealthView, Liveness, ProviderState};
+
+    mod switch {
+        use crate::{HealthView, ModeFrom, Switch};
+
+        fn read(json: &str) -> Switch {
+            serde_json::from_str(json).expect(json)
+        }
+
+        #[test]
+        fn switch_wire_shapes() {
+            for (json, switch) in [
+                (
+                    r#"{"state":"standalone","mode":"live","from":"chosen"}"#,
+                    Switch::Standalone {
+                        mode: "live".to_owned(),
+                        from: ModeFrom::Chosen,
+                    },
+                ),
+                (r#"{"state":"hosted_waiting"}"#, Switch::HostedWaiting),
+                (
+                    r#"{"state":"hosted","mode":"paper"}"#,
+                    Switch::Hosted {
+                        mode: "paper".to_owned(),
+                    },
+                ),
+            ] {
+                assert_eq!(read(json), switch, "{json}");
+                assert_eq!(serde_json::to_string(&switch).unwrap(), json);
+            }
+        }
+
+        #[test]
+        fn an_unknown_switch_state_reads_unknown() {
+            assert_eq!(
+                read(r#"{"state":"federated","mode":"live"}"#),
+                Switch::Unknown
+            );
+        }
+
+        /// Every source this build knows reads back as what it writes.
+        #[test]
+        fn every_mode_from_round_trips() {
+            for from in [ModeFrom::Chosen, ModeFrom::Default, ModeFrom::Unreadable] {
+                let json = serde_json::to_string(&from).unwrap();
+                assert_eq!(serde_json::from_str::<ModeFrom>(&json).unwrap(), from);
+            }
+        }
+
+        #[test]
+        fn an_unknown_mode_from_reads_unknown() {
+            assert_eq!(
+                read(r#"{"state":"standalone","mode":"paper","from":"imported"}"#),
+                Switch::Standalone {
+                    mode: "paper".to_owned(),
+                    from: ModeFrom::Unknown,
+                }
+            );
+        }
+
+        #[test]
+        fn switch_mode_reads_the_wire_string() {
+            let switch = read(r#"{"state":"hosted","mode":"sandbox"}"#);
+            assert_eq!(switch.mode(), Some("sandbox"));
+            assert_eq!(Switch::HostedWaiting.mode(), None);
+            assert_eq!(Switch::Unknown.mode(), None);
+        }
+
+        #[test]
+        fn a_health_view_without_switch_reads_none() {
+            let json = r#"{"schema_version":4,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
+            let view: HealthView = serde_json::from_str(json).expect("view");
+            assert_eq!(view.daemon.switch, None);
+            let written = serde_json::to_value(&view).unwrap();
+            assert!(written["daemon"].get("switch").is_none(), "{written}");
+        }
+    }
     use crate::{
         AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, EventKind,
         GapSpan, Instrument, ProviderId, ProviderSnapshot, ProviderSurfaces, StreamConnection,
