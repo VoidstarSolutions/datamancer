@@ -4,6 +4,7 @@
 //! `EventStream` is pumped to the socket via the crate's `WsDataSink` +
 //! single-writer task. Replies and event frames funnel through the one writer.
 
+use datamancer_provider::Secret;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,9 +34,9 @@ pub async fn handle_connection(
     tcp: TcpStream,
     peer: SocketAddr,
     dm: Datamancer,
-    auth_token: Option<Arc<String>>,
+    auth_token: Option<Arc<Secret>>,
     channel_depth: usize,
-    credential_backend: &'static str,
+    stamp: crate::server::Stamp,
     diag_interval: Duration,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
     sessions: super::WsSessions,
@@ -151,7 +152,7 @@ pub async fn handle_connection(
             health_pushers.push(spawn_health_push(
                 tx.clone(),
                 dm.clone(),
-                credential_backend,
+                stamp.clone(),
                 diag_interval,
             ));
         }
@@ -194,7 +195,7 @@ pub async fn handle_connection(
 #[allow(clippy::result_large_err)]
 async fn accept_with_auth(
     tcp: TcpStream,
-    auth_token: Option<Arc<String>>,
+    auth_token: Option<Arc<Secret>>,
 ) -> Result<WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
     tokio_tungstenite::accept_hdr_async(tcp, move |req: &HsRequest, mut resp: HsResponse| {
         if let Some(expected) = auth_token.as_ref() {
@@ -207,12 +208,7 @@ async fn accept_with_auth(
                 .and_then(|v| v.split_once(' '))
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
                 .map(|(_, token)| token);
-            // Compare the secret in constant time: a short-circuiting `!=` leaks
-            // the length of the matching prefix as a timing side-channel on a
-            // network-facing auth boundary. A missing/mis-scheme header (no
-            // secret involved) rejects immediately.
-            let authorized = presented.is_some_and(|t| ct_eq(t.as_bytes(), expected.as_bytes()));
-            if !authorized {
+            if !authorized(presented, expected) {
                 let mut err = ErrorResponse::new(Some("missing or invalid bearer token".into()));
                 *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
                 return Err(err);
@@ -249,20 +245,11 @@ async fn accept_with_auth(
     .await
 }
 
-/// Constant-time byte-slice equality. Runs in time proportional to the input
-/// length regardless of where (or whether) the bytes first differ, so a
-/// bearer-token comparison leaks no timing signal about the secret's contents.
-/// Length is not itself secret here (an attacker controls their own presented
-/// token), so an early length check is acceptable.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+/// Whether the bearer token `presented` at the handshake is the `expected`
+/// one, compared as a [`Secret`]. A missing or mis-scheme header refuses at
+/// once.
+fn authorized(presented: Option<&str>, expected: &Secret) -> bool {
+    presented.is_some_and(|token| Secret::new(token.to_owned()) == *expected)
 }
 
 /// The `bad_request` answer to a frame that did not parse, under the frame's
@@ -388,14 +375,14 @@ fn spawn_pump(
 fn spawn_health_push(
     tx: mpsc::Sender<String>,
     dm: Datamancer,
-    credential_backend: &'static str,
+    stamp: crate::server::Stamp,
     diag_interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(diag_interval);
         loop {
             ticker.tick().await;
-            let view = crate::server::stamped_health_view(&dm.snapshot_live(), credential_backend);
+            let view = crate::server::stamped_health_view(&dm.snapshot_live(), &stamp);
             let Ok(line) = serde_json::to_string(&WsHealthPush { view }) else {
                 continue;
             };
@@ -410,7 +397,7 @@ fn spawn_health_push(
 
 #[cfg(test)]
 mod tests {
-    use super::{Code, WsReply, WsRequest, ct_eq, invalid_frame_reply, parse_frame};
+    use super::{Code, WsReply, WsRequest, authorized, invalid_frame_reply, parse_frame};
 
     fn reply_to(line: &str) -> WsReply {
         let error = serde_json::from_str::<WsRequest>(line).expect_err("must not parse");
@@ -533,15 +520,16 @@ mod tests {
     }
 
     #[test]
-    fn ct_eq_matches_only_identical_bytes() {
-        assert!(ct_eq(b"s3cr3t-token", b"s3cr3t-token"));
-        assert!(ct_eq(b"", b""));
+    fn a_bearer_token_is_authorized_only_when_it_matches() {
+        let expected = datamancer_provider::Secret::new("s3cr3t-token".to_owned());
+        assert!(authorized(Some("s3cr3t-token"), &expected));
         // Differing content of equal length.
-        assert!(!ct_eq(b"s3cr3t-token", b"s3cr3t-toke_"));
-        // Differing lengths (prefix match) must not compare equal.
-        assert!(!ct_eq(b"s3cr3t", b"s3cr3t-token"));
-        assert!(!ct_eq(b"s3cr3t-token", b"s3cr3t"));
-        // A wrong token that shares no prefix.
-        assert!(!ct_eq(b"correct-horse", b"battery-staple"));
+        assert!(!authorized(Some("s3cr3t-toke_"), &expected));
+        // Differing lengths (prefix match either way) must not compare equal.
+        assert!(!authorized(Some("s3cr3t"), &expected));
+        assert!(!authorized(Some("s3cr3t-token-"), &expected));
+        // A wrong token that shares no prefix, and none at all.
+        assert!(!authorized(Some("battery-staple"), &expected));
+        assert!(!authorized(None, &expected));
     }
 }

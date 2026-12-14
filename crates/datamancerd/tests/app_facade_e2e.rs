@@ -8,8 +8,9 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, EnsureConfig};
 
 /// Minimal daemon config in a tempdir; socket path returned alongside.
@@ -53,8 +54,9 @@ fn write_pinned_launcher(dir: &Path) -> PathBuf {
     std::fs::write(
         &launcher,
         format!(
-            "#!/bin/sh\nexport DATAMANCER_CREDENTIALS_FILE={}\nexec {} \"$@\"\n",
+            "#!/bin/sh\nexport DATAMANCER_CREDENTIALS_FILE={}\nexport DATAMANCER_MODE_FILE={}\nexec {} \"$@\"\n",
             shell_quote(&dir.join("credentials.json").display().to_string()),
+            shell_quote(&dir.join("mode.toml").display().to_string()),
             shell_quote(env!("CARGO_BIN_EXE_datamancerd")),
         ),
     )
@@ -73,19 +75,39 @@ fn ensure_cfg(dir: &Path, name: &str) -> EnsureConfig {
     cfg
 }
 
-/// Kill the daemon we spawned: the facade detaches, so recover the pid from
-/// the single-instance lockfile (documented as the holder's pid) and TERM it.
-fn stop_daemon() {
+/// Stop the daemon the facade spawned: the `shutdown` op over that test's own
+/// control socket, then wait until the instance lock is free, so the next
+/// test never starts beside a dying daemon. A free lock means the daemon has
+/// exited; its socket closes a few milliseconds before that, so a closed
+/// socket proves nothing. It never reads the lock's pid, which may be another
+/// daemon's.
+async fn stop_daemon(handle: AppHandle) {
+    // A transport error can mean the daemon finished stopping before it
+    // answered; the wait below tells. Only a refusal fails the test.
+    if let Err(e @ ClientError::Refused(_)) = handle.shutdown_daemon().await {
+        panic!("shutdown_daemon refused: {e}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
     let lock = directories::ProjectDirs::from("", "", "datamancer")
-        .unwrap()
+        .expect("a home directory")
         .data_dir()
         .join("datamancerd.lock");
-    if let Ok(pid) = std::fs::read_to_string(&lock) {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() {
-            let _ = std::process::Command::new("kill").arg(&pid).status();
-            std::thread::sleep(Duration::from_millis(1500));
+    loop {
+        match std::fs::File::open(&lock) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("open the instance lock: {e}"),
+            // Taken and dropped at once: free means the daemon has exited.
+            Ok(file) => match file.try_lock() {
+                Ok(()) => return,
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => panic!("try the instance lock: {e}"),
+            },
         }
+        assert!(
+            Instant::now() < deadline,
+            "daemon still holds its instance lock after shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -107,8 +129,7 @@ async fn ensure_spawns_daemon_and_health_reports_version() {
         !health.providers.is_empty(),
         "configured provider must appear"
     );
-    handle.close().await.expect("close");
-    stop_daemon();
+    stop_daemon(handle).await;
 }
 
 #[tokio::test]
@@ -126,6 +147,5 @@ async fn concurrent_ensures_share_one_daemon() {
     let snapshot = a.snapshot().await.expect("snapshot");
     assert!(snapshot.client_sessions.len() >= 2);
     let _ = b.close().await;
-    let _ = a.close().await;
-    stop_daemon();
+    stop_daemon(a).await;
 }

@@ -34,6 +34,10 @@ pub fn daemon_command(config_path: &Path) -> Command {
         .env(
             "DATAMANCER_CREDENTIALS_FILE",
             config_path.with_file_name("credentials.json"),
+        )
+        .env(
+            "DATAMANCER_MODE_FILE",
+            config_path.with_file_name("mode.toml"),
         );
     command
 }

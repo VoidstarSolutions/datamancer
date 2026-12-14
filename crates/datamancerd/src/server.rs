@@ -97,12 +97,66 @@ fn create_node() -> Result<Node> {
 /// sites live in this crate, so the version constant is identical).
 pub(crate) fn stamped_health_view(
     snapshot: &datamancer::SystemSnapshot,
-    credential_backend: &str,
+    stamp: &Stamp,
 ) -> HealthView {
     let mut view = HealthView::from_snapshot(snapshot, HealthView::DEFAULT_QUIET_AFTER_NS);
     view.daemon.version = Some(env!("CARGO_PKG_VERSION").to_string());
-    view.daemon.credential_backend = Some(credential_backend.to_string());
+    view.daemon.credential_backend = Some(stamp.credential_backend().to_string());
+    view.daemon.switch = Some(stamp.switch());
     view
+}
+
+/// The daemon's switch as `ping`, health and the `set-mode` reply give it.
+fn wire_switch(state: crate::mode_file::ModeState) -> datamancer_core::Switch {
+    use crate::mode_file::ModeState;
+    use datamancer_core::{ModeFrom, Switch};
+    Switch::standalone(
+        state.mode().as_str(),
+        match state {
+            ModeState::Chosen(_) => ModeFrom::Chosen,
+            ModeState::Default => ModeFrom::Default,
+            ModeState::Unreadable => ModeFrom::Unreadable,
+        },
+    )
+}
+
+/// What the daemon stamps on `ping` and on every health view, beside its
+/// version: the credential backend chosen at boot and the live/paper switch
+/// as it stands when stamped.
+#[derive(Debug, Clone)]
+pub(crate) struct Stamp {
+    credential_backend: &'static str,
+    switch: tokio::sync::watch::Receiver<crate::mode_file::ModeState>,
+}
+
+impl Stamp {
+    pub(crate) fn new(
+        credential_backend: &'static str,
+        switch: tokio::sync::watch::Receiver<crate::mode_file::ModeState>,
+    ) -> Self {
+        Self {
+            credential_backend,
+            switch,
+        }
+    }
+
+    /// The active credential-store backend's name.
+    pub(crate) fn credential_backend(&self) -> &'static str {
+        self.credential_backend
+    }
+
+    /// The switch as it stands now, as the wire reports it.
+    pub(crate) fn switch(&self) -> datamancer_core::Switch {
+        wire_switch(*self.switch.borrow())
+    }
+
+    /// A stamp naming `credential_backend` whose switch stays paper by
+    /// default (the web module's tests only).
+    #[cfg(all(test, feature = "web-ui"))]
+    pub(crate) fn fixed(credential_backend: &'static str) -> Self {
+        let (_gone, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        Self::new(credential_backend, switch)
+    }
 }
 
 /// One connected client: its multiplexing session, its per-client data-plane
@@ -455,6 +509,10 @@ enum Route {
 enum OwnerOp {
     Credential(CredentialOp),
     Config(ConfigOp),
+    /// Put to the config hub, which keeps the switch but moves no revision.
+    SetMode {
+        mode: datamancer_provider::Mode,
+    },
     /// Put to the actor as [`ServerCommand::Shutdown`] once authorized: the
     /// actor answers it, since ending the run loop is its decision.
     Shutdown,
@@ -485,6 +543,7 @@ mod owner_gate {
             let message = match self.0 {
                 OwnerOp::Credential(_) => "credential ops require the daemon owner's uid",
                 OwnerOp::Config(_) => "config mutation ops require the daemon owner's uid",
+                OwnerOp::SetMode { .. } => "set-mode requires the daemon owner's uid",
                 OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
             };
             Err(Box::new(refuse(Code::PermissionDenied, message)))
@@ -599,6 +658,7 @@ impl From<Request> for Route {
             Request::Snapshot => Self::Actor(ActorRequest::Snapshot),
             Request::Ping => Self::Actor(ActorRequest::Ping),
             Request::Health => Self::Actor(ActorRequest::Health),
+            Request::SetMode { mode } => Self::from(OwnerOp::SetMode { mode }),
         }
     }
 }
@@ -745,9 +805,9 @@ pub struct Server {
     /// The config service: settings watches, persist-then-apply, hot
     /// provider ops. Handed to the accept loop like `hub` (see [`Route`]).
     config_hub: Arc<crate::config_hub::ConfigHub>,
-    /// The active credential-store backend name (for `ping`); threaded in at
-    /// bootstrap so the actor never touches the hub.
-    credential_backend: &'static str,
+    /// What `ping` and health stamp: the credential backend's name, threaded
+    /// in at bootstrap so the actor never touches the hub, and the switch.
+    stamp: Stamp,
     /// Windows: accept a daemon/client at any integrity level (operator
     /// override for the Medium-integrity requirement). Read in `spawn_control`
     /// and `win_accept_loop`.
@@ -867,7 +927,11 @@ impl Server {
     /// # Errors
     ///
     /// Propagates config/library/transport errors.
-    pub async fn bootstrap(config: Config, config_path: std::path::PathBuf) -> Result<Self> {
+    pub async fn bootstrap(
+        config: Config,
+        config_path: std::path::PathBuf,
+        mode_file: crate::mode_file::ModeFile,
+    ) -> Result<Self> {
         let admin_socket = config.server.admin_socket.clone();
         #[cfg(not(windows))]
         let service_prefix = effective_service_prefix(&config.server.service_prefix)?;
@@ -907,10 +971,10 @@ impl Server {
         let env_fallback = config.configured_providers();
         let all_ids = crate::config::compiled_provider_ids();
         let (hub, sources) = CredentialHub::bootstrap(&all_ids, &env_fallback)?;
-        let credential_backend = hub.backend_name();
+        let hub_backend = hub.backend_name();
 
         let (config_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path);
+            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path, mode_file);
 
         let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
@@ -970,8 +1034,8 @@ impl Server {
             #[cfg(feature = "ws")]
             ws,
             hub,
+            stamp: Stamp::new(hub_backend, config_hub.switch()),
             config_hub,
-            credential_backend,
             #[cfg(windows)]
             allow_any_integrity,
             draining: false,
@@ -1032,7 +1096,7 @@ impl Server {
                 self.dm.clone(),
                 publisher,
                 health_publisher,
-                self.credential_backend,
+                self.stamp.clone(),
                 self.diag_interval,
             )
         };
@@ -1203,7 +1267,7 @@ impl Server {
         // Warm both swaps before serving so a handler never serves an empty
         // snapshot.
         let mut refreshers =
-            crate::web::refresh::Refreshers::warm(&self.dm, self.credential_backend).await?;
+            crate::web::refresh::Refreshers::warm(&self.dm, self.stamp.clone()).await?;
         refreshers.spawn(
             self.dm.clone(),
             web.live_state_cadence_ms,
@@ -1252,23 +1316,14 @@ impl Server {
         let listener = crate::ws::bind(&cfg).await?;
         let (shutdown, shutdown_rx) = oneshot::channel::<()>();
         let dm = self.dm.clone();
-        let credential_backend = self.credential_backend;
+        let stamp = self.stamp.clone();
         let diag_interval = self.diag_interval;
         let sessions = self.ws_sessions.clone();
         let task = tokio::spawn(async move {
             let shutdown = async move {
                 let _ = shutdown_rx.await;
             };
-            crate::ws::serve(
-                listener,
-                dm,
-                cfg,
-                credential_backend,
-                diag_interval,
-                shutdown,
-                sessions,
-            )
-            .await
+            crate::ws::serve(listener, dm, cfg, stamp, diag_interval, shutdown, sessions).await
         });
         Ok((task, Some(shutdown)))
     }
@@ -1510,12 +1565,16 @@ impl Server {
             ActorRequest::ListClients => {
                 Reply::from_clients(self.clients.keys().cloned().collect())
             }
-            ActorRequest::Ping => Reply::pong(env!("CARGO_PKG_VERSION"), self.credential_backend),
+            ActorRequest::Ping => Reply::pong(
+                env!("CARGO_PKG_VERSION"),
+                self.stamp.credential_backend(),
+                self.stamp.switch(),
+            ),
             ActorRequest::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
             ActorRequest::CancelQuery { query } => self.cancel_query(query),
             ActorRequest::ListQueries => self.list_queries(),
             ActorRequest::Health => {
-                let view = stamped_health_view(&self.dm.snapshot_live(), self.credential_backend);
+                let view = stamped_health_view(&self.dm.snapshot_live(), &self.stamp);
                 Reply::from_health(view)
             }
         };
@@ -2632,6 +2691,12 @@ async fn serve_connection<R, W>(
                             Err(refusal) => *refusal,
                             Ok(OwnerOp::Credential(op)) => dispatch_credential_op(op, &hub).await,
                             Ok(OwnerOp::Config(op)) => dispatch_config_op(op, &config_hub).await,
+                            Ok(OwnerOp::SetMode { mode }) => {
+                                match config_hub.set_mode(mode).await {
+                                    Ok(state) => Reply::switched(wire_switch(state)),
+                                    Err(not_kept) => not_kept.into_reply(),
+                                }
+                            }
                             Ok(OwnerOp::Shutdown) => {
                                 match answer_shutdown(&cmd_tx, &mut write).await {
                                     std::ops::ControlFlow::Continue(()) => continue,
@@ -2750,7 +2815,7 @@ fn spawn_diagnostics(
     dm: Datamancer,
     publisher: Iceoryx2DiagnosticsPublisher,
     health_publisher: Iceoryx2HealthPublisher,
-    credential_backend: &'static str,
+    stamp: Stamp,
     interval: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -2763,7 +2828,7 @@ fn spawn_diagnostics(
                     if let Err(e) = publisher.publish(&snapshot) {
                         tracing::warn!(error = %e, "diagnostics publish failed");
                     }
-                    let view = stamped_health_view(&snapshot, credential_backend);
+                    let view = stamped_health_view(&snapshot, &stamp);
                     if let Err(e) = health_publisher.publish(&view) {
                         tracing::warn!(error = %e, "health publish failed");
                     }
@@ -2904,6 +2969,20 @@ fn unix_terminate() -> Result<tokio::signal::unix::Signal> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_wire_switch_names_the_mode_and_where_it_came_from() {
+        use crate::mode_file::ModeState;
+        use datamancer_core::{ModeFrom, Switch};
+        use datamancer_provider::Mode;
+        for (state, mode, from) in [
+            (ModeState::Chosen(Mode::Live), "live", ModeFrom::Chosen),
+            (ModeState::Default, "paper", ModeFrom::Default),
+            (ModeState::Unreadable, "paper", ModeFrom::Unreadable),
+        ] {
+            assert_eq!(super::wire_switch(state), Switch::standalone(mode, from));
+        }
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -3293,6 +3372,7 @@ mod tests {
         let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
             Config::parse("").expect("empty config parses to defaults"),
             dir.path().join("config.toml"),
+            crate::mode_file::ModeFile::in_dir(dir.path()),
         );
         let (client, server) = tokio::io::duplex(8192);
         let (s_read, s_write) = tokio::io::split(server);
@@ -3310,8 +3390,11 @@ mod tests {
 
     async fn runtime_for(config: &Config) -> (Datamancer, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.path().join("config.toml"));
+        let (_hub, seeds) = crate::config_hub::ConfigHub::bootstrap(
+            config.clone(),
+            dir.path().join("config.toml"),
+            crate::mode_file::ModeFile::in_dir(dir.path()),
+        );
         let dm = config
             .clone()
             .build_runtime(&std::collections::HashMap::new(), seeds)
@@ -3363,8 +3446,11 @@ mod tests {
         ));
         let (hub, _sources) =
             CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
-        let (config_hub, _seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.join("config.toml"));
+        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+            config.clone(),
+            dir.join("config.toml"),
+            crate::mode_file::ModeFile::in_dir(dir),
+        );
         Server {
             dm,
             #[cfg(not(windows))]
@@ -3396,12 +3482,79 @@ mod tests {
             #[cfg(feature = "ws")]
             ws: None,
             hub: Arc::new(hub),
+            stamp: Stamp::new("file", config_hub.switch()),
             config_hub,
-            credential_backend: "file",
             #[cfg(windows)]
             allow_any_integrity: false,
             draining: false,
         }
+    }
+
+    /// Ping answers the switch the config hub holds: here, the owner's live
+    /// choice read from the mode file at boot.
+    #[tokio::test]
+    async fn ping_reports_the_switch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::mode_file::ModeFile::in_dir(dir.path())
+            .write(
+                datamancer_provider::Mode::Live,
+                crate::config_hub::WriteTurn::for_test(),
+            )
+            .expect("seed mode");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (ping_tx, ping_rx) = oneshot::channel();
+        let _ = server
+            .handle(
+                ServerCommand::Request {
+                    request: ActorRequest::Ping,
+                    reply: ping_tx,
+                    ended: None,
+                },
+                &cmd_tx,
+            )
+            .await;
+        let pong = ping_rx.await.expect("ping answered");
+        assert_eq!(
+            pong.switch(),
+            Some(&datamancer_core::Switch::standalone(
+                "live",
+                datamancer_core::ModeFrom::Chosen
+            ))
+        );
+    }
+
+    /// Every health stamp carries the switch as it stands when stamped.
+    #[tokio::test]
+    async fn stamped_health_carries_the_switch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+            Config::parse("").expect("parse"),
+            dir.path().join("config.toml"),
+            crate::mode_file::ModeFile::in_dir(dir.path()),
+        );
+        let stamp = Stamp::new("file", config_hub.switch());
+        let dm = Datamancer::builder().build().expect("build");
+
+        let before = stamped_health_view(&dm.snapshot_live(), &stamp);
+        assert!(
+            config_hub
+                .set_mode(datamancer_provider::Mode::Live)
+                .await
+                .is_ok()
+        );
+        let after = stamped_health_view(&dm.snapshot_live(), &stamp);
+
+        assert_eq!(before.daemon.credential_backend.as_deref(), Some("file"));
+        assert_eq!(
+            before.daemon.switch.as_ref().and_then(|s| s.mode()),
+            Some("paper")
+        );
+        assert_eq!(
+            after.daemon.switch.as_ref().and_then(|s| s.mode()),
+            Some("live")
+        );
     }
 
     /// A snapshot whose cache catalog read blocks leaves the actor answering
@@ -4257,6 +4410,14 @@ always_on = true
                 serde_json::json!(Code::PermissionDenied),
                 "{label} must be denied with PERMISSION_DENIED: {v}"
             );
+            if *label == "set-mode" {
+                assert!(
+                    v["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("set-mode")),
+                    "the set-mode denial names it: {v}"
+                );
+            }
         }
         // The wiring proof: no gated op was forwarded to the actor.
         assert!(
@@ -4266,7 +4427,7 @@ always_on = true
     }
 
     /// Each owner-only request, labelled for assertion messages.
-    fn owner_only_requests() -> [(&'static str, Request); 6] {
+    fn owner_only_requests() -> [(&'static str, Request); 7] {
         let provider = || datamancer::providers::alpaca::PROVIDER_ID;
         [
             (
@@ -4305,6 +4466,12 @@ always_on = true
                 },
             ),
             ("shutdown", Request::Shutdown),
+            (
+                "set-mode",
+                Request::SetMode {
+                    mode: datamancer_provider::Mode::Live,
+                },
+            ),
         ]
     }
 
@@ -4350,7 +4517,7 @@ always_on = true
     /// to the actor.
     #[tokio::test]
     async fn serve_connection_answers_owner_ops_for_the_owner() {
-        let [set, get, clear, configure, remove, _shutdown] =
+        let [set, get, clear, configure, remove, _shutdown, set_mode] =
             owner_only_requests().map(|(_, request)| request);
         let (replies, reached_actor) = exchange(
             Peer::owner(),
@@ -4363,6 +4530,7 @@ always_on = true
                 Request::GetConfig,
                 remove,
                 Request::GetConfig,
+                set_mode,
             ],
         )
         .await;
@@ -4375,10 +4543,16 @@ always_on = true
             enabled,
             removed,
             disabled,
+            switched,
         ] = &replies[..]
         else {
-            panic!("eight replies expected: {replies:?}");
+            panic!("nine replies expected: {replies:?}");
         };
+        assert_eq!(
+            switched["switch"],
+            serde_json::json!({"state": "standalone", "mode": "live", "from": "chosen"}),
+            "set-mode is applied by the config hub: {switched}"
+        );
         assert_eq!(set["ok"], serde_json::Value::Bool(true), "set: {set}");
         assert_eq!(
             got["credentials"]["key_id"],

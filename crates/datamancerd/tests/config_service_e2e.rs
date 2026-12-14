@@ -25,9 +25,11 @@
 // (pure std I/O, no FFI). Phase 5 / B3 (#29).
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// The control-socket stream: a UDS socket on unix, a named-pipe file handle on
@@ -160,28 +162,6 @@ publish_interval_ms = 200
     (config, socket)
 }
 
-/// Kill the daemon we spawned: recover the pid from the single-instance
-/// lockfile (documented as the holder's pid) and TERM it. Same helper as
-/// `credential_broker_e2e.rs`/`app_facade_e2e.rs`.
-fn stop_daemon() {
-    let lock = directories::ProjectDirs::from("", "", "datamancer")
-        .unwrap()
-        .data_dir()
-        .join("datamancerd.lock");
-    if let Ok(pid) = std::fs::read_to_string(&lock) {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() {
-            #[cfg(unix)]
-            let _ = std::process::Command::new("kill").arg(&pid).status();
-            #[cfg(windows)]
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/PID", &pid])
-                .status();
-            std::thread::sleep(Duration::from_millis(1500));
-        }
-    }
-}
-
 /// Send one JSON line and read one JSON reply line (raw UDS round trip, no
 /// facade — same helper shape as `daemon_e2e.rs`).
 fn round_trip(socket: &std::path::Path, request: &str) -> serde_json::Value {
@@ -198,22 +178,10 @@ fn round_trip(socket: &std::path::Path, request: &str) -> serde_json::Value {
     serde_json::from_str(&line).expect("parse reply")
 }
 
-/// Spawn the daemon directly (not through the facade's spawner) with all
-/// four `ALPACA_*` env vars scrubbed and its credential store pinned to a
-/// tempdir — same env hygiene as `credential_broker_e2e.rs`.
-fn spawn_daemon(
-    dir: &std::path::Path,
-    config: &std::path::Path,
-    socket: &std::path::Path,
-) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_datamancerd"))
-        .arg("--config")
-        .arg(config)
-        .env("DATAMANCER_CREDENTIALS_FILE", dir.join("credentials.json"))
-        .env_remove("ALPACA_PAPER_API_KEY_ID")
-        .env_remove("ALPACA_PAPER_API_SECRET_KEY")
-        .env_remove("ALPACA_LIVE_API_KEY_ID")
-        .env_remove("ALPACA_LIVE_API_SECRET_KEY")
+/// Spawn the daemon directly (not through the facade's spawner), hermetic:
+/// see `common::hermetic_command`.
+fn spawn_daemon(config: &std::path::Path, socket: &std::path::Path) -> Child {
+    let child = common::hermetic_command(config)
         .spawn()
         .expect("spawn datamancerd");
 
@@ -230,7 +198,7 @@ fn spawn_daemon(
 fn config_service_boots_disabled_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, socket) = write_config_no_providers(dir.path());
-    let mut child = spawn_daemon(dir.path(), &config, &socket);
+    let mut child = spawn_daemon(&config, &socket);
 
     // `ping` succeeds against a zero-provider boot.
     let ping = round_trip(&socket, r#"{"op":"ping"}"#);
@@ -275,8 +243,6 @@ fn config_service_boots_disabled_and_shuts_down_cleanly() {
         .wait()
         .expect("daemon process must exit after shutdown");
     assert!(status.success(), "daemon must exit 0 on graceful shutdown");
-
-    stop_daemon();
 }
 
 /// Live network: enable a provider through the config service, subscribe
@@ -289,7 +255,7 @@ fn config_service_boots_disabled_and_shuts_down_cleanly() {
 async fn config_service_enables_and_disables_a_provider_live() {
     let dir = tempfile::tempdir().unwrap();
     let (config, socket) = write_config_no_providers(dir.path());
-    let mut child = spawn_daemon(dir.path(), &config, &socket);
+    let mut child = spawn_daemon(&config, &socket);
 
     let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "config-svc-e2e");
     cfg.config_path = Some(config.clone());
@@ -433,6 +399,4 @@ async fn config_service_enables_and_disables_a_provider_live() {
         .wait()
         .expect("daemon process must exit after shutdown");
     assert!(status.success(), "daemon must exit 0 on graceful shutdown");
-
-    stop_daemon();
 }

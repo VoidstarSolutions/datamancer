@@ -10,11 +10,11 @@
 //! Mirrors `config_service_e2e.rs`'s fixtures exactly: zero `[provider.*]`
 //! sections, `service_prefix = "health-e2e"`, `publish_interval_ms = 200`,
 //! scrubbed `ALPACA_*` env, `DATAMANCER_CREDENTIALS_FILE` pinned to the
-//! tempdir, and the shared `stop_daemon()` pid-from-lockfile helper — all
-//! copied locally per that file's pattern rather than imported across test
-//! binaries. Like `credential_broker_e2e.rs`, the daemon is spawned directly
+//! tempdir. Like `credential_broker_e2e.rs`, the daemon is spawned directly
 //! via `Command` (not the facade's spawner) so its env can be scrubbed; the
 //! facade then `ensure`s against the already-running socket.
+
+mod common;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -62,23 +62,6 @@ fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBu
     cfg
 }
 
-/// Kill the daemon we spawned: recover the pid from the single-instance
-/// lockfile (documented as the holder's pid) and TERM it. Same helper as
-/// `config_service_e2e.rs`/`app_facade_e2e.rs`/`credential_broker_e2e.rs`.
-fn stop_daemon() {
-    let lock = directories::ProjectDirs::from("", "", "datamancer")
-        .unwrap()
-        .data_dir()
-        .join("datamancerd.lock");
-    if let Ok(pid) = std::fs::read_to_string(&lock) {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() {
-            let _ = std::process::Command::new("kill").arg(&pid).status();
-            std::thread::sleep(Duration::from_millis(1500));
-        }
-    }
-}
-
 /// Best-effort safety net around the spawned daemon `Child`: if a later
 /// assertion panics before the end-of-test `shutdown_daemon`/`wait()`
 /// sequence runs, `Drop` kills and reaps the child rather than leaking it
@@ -110,17 +93,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     // `DaemonGuard` so a panic in any assertion below still kills/reaps the
     // process instead of leaking it.
     let mut child = DaemonGuard(
-        std::process::Command::new(env!("CARGO_BIN_EXE_datamancerd"))
-            .arg("--config")
-            .arg(&config)
-            .env(
-                "DATAMANCER_CREDENTIALS_FILE",
-                dir.path().join("credentials.json"),
-            )
-            .env_remove("ALPACA_PAPER_API_KEY_ID")
-            .env_remove("ALPACA_PAPER_API_SECRET_KEY")
-            .env_remove("ALPACA_LIVE_API_KEY_ID")
-            .env_remove("ALPACA_LIVE_API_SECRET_KEY")
+        common::hermetic_command(&config)
             .spawn()
             .expect("spawn datamancerd"),
     );
@@ -262,8 +235,6 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         .wait()
         .expect("daemon process must exit after shutdown");
     assert!(status.success(), "daemon must exit 0 on graceful shutdown");
-
-    stop_daemon();
 }
 
 /// Write a daemon config whose only provider is the scripted one (feature
@@ -365,17 +336,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     let (config, socket) = write_config_scripted(dir.path());
 
     let mut child = DaemonGuard(
-        std::process::Command::new(env!("CARGO_BIN_EXE_datamancerd"))
-            .arg("--config")
-            .arg(&config)
-            .env(
-                "DATAMANCER_CREDENTIALS_FILE",
-                dir.path().join("credentials.json"),
-            )
-            .env_remove("ALPACA_PAPER_API_KEY_ID")
-            .env_remove("ALPACA_PAPER_API_SECRET_KEY")
-            .env_remove("ALPACA_LIVE_API_KEY_ID")
-            .env_remove("ALPACA_LIVE_API_SECRET_KEY")
+        common::hermetic_command(&config)
             .spawn()
             .expect("spawn datamancerd"),
     );
@@ -484,5 +445,4 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         .wait()
         .expect("daemon process must exit after shutdown");
     assert!(status.success(), "daemon must exit 0 on graceful shutdown");
-    stop_daemon();
 }

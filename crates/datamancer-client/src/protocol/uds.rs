@@ -9,7 +9,7 @@
 //! Access control is filesystem permissions on the socket path only. This is
 //! **not** a network-safe surface.
 
-use datamancer_core::{HealthView, Subscribed, SystemSnapshot};
+use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 
 use super::SubscribedFields;
@@ -147,6 +147,13 @@ pub enum Request {
     /// The app-facing `HealthView`, reduced and stamped daemon-side; ungated
     /// read-only op.
     Health,
+    /// Set the live/paper mode the whole daemon runs in. UDS-only, peer-cred
+    /// gated. The choice is persisted before it applies, and the reply
+    /// carries the daemon's switch as it now stands.
+    SetMode {
+        /// The mode to run in.
+        mode: datamancer_provider::Mode,
+    },
 }
 
 /// How a mutating config op took effect.
@@ -209,6 +216,9 @@ pub struct Reply {
     /// The daemon's active credential-store backend (on `ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credential_backend: Option<String>,
+    /// The daemon's live/paper switch (on `ping` and `set-mode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) switch: Option<Switch>,
     /// Why the request was refused (on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) code: Option<Code>,
@@ -255,6 +265,7 @@ impl Reply {
             version: None,
             credentials: None,
             credential_backend: None,
+            switch: None,
             code: None,
             verdict: None,
             message: None,
@@ -342,13 +353,38 @@ impl Reply {
         }
     }
 
-    /// Success carrying the daemon version and active credential backend
-    /// (on `ping`).
+    /// Success carrying the daemon version, its active credential backend
+    /// and its live/paper [`Switch`] (on `ping`).
+    ///
+    /// # Arguments
+    ///
+    /// - `version`: the daemon's crate version.
+    /// - `credential_backend`: the name of the credential store it chose.
+    /// - `switch`: its [`Switch`] as it stands now.
     #[must_use]
-    pub fn pong(version: impl Into<String>, credential_backend: impl Into<String>) -> Self {
+    pub fn pong(
+        version: impl Into<String>,
+        credential_backend: impl Into<String>,
+        switch: Switch,
+    ) -> Self {
         Self {
             version: Some(version.into()),
             credential_backend: Some(credential_backend.into()),
+            switch: Some(switch),
+            ..Self::ok()
+        }
+    }
+
+    /// Success carrying the daemon's [`Switch`] as it now stands (on
+    /// `set-mode`).
+    ///
+    /// # Arguments
+    ///
+    /// - `switch`: the [`Switch`] after the mode was persisted and applied.
+    #[must_use]
+    pub fn switched(switch: Switch) -> Self {
+        Self {
+            switch: Some(switch),
             ..Self::ok()
         }
     }
@@ -454,6 +490,13 @@ impl Reply {
     #[must_use]
     pub fn credential_backend(&self) -> Option<&str> {
         self.credential_backend.as_deref()
+    }
+
+    /// The daemon's live/paper [`Switch`] (on `ping` and `set-mode`); absent
+    /// from a daemon that predates it.
+    #[must_use]
+    pub fn switch(&self) -> Option<&Switch> {
+        self.switch.as_ref()
     }
 
     /// Why the request was refused (on failure).
@@ -842,7 +885,12 @@ mod tests {
             r#"{"op":"ping"}"#
         );
 
-        let reply = serde_json::to_value(Reply::pong("0.1.0", "keychain")).expect("ser");
+        let reply = serde_json::to_value(Reply::pong(
+            "0.1.0",
+            "keychain",
+            datamancer_core::Switch::HostedWaiting,
+        ))
+        .expect("ser");
         assert_eq!(reply["ok"], serde_json::Value::Bool(true));
         assert_eq!(reply["version"], "0.1.0");
         assert!(reply.get("code").is_none());
@@ -908,7 +956,12 @@ mod tests {
         assert_eq!(reply["credentials"]["type"], "api_key_pair");
         assert!(reply.get("version").is_none());
 
-        let pong = serde_json::to_value(Reply::pong("0.3.0", "keychain")).unwrap();
+        let pong = serde_json::to_value(Reply::pong(
+            "0.3.0",
+            "keychain",
+            datamancer_core::Switch::HostedWaiting,
+        ))
+        .unwrap();
         assert_eq!(pong["version"], "0.3.0");
         assert_eq!(pong["credential_backend"], "keychain");
         assert!(pong.get("credentials").is_none());
@@ -1201,5 +1254,61 @@ mod tests {
     fn a_bare_ok_reply_still_omits_the_query_fields() {
         let json = serde_json::to_string(&Reply::ok()).expect("serialize");
         assert!(!json.contains("query"), "got {json}");
+    }
+
+    mod switch {
+        use datamancer_core::{ModeFrom, Switch};
+        use datamancer_provider::Mode;
+
+        use super::super::{Reply, Request};
+
+        fn standalone(mode: &str) -> Switch {
+            Switch::standalone(mode, ModeFrom::Chosen)
+        }
+
+        #[test]
+        fn set_mode_wire() {
+            for (mode, json) in [
+                (Mode::Paper, r#"{"op":"set-mode","mode":"paper"}"#),
+                (Mode::Live, r#"{"op":"set-mode","mode":"live"}"#),
+            ] {
+                let request = Request::SetMode { mode };
+                assert_eq!(serde_json::to_string(&request).unwrap(), json);
+                assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
+            }
+            for json in [
+                r#"{"op":"set-mode","mode":"Live"}"#,
+                r#"{"op":"set-mode"}"#,
+                r#"{"op":"set-mode","mode":1}"#,
+            ] {
+                assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
+            }
+        }
+
+        #[test]
+        fn pong_carries_the_switch() {
+            let pong = Reply::pong("0.3.0", "keychain", standalone("live"));
+            let json = serde_json::to_value(&pong).unwrap();
+            assert_eq!(
+                json["switch"],
+                serde_json::json!({"state":"standalone","mode":"live","from":"chosen"})
+            );
+            assert_eq!(pong.switch(), Some(&standalone("live")));
+        }
+
+        #[test]
+        fn switched_reply_wire() {
+            let json = serde_json::to_string(&Reply::switched(standalone("paper"))).unwrap();
+            assert_eq!(
+                json,
+                r#"{"ok":true,"switch":{"state":"standalone","mode":"paper","from":"chosen"}}"#
+            );
+        }
+
+        #[test]
+        fn a_reply_without_switch_reads_none() {
+            let reply: Reply = serde_json::from_str(r#"{"ok":true,"version":"0.1.0"}"#).unwrap();
+            assert_eq!(reply.switch(), None);
+        }
     }
 }

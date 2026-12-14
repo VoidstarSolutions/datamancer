@@ -14,11 +14,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use datamancer::ProviderId;
+use datamancer_provider::Mode;
+use tokio::sync::watch;
 
 use crate::config::{Config, REDACTED_SECRET, holds_placeholder};
 use crate::config_class::restart_divergence;
 use crate::control::{Code, Reply, refuse};
 use crate::error::Result;
+use crate::mode_file;
 use crate::provider_entries::{ProviderSeeds, SettingsSlot, find, start};
 
 #[cfg(feature = "web-ui")]
@@ -45,13 +48,21 @@ pub(crate) struct ConfigHub {
     state: HubLock,
     /// One settings watch per compiled-in provider, in list order.
     slots: Vec<Box<dyn SettingsSlot>>,
+    /// The daemon's live/paper switch, which ping and every health stamp
+    /// read, and the mode file `set-mode` keeps it in.
+    switch: locked::SwitchKeeper,
 }
 
 impl ConfigHub {
     /// Seed one settings watch per compiled-in provider from the boot
-    /// config (section present => enabled, absent => disabled) and return
-    /// the seeds for `build_runtime`.
-    pub(crate) fn bootstrap(config: Config, path: PathBuf) -> (Arc<Self>, ProviderSeeds) {
+    /// config (section present => enabled, absent => disabled), read the
+    /// switch from `mode_file` (paper by default when there is none), and
+    /// return the seeds for `build_runtime`.
+    pub(crate) fn bootstrap(
+        config: Config,
+        path: PathBuf,
+        mode_file: mode_file::ModeFile,
+    ) -> (Arc<Self>, ProviderSeeds) {
         let (slots, seeds) = start(&config.provider);
         let hub = Self {
             path,
@@ -64,6 +75,7 @@ impl ConfigHub {
                 writes: 0,
             }),
             slots,
+            switch: locked::SwitchKeeper::new(mode_file),
         };
         (Arc::new(hub), seeds)
     }
@@ -187,6 +199,37 @@ impl ConfigHub {
         .unwrap_or_else(|e| write_failed(&e))
     }
 
+    /// The daemon's live/paper switch, as it stands and as it changes.
+    pub(crate) fn switch(&self) -> watch::Receiver<mode_file::ModeState> {
+        self.switch.subscribe()
+    }
+
+    /// Set the live/paper mode the whole daemon runs in: keep it in the mode
+    /// file, then publish it, and answer the state it published. Runs under
+    /// the hub's lock, so two choices land in the file in the order they
+    /// publish, but moves no revision: the config is untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`ModeNotKept`], naming the mode file, when the choice could not be
+    /// kept; nothing changes then.
+    pub(crate) async fn set_mode(
+        self: &Arc<Self>,
+        mode: Mode,
+    ) -> std::result::Result<mode_file::ModeState, ModeNotKept> {
+        self.to_the_end(move |hub, locked| async move {
+            hub.switch
+                .keep(&locked, mode)
+                .await
+                .inspect(|_| tracing::info!(mode = mode.as_str(), "mode set"))
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "set-mode task failed");
+            Err(self.switch.not_kept(NotKept::TaskFailed))
+        })
+    }
+
     /// The config file as stored.
     ///
     /// # Errors
@@ -195,7 +238,7 @@ impl ConfigHub {
     /// [`DaemonError::ConfigParse`](crate::error::DaemonError::ConfigParse).
     async fn read_stored(&self) -> Result<Config> {
         let path = self.path.clone();
-        let read = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+        let read = tokio::task::spawn_blocking(move || crate::config::read_text(&path))
             .await
             .map_err(|e| std::io::Error::other(format!("config read task failed: {e}")))
             .and_then(|read| read);
@@ -245,7 +288,11 @@ impl ConfigHub {
 mod locked {
     use std::sync::Arc;
 
-    use super::{Config, ConfigHub, HubState, Result, task_failed};
+    use tokio::sync::watch;
+
+    use super::{Config, ConfigHub, HubState, ModeNotKept, NotKept, Result, task_failed};
+    use crate::mode_file::{ModeFile, ModeState};
+    use datamancer_provider::Mode;
 
     /// The hub's lock. Only this module takes it: a write or the web's file
     /// read through [`to_the_end`](ConfigHub::to_the_end), any other read
@@ -264,6 +311,81 @@ mod locked {
         }
     }
 
+    /// The daemon's live/paper switch and the mode file it is kept in. Only
+    /// a step holding the hub's lock changes either, through
+    /// [`keep`](Self::keep), so a change reaches the file and the watch in the
+    /// order of the lock.
+    pub(super) struct SwitchKeeper {
+        file: Arc<ModeFile>,
+        watch: watch::Sender<ModeState>,
+    }
+
+    impl SwitchKeeper {
+        /// The switch as `file` sets it.
+        pub(super) fn new(file: ModeFile) -> Self {
+            let state = file.read();
+            Self {
+                file: Arc::new(file),
+                watch: watch::Sender::new(state),
+            }
+        }
+
+        pub(super) fn subscribe(&self) -> watch::Receiver<ModeState> {
+            self.watch.subscribe()
+        }
+
+        /// A failed keep, for `fault`, naming the file.
+        pub(super) fn not_kept(&self, fault: NotKept) -> ModeNotKept {
+            ModeNotKept {
+                fault,
+                file: self.file.display().to_string(),
+            }
+        }
+
+        /// Keep `mode` in the file, then publish it, under the lock `locked`
+        /// proves held, and answer the state published.
+        ///
+        /// # Errors
+        ///
+        /// [`ModeNotKept`], naming the file, when the write failed; nothing is
+        /// published then.
+        pub(super) async fn keep(
+            &self,
+            locked: &Locked,
+            mode: Mode,
+        ) -> std::result::Result<ModeState, ModeNotKept> {
+            let file = Arc::clone(&self.file);
+            match locked.write(move |turn| file.write(mode, turn)).await {
+                Ok(Ok(())) => {
+                    let state = ModeState::Chosen(mode);
+                    self.watch.send_replace(state);
+                    Ok(state)
+                }
+                Ok(Err(e)) => Err(self.not_kept(NotKept::Io(e.kind()))),
+                Err(e) => {
+                    tracing::error!(error = %e, "mode write task failed");
+                    Err(self.not_kept(NotKept::TaskFailed))
+                }
+            }
+        }
+    }
+
+    /// Leave to replace one of the files the hub keeps (the config, the mode
+    /// file): no write reaches [`atomic_write`](crate::paths::atomic_write)
+    /// without one. Only [`Locked::write`] mints one, inside the blocking task
+    /// it awaits while the lock is held, and a turn is neither `Send` nor
+    /// `Sync`, so it cannot leave that task: the writes are serialized by
+    /// construction.
+    pub(crate) struct WriteTurn(std::marker::PhantomData<*const ()>);
+
+    #[cfg(test)]
+    impl WriteTurn {
+        /// A turn for a test that seeds a file with no hub running.
+        pub(crate) fn for_test() -> Self {
+            Self(std::marker::PhantomData)
+        }
+    }
+
     /// Proof that the hub's lock is held, for the length of one step. It
     /// reads the state; the one change to it is
     /// [`commit`](ConfigHub::commit)'s, made once the write has persisted.
@@ -278,6 +400,21 @@ mod locked {
     }
 
     impl Locked {
+        /// Run `write` off the shared runtime with a [`WriteTurn`] minted in
+        /// its own blocking task, and await it while this lock is held, so no
+        /// write outlives the step that made it.
+        ///
+        /// # Errors
+        ///
+        /// The task's [`JoinError`](tokio::task::JoinError) when `write`
+        /// panicked or the task was cancelled.
+        async fn write<T: Send + 'static>(
+            &self,
+            write: impl FnOnce(WriteTurn) -> T + Send + 'static,
+        ) -> std::result::Result<T, tokio::task::JoinError> {
+            tokio::task::spawn_blocking(move || write(WriteTurn(std::marker::PhantomData))).await
+        }
+
         /// Make `config` the hub's current one, an accepted write: the web
         /// UI's revision moves on with it.
         fn accept(&mut self, config: Config) {
@@ -330,7 +467,7 @@ mod locked {
         /// for a config that fails validation, else an I/O-shaped
         /// [`DaemonError`](crate::error::DaemonError).
         pub(super) async fn commit(&self, state: &mut Locked, candidate: Config) -> Result<bool> {
-            let candidate = self.save_to_disk(candidate).await?;
+            let candidate = self.save_to_disk(state, candidate).await?;
             state.accept(candidate);
             self.apply(&state.current);
             Ok(self.record_takes_restart(state))
@@ -343,9 +480,10 @@ mod locked {
         /// so it maps to [`DaemonError::Io`](crate::error::DaemonError::Io)
         /// rather than
         /// [`DaemonError::ConfigInvalid`](crate::error::DaemonError::ConfigInvalid).
-        async fn save_to_disk(&self, candidate: Config) -> Result<Config> {
+        async fn save_to_disk(&self, locked: &Locked, candidate: Config) -> Result<Config> {
             let path = self.path.clone();
-            tokio::task::spawn_blocking(move || candidate.save(&path).map(|()| candidate))
+            locked
+                .write(move |turn| candidate.save(&path, turn).map(|()| candidate))
                 .await
                 .map_err(|e| task_failed(&e))?
         }
@@ -359,6 +497,7 @@ mod locked {
         }
     }
 }
+pub(crate) use locked::WriteTurn;
 use locked::{HubLock, Locked};
 
 /// Map a settings-payload deserialization failure to a stable code:
@@ -381,6 +520,38 @@ fn task_failed(e: &tokio::task::JoinError) -> crate::error::DaemonError {
     crate::error::DaemonError::Io(std::io::Error::other(format!("config task failed: {e}")))
 }
 
+/// Why `set-mode` kept nothing: the fault and the mode file, and never
+/// more, which its `internal` refusal names.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ModeNotKept {
+    fault: NotKept,
+    file: String,
+}
+
+/// What failed when the mode was not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotKept {
+    /// Writing the mode file failed, of this kind.
+    Io(std::io::ErrorKind),
+    /// The daemon's write task panicked or was cancelled: a fault of ours,
+    /// not of the file.
+    TaskFailed,
+}
+
+impl ModeNotKept {
+    /// The `internal` refusal the socket answers.
+    pub(crate) fn into_reply(self) -> Reply {
+        let fault = match self.fault {
+            NotKept::Io(kind) => kind.to_string(),
+            NotKept::TaskFailed => "the write task failed".to_owned(),
+        };
+        refuse(
+            Code::Internal,
+            format!("mode persist failed: {fault} ({})", self.file),
+        )
+    }
+}
+
 /// The reply to a provider op whose write task panicked.
 fn write_failed(e: &tokio::task::JoinError) -> Reply {
     refuse(Code::Internal, format!("config write failed: {e}"))
@@ -401,12 +572,135 @@ pub(crate) mod tests {
     };
     use datamancer_client::protocol::uds::Applied;
 
+    mod switch {
+        use datamancer_provider::Mode;
+
+        use super::{Code, Config, ConfigHub, WriteTurn};
+        use crate::mode_file::{ModeFile, ModeState};
+
+        fn hub(mode_file: ModeFile) -> (std::sync::Arc<ConfigHub>, tempfile::TempDir) {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config::parse("[provider]\n").expect("parse");
+            let path = dir.path().join("config.toml");
+            config.seed(&path).expect("seed file");
+            (ConfigHub::bootstrap(config, path, mode_file).0, dir)
+        }
+
+        #[tokio::test]
+        async fn set_mode_persists_then_publishes() {
+            let dir = tempfile::tempdir().unwrap();
+            let mode_file = ModeFile::in_dir(dir.path());
+            let (hub, _config_dir) = hub(ModeFile::in_dir(dir.path()));
+            let mut watched = hub.switch();
+            assert_eq!(*watched.borrow_and_update(), ModeState::Default);
+
+            let published = hub.set_mode(Mode::Live).await;
+
+            let live = ModeState::Chosen(Mode::Live);
+            assert_eq!(published, Ok(live));
+            assert!(watched.has_changed().unwrap());
+            assert_eq!(*watched.borrow(), live);
+            assert_eq!(mode_file.read(), live);
+        }
+
+        #[tokio::test]
+        async fn set_mode_that_cannot_write_changes_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let blocking_file = dir.path().join("not_a_dir");
+            std::fs::write(&blocking_file, b"blocking").unwrap();
+            let (hub, _config_dir) = hub(ModeFile::in_dir(&blocking_file));
+            let before = *hub.switch().borrow();
+
+            let reply = hub
+                .set_mode(Mode::Live)
+                .await
+                .expect_err("refused")
+                .into_reply();
+
+            assert_eq!(reply.code(), Some(Code::Internal));
+            assert!(
+                reply.message().unwrap_or_default().contains("mode"),
+                "{reply:?}"
+            );
+            assert_eq!(*hub.switch().borrow(), before);
+        }
+
+        /// A write task that panicked or was cancelled reads as the daemon's
+        /// own failure, never as an I/O fault of the mode file.
+        #[test]
+        fn a_failed_write_task_is_not_reported_as_a_file_fault() {
+            use crate::config_hub::{ModeNotKept, NotKept};
+            let reply = ModeNotKept {
+                fault: NotKept::TaskFailed,
+                file: "mode.toml".to_string(),
+            }
+            .into_reply();
+            let message = reply.message().unwrap_or_default();
+            assert_eq!(reply.code(), Some(Code::Internal));
+            assert!(message.contains("write task failed"), "{message}");
+            assert!(!message.contains("other error"), "{message}");
+        }
+
+        #[cfg(feature = "web-ui")]
+        #[tokio::test]
+        async fn set_mode_moves_no_revision() {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, _config_dir) = hub(ModeFile::in_dir(dir.path()));
+            let before = hub.read_file().await.unwrap().revision;
+            assert!(hub.set_mode(Mode::Live).await.is_ok());
+            assert_eq!(hub.read_file().await.unwrap().revision, before);
+        }
+
+        /// Two set-modes that overlap land one after the other: neither fails
+        /// on the other's temp file, and the file ends holding the mode the
+        /// hub publishes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_set_modes_are_serialized() {
+            let dir = tempfile::tempdir().unwrap();
+            let mode_file = ModeFile::in_dir(dir.path());
+            let (hub, _config_dir) = hub(ModeFile::in_dir(dir.path()));
+            let (mut failed, mut diverged) = (0, 0);
+            for _ in 0..200 {
+                let calls: Vec<_> = [Mode::Live, Mode::Paper]
+                    .into_iter()
+                    .map(|mode| {
+                        let hub = hub.clone();
+                        tokio::spawn(async move { hub.set_mode(mode).await })
+                    })
+                    .collect();
+                for call in calls {
+                    if call.await.unwrap().is_err() {
+                        failed += 1;
+                    }
+                }
+                if mode_file.read() != *hub.switch().borrow() {
+                    diverged += 1;
+                }
+            }
+            assert_eq!(
+                (failed, diverged),
+                (0, 0),
+                "(failed set-modes, file != published)"
+            );
+        }
+
+        #[test]
+        fn boot_switch_is_what_the_file_says() {
+            let dir = tempfile::tempdir().unwrap();
+            let mode_file = ModeFile::in_dir(dir.path());
+            mode_file.write(Mode::Live, WriteTurn::for_test()).unwrap();
+            let (hub, _config_dir) = hub(mode_file);
+            assert_eq!(*hub.switch().borrow(), ModeState::Chosen(Mode::Live));
+        }
+    }
+
     fn hub_with(toml: &str) -> (std::sync::Arc<ConfigHub>, ProviderSeeds, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = Config::parse(toml).expect("parse");
-        config.save(&path).expect("seed file");
-        let (hub, seeds) = ConfigHub::bootstrap(config, path);
+        config.seed(&path).expect("seed file");
+        let (hub, seeds) =
+            ConfigHub::bootstrap(config, path.clone(), mode_file::ModeFile::beside(&path));
         (hub, seeds, dir)
     }
 
@@ -825,7 +1119,8 @@ always_on = true
         let bad_path = blocking_file.join("config.toml");
 
         let config = Config::parse("[provider]\n").expect("parse");
-        let (hub, _seeds) = ConfigHub::bootstrap(config, bad_path);
+        let (hub, _seeds) =
+            ConfigHub::bootstrap(config, bad_path, mode_file::ModeFile::in_dir(dir.path()));
 
         let reply = hub
             .configure_provider(

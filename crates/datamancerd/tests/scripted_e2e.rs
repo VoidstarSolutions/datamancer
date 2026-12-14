@@ -65,6 +65,11 @@ fn a_hermetic_command_pins_the_store_and_scrubs_the_env() {
         )),
         "{envs:?}"
     );
+    let mode = dir.path().join("mode.toml");
+    assert!(
+        envs.contains(&(OsStr::new("DATAMANCER_MODE_FILE"), Some(mode.as_os_str()))),
+        "{envs:?}"
+    );
     for name in common::ALPACA_ENV {
         assert!(envs.contains(&(OsStr::new(name), None)), "{name}: {envs:?}");
     }
@@ -2831,4 +2836,52 @@ fn a_ws_port_already_taken_refuses_boot() {
     assert!(!status.success(), "{said}");
     assert!(said.contains(&port.to_string()), "{said}");
     drop(taken);
+}
+
+/// The owner's `set-mode` shows on `ping` and in health at once, and a
+/// restarted daemon reads it back from the mode file beside its config.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn set_mode_shows_on_ping_and_health_and_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = serde_json::json!({"state": "standalone", "mode": "live", "from": "chosen"});
+    let mut daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let mut conn = Conn::connect(daemon.socket());
+    let ping = conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(
+        ping["switch"],
+        serde_json::json!({"state": "standalone", "mode": "paper", "from": "default"}),
+        "{ping}"
+    );
+    let set = conn.request(r#"{"op":"set-mode","mode":"live"}"#);
+    assert_eq!(set["switch"], live, "{set}");
+    let ping = conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(ping["switch"], live, "{ping}");
+    let health = conn.request(r#"{"op":"health"}"#);
+    assert_eq!(health["health"]["daemon"]["switch"], live, "{health}");
+    drop(conn);
+    daemon
+        .shutdown_within(Duration::from_secs(4))
+        .expect("the daemon stops");
+    // Releases the spawn lock the next daemon takes.
+    drop(daemon);
+
+    let restarted = spawn_scripted_daemon(dir.path(), "", "");
+    let ping = common::round_trip(restarted.socket(), r#"{"op":"ping"}"#);
+    assert_eq!(ping["switch"], live, "{ping}");
+}
+
+/// A mode file the daemon cannot read starts it on paper, marked unreadable.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn an_unreadable_mode_file_boots_paper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("mode.toml"), "mode = \"sandbox\"\n").expect("seed");
+    let daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let ping = common::round_trip(daemon.socket(), r#"{"op":"ping"}"#);
+    assert_eq!(
+        ping["switch"],
+        serde_json::json!({"state": "standalone", "mode": "paper", "from": "unreadable"}),
+        "{ping}"
+    );
 }

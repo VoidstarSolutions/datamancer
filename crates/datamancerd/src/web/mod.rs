@@ -186,10 +186,14 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n")
             .expect("parse");
-        boot.save(&path).expect("seed config");
+        boot.seed(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot, path);
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+            boot,
+            path.clone(),
+            crate::mode_file::ModeFile::beside(&path),
+        );
         AppState {
             snapshots: WebState::fixed(testdata::snapshot(), testdata::snapshot()),
             config: hub,
@@ -290,6 +294,42 @@ mod tests {
         let v: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         assert_eq!(v["restart_required"], Value::Bool(true));
         assert_eq!(v["config"]["provider"]["alpaca"]["account_type"], "live");
+    }
+
+    /// A save whose config would be too large for the daemon to read back is
+    /// refused, and the file it would have replaced still loads.
+    #[tokio::test]
+    async fn config_put_too_large_to_read_back_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let boot = crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n")
+            .expect("parse");
+        boot.seed(&path).expect("seed config");
+        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+            boot.clone(),
+            path.clone(),
+            crate::mode_file::ModeFile::beside(&path),
+        );
+        let app = router(
+            AppState {
+                snapshots: WebState::fixed(testdata::snapshot(), testdata::snapshot()),
+                config: hub,
+            },
+            None,
+        );
+        let mut value = serde_json::to_value(&boot).unwrap();
+        value["log"]["level"] = Value::String("a".repeat(1_200_000));
+
+        let resp = app
+            .oneshot(put(&value.to_string(), Some("*")))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            crate::config::Config::load(&path).expect("still loads"),
+            boot
+        );
     }
 
     /// `PUT /api/config` with `body` and, when given, `If-Match`.

@@ -41,7 +41,9 @@ cargo test -p datamancerd --all-features --test scripted_e2e -- --ignored --test
 
 On macOS a freshly built binary run by hand prompts for access to any Keychain
 entry; set `DATAMANCER_CREDENTIALS_FILE` to a file path to keep a throwaway
-daemon's credentials there instead.
+daemon's credentials there instead, and `DATAMANCER_MODE_FILE` to keep its
+live/paper choice apart from the real one (see
+[Live/paper switch](#livepaper-switch)).
 
 Provider credentials are **not** in the config. They live in the daemon-owned
 credential store, provisioned over the control socket with `set-credentials`
@@ -105,7 +107,9 @@ creates the parent directory and atomically writes a commented starter config
 left at its published default). Subsequent runs load the existing file
 unchanged. Config-file writes (scaffolding and UI saves) are atomic: the new
 contents land in a sibling `<path>.tmp` file that is fsynced then renamed over
-the target, so a reader never observes a torn file.
+the target, so a reader never observes a torn file. The config is read
+without waiting on what is at the path: anything but a regular file of at
+most 1 MiB is a read error.
 
 ### Hosted start (`--hosted`)
 
@@ -386,7 +390,9 @@ nothing is written: read the config again and decide on the token there.
 `PUT /api/config` takes a full `Config` JSON body, validates it (the same
 `Config::validate` the daemon runs at boot), and — on success — atomically
 rewrites the file and returns the same envelope shape with the recomputed
-`restart_required`. On failure nothing is written and the file is untouched.
+`restart_required`. A config that would be more than the 1 MiB the daemon
+reads back is refused like an invalid one (`422`). On failure nothing is
+written and the file is untouched.
 
 **A save names the config it was made from.** `GET` answers an `ETag`: the
 revision of the config the daemon runs, which every accepted write moves on
@@ -469,7 +475,7 @@ not.
 - **Unix — Unix-domain socket.** Bound at `admin_socket` (default
   `$XDG_RUNTIME_DIR/datamancer/control.sock`). The socket is world-openable, so
   the privileged ops (credential ops, `configure-provider`/`remove-provider`,
-  `shutdown`) are gated per-request on the connection's kernel-reported peer uid
+  `set-mode`, `shutdown`) are gated per-request on the connection's kernel-reported peer uid
   (`SO_PEERCRED`) matching the daemon's own effective uid.
 
 - **Windows — owner-only-DACL named pipe.** Bound at `admin_socket` (default
@@ -542,7 +548,8 @@ One JSON object per line; one reply line per request.
 {"op":"instruments"}  -> {"ok":true,"instruments":[ /* full catalog across enabled providers */ ]}
 {"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca","symbol":"MSFT"}]}
   -> {"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
-{"op":"ping"}          -> {"ok":true,"version":"<crate version>","credential_backend":"keychain"}
+{"op":"ping"}          -> {"ok":true,"version":"<crate version>","credential_backend":"keychain",
+                           "switch":{"state":"standalone","mode":"paper","from":"default"}}
 {"op":"set-credentials","provider":"alpaca-crypto","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
   -> {"ok":true}
 {"op":"get-credentials","provider":"alpaca-crypto"}
@@ -560,6 +567,8 @@ One JSON object per line; one reply line per request.
   -> {"ok":true}
 {"op":"health"}
   -> {"ok":true,"health":{ /* HealthView, schema_version 4, daemon-stamped */ }}
+{"op":"set-mode","mode":"live"}
+  -> {"ok":true,"switch":{"state":"standalone","mode":"live","from":"chosen"}}
 ```
 
 The credential ops and `configure-provider`/`remove-provider` carry
@@ -775,9 +784,9 @@ spawn-readiness and version-skew detection.
 
 `health` returns the app-facing `HealthView` (the versioned, per-pair-only
 reduction of `SystemSnapshot` — see `datamancer-core`'s `health.rs`), reduced
-and stamped **daemon-side**: `daemon.version` and `daemon.credential_backend`
-are filled from the daemon's own crate version and active credential backend,
-not the client's. It is **ungated** (like `snapshot`) and **UDS-only** — there
+and stamped **daemon-side**: `daemon.version`, `daemon.credential_backend`
+and `daemon.switch` are filled from the daemon's own crate version, active
+credential backend and live/paper switch, not the client's. It is **ungated** (like `snapshot`) and **UDS-only** — there
 is no WS equivalent; WS consumers reduce their own `snapshot` reply
 client-side. `AppHandle::health()` sends this op rather than reducing
 `snapshot` itself, so the `HealthView.schema_version` field is the daemon's,
@@ -917,6 +926,42 @@ value a mutating config op's `applied` field carries when the config takes a
 restart to fully apply: a cold-classified field differs from the boot config,
 or an `always_on` startup session skipped at boot has its provider enabled and
 stays unopened.)
+
+## Live/paper switch
+
+The whole daemon runs in one mode, `paper` or `live`, reported as `switch` on
+`ping`, in `health` (`daemon.switch`) and on every health push. `switch` is
+tagged by `state`:
+
+| `state` | Fields | Meaning |
+|---|---|---|
+| `standalone` | `mode`, `from` | The daemon's owner sets the mode. `from` is `chosen` (the owner chose it), `default` (nothing chosen yet: paper) or `unreadable` (a stored choice could not be read: paper until the owner chooses again). |
+| `hosted_waiting` | — | Reserved for a daemon started by a launcher that has not yet said which mode to run in. |
+| `hosted` | `mode` | Reserved for a daemon started by a launcher, which set the mode. |
+
+`mode` is the mode's wire name; read it as a string, since a later daemon may
+add a mode. A `state` or `from` name a reader does not know reads as
+unknown rather than failing the reply; `switch` is absent only from a daemon that
+predates it.
+
+`set-mode` (`{"op":"set-mode","mode":"live"}`) sets the mode. It is
+**UDS-only** and **gated** like the credential ops (`permission_denied` for
+another uid). The daemon first writes the choice to `mode.toml` in its data
+directory (`~/Library/Application Support/datamancer/mode.toml` on macOS,
+`$XDG_DATA_HOME/datamancer/mode.toml` on Linux), atomically, then applies it,
+and answers the switch as it now stands. A write that fails answers
+`internal` and changes nothing. `DATAMANCER_MODE_FILE`, when set and not
+empty, names the file instead. The daemon reads the file once at start: no
+file means paper (`from: default`); a file it cannot read, or anything at the
+path that is not a regular file of at most 4 KiB (a link whose target has
+gone included), means paper
+(`from: unreadable`) and one warning naming the path. `set-mode` moves no
+config revision: the mode is not part of the config. There is no HTTP or WS
+equivalent.
+
+No provider acts on the mode yet: today's data providers are the same in
+both modes. A provider whose data or account differs by mode will follow the
+switch.
 
 ## Credentials
 
@@ -1115,7 +1160,9 @@ keepalive_secs = 30                # reserved; see caveat below
 > and, unlike the web UI, may be bound off-loopback. `auth_token`, when set,
 > is checked as a bearer token at the WS handshake
 > (`Authorization: Bearer <token>`); a missing or wrong token gets an HTTP 401
-> before the WS upgrade completes. Running with no `auth_token` logs a
+> before the WS upgrade completes. A token must be visible ASCII, with spaces
+> or tabs only between visible characters, since a header carries it; any
+> other (an empty one included) is a config error. Running with no `auth_token` logs a
 > warning, louder when `bind` is not loopback (unauthenticated remote
 > access). TLS is **out of scope**: terminate it at a reverse proxy if the
 > deployment needs it. This is a worked example of a remote client surface,

@@ -11,6 +11,7 @@
 //! invariants (a startup session needing the cache requires a `[cache]`
 //! section, etc.); `Config::into_datamancer` builds the live [`Datamancer`].
 
+use datamancer_provider::Secret;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -458,9 +459,14 @@ pub struct WsConfig {
     #[serde(default = "default_ws_port")]
     pub port: u16,
     /// Optional shared bearer token checked at the WS handshake. When unset the
-    /// daemon logs a prominent warning (louder off-loopback).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
+    /// daemon logs a prominent warning (louder off-loopback). Held as a
+    /// [`Secret`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_token"
+    )]
+    pub auth_token: Option<Secret>,
     #[serde(default = "default_ws_channel_depth")]
     pub channel_depth: usize,
     /// Hard cap on concurrent client connections. New accepts past this are
@@ -520,6 +526,36 @@ impl std::fmt::Debug for WsConfig {
     }
 }
 
+/// Write the token in clear, through [`Secret::serialize_exposed`]: a config
+/// is written in full only to its own file, and [`RedactedConfig`] is the one
+/// form of it that leaves the process.
+#[expect(
+    clippy::ref_option,
+    reason = "serde's serialize_with hands the field over by reference"
+)]
+fn serialize_token<S: serde::Serializer>(
+    token: &Option<Secret>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match token {
+        Some(token) => Secret::serialize_exposed(token, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Whether `token` can travel as a bearer token in an HTTP header and match
+/// at the handshake: visible ASCII at each end, and visible ASCII, spaces or
+/// tabs between. A header drops whitespace at its ends, and carries no
+/// control character or non-ASCII.
+fn header_safe(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_graphic)
+        && bytes.last().is_some_and(u8::is_ascii_graphic)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+}
+
 /// Placeholder a [`RedactedConfig`] puts in place of a real secret. A UI shows
 /// this like a masked password field: submitting it back verbatim means "don't
 /// touch the secret", which the web save (`EchoedConfig::resolve` and
@@ -529,11 +565,13 @@ impl std::fmt::Debug for WsConfig {
 /// hidden from its section's `Debug`, as [`WsConfig`]'s is.
 pub(crate) const REDACTED_SECRET: &str = "<redacted>";
 
-/// Every secret a config holds, each as the place it is kept (`None` when its
-/// section is absent): the one list [`Config::redacted`] masks and, with the
-/// web UI, `EchoedConfig::resolve` looks for echoed placeholders in and
+/// Every secret a config holds: the one list [`Config::redacted`] masks and,
+/// with the web UI, an `EchoedConfig` reads echoed placeholders at and
 /// `NeedsStored::with` puts back.
-const SECRETS: [SecretPlace; 1] = [ws_auth_token];
+const SECRETS: [SecretPlace; 1] = [SecretPlace {
+    path: ["ws", "auth_token"],
+    slot: ws_auth_token,
+}];
 
 /// Whether `settings` holds the [`REDACTED_SECRET`] placeholder as any of
 /// its string values. A provider op saves its settings as sent, with no
@@ -548,25 +586,59 @@ pub(crate) fn holds_placeholder(settings: &serde_json::Value) -> bool {
     }
 }
 
-/// Where a config keeps one secret.
-type SecretPlace = fn(&mut Config) -> Option<&mut Option<String>>;
+/// Where a config keeps one secret: its place in a [`Config`] (`None` when its
+/// section is absent), and its section and field in the config's JSON, where
+/// a client is shown the [`REDACTED_SECRET`] placeholder and echoes it.
+#[derive(Clone, Copy)]
+struct SecretPlace {
+    path: [&'static str; 2],
+    slot: fn(&mut Config) -> Option<&mut Option<Secret>>,
+}
 
-fn ws_auth_token(config: &mut Config) -> Option<&mut Option<String>> {
+impl SecretPlace {
+    /// This secret's field in a config's JSON `value`, when its section is
+    /// there.
+    fn entry_in(self, value: &mut serde_json::Value) -> Option<serde_json::map::Entry<'_>> {
+        let [section, field] = self.path;
+        Some(value.get_mut(section)?.as_object_mut()?.entry(field))
+    }
+}
+
+fn ws_auth_token(config: &mut Config) -> Option<&mut Option<Secret>> {
     config.ws.as_mut().map(|ws| &mut ws.auth_token)
 }
 
 /// A [`Config`] as it may leave the process: built only by
-/// [`Config::redacted`], which replaces its secrets with [`REDACTED_SECRET`],
-/// and serialized exactly as that config.
+/// [`Config::redacted`], which takes its secrets out, and serialized as that
+/// config with [`REDACTED_SECRET`] where each secret was. It holds no secret,
+/// and the placeholder is never held as one.
 ///
 /// The web layer's `GET`/`PUT /api/config` view holds one, so it cannot serve
 /// an unredacted config. The control-socket `get-config` reply is built by
 /// [`RedactedConfig::into_reply`]. The crate's `clippy.toml` refuses any other
 /// call to `Reply::from_config`, and that constructor is the only way to put a
 /// config in a `Reply`: its fields are not public.
-#[derive(Debug, Serialize)]
-#[serde(transparent)]
-pub(crate) struct RedactedConfig(Config);
+#[derive(Debug)]
+pub(crate) struct RedactedConfig {
+    config: Config,
+    /// Per [`SECRETS`] entry, whether the config held that secret.
+    shown: [bool; SECRETS.len()],
+}
+
+impl Serialize for RedactedConfig {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.config).map_err(serde::ser::Error::custom)?;
+        for (secret, shown) in SECRETS.into_iter().zip(self.shown) {
+            if shown && let Some(field) = secret.entry_in(&mut value) {
+                *field.or_insert(serde_json::Value::Null) = REDACTED_SECRET.into();
+            }
+        }
+        value.serialize(serializer)
+    }
+}
 
 impl RedactedConfig {
     /// The control-socket reply carrying this config and whether it takes a
@@ -584,39 +656,57 @@ impl RedactedConfig {
 }
 
 impl Config {
-    /// This config with each secret replaced by [`REDACTED_SECRET`], ready to
-    /// hand to a client.
+    /// This config with its secrets taken out, shown as [`REDACTED_SECRET`],
+    /// ready to hand to a client.
     #[must_use]
     pub(crate) fn redacted(mut self) -> RedactedConfig {
-        for secret in SECRETS {
-            if let Some(Some(value)) = secret(&mut self) {
-                *value = REDACTED_SECRET.to_string();
-            }
+        let shown = SECRETS.map(|secret| (secret.slot)(&mut self).and_then(Option::take).is_some());
+        RedactedConfig {
+            config: self,
+            shown,
         }
-        RedactedConfig(self)
     }
 }
 
 #[cfg(feature = "web-ui")]
 /// A whole config a client sent back, in which a secret may be the
 /// [`REDACTED_SECRET`] placeholder it was shown in a [`RedactedConfig`].
-/// Read as a [`Config`] is from a client's JSON ([`from_json_object`]), so an
-/// array is not one; [`EchoedConfig::resolve`] is the only way from it to a
-/// config the daemon applies, so a client's placeholder never reaches the
-/// running config in place of a secret. Only the web layer's
-/// `PUT /api/config` takes one.
+/// Each secret given as the placeholder is read as kept, never as a secret,
+/// and the rest is read as a [`Config`] is from a client's JSON
+/// ([`from_json_object`]), so an array is not one. [`EchoedConfig::resolve`]
+/// is the only way from it to a config the daemon applies. Only the web
+/// layer's `PUT /api/config` takes one.
 #[derive(Debug)]
-pub struct EchoedConfig(Config);
+pub struct EchoedConfig {
+    config: Config,
+    /// Per [`SECRETS`] entry, whether the client kept that secret: it sent
+    /// the placeholder, so the stored one stands.
+    kept: [bool; SECRETS.len()],
+}
 
 #[cfg(feature = "web-ui")]
 impl<'de> Deserialize<'de> for EchoedConfig {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let Unique(value) = Unique::deserialize(deserializer)?;
+        let Unique(mut value) = Unique::deserialize(deserializer)?;
+        let kept = SECRETS.map(|secret| take_placeholder(&mut value, secret));
         from_json_object(&value)
-            .map(Self)
+            .map(|config| Self { config, kept })
             .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(feature = "web-ui")]
+/// Whether `value` gives `secret` as the [`REDACTED_SECRET`] placeholder,
+/// which is then taken out of it.
+fn take_placeholder(value: &mut serde_json::Value, secret: SecretPlace) -> bool {
+    match secret.entry_in(value) {
+        Some(serde_json::map::Entry::Occupied(field)) if field.get() == REDACTED_SECRET => {
+            field.remove();
+            true
+        }
+        _ => false,
     }
 }
 
@@ -715,8 +805,9 @@ impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
 
 #[cfg(all(test, feature = "web-ui"))]
 impl From<Config> for EchoedConfig {
+    /// `config` as a client sends it, read as the web save reads a body.
     fn from(config: Config) -> Self {
-        Self(config)
+        serde_json::from_value(serde_json::to_value(&config).expect("serialize")).expect("echo")
     }
 }
 
@@ -726,11 +817,10 @@ impl EchoedConfig {
     /// [`REDACTED_SECRET`] placeholder, a [`NeedsStored`] that only the
     /// config file as stored can finish.
     pub(crate) fn resolve(self) -> Resolved {
-        let mut config = self.0;
-        if SECRETS.iter().any(|secret| echoed(secret(&mut config))) {
-            Resolved::NeedsStored(NeedsStored(config))
+        if self.kept.contains(&true) {
+            Resolved::NeedsStored(NeedsStored(self))
         } else {
-            Resolved::Config(config)
+            Resolved::Config(self.config)
         }
     }
 }
@@ -750,7 +840,7 @@ pub(crate) enum Resolved {
 /// placeholder: [`with`](Self::with) the stored config is the only way to the
 /// config to apply.
 #[derive(Debug)]
-pub(crate) struct NeedsStored(Config);
+pub(crate) struct NeedsStored(EchoedConfig);
 
 #[cfg(feature = "web-ui")]
 impl NeedsStored {
@@ -761,22 +851,15 @@ impl NeedsStored {
     /// neither its placeholder nor an absent secret is saved in its place. A
     /// stored secret whose text is itself the placeholder is kept as stored.
     pub(crate) fn with(self, mut stored: Config) -> Option<Config> {
-        let mut config = self.0;
-        for secret in SECRETS {
-            if let Some(slot) = secret(&mut config)
-                && echoed(Some(slot))
-            {
-                *slot = Some(secret(&mut stored).and_then(Option::take)?);
+        let EchoedConfig { mut config, kept } = self.0;
+        for (secret, kept) in SECRETS.iter().zip(kept) {
+            if kept {
+                *(secret.slot)(&mut config)? =
+                    Some((secret.slot)(&mut stored).and_then(Option::take)?);
             }
         }
         Some(config)
     }
-}
-
-#[cfg(feature = "web-ui")]
-/// Whether a secret's place holds the [`REDACTED_SECRET`] placeholder.
-fn echoed(secret: Option<&mut Option<String>>) -> bool {
-    secret.is_some_and(|value| value.as_deref() == Some(REDACTED_SECRET))
 }
 
 /// A `T` read from a client's JSON, refusing a JSON array wherever `T` holds
@@ -1076,6 +1159,22 @@ pub fn compiled_provider_ids() -> Vec<ProviderId> {
         .collect()
 }
 
+/// The most a config file may hold, far past any real one: a file this large
+/// is not a config, and is refused rather than read whole.
+const MAX_CONFIG_LEN: u64 = 1024 * 1024;
+
+/// The text of the config file at `path`, read as
+/// [`read_small_file`](crate::paths::read_small_file) reads: without waiting
+/// on a FIFO or other special file, and refused past [`MAX_CONFIG_LEN`].
+///
+/// # Errors
+///
+/// `NotFound` when nothing is at the path, else `read_small_file`'s error.
+pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
+    crate::paths::read_small_file(path, MAX_CONFIG_LEN)?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
 impl Config {
     /// Read and parse a TOML config file, then validate it.
     ///
@@ -1086,7 +1185,7 @@ impl Config {
     /// - [`DaemonError::ConfigInvalid`] if it fails validation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|source| DaemonError::ConfigRead {
+        let text = read_text(path).map_err(|source| DaemonError::ConfigRead {
             path: path.to_path_buf(),
             source,
         })?;
@@ -1115,6 +1214,16 @@ impl Config {
     /// Check what boot reads of `[server]`, `[web_ui]` and `[ws]` as boot
     /// reads it, so a saved config is one the daemon starts from.
     fn validate_boot_reads(&self) -> Result<()> {
+        if let Some(token) = self.ws.as_ref().and_then(|ws| ws.auth_token.as_ref())
+            && !header_safe(token.expose())
+        {
+            return Err(DaemonError::ConfigInvalid(
+                "[ws].auth_token must be visible ASCII, with spaces or tabs only \
+                 between visible characters, so a client can send it in a \
+                 header; omit it to run without one"
+                    .to_owned(),
+            ));
+        }
         #[cfg(not(windows))]
         crate::server::check_service_prefix(&self.server.service_prefix)?;
         #[cfg(unix)]
@@ -1263,15 +1372,28 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`DaemonError::ConfigInvalid`] on validation failure,
+    /// [`DaemonError::ConfigInvalid`] on validation failure or when the
+    /// config would be more than [`load`](Self::load) reads back,
     /// [`DaemonError::ConfigSerialize`] on serialization failure, or an I/O
     /// error from the atomic write.
-    #[allow(dead_code)]
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save(&self, path: &Path, turn: crate::config_hub::WriteTurn) -> Result<()> {
         self.validate()?;
         let text = self.to_toml()?;
-        crate::paths::atomic_write(path, &text)?;
+        if u64::try_from(text.len()).map_or(true, |len| len > MAX_CONFIG_LEN) {
+            return Err(DaemonError::ConfigInvalid(format!(
+                "the config would be {} bytes, more than the {MAX_CONFIG_LEN} the daemon reads back",
+                text.len()
+            )));
+        }
+        crate::paths::atomic_write(path, &text, turn)?;
         Ok(())
+    }
+
+    /// [`save`](Self::save) for a test seeding a config file with no hub
+    /// running.
+    #[cfg(test)]
+    pub(crate) fn seed(&self, path: &Path) -> Result<()> {
+        self.save(path, crate::config_hub::WriteTurn::for_test())
     }
 
     /// The configured providers as `(provider id, account type)` pairs — the
@@ -1711,6 +1833,29 @@ account_type = "paper"
         let without = Config::parse("[provider]\n\n[ws]\nenabled = true\n").expect("parse");
         let value = serde_json::to_value(without.redacted()).expect("serialize");
         assert!(value["ws"].get("auth_token").is_none(), "{value}");
+    }
+
+    #[test]
+    fn auth_token_is_held_as_a_secret_and_saved_in_full() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let config = Config::parse(
+            "[provider]\n\n[ws]\nenabled = true\nauth_token = \"super-secret-token\"\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            config.ws.as_ref().and_then(|ws| ws.auth_token.clone()),
+            Some(datamancer_provider::Secret::new(
+                "super-secret-token".to_owned()
+            ))
+        );
+        config.seed(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("auth_token = \"super-secret-token\""),
+            "{text}"
+        );
+        assert_eq!(Config::parse(&text).expect("reparse"), config);
     }
 
     #[test]
@@ -2411,7 +2556,7 @@ bogus = true
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let config = Config::parse(FULL).expect("parse");
-        config.save(&path).expect("save");
+        config.seed(&path).expect("save");
         let loaded = Config::load(&path).expect("load");
         assert_eq!(config, loaded);
         // No temp droppings left behind.
@@ -2437,9 +2582,129 @@ backend = "embedded"
 path = "./same.db"
 "#;
         let config = Config::parse(text).expect("parse");
-        let err = config.save(&path).expect_err("must reject");
+        let err = config.seed(&path).expect_err("must reject");
         assert!(matches!(err, DaemonError::ConfigInvalid(_)));
         assert!(!path.exists(), "invalid config must not be written");
+    }
+
+    /// A placeholder a client echoes is read as kept, and the config read
+    /// beside it holds no secret in its place; any other token is a secret.
+    #[cfg(feature = "web-ui")]
+    #[test]
+    fn an_echoed_placeholder_is_kept_never_held_as_a_secret() {
+        let read = |token: &str| -> EchoedConfig {
+            serde_json::from_value(
+                serde_json::json!({"ws": {"enabled": true, "auth_token": token}}),
+            )
+            .expect("echo")
+        };
+        let echoed = read(REDACTED_SECRET);
+        assert_eq!(echoed.kept, [true]);
+        assert_eq!(echoed.config.ws.expect("ws").auth_token, None);
+        let sent = read("a-new-token");
+        assert_eq!(sent.kept, [false]);
+        assert_eq!(
+            sent.config
+                .ws
+                .expect("ws")
+                .auth_token
+                .map(|t| t.expose().to_owned()),
+            Some("a-new-token".to_owned())
+        );
+    }
+
+    /// Every secret's JSON place is where serde writes its field: a config
+    /// holding the secret writes it there, its redacted view shows the
+    /// placeholder there, and (with the web UI) an echo of that view reads
+    /// it as kept.
+    #[test]
+    fn every_secret_place_matches_its_field() {
+        for secret in SECRETS {
+            // Every section a secret lives in is present.
+            let mut config =
+                Config::parse(&format!("{FULL}\n[ws]\nenabled = true\n")).expect("parse");
+            *(secret.slot)(&mut config).expect("section present") =
+                Some(Secret::new("a-real-secret".to_owned()));
+            let [section, field] = secret.path;
+            let written = serde_json::to_value(&config).expect("serialize");
+            assert_eq!(
+                written[section][field], "a-real-secret",
+                "{:?}",
+                secret.path
+            );
+            let shown = serde_json::to_value(config.redacted()).expect("serialize");
+            assert_eq!(shown[section][field], REDACTED_SECRET, "{:?}", secret.path);
+            #[cfg(feature = "web-ui")]
+            {
+                let echoed: EchoedConfig = serde_json::from_value(shown).expect("echo");
+                assert!(echoed.kept.iter().all(|kept| *kept), "{:?}", secret.path);
+            }
+        }
+    }
+
+    /// A config path holding a FIFO is refused without waiting on a writer,
+    /// and a file past the size limit is refused rather than read whole.
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_a_fifo_and_an_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("fifo.toml");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.expect("mkfifo").success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(Config::load(&fifo).map(|_| ())).ok());
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("load waited on the FIFO");
+        assert!(
+            matches!(loaded, Err(DaemonError::ConfigRead { .. })),
+            "{loaded:?}"
+        );
+
+        let big = dir.path().join("big.toml");
+        let line = "# padding\n";
+        let len = usize::try_from(MAX_CONFIG_LEN).expect("fits") / line.len() + 1;
+        std::fs::write(&big, line.repeat(len)).expect("write");
+        let loaded = Config::load(&big).map(|_| ());
+        assert!(
+            matches!(&loaded, Err(DaemonError::ConfigRead { source, .. })
+                if source.kind() == std::io::ErrorKind::FileTooLarge),
+            "{loaded:?}"
+        );
+    }
+
+    /// A token the WS handshake could never match is refused when the
+    /// config is checked: empty, starting or ending in whitespace (a header
+    /// drops it), or holding a control character or non-ASCII. Inner spaces
+    /// and tabs travel, so a token holding them is kept. The refusal never
+    /// quotes the token.
+    #[test]
+    fn a_token_no_header_can_carry_is_refused() {
+        let check = |token: &str| {
+            let text = format!(
+                "[ws]\nauth_token = {}\n",
+                toml::Value::String(token.to_owned())
+            );
+            Config::parse(&text).expect("parse").validate()
+        };
+        for bad in [
+            "",
+            " lead",
+            "trail ",
+            "\tlead",
+            "line\n",
+            "nul\0x",
+            "caf\u{e9}",
+        ] {
+            let err = check(bad).expect_err(bad);
+            assert!(matches!(err, DaemonError::ConfigInvalid(_)), "{bad:?}");
+            if !bad.is_empty() {
+                assert!(!err.to_string().contains(bad), "quoted: {err}");
+            }
+        }
+        for good in ["Good-Token_1.~+/=", "two words", "tab\there"] {
+            check(good).expect(good);
+        }
     }
 
     const FULL: &str = r#"

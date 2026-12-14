@@ -33,6 +33,7 @@ scripted-provider = []
 datamancer = { path = "../datamancer", version = "0.11.1", features = ["transport-iceoryx2"] }
 datamancer-client = { path = "../datamancer-client", version = "0.11.1", default-features = false }
 datamancer-core = { path = "../datamancer-core", version = "0.11.1" }
+datamancer-provider = { path = "../datamancer-provider", version = "0.11.1" }
 datamancer-credentials = { path = "../datamancer-credentials", version = "0.11.1" }
 async-trait = "0.1"
 iceoryx2 = "0.10.0"
