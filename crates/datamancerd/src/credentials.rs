@@ -14,15 +14,50 @@ use tokio::sync::watch;
 use crate::control::{Reply, codes};
 use crate::error::{DaemonError, Result};
 
-/// Same-uid gate for credential and config-mutation ops (and `shutdown`) on
-/// Unix, where the control socket is world-openable. Unreadable peer
-/// credentials are denied, not defaulted. Windows has no peer-cred equivalent:
-/// its named pipe is restricted by an owner-only DACL, so the OS enforces
-/// same-user at connect and the dispatch runs already-privileged (see
-/// `crate::win_control`).
-#[cfg(unix)]
-pub(crate) fn privileged_op_permitted(peer_uid: Option<u32>, own_euid: u32) -> bool {
-    peer_uid == Some(own_euid)
+/// Whether a control connection's peer is the daemon's owner: the one
+/// decision behind the credential, config-mutation and `shutdown` ops. Its
+/// field is private, so every `Peer` comes from a constructor that names the
+/// check it ran.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Peer {
+    owner: bool,
+}
+
+impl Peer {
+    /// The peer of a Unix control connection, where the socket is
+    /// world-openable: the owner only when its uid is the daemon's own.
+    /// Unreadable peer credentials are not the owner, never defaulted.
+    #[cfg(unix)]
+    pub(crate) fn of_uid(peer_uid: Option<u32>, own_euid: u32) -> Self {
+        Self {
+            owner: peer_uid == Some(own_euid),
+        }
+    }
+
+    /// The peer of a Windows control connection: always the owner, since the
+    /// owner-only pipe DACL admits no one else at connect (see
+    /// `crate::win_control`).
+    #[cfg(windows)]
+    pub(crate) fn of_owner_only_pipe() -> Self {
+        Self { owner: true }
+    }
+
+    /// The daemon's owner, for tests that need one without a transport.
+    #[cfg(test)]
+    pub(crate) fn owner() -> Self {
+        Self { owner: true }
+    }
+
+    /// A peer other than the owner, for tests.
+    #[cfg(test)]
+    pub(crate) fn other() -> Self {
+        Self { owner: false }
+    }
+
+    /// Whether the peer is the daemon's owner.
+    pub(crate) fn is_owner(self) -> bool {
+        self.owner
+    }
 }
 
 /// The broker: the daemon-owned [`CredentialStore`] plus one watch sender per
@@ -270,9 +305,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gate_requires_exact_uid_match() {
-        assert!(privileged_op_permitted(Some(501), 501));
-        assert!(!privileged_op_permitted(Some(502), 501));
-        assert!(!privileged_op_permitted(None, 501)); // unreadable peer = denied
+        assert!(Peer::of_uid(Some(501), 501).is_owner());
+        assert!(!Peer::of_uid(Some(502), 501).is_owner());
+        assert!(!Peer::of_uid(None, 501).is_owner()); // unreadable peer = denied
     }
 
     #[tokio::test]
