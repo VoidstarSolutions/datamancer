@@ -2785,3 +2785,50 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
         "the daemon exited without unlinking its control socket"
     );
 }
+
+/// A WS port already taken refuses boot, as a taken web port does: the
+/// daemon exits with an error naming the port, rather than running without WS.
+#[cfg(feature = "ws")]
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_ws_port_already_taken_refuses_boot() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+    let port = taken.local_addr().expect("port").port();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("datamancerd.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[provider.scripted]\n\n[server]\nadmin_socket = \"{}\"\nservice_prefix = \"{}\"\n\n\
+             [ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n",
+            dir.path().join("admin.sock").display(),
+            common::unique_prefix(),
+        ),
+    )
+    .expect("write config");
+    // Files, not pipes: the daemon's iceoryx2 trace log would fill a pipe no
+    // one reads until it exits.
+    let out_path = dir.path().join("daemon.out");
+    let err_path = dir.path().join("daemon.err");
+    let mut child = common::hermetic_command(&config_path)
+        .stdout(std::fs::File::create(&out_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&err_path).expect("stderr file"))
+        .spawn()
+        .expect("spawn datamancerd");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the daemon kept running with its WS port taken");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let said = std::fs::read_to_string(&out_path).expect("stdout")
+        + &std::fs::read_to_string(&err_path).expect("stderr");
+    assert!(!status.success(), "{said}");
+    assert!(said.contains(&port.to_string()), "{said}");
+    drop(taken);
+}

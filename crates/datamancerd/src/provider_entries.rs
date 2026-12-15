@@ -25,7 +25,7 @@ pub(crate) trait DaemonProvider: 'static {
     /// The id the provider registers via `Provider::id()`.
     const ID: ProviderId;
     /// The provider's `[provider.*]` config section.
-    type Section: serde::de::DeserializeOwned;
+    type Section: serde::de::DeserializeOwned + serde::Serialize;
     /// The runtime settings the provider is built from.
     type Settings: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static;
 
@@ -243,7 +243,7 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
         p: &mut ProviderConfig,
         settings: serde_json::Value,
     ) -> std::result::Result<(), serde_json::Error> {
-        *P::section_mut(p) = Some(serde_json::from_value(settings)?);
+        *P::section_mut(p) = Some(crate::config::from_json_object(&settings)?);
         Ok(())
     }
 

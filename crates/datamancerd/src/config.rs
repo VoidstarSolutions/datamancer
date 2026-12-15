@@ -409,6 +409,31 @@ pub struct WebUiConfig {
     pub cache_catalog_cadence_ms: u64,
 }
 
+#[cfg(feature = "web-ui")]
+impl WebUiConfig {
+    /// The address the web UI binds: a socket address on a loopback
+    /// interface, since the web UI is same-host only.
+    ///
+    /// # Errors
+    ///
+    /// [`DaemonError::ConfigInvalid`] when `bind:port` is not a socket
+    /// address or not a loopback one.
+    pub fn address(&self) -> Result<std::net::SocketAddr> {
+        let addr = socket_address("web", &self.bind, self.port)?;
+        if addr.ip().is_loopback() {
+            Ok(addr)
+        } else {
+            Err(DaemonError::ConfigInvalid(not_loopback(addr)))
+        }
+    }
+}
+
+/// Why a web bind at `addr` is refused: it is not a loopback address.
+#[cfg(feature = "web-ui")]
+pub(crate) fn not_loopback(addr: std::net::SocketAddr) -> String {
+    format!("web bind {addr} is not a loopback address; the web UI is same-host only")
+}
+
 fn default_web_bind() -> String {
     "127.0.0.1".to_string()
 }
@@ -447,6 +472,36 @@ pub struct WsConfig {
     pub keepalive_secs: u64,
 }
 
+#[cfg(feature = "ws")]
+impl WsConfig {
+    /// The address the WS listener binds.
+    ///
+    /// # Errors
+    ///
+    /// [`DaemonError::ConfigInvalid`] when `bind:port` is not a socket
+    /// address.
+    pub fn address(&self) -> Result<std::net::SocketAddr> {
+        socket_address("ws", &self.bind, self.port)
+    }
+}
+
+/// The socket address of a `surface`'s bind and port. A bind in brackets is
+/// IPv6 as a socket address writes it, with its scope id if any
+/// (`[fe80::1%1]`); any other bind is a plain IP address (`::1`,
+/// `127.0.0.1`).
+#[cfg(any(feature = "web-ui", feature = "ws"))]
+fn socket_address(surface: &str, bind: &str, port: u16) -> Result<std::net::SocketAddr> {
+    let invalid = |e: std::net::AddrParseError| {
+        DaemonError::ConfigInvalid(format!("{surface} bind address: {e}"))
+    };
+    if bind.starts_with('[') {
+        format!("{bind}:{port}").parse().map_err(invalid)
+    } else {
+        let ip = bind.parse().map_err(invalid)?;
+        Ok(std::net::SocketAddr::new(ip, port))
+    }
+}
+
 impl std::fmt::Debug for WsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsConfig")
@@ -467,12 +522,38 @@ impl std::fmt::Debug for WsConfig {
 
 /// Placeholder a [`RedactedConfig`] puts in place of a real secret. A UI shows
 /// this like a masked password field: submitting it back verbatim means "don't
-/// touch the secret", which `web::config_api::EchoedConfig::unredact` undoes.
+/// touch the secret", which the web save (`EchoedConfig::resolve` and
+/// `NeedsStored::with`, with the web UI) undoes.
 ///
-/// The one secret today is `[ws].auth_token`. A new secret is masked in
-/// [`Config::redacted`], put back in `web::config_api::EchoedConfig::unredact`,
-/// and hidden from its section's `Debug`, as [`WsConfig`]'s is.
+/// The secrets are those [`SECRETS`] lists; a new one is added there and
+/// hidden from its section's `Debug`, as [`WsConfig`]'s is.
 pub(crate) const REDACTED_SECRET: &str = "<redacted>";
+
+/// Every secret a config holds, each as the place it is kept (`None` when its
+/// section is absent): the one list [`Config::redacted`] masks and, with the
+/// web UI, `EchoedConfig::resolve` looks for echoed placeholders in and
+/// `NeedsStored::with` puts back.
+const SECRETS: [SecretPlace; 1] = [ws_auth_token];
+
+/// Whether `settings` holds the [`REDACTED_SECRET`] placeholder as any of
+/// its string values. A provider op saves its settings as sent, with no
+/// stored value to put back, so it refuses them rather than save the
+/// placeholder in place of a secret.
+pub(crate) fn holds_placeholder(settings: &serde_json::Value) -> bool {
+    match settings {
+        serde_json::Value::String(text) => text == REDACTED_SECRET,
+        serde_json::Value::Array(items) => items.iter().any(holds_placeholder),
+        serde_json::Value::Object(fields) => fields.values().any(holds_placeholder),
+        _ => false,
+    }
+}
+
+/// Where a config keeps one secret.
+type SecretPlace = fn(&mut Config) -> Option<&mut Option<String>>;
+
+fn ws_auth_token(config: &mut Config) -> Option<&mut Option<String>> {
+    config.ws.as_mut().map(|ws| &mut ws.auth_token)
+}
 
 /// A [`Config`] as it may leave the process: built only by
 /// [`Config::redacted`], which replaces its secrets with [`REDACTED_SECRET`],
@@ -507,12 +588,257 @@ impl Config {
     /// hand to a client.
     #[must_use]
     pub(crate) fn redacted(mut self) -> RedactedConfig {
-        if let Some(ws) = self.ws.as_mut()
-            && ws.auth_token.is_some()
-        {
-            ws.auth_token = Some(REDACTED_SECRET.to_string());
+        for secret in SECRETS {
+            if let Some(Some(value)) = secret(&mut self) {
+                *value = REDACTED_SECRET.to_string();
+            }
         }
         RedactedConfig(self)
+    }
+}
+
+#[cfg(feature = "web-ui")]
+/// A whole config a client sent back, in which a secret may be the
+/// [`REDACTED_SECRET`] placeholder it was shown in a [`RedactedConfig`].
+/// Read as a [`Config`] is from a client's JSON ([`from_json_object`]), so an
+/// array is not one; [`EchoedConfig::resolve`] is the only way from it to a
+/// config the daemon applies, so a client's placeholder never reaches the
+/// running config in place of a secret. Only the web layer's
+/// `PUT /api/config` takes one.
+#[derive(Debug)]
+pub struct EchoedConfig(Config);
+
+#[cfg(feature = "web-ui")]
+impl<'de> Deserialize<'de> for EchoedConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let Unique(value) = Unique::deserialize(deserializer)?;
+        from_json_object(&value)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A JSON value read from a client, refusing an object that gives one key
+/// twice, at any depth, as serde refuses it when it reads a struct straight
+/// from text. A [`serde_json::Value`] keeps the last of them. The web save
+/// reads its body through it, and [`unique_json`] a control line.
+struct Unique(serde_json::Value);
+
+/// `line`'s JSON, refused when one of its objects gives a key twice, at any
+/// depth: a control op's settings arrive as a [`serde_json::Value`], which
+/// would take the last of them.
+///
+/// # Errors
+///
+/// The repeated key, or `line`'s JSON error.
+pub(crate) fn unique_json(line: &str) -> std::result::Result<serde_json::Value, String> {
+    serde_json::from_str::<Unique>(line)
+        .map(|Unique(value)| value)
+        .map_err(|e| format!("invalid request: {e}"))
+}
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value with no key given twice in one object")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Unique(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+            match object.entry(key) {
+                serde_json::map::Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                serde_json::map::Entry::Occupied(slot) => {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "duplicate field `{}`",
+                        slot.key()
+                    )));
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(object))
+    }
+}
+
+#[cfg(all(test, feature = "web-ui"))]
+impl From<Config> for EchoedConfig {
+    fn from(config: Config) -> Self {
+        Self(config)
+    }
+}
+
+#[cfg(feature = "web-ui")]
+impl EchoedConfig {
+    /// The config to apply, or, when a secret was echoed as the
+    /// [`REDACTED_SECRET`] placeholder, a [`NeedsStored`] that only the
+    /// config file as stored can finish.
+    pub(crate) fn resolve(self) -> Resolved {
+        let mut config = self.0;
+        if SECRETS.iter().any(|secret| echoed(secret(&mut config))) {
+            Resolved::NeedsStored(NeedsStored(config))
+        } else {
+            Resolved::Config(config)
+        }
+    }
+}
+
+#[cfg(feature = "web-ui")]
+/// What an [`EchoedConfig`] resolves to.
+#[derive(Debug)]
+pub(crate) enum Resolved {
+    /// No secret was echoed: the config to apply.
+    Config(Config),
+    /// A secret was echoed: the stored config finishes it.
+    NeedsStored(NeedsStored),
+}
+
+#[cfg(feature = "web-ui")]
+/// An [`EchoedConfig`] that echoed a secret as the [`REDACTED_SECRET`]
+/// placeholder: [`with`](Self::with) the stored config is the only way to the
+/// config to apply.
+#[derive(Debug)]
+pub(crate) struct NeedsStored(Config);
+
+#[cfg(feature = "web-ui")]
+impl NeedsStored {
+    /// The config to apply: each echoed secret replaced by the one in
+    /// `stored`, the config file as stored. `None` when `stored` does not
+    /// hold an echoed secret: the client kept a secret the file no longer
+    /// has (a hand edit removed it), so its view is not the file's, and
+    /// neither its placeholder nor an absent secret is saved in its place. A
+    /// stored secret whose text is itself the placeholder is kept as stored.
+    pub(crate) fn with(self, mut stored: Config) -> Option<Config> {
+        let mut config = self.0;
+        for secret in SECRETS {
+            if let Some(slot) = secret(&mut config)
+                && echoed(Some(slot))
+            {
+                *slot = Some(secret(&mut stored).and_then(Option::take)?);
+            }
+        }
+        Some(config)
+    }
+}
+
+#[cfg(feature = "web-ui")]
+/// Whether a secret's place holds the [`REDACTED_SECRET`] placeholder.
+fn echoed(secret: Option<&mut Option<String>>) -> bool {
+    secret.is_some_and(|value| value.as_deref() == Some(REDACTED_SECRET))
+}
+
+/// A `T` read from a client's JSON, refusing a JSON array wherever `T` holds
+/// an object (a struct or a map), at any depth. Every config struct the daemon
+/// reads from a client's JSON is read here.
+///
+/// `T` is read as serde reads it, then written back to JSON and walked beside
+/// the input: where the written form has an object, the input must have one
+/// too. Arrays that are real fields are walked element by element.
+///
+/// # Errors
+///
+/// `T`'s own deserialize errors, or one naming the path of the first array
+/// found where an object belongs (`provider.alpaca`; `.` for the whole
+/// value).
+pub(crate) fn from_json_object<T>(value: &serde_json::Value) -> serde_json::Result<T>
+where
+    T: serde::de::DeserializeOwned + Serialize,
+{
+    use serde::de::Error as _;
+    let read = T::deserialize(value)?;
+    let written = serde_json::to_value(&read)?;
+    match array_for_object(value, &written, &mut Vec::new()) {
+        None => Ok(read),
+        Some(path) => Err(serde_json::Error::custom(format!(
+            "expected an object, found an array at {path}"
+        ))),
+    }
+}
+
+/// The path of the first array in `input` where `written` (the same value as
+/// read and written back) has an object.
+fn array_for_object<'a>(
+    input: &'a serde_json::Value,
+    written: &serde_json::Value,
+    path: &mut Vec<std::borrow::Cow<'a, str>>,
+) -> Option<String> {
+    use serde_json::Value;
+    match (input, written) {
+        (Value::Array(_), Value::Object(_)) => Some(if path.is_empty() {
+            ".".to_string()
+        } else {
+            path.join(".")
+        }),
+        (Value::Object(input), Value::Object(written)) => input.iter().find_map(|(key, value)| {
+            let inner = written.get(key)?;
+            path.push(key.as_str().into());
+            let found = array_for_object(value, inner, path);
+            path.pop();
+            found
+        }),
+        (Value::Array(input), Value::Array(written)) => input
+            .iter()
+            .zip(written)
+            .enumerate()
+            .find_map(|(i, (value, inner))| {
+                path.push(i.to_string().into());
+                let found = array_for_object(value, inner, path);
+                path.pop();
+                found
+            }),
+        _ => None,
     }
 }
 
@@ -786,13 +1112,46 @@ impl Config {
         })
     }
 
+    /// Check what boot reads of `[server]`, `[web_ui]` and `[ws]` as boot
+    /// reads it, so a saved config is one the daemon starts from.
+    fn validate_boot_reads(&self) -> Result<()> {
+        #[cfg(not(windows))]
+        crate::server::check_service_prefix(&self.server.service_prefix)?;
+        #[cfg(unix)]
+        crate::server::check_admin_socket(&self.server.admin_socket)?;
+        #[cfg(feature = "web-ui")]
+        if let Some(web) = self.web_ui.as_ref().filter(|w| w.enabled) {
+            web.address()?;
+        }
+        #[cfg(feature = "ws")]
+        if let Some(ws) = self.ws.as_ref().filter(|w| w.enabled) {
+            ws.address()?;
+        }
+        #[cfg(all(feature = "web-ui", feature = "ws"))]
+        if let (Some(web), Some(ws)) = (
+            self.web_ui.as_ref().filter(|w| w.enabled),
+            self.ws.as_ref().filter(|w| w.enabled),
+        ) && web.port != 0
+            && web.port == ws.port
+        {
+            return Err(DaemonError::ConfigInvalid(format!(
+                "[web_ui] and [ws] are both on port {}; give them different ports",
+                ws.port
+            )));
+        }
+        Ok(())
+    }
+
     /// Enforce cross-section invariants.
     ///
     /// # Errors
     ///
     /// [`DaemonError::ConfigInvalid`] when a required section is missing for a
-    /// configured startup session, or a startup session is malformed.
+    /// configured startup session, a startup session is malformed, or a
+    /// service prefix, control socket path, web bind or WS bind is one the
+    /// daemon cannot start on, or the web UI and WS share a port.
     pub fn validate(&self) -> Result<()> {
+        self.validate_boot_reads()?;
         if let (Some(cache_cfg), Some(tap_cfg)) = (&self.cache, &self.tap_log)
             && cache_cfg.backend == StorageBackend::Embedded
             && tap_cfg.backend == StorageBackend::Embedded
@@ -1084,6 +1443,126 @@ mod tests {
 account_type = "paper"
 "#;
 
+    fn validated(text: &str) -> Result<()> {
+        Config::parse(text).and_then(|c| c.validate())
+    }
+
+    fn is_invalid(text: &str) -> bool {
+        matches!(validated(text), Err(DaemonError::ConfigInvalid(_)))
+    }
+
+    /// An enabled web UI and WS surface on one port are invalid, whatever
+    /// their addresses; port 0 (any free port) is not shared.
+    #[cfg(all(feature = "web-ui", feature = "ws"))]
+    #[test]
+    fn a_web_ui_and_ws_on_one_port_are_invalid() {
+        let both = |web: u16, ws: u16| {
+            format!(
+                "[provider]\n[web_ui]\nenabled = true\nport = {web}\n\
+                 [ws]\nenabled = true\nport = {ws}\n"
+            )
+        };
+        assert!(is_invalid(&both(9100, 9100)));
+        assert!(!is_invalid(&both(9100, 9101)));
+        assert!(!is_invalid(&both(0, 0)));
+        let ws_off = "[provider]\n[web_ui]\nenabled = true\nport = 9100\n\
+                      [ws]\nenabled = false\nport = 9100\n";
+        assert!(!is_invalid(ws_off));
+    }
+
+    #[cfg(feature = "web-ui")]
+    #[test]
+    fn a_web_bind_the_daemon_cannot_serve_on_is_invalid() {
+        for bind in ["localhost", "0.0.0.0"] {
+            let text = format!("[provider]\n[web_ui]\nenabled = true\nbind = \"{bind}\"\n");
+            assert!(is_invalid(&text), "{bind}");
+        }
+        validated("[provider]\n[web_ui]\nenabled = false\nbind = \"localhost\"\n")
+            .expect("a disabled web UI binds nothing");
+    }
+
+    #[cfg(feature = "ws")]
+    #[test]
+    fn a_ws_bind_that_is_not_an_address_is_invalid() {
+        assert!(is_invalid(
+            "[provider]\n[ws]\nenabled = true\nbind = \"localhost\"\n"
+        ));
+    }
+
+    /// A bracketed bind is read as a socket address is, so an IPv6 bind keeps
+    /// its scope id, and only IPv6 is bracketed.
+    #[cfg(all(feature = "web-ui", feature = "ws"))]
+    #[test]
+    fn a_bracketed_bind_is_read_as_a_socket_address() {
+        let text = "[provider]\n[ws]\nenabled = true\nbind = \"[fe80::1%1]\"\nport = 9001\n";
+        let scoped: std::net::SocketAddr = "[fe80::1%1]:9001".parse().expect("scoped");
+        let address = Config::parse(text).unwrap().ws.unwrap().address();
+        assert_eq!(address.expect("a scoped bind"), scoped);
+        assert!(is_invalid(
+            "[provider]\n[web_ui]\nenabled = true\nbind = \"[127.0.0.1]\"\n"
+        ));
+    }
+
+    /// A bind is an IP address, IPv6 as plainly as IPv4: `::1`, or `[::1]`
+    /// as it is written beside a port.
+    #[cfg(all(feature = "web-ui", feature = "ws"))]
+    #[test]
+    fn an_ipv6_bind_is_an_address() {
+        for bind in ["::1", "[::1]"] {
+            for section in ["web_ui", "ws"] {
+                validated(&format!(
+                    "[provider]\n[{section}]\nenabled = true\nbind = \"{bind}\"\n"
+                ))
+                .unwrap_or_else(|e| panic!("{section} bind {bind}: {e:?}"));
+            }
+        }
+    }
+
+    /// A control socket path too long for a Unix socket address is invalid:
+    /// boot could not bind it.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_path_too_long_to_bind_is_invalid() {
+        let long = format!("/tmp/{}.sock", "s".repeat(150));
+        assert!(is_invalid(&format!(
+            "[provider]\n[server]\nadmin_socket = {long:?}\n"
+        )));
+    }
+
+    /// An empty control socket path is refused. macOS cannot bind it, and
+    /// Linux binds it to an unnamed socket that no client can find.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_control_socket_path_is_invalid() {
+        assert!(is_invalid("[provider]\n[server]\nadmin_socket = \"\"\n"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_empty_service_prefix_is_invalid() {
+        assert!(is_invalid("[provider]\n[server]\nservice_prefix = \"\"\n"));
+    }
+
+    /// A prefix `validate` accepts fits every boot's id, whatever its pid
+    /// and clock, not only the id of the process that checked it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_valid_service_prefix_fits_every_boot_id() {
+        let fits = |n: usize| {
+            !is_invalid(&format!(
+                "[provider]\n[server]\nservice_prefix = \"{}\"\n",
+                "a".repeat(n)
+            ))
+        };
+        let longest = (1..400)
+            .take_while(|&n| fits(n))
+            .last()
+            .expect("a prefix fits");
+        let widest = datamancer::transport::ServicePrefix::new(&"a".repeat(longest))
+            .and_then(|prefix| prefix.boot_scoped(u64::MAX, u32::MAX));
+        assert!(widest.is_ok(), "{longest} chars: {widest:?}");
+    }
+
     #[test]
     fn the_shipped_example_config_loads() {
         let text = include_str!("../../../datamancerd.toml");
@@ -1324,6 +1803,7 @@ kind = "bar5m"
             config.startup_session[0].kind,
             EventKind::Bar(BarInterval::FiveMinute)
         );
+        #[cfg(feature = "web-ui")]
         for kind in EventKind::enumerate() {
             let text = kind.to_string();
             assert!(
@@ -2019,6 +2499,40 @@ always_on = true
         let text = toml::to_string_pretty(&config).expect("serialize");
         let back = Config::parse(&text).expect("reparse");
         assert_eq!(config, back);
+    }
+
+    /// Every section of a full config, `[ws]` and its token and the
+    /// `startup_session` array among them, reads back from its own JSON: the
+    /// array check refuses only an array where an object belongs.
+    #[test]
+    fn a_full_config_reads_back_from_its_json() {
+        let mut config = Config::parse(FULL).expect("parse");
+        config.ws = Some(
+            Config::parse("[ws]\nenabled = true\nauth_token = \"t\"\n")
+                .expect("parse ws")
+                .ws
+                .expect("ws"),
+        );
+        let json = serde_json::to_value(&config).expect("to json");
+        let back: Config = from_json_object(&json).expect("read back");
+        assert_eq!(back, config);
+    }
+
+    #[test]
+    fn an_array_where_an_object_belongs_is_refused_by_its_path() {
+        let refused = |value: serde_json::Value| {
+            from_json_object::<Config>(&value)
+                .expect_err("an array where an object belongs")
+                .to_string()
+        };
+        assert!(
+            refused(serde_json::json!([])).contains("at ."),
+            "whole value"
+        );
+        assert!(
+            refused(serde_json::json!({"provider": {"alpaca": ["live"]}}))
+                .contains("at provider.alpaca")
+        );
     }
 
     #[test]

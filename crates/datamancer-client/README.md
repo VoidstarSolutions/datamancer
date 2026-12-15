@@ -105,7 +105,7 @@ The codes, by subject:
 | Subscription | `duplicate_subscription`, `subscription_differs`, `not_subscribed`, `pair_closed`, `teardown_pending`, `unsupported_event_kind`, `backfill_too_old`, `backfill_not_in_past`, `persistence_required` |
 | Session / client | `session_closed`, `session_busy`, `unknown_client`, `duplicate_client`, `events_already_taken`, `service_cap_exceeded` |
 | Queries | `unknown_query`, `unsupported_transport`, `unsupported_on_windows` |
-| Credentials / config | `credential_backend_unavailable`, `unknown_config_field` |
+| Credentials / config | `credential_backend_unavailable`, `unknown_config_field`, `config_changed` (the daemon web UI's config save only) |
 | Access control | `permission_denied`, `integrity_rejected` |
 | Generic | `unknown_provider`, `provider_disabled`, `unauthenticated`, `provider_refused`, `bad_request`, `storage`, `config`, `provider`, `shutting_down`, `internal` |
 

@@ -12,6 +12,8 @@
 //! presence (`always_on=true` for the whole process lifetime).
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -737,9 +739,6 @@ pub struct Server {
     /// the remote WebSocket listener.
     #[cfg(feature = "ws")]
     ws: Option<crate::config::WsConfig>,
-    /// The web layer's handle to the on-disk config file (Phase 6 config API).
-    #[cfg(feature = "web-ui")]
-    config_state: crate::web::ConfigState,
     /// The credential broker. Held here so `run` can hand a clone to the
     /// accept loop, whose connections answer its ops (see [`Route`]).
     hub: Arc<CredentialHub>,
@@ -765,16 +764,50 @@ pub struct Server {
 /// exists, and what it buys after a crash, is on [`BootScopedPrefix`].
 #[cfg(not(windows))]
 fn effective_service_prefix(configured: &str) -> Result<BootScopedPrefix> {
-    let invalid = |e: datamancer::transport::TransportError| {
-        crate::error::DaemonError::ConfigInvalid(format!("[server].service_prefix: {e}"))
-    };
-    let configured = ServicePrefix::new(configured).map_err(invalid)?;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    configured
-        .boot_scoped(secs, std::process::id())
-        .map_err(invalid)
+    boot_scoped(configured, secs, std::process::id())
+}
+
+/// Check that `configured` is a prefix every boot of the daemon can scope:
+/// one whose names fit with the widest boot id, whatever the boot's clock
+/// and pid.
+///
+/// # Errors
+///
+/// [`DaemonError::ConfigInvalid`]
+/// when it is not a valid prefix or does not fit.
+#[cfg(not(windows))]
+pub(crate) fn check_service_prefix(configured: &str) -> Result<()> {
+    boot_scoped(configured, u64::MAX, u32::MAX).map(drop)
+}
+
+/// Check that `path` is not empty and fits a Unix socket address, so boot
+/// binds a socket a client can find by its path.
+///
+/// # Errors
+///
+/// [`DaemonError::ConfigInvalid`] when it does not.
+#[cfg(unix)]
+pub(crate) fn check_admin_socket(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(DaemonError::ConfigInvalid(
+            "[server].admin_socket is empty".to_owned(),
+        ));
+    }
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map(drop)
+        .map_err(|e| {
+            DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
+        })
+}
+
+#[cfg(not(windows))]
+fn boot_scoped(configured: &str, unix_secs: u64, pid: u32) -> Result<BootScopedPrefix> {
+    ServicePrefix::new(configured)
+        .and_then(|prefix| prefix.boot_scoped(unix_secs, pid))
+        .map_err(|e| DaemonError::ConfigInvalid(format!("[server].service_prefix: {e}")))
 }
 
 /// Map a failure to open one of the host-global iceoryx2 services at boot to
@@ -878,8 +911,6 @@ impl Server {
 
         let (config_hub, seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path);
-        #[cfg(feature = "web-ui")]
-        let config_state = crate::web::ConfigState::new(config.clone(), config_hub.clone());
 
         let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
@@ -938,8 +969,6 @@ impl Server {
             web,
             #[cfg(feature = "ws")]
             ws,
-            #[cfg(feature = "web-ui")]
-            config_state,
             hub,
             config_hub,
             credential_backend,
@@ -979,7 +1008,8 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Propagates control-socket bind errors.
+    /// Propagates a failure to start: the control socket, the diagnostics
+    /// publishers, the web UI or the WS surface cannot bind or open.
     #[allow(
         clippy::too_many_lines,
         reason = "one sequential boot-then-select-loop-then-drain shutdown ordering; \
@@ -1017,7 +1047,7 @@ impl Server {
         let mut web_handles = self.start_web().await?;
 
         #[cfg(feature = "ws")]
-        let (ws_task, ws_shutdown) = self.start_ws();
+        let (ws_task, ws_shutdown) = self.start_ws().await?;
 
         #[cfg(unix)]
         tracing::info!(socket = %self.admin_socket.display(), "datamancerd listening");
@@ -1154,15 +1184,11 @@ impl Server {
     /// Propagates a snapshot-warm failure or a bad bind address.
     #[cfg(feature = "web-ui")]
     async fn start_web(&self) -> Result<Option<WebHandles>> {
-        use std::net::SocketAddr;
-
         let Some(web) = self.web.as_ref().filter(|w| w.enabled) else {
             return Ok(None);
         };
 
-        let addr: SocketAddr = format!("{}:{}", web.bind, web.port)
-            .parse()
-            .map_err(|e| DaemonError::ConfigInvalid(format!("web bind address: {e}")))?;
+        let addr = web.address()?;
 
         // Bind synchronously here (loopback enforced inside `bind`), so a bind
         // failure surfaces to the caller instead of being swallowed in the
@@ -1186,7 +1212,7 @@ impl Server {
 
         let state = crate::web::AppState {
             snapshots: refreshers.state.clone(),
-            config: self.config_state.clone(),
+            config: self.config_hub.clone(),
         };
         let assets_dir = web.assets_dir.clone();
         let (shutdown, shutdown_rx) = oneshot::channel::<()>();
@@ -1207,16 +1233,23 @@ impl Server {
     /// Start the WS client surface if enabled. Returns the serve task and its
     /// shutdown trigger (both `None`-equivalent when disabled: a no-op task and a
     /// dropped sender).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the WS listener's bind error.
     #[cfg(feature = "ws")]
-    fn start_ws(
+    async fn start_ws(
         &self,
-    ) -> (
+    ) -> Result<(
         tokio::task::JoinHandle<std::io::Result<()>>,
         Option<oneshot::Sender<()>>,
-    ) {
+    )> {
         let Some(cfg) = self.ws.as_ref().filter(|w| w.enabled).cloned() else {
-            return (tokio::spawn(async { Ok(()) }), None);
+            return Ok((tokio::spawn(async { Ok(()) }), None));
         };
+        // Bound before the task spawns, as the web UI's is, so a port already
+        // taken refuses boot.
+        let listener = crate::ws::bind(&cfg).await?;
         let (shutdown, shutdown_rx) = oneshot::channel::<()>();
         let dm = self.dm.clone();
         let credential_backend = self.credential_backend;
@@ -1227,6 +1260,7 @@ impl Server {
                 let _ = shutdown_rx.await;
             };
             crate::ws::serve(
+                listener,
                 dm,
                 cfg,
                 credential_backend,
@@ -1236,7 +1270,7 @@ impl Server {
             )
             .await
         });
-        (task, Some(shutdown))
+        Ok((task, Some(shutdown)))
     }
 
     /// Spawn the control-surface accept task. Unix: bind the UDS control socket
@@ -2069,13 +2103,13 @@ fn reject_unknown_keys(line: &str, request: &Request) -> std::result::Result<(),
 }
 
 /// The first key of the JSON object `line` that `parsed` (what `line`
-/// decoded to) does not write back, as an error.
+/// decoded to) does not write back, as an error; or a key `line` gives twice
+/// in one object, at any depth.
 pub(crate) fn reject_keys_not_round_tripped(
     line: &str,
     parsed: &impl serde::Serialize,
 ) -> std::result::Result<(), String> {
-    let input: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| format!("invalid request: {e}"))?;
+    let input = crate::config::unique_json(line)?;
     let canonical = serde_json::to_value(parsed).map_err(|e| format!("invalid request: {e}"))?;
     if let (Some(input), Some(canonical)) = (input.as_object(), canonical.as_object())
         && let Some(key) = input.keys().find(|key| !canonical.contains_key(*key))
@@ -2387,7 +2421,7 @@ async fn dispatch_credential_op(op: CredentialOp, hub: &CredentialHub) -> Reply 
 }
 
 /// Put an authorized config mutation to the config hub.
-async fn dispatch_config_op(op: ConfigOp, config_hub: &crate::config_hub::ConfigHub) -> Reply {
+async fn dispatch_config_op(op: ConfigOp, config_hub: &Arc<crate::config_hub::ConfigHub>) -> Reply {
     match op {
         ConfigOp::Configure { provider, settings } => {
             config_hub.configure_provider(&provider, settings).await
@@ -3361,8 +3395,6 @@ mod tests {
             web: None,
             #[cfg(feature = "ws")]
             ws: None,
-            #[cfg(feature = "web-ui")]
-            config_state: crate::web::ConfigState::new(config, config_hub.clone()),
             hub: Arc::new(hub),
             config_hub,
             credential_backend: "file",
@@ -4407,6 +4439,15 @@ always_on = true
             reject_unknown_keys(line, &request).is_ok(),
             "omitted `settings` must round-trip to the canonical `\"settings\":null` form"
         );
+    }
+
+    /// A key given twice in `configure-provider`'s settings is refused, as
+    /// the web save refuses it, rather than taking its last value.
+    #[test]
+    fn a_key_given_twice_in_provider_settings_is_refused() {
+        let line = r#"{"op":"configure-provider","provider":"alpaca","settings":{"account_type":"paper","account_type":"live"}}"#;
+        let refused = read_request(line).expect_err("refused");
+        assert!(refused.contains("account_type"), "{refused}");
     }
 
     #[cfg(not(windows))]

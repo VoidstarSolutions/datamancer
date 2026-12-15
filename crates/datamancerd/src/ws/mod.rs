@@ -8,7 +8,7 @@ mod conn;
 mod listener;
 mod protocol;
 
-pub use listener::serve;
+pub use listener::{bind, serve};
 
 /// The client sessions of the WS connections that have not closed theirs.
 /// The shutdown drain reads it to wait for the ones an aborted connection

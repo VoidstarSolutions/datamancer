@@ -352,6 +352,7 @@ mod tests {
             Code::SubscriptionDiffers,
             Code::Unauthenticated,
             Code::ProviderRefused,
+            Code::ConfigChanged,
             Code::UnsupportedEventKind,
             Code::UnknownProvider,
             Code::ProviderDisabled,
