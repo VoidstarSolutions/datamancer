@@ -23,7 +23,7 @@ git_release_enable = false         # default off; re-enabled only for the single
 # The changelog follows the same shape: one version and one tag deserve one
 # changelog, so this crate owns the root `CHANGELOG.md` (the path is relative
 # to the root Cargo.toml) and `changelog_include` folds in the commits of the
-# other seven crates. Pointing all eight packages at the same file would be the
+# other eight crates. Pointing all nine packages at the same file would be the
 # other way to get one changelog, but multiple writers of one path is
 # undocumented in release-plz and risks interleaved or duplicated sections.
 [[package]]
@@ -40,4 +40,22 @@ changelog_include = [
   "datamancer-winsec",
   "datamancer-client",
   "datamancerd",
+  "datamancer-board",
 ]
+
+# Crates added after the latest `vX.Y.Z` tag need their own tag pattern until
+# their first release lands. Under `git_only`, release-plz's baseline for each
+# package is the newest tag matching that package's `git_tag_name`, and the
+# workspace pattern above matches every `vX.Y.Z` tag, so a brand-new crate
+# looks already released; release-plz checks that tag out to diff against,
+# cannot find the crate there, and the whole `release-pr` run fails ("Failed
+# to find package"). A pattern no existing tag matches makes release-plz treat
+# the crate as an initial release instead. The tag itself is never created
+# (`git_tag_enable` stays off), so the single-tag convention is unaffected.
+#
+# REMOVE this entry once the first `vX.Y.Z` tag whose tree contains the crate
+# exists: since no `datamancer-board-v*` tag is ever created, leaving it in
+# place keeps the crate on the initial-release path on every later run.
+[[package]]
+name = "datamancer-board"
+git_tag_name = "{{ package }}-v{{ version }}"
