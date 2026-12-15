@@ -51,8 +51,9 @@ impl ControlEndpoint for TokioEndpoint {
                 }),
                 (true, None) => Err(PingFailure("ping reply missing version".to_string())),
                 (false, _) => Err(PingFailure(format!(
-                    "daemon rejected ping: {}",
-                    reply.code.unwrap_or_default()
+                    "daemon rejected ping: {}: {}",
+                    reply.code.unwrap_or(crate::codes::Code::Unknown),
+                    reply.message.unwrap_or_default()
                 ))),
             }
         };

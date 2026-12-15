@@ -88,9 +88,12 @@ async fn subscribe_to_an_unknown_symbol_fails_in_yahoos_words() {
     let nope = yahoo_instrument("NOPE");
     let err = handle.subscribe(nope.clone(), DAILY).await.unwrap_err();
     assert!(
-        err.to_string()
-            .contains("No data found, symbol may be delisted"),
-        "{err}"
+        matches!(
+            &err,
+            Error::ProviderRefused { message, .. }
+                if message.contains("No data found, symbol may be delisted")
+        ),
+        "{err:?}"
     );
     assert!(drain(&mut rx).is_empty(), "nothing sent for a refused pair");
     handle.unsubscribe(nope, DAILY).await.unwrap();
@@ -145,7 +148,7 @@ async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_
     assert!(
         matches!(
             &result,
-            Err(Error::Provider { provider, message })
+            Err(Error::ProviderRefused { provider, message })
                 if provider == &PROVIDER_ID
                     && message.contains("VFIAX")
                     && message.contains("MUTUALFUND")

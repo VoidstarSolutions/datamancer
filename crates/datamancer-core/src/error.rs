@@ -42,12 +42,64 @@ pub enum Error {
     #[error("session has too many commands queued")]
     SessionBusy,
 
-    /// A client session already holds a subscription for `(instrument, kind)`.
-    /// Subscribe once per pair; demux is a consumer concern.
+    /// A client session already holds this subscription and asked for it as
+    /// it is asked for now. A pair it asked for with another scope or
+    /// persistence is [`SubscriptionDiffers`](Self::SubscriptionDiffers).
+    /// The comparison is with what the client asked, not with the pair's
+    /// session: a session's persistence is shared by all on it, so it can
+    /// differ from what a joiner asked or be changed by another holder.
     #[error("client already subscribed to {kind} on {instrument}")]
     DuplicateSubscription {
         instrument: crate::Instrument,
         kind: crate::EventKind,
+        /// What the held subscription opened.
+        held: crate::Subscribed,
+    },
+    /// A [`LiveHandle`](crate::LiveHandle) carries one pair, and this one
+    /// already carries `(instrument, kind)`; the subscribe asked it for
+    /// another. The handle is unchanged.
+    #[error("live handle already carries {kind} on {instrument}")]
+    HandleInUse {
+        /// The instrument of the pair the handle carries.
+        instrument: crate::Instrument,
+        /// The kind of the pair the handle carries.
+        kind: crate::EventKind,
+    },
+    /// A client session holds `(instrument, kind)` with a scope or
+    /// persistence other than the one asked for. The held subscription is
+    /// unchanged; unsubscribe first to change it.
+    #[error("client holds {kind} on {instrument} with another scope or persistence")]
+    SubscriptionDiffers {
+        /// The instrument of the pair asked for.
+        instrument: crate::Instrument,
+        /// The kind of the pair asked for.
+        kind: crate::EventKind,
+    },
+    /// The pair's shared session tore down each time this subscribe went to
+    /// join it, or the session behind a subscription the client held has
+    /// ended and the client's stream has not yet delivered its end. Nothing
+    /// was subscribed and the client's own session is unaffected; the same
+    /// subscribe can be retried.
+    #[error("the shared session for {kind} on {instrument} has closed")]
+    PairClosed {
+        /// The instrument of the pair asked for.
+        instrument: crate::Instrument,
+        /// The kind of the pair asked for.
+        kind: crate::EventKind,
+    },
+    /// The pair's previous session was still tearing down when the wait for
+    /// it ran out. Nothing was subscribed; the same subscribe can be retried.
+    #[error(
+        "the previous session for {kind} on {instrument} is still tearing down after {} s",
+        waited.as_secs()
+    )]
+    TeardownPending {
+        /// The instrument of the pair asked for.
+        instrument: crate::Instrument,
+        /// The kind of the pair asked for.
+        kind: crate::EventKind,
+        /// How long the subscribe waited.
+        waited: std::time::Duration,
     },
 
     /// A client session was asked to unsubscribe from a pair it does not hold.
@@ -82,8 +134,12 @@ pub enum Error {
     #[error("event stream is currently held by another consumer")]
     EventsAlreadyTaken,
 
-    /// A provider-level error surfaced through the unified error path. The
-    /// embedded message is provider-defined; structured provider errors should
+    /// A provider-level fault surfaced through the unified error path: the
+    /// same request may succeed later. A provider that can tell a permanent
+    /// refusal from a fault reports the refusal as
+    /// [`ProviderRefused`](Self::ProviderRefused); one that cannot reports
+    /// both as this, so a retry should be bounded. The embedded message is
+    /// provider-defined; structured provider errors should
     /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
     /// entries instead.
     #[error("provider {provider}: {message}")]
@@ -94,6 +150,17 @@ pub enum Error {
         message: String,
     },
 
+    /// The provider refused the request for good: as it is now it will refuse
+    /// the same request again, such as a symbol it does not list or a symbol
+    /// not in its canonical spelling. A fault that a retry may clear is
+    /// [`Provider`](Self::Provider).
+    #[error("provider {provider} refused: {message}")]
+    ProviderRefused {
+        /// The provider id.
+        provider: crate::ProviderId,
+        /// Provider-defined detail.
+        message: String,
+    },
     /// The provider an instrument is addressed to is registered but disabled.
     #[error("provider {provider} is disabled")]
     ProviderDisabled {
@@ -161,6 +228,11 @@ mod tests {
             Error::DuplicateSubscription {
                 instrument: aapl(),
                 kind,
+                held: crate::Subscribed::created(crate::LiveScope::live()),
+            },
+            Error::HandleInUse {
+                instrument: aapl(),
+                kind,
             },
             Error::NotSubscribed {
                 instrument: aapl(),
@@ -173,6 +245,7 @@ mod tests {
             [
                 "alpaca:AAPL is not served on the live surface for event kind bar1m",
                 "client already subscribed to bar1m on alpaca:AAPL",
+                "live handle already carries bar1m on alpaca:AAPL",
                 "client is not subscribed to bar1m on alpaca:AAPL",
             ]
         );
@@ -192,6 +265,11 @@ mod tests {
                 surface: Surface::Live,
             },
             Error::DuplicateSubscription {
+                instrument: aapl(),
+                kind,
+                held: crate::Subscribed::created(crate::LiveScope::live()),
+            },
+            Error::HandleInUse {
                 instrument: aapl(),
                 kind,
             },

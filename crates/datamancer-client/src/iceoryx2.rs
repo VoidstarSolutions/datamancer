@@ -204,14 +204,7 @@ fn forward_events<T>(
 
 /// Map a control [`Reply`] to the two-layer error model.
 fn check(reply: Reply) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
-    if reply.ok {
-        Ok(reply)
-    } else {
-        Err(ClientError::Control {
-            code: reply.code.unwrap_or_default(),
-            message: reply.message.unwrap_or_default(),
-        })
-    }
+    reply.into_result().map_err(ClientError::Refused)
 }
 
 /// The serially-used control connection (strict request→reply per line). UDS
@@ -655,7 +648,7 @@ impl Client for Iceoryx2Client {
             }
             Err(e) => return Err(ClientError::Transport(e)),
         };
-        let subscribed = check(reply)?.subscribed();
+        let subscribed = check(reply)?.opened();
         if let Err(e) = spec.check_subscribed(&subscribed) {
             let _ = self.unsubscribe(&spec.clone().into()).await;
             return Err(e);
@@ -891,7 +884,7 @@ mod tests {
         attach_error, forward_events,
     };
     #[cfg(unix)]
-    use crate::codes;
+    use crate::codes::{Code, Refusal, Verdict};
     #[cfg(unix)]
     use crate::error::ClientError;
     #[cfg(unix)]
@@ -938,7 +931,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn control_conn_round_trips_a_request() {
-        let path = fake_uds(vec![Reply::service("datamancerd/v4/data/7")]);
+        let path = fake_uds(vec![Reply::from_service("datamancerd/v4/data/7")]);
         let mut conn = ControlConn::connect(&path).await.unwrap();
         let reply = conn
             .request(&Request::OpenClient {
@@ -954,7 +947,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn control_error_reply_maps_to_control_error() {
-        let path = fake_uds(vec![Reply::error(codes::DUPLICATE_CLIENT, "name in use")]);
+        let path = fake_uds(vec![Reply::refused(Refusal::new(
+            Code::DuplicateClient,
+            Verdict::Later,
+            "name in use",
+        ))]);
         let mut conn = ControlConn::connect(&path).await.unwrap();
         let reply = conn
             .request(&Request::OpenClient {
@@ -964,10 +961,10 @@ mod tests {
             .await
             .unwrap();
         match super::check(reply) {
-            Err(ClientError::<Iceoryx2ClientError>::Control { code, .. }) => {
-                assert_eq!(code, codes::DUPLICATE_CLIENT);
+            Err(ClientError::<Iceoryx2ClientError>::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::DuplicateClient);
             }
-            other => panic!("expected Control error, got {other:?}"),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
@@ -979,7 +976,11 @@ mod tests {
         use crate::client::Client as _;
         use crate::spec::SubscriptionSpec;
 
-        let path = fake_uds(vec![Reply::error(codes::DUPLICATE_CLIENT, "name in use")]);
+        let path = fake_uds(vec![Reply::refused(Refusal::new(
+            Code::DuplicateClient,
+            Verdict::Later,
+            "name in use",
+        ))]);
         let mut client = Iceoryx2Client {
             control: ControlHandle::spawn(ControlConn::connect(&path).await.unwrap()),
             client_name: "c".to_string(),
@@ -993,7 +994,9 @@ mod tests {
         )
         .unwrap();
         match client.subscribe(&spec).await {
-            Err(ClientError::Control { code, .. }) => assert_eq!(code, codes::DUPLICATE_CLIENT),
+            Err(ClientError::Refused(Refusal { code, .. })) => {
+                assert_eq!(code, Code::DuplicateClient);
+            }
             other => panic!("expected the refusal, got {other:?}"),
         }
     }
@@ -1625,13 +1628,18 @@ mod tests {
             tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
-                let mut unasked = serde_json::to_vec(&Reply::error("unasked", "unasked")).unwrap();
+                let mut unasked = serde_json::to_vec(&Reply::refused(Refusal::new(
+                    Code::Unknown,
+                    Verdict::Refused,
+                    "unasked",
+                )))
+                .unwrap();
                 unasked.push(b'\n');
                 write.write_all(&unasked).await.unwrap();
                 let mut lines = BufReader::new(read).lines();
                 for answer in ["first", "second"] {
                     let _ = lines.next_line().await.unwrap();
-                    let mut buf = serde_json::to_vec(&Reply::service(answer)).unwrap();
+                    let mut buf = serde_json::to_vec(&Reply::from_service(answer)).unwrap();
                     buf.push(b'\n');
                     write.write_all(&buf).await.unwrap();
                 }
@@ -1764,7 +1772,7 @@ mod tests {
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            let mut buf = serde_json::to_vec(&Reply::service(service)).unwrap();
+            let mut buf = serde_json::to_vec(&Reply::from_service(service)).unwrap();
             buf.push(b'\n');
             (&stream).write_all(&buf).unwrap();
             stream
@@ -1879,12 +1887,13 @@ mod tests {
         let mut lines = BufReader::new(read).lines();
         let _ = lines.next_line().await.unwrap();
         let mut buf =
-            serde_json::to_vec(&Reply::service(live.data_service_name().to_string())).unwrap();
+            serde_json::to_vec(&Reply::from_service(live.data_service_name().to_string())).unwrap();
         buf.push(b'\n');
         write.write_all(&buf).await.unwrap();
         let _ = lines.next_line().await.unwrap();
         let mut buf =
-            serde_json::to_vec(&Reply::query(7, query.data_service_name().to_string())).unwrap();
+            serde_json::to_vec(&Reply::from_query(7, query.data_service_name().to_string()))
+                .unwrap();
         buf.push(b'\n');
         write.write_all(&buf).await.unwrap();
         assert!(

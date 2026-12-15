@@ -13,6 +13,7 @@ use datamancer_core::{HealthView, Subscribed, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 
 use super::SubscribedFields;
+use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// A control request (one per line).
@@ -93,7 +94,8 @@ pub enum Request {
         credentials: datamancer_core::ProviderCredentials,
     },
     /// Read the stored credentials (the trade app reuses the same keys for
-    /// its own trading connections — the daemon is the one copy).
+    /// its own trading connections — the daemon is the one copy). With none
+    /// stored the reply is `ok` and carries no `credentials`.
     GetCredentials {
         /// The provider; a malformed id fails the request's decode.
         provider: datamancer_core::ProviderId,
@@ -147,67 +149,90 @@ pub enum Request {
     Health,
 }
 
+/// How a mutating config op took effect.
+///
+/// The set is closed: a way of applying that a later daemon adds reads
+/// [`Live`](Self::Live) here, and a build that knows it is a new version of
+/// this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applied {
+    /// Persisted; the daemon's config takes a restart to fully apply.
+    RestartRequired,
+    /// Applied to the running daemon. Also what a text this build does not
+    /// know reads as.
+    #[serde(other)]
+    Live,
+}
+
 /// A control reply (one per line). `ok` discriminates success from error; the
-/// remaining fields are populated per op.
+/// remaining fields are populated per op. A reply the daemon sends is built
+/// by one of the constructors, which fills only that op's fields. A reply
+/// read from the wire holds whatever the peer sent: read it through
+/// [`into_result`](Self::into_result), or check [`is_ok`](Self::is_ok)
+/// before believing a field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Reply {
-    pub ok: bool,
+    pub(crate) ok: bool,
     /// The per-client data-plane service name (on `open-client`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
+    pub(crate) service: Option<String>,
     /// Connected client names (on `list-clients`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clients: Option<Vec<String>>,
+    pub(crate) clients: Option<Vec<String>>,
     /// The id of a newly opened query (on `open-query`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<QueryId>,
+    pub(crate) query: Option<QueryId>,
     /// In-flight query ids (on `list-queries`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queries: Option<Vec<QueryId>>,
+    pub(crate) queries: Option<Vec<QueryId>>,
     /// The diagnostics snapshot (on `snapshot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<SystemSnapshot>,
+    pub(crate) snapshot: Option<SystemSnapshot>,
     /// The instrument catalog (on `instruments`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instruments: Option<Vec<datamancer_core::InstrumentInfo>>,
+    pub(crate) instruments: Option<Vec<datamancer_core::InstrumentInfo>>,
     /// Each asked provider's data notes, beside the catalog (on
     /// `instruments`); absent when no provider has something to disclose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<Vec<datamancer_core::ProviderNotes>>,
+    pub(crate) notes: Option<Vec<datamancer_core::ProviderNotes>>,
     /// The per-instrument capabilities (on `capabilities`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<Vec<datamancer_core::InstrumentEntry>>,
+    pub(crate) capabilities: Option<Vec<datamancer_core::InstrumentEntry>>,
     /// The daemon's crate version (on `ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
+    pub(crate) version: Option<String>,
     /// Stored credentials (on `get-credentials`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentials: Option<datamancer_core::ProviderCredentials>,
+    pub(crate) credentials: Option<datamancer_core::ProviderCredentials>,
     /// The daemon's active credential-store backend (on `ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_backend: Option<String>,
-    /// Stable error code (on failure).
+    pub(crate) credential_backend: Option<String>,
+    /// Why the request was refused (on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
+    pub(crate) code: Option<Code>,
+    /// What the refusal calls for (on failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verdict: Option<Verdict>,
     /// Human-readable error detail (on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    pub(crate) message: Option<String>,
     /// The daemon config (on `get-config`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<serde_json::Value>,
+    pub(crate) config: Option<serde_json::Value>,
     /// Whether the daemon's config takes a restart to fully apply: a
     /// cold-classified field differs from the boot config, or an `always_on`
     /// startup session skipped at boot has its provider enabled and stays
     /// unopened (on `get-config`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart_required: Option<bool>,
+    pub(crate) restart_required: Option<bool>,
     /// Applied scope for a mutating config op (on config mutations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied: Option<String>,
+    pub(crate) applied: Option<Applied>,
     /// The app-facing health view (on `health`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health: Option<HealthView>,
+    pub(crate) health: Option<HealthView>,
     /// What the subscription opened (on `subscribe`).
     #[serde(flatten)]
     pub(crate) subscribed: SubscribedFields,
@@ -231,6 +256,7 @@ impl Reply {
             credentials: None,
             credential_backend: None,
             code: None,
+            verdict: None,
             message: None,
             config: None,
             restart_required: None,
@@ -242,7 +268,7 @@ impl Reply {
 
     /// Success carrying a created service name.
     #[must_use]
-    pub fn service(name: impl Into<String>) -> Self {
+    pub fn from_service(name: impl Into<String>) -> Self {
         Self {
             service: Some(name.into()),
             ..Self::ok()
@@ -251,7 +277,7 @@ impl Reply {
 
     /// Success carrying the client list.
     #[must_use]
-    pub fn clients(names: Vec<String>) -> Self {
+    pub fn from_clients(names: Vec<String>) -> Self {
         Self {
             clients: Some(names),
             ..Self::ok()
@@ -260,7 +286,7 @@ impl Reply {
 
     /// Success carrying a newly opened query's id and its data-service name.
     #[must_use]
-    pub fn query(id: QueryId, service: impl Into<String>) -> Self {
+    pub fn from_query(id: QueryId, service: impl Into<String>) -> Self {
         Self {
             query: Some(id),
             service: Some(service.into()),
@@ -270,7 +296,7 @@ impl Reply {
 
     /// Success carrying the in-flight query list.
     #[must_use]
-    pub fn queries(ids: Vec<QueryId>) -> Self {
+    pub fn from_queries(ids: Vec<QueryId>) -> Self {
         Self {
             queries: Some(ids),
             ..Self::ok()
@@ -279,7 +305,7 @@ impl Reply {
 
     /// Success carrying a diagnostics snapshot.
     #[must_use]
-    pub fn snapshot(snapshot: SystemSnapshot) -> Self {
+    pub fn from_snapshot(snapshot: SystemSnapshot) -> Self {
         Self {
             snapshot: Some(snapshot),
             ..Self::ok()
@@ -290,7 +316,7 @@ impl Reply {
     /// and its notes tables in `notes`, which is absent when no provider has
     /// something to disclose.
     #[must_use]
-    pub fn instruments(catalog: datamancer_core::InstrumentCatalog) -> Self {
+    pub fn from_instruments(catalog: datamancer_core::InstrumentCatalog) -> Self {
         Self {
             instruments: Some(catalog.instruments),
             notes: (!catalog.notes.is_empty()).then_some(catalog.notes),
@@ -300,7 +326,7 @@ impl Reply {
 
     /// Success carrying per-instrument capabilities.
     #[must_use]
-    pub fn capabilities(entries: Vec<datamancer_core::InstrumentEntry>) -> Self {
+    pub fn from_capabilities(entries: Vec<datamancer_core::InstrumentEntry>) -> Self {
         Self {
             capabilities: Some(entries),
             ..Self::ok()
@@ -309,7 +335,7 @@ impl Reply {
 
     /// Success carrying stored credentials (on `get-credentials`).
     #[must_use]
-    pub fn credentials(creds: datamancer_core::ProviderCredentials) -> Self {
+    pub fn from_credentials(creds: datamancer_core::ProviderCredentials) -> Self {
         Self {
             credentials: Some(creds),
             ..Self::ok()
@@ -327,36 +353,170 @@ impl Reply {
         }
     }
 
-    /// An error reply with a stable code and a message.
+    /// A refusal: its code, its verdict and its message.
     #[must_use]
-    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn refused(refusal: Refusal) -> Self {
         Self {
             ok: false,
-            service: None,
-            clients: None,
-            query: None,
-            queries: None,
-            snapshot: None,
-            instruments: None,
-            notes: None,
-            capabilities: None,
-            version: None,
-            credentials: None,
-            credential_backend: None,
-            code: Some(code.into()),
-            message: Some(message.into()),
-            config: None,
-            restart_required: None,
-            applied: None,
-            health: None,
-            subscribed: SubscribedFields::default(),
+            code: Some(refusal.code),
+            verdict: Some(refusal.verdict),
+            message: Some(refusal.message),
+            ..Self::ok()
         }
+    }
+
+    /// The answer to a subscribe of a pair held as asked: a
+    /// [`Code::DuplicateSubscription`] refusal with [`Verdict::AlreadySo`]
+    /// that also says what the held subscription opened, read with
+    /// [`subscribed`](Self::subscribed).
+    #[must_use]
+    pub fn already_subscribed(message: impl Into<String>, held: Subscribed) -> Self {
+        Self {
+            subscribed: held.into(),
+            ..Self::refused(Refusal::new(
+                Code::DuplicateSubscription,
+                Verdict::AlreadySo,
+                message,
+            ))
+        }
+    }
+
+    /// Whether the request succeeded.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.ok
+    }
+
+    /// The per-client data-plane service name (on `open-client`), or the
+    /// query's result service (on `open-query`).
+    #[must_use]
+    pub fn service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+
+    /// Connected client names (on `list-clients`).
+    #[must_use]
+    pub fn clients(&self) -> Option<&[String]> {
+        self.clients.as_deref()
+    }
+
+    /// The id of a newly opened query (on `open-query`).
+    #[must_use]
+    pub fn query(&self) -> Option<QueryId> {
+        self.query
+    }
+
+    /// In-flight query ids (on `list-queries`).
+    #[must_use]
+    pub fn queries(&self) -> Option<&[QueryId]> {
+        self.queries.as_deref()
+    }
+
+    /// The diagnostics snapshot (on `snapshot`).
+    #[must_use]
+    pub fn snapshot(&self) -> Option<&SystemSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// The instrument catalog (on `instruments`).
+    #[must_use]
+    pub fn instruments(&self) -> Option<&[datamancer_core::InstrumentInfo]> {
+        self.instruments.as_deref()
+    }
+
+    /// Each asked provider's data notes (on `instruments`); absent when no
+    /// provider has something to disclose.
+    #[must_use]
+    pub fn notes(&self) -> Option<&[datamancer_core::ProviderNotes]> {
+        self.notes.as_deref()
+    }
+
+    /// The per-instrument capabilities (on `capabilities`).
+    #[must_use]
+    pub fn capabilities(&self) -> Option<&[datamancer_core::InstrumentEntry]> {
+        self.capabilities.as_deref()
+    }
+
+    /// The daemon's crate version (on `ping`).
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// Stored credentials (on `get-credentials`); absent when none are
+    /// stored.
+    #[must_use]
+    pub fn credentials(&self) -> Option<&datamancer_core::ProviderCredentials> {
+        self.credentials.as_ref()
+    }
+
+    /// The daemon's active credential-store backend (on `ping`).
+    #[must_use]
+    pub fn credential_backend(&self) -> Option<&str> {
+        self.credential_backend.as_deref()
+    }
+
+    /// Why the request was refused (on failure).
+    #[must_use]
+    pub fn code(&self) -> Option<Code> {
+        self.code
+    }
+
+    /// What the refusal calls for (on failure).
+    #[must_use]
+    pub fn verdict(&self) -> Option<Verdict> {
+        self.verdict
+    }
+
+    /// Detail for a person (on failure); never parsed.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// The daemon config (on `get-config`).
+    #[must_use]
+    pub fn config(&self) -> Option<&serde_json::Value> {
+        self.config.as_ref()
+    }
+
+    /// Whether the daemon's config takes a restart to fully apply (on
+    /// `get-config`).
+    #[must_use]
+    pub fn restart_required(&self) -> Option<bool> {
+        self.restart_required
+    }
+
+    /// How a mutating config op took effect (on config mutations).
+    #[must_use]
+    pub fn applied(&self) -> Option<Applied> {
+        self.applied
+    }
+
+    /// The health view (on `health`).
+    #[must_use]
+    pub fn health(&self) -> Option<&HealthView> {
+        self.health.as_ref()
+    }
+
+    /// The reply itself if it is a success, or else its refusal. A refusal
+    /// with no code reads [`Code::Unknown`], and one with no verdict
+    /// [`Verdict::Refused`].
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of a reply that is not `ok`.
+    pub fn into_result(self) -> Result<Self, Refusal> {
+        if self.ok {
+            return Ok(self);
+        }
+        Err(super::refusal_read(self.code, self.verdict, self.message))
     }
 
     /// Success carrying the daemon config and whether it takes a restart to
     /// fully apply (on `get-config`).
     #[must_use]
-    pub fn config(config: serde_json::Value, restart_required: bool) -> Self {
+    pub fn from_config(config: serde_json::Value, restart_required: bool) -> Self {
         Self {
             config: Some(config),
             restart_required: Some(restart_required),
@@ -368,7 +528,7 @@ impl Reply {
     #[must_use]
     pub fn applied_live() -> Self {
         Self {
-            applied: Some("live".to_string()),
+            applied: Some(Applied::Live),
             ..Self::ok()
         }
     }
@@ -378,14 +538,14 @@ impl Reply {
     #[must_use]
     pub fn applied_restart_required() -> Self {
         Self {
-            applied: Some("restart_required".to_string()),
+            applied: Some(Applied::RestartRequired),
             ..Self::ok()
         }
     }
 
     /// A successful `health` reply.
     #[must_use]
-    pub fn health(view: HealthView) -> Self {
+    pub fn from_health(view: HealthView) -> Self {
         Self {
             health: Some(view),
             ..Self::ok()
@@ -401,11 +561,20 @@ impl Reply {
         }
     }
 
-    /// What a successful `subscribe` reply says the subscription opened. Check
-    /// `ok` first: on an error reply, or a reply to another op, this reads as a
-    /// created pure-live session and means nothing.
+    /// What a successful `subscribe` reply says the subscription opened, or
+    /// what a [`Code::DuplicateSubscription`] refusal says the held one
+    /// opened, when it says so. `None` on any other refusal. An ok reply to
+    /// another op cannot be told from a subscribe's, and reads as a created
+    /// pure-live session.
     #[must_use]
-    pub fn subscribed(&self) -> Subscribed {
+    pub fn subscribed(&self) -> Option<Subscribed> {
+        self.subscribed.said(self.ok, self.code)
+    }
+
+    /// The subscribe fields as they stand, for a reply known to be a
+    /// subscribe's.
+    #[cfg(feature = "iceoryx2")]
+    pub(crate) fn opened(&self) -> Subscribed {
         Subscribed::from(&self.subscribed)
     }
 }
@@ -455,7 +624,7 @@ mod tests {
             r#"{"ok":true,"scope":"live_backfill","backfill_from":1704067200000000000}"#
         );
         let back: Reply = serde_json::from_str(&json).expect("de");
-        assert_eq!(back.subscribed(), Subscribed::created(backfill));
+        assert_eq!(back.subscribed(), Some(Subscribed::created(backfill)));
         assert_eq!(
             serde_json::to_string(&Reply::from_subscribed(Subscribed::created(
                 LiveScope::default()
@@ -467,12 +636,12 @@ mod tests {
         let json = serde_json::to_string(&Reply::from_subscribed(joined)).expect("ser");
         assert_eq!(json, r#"{"ok":true,"scope":"live","joined":true}"#);
         let back: Reply = serde_json::from_str(&json).expect("de");
-        assert_eq!(back.subscribed(), joined);
+        assert_eq!(back.subscribed(), Some(joined));
         let unseeded = Subscribed::created(LiveScope::unseeded());
         let json = serde_json::to_string(&Reply::from_subscribed(unseeded)).expect("ser");
         assert_eq!(json, r#"{"ok":true,"scope":"live","seed":false}"#);
         let back: Reply = serde_json::from_str(&json).expect("de");
-        assert_eq!(back.subscribed(), unseeded);
+        assert_eq!(back.subscribed(), Some(unseeded));
     }
 
     fn aapl_subscribe(spec: impl FnOnce(SubscriptionSpec) -> SubscriptionSpec) -> String {
@@ -524,7 +693,7 @@ mod tests {
             assert_eq!(spec.scope, scope, "{request}");
             let reply = format!(r#"{{"ok":true,"seed":{seed}}}"#);
             let reply: Reply = serde_json::from_str(&reply).unwrap();
-            assert_eq!(reply.subscribed(), Subscribed::created(scope));
+            assert_eq!(reply.subscribed(), Some(Subscribed::created(scope)));
         }
     }
 
@@ -534,7 +703,7 @@ mod tests {
         let json = serde_json::to_string(&Reply::from_subscribed(pending)).unwrap();
         assert!(json.contains(r#""seed_pending":true"#), "{json}");
         let back: Reply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), pending);
+        assert_eq!(back.subscribed(), Some(pending));
     }
 
     #[test]
@@ -543,7 +712,29 @@ mod tests {
         let json = serde_json::to_string(&Reply::from_subscribed(in_flight)).unwrap();
         assert!(json.contains(r#""backfill_in_flight":true"#), "{json}");
         let back: Reply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), in_flight);
+        assert_eq!(back.subscribed(), Some(in_flight));
+    }
+
+    #[test]
+    fn only_a_duplicate_refusal_says_what_is_held() {
+        let held = Subscribed::created(LiveScope::unseeded());
+        assert_eq!(
+            Reply::already_subscribed("m", held).subscribed(),
+            Some(held)
+        );
+        let other = Reply::refused(Refusal::new(
+            Code::SubscriptionDiffers,
+            Verdict::Refused,
+            "m",
+        ));
+        assert_eq!(other.subscribed(), None);
+        // An older daemon's duplicate states nothing of what is held.
+        let bare = Reply::refused(Refusal::new(
+            Code::DuplicateSubscription,
+            Verdict::AlreadySo,
+            "m",
+        ));
+        assert_eq!(bare.subscribed(), None);
     }
 
     #[test]
@@ -551,7 +742,7 @@ mod tests {
         let reply: Reply = serde_json::from_str(r#"{"ok":true}"#).expect("de");
         assert_eq!(
             reply.subscribed(),
-            Subscribed::created(LiveScope::default())
+            Some(Subscribed::created(LiveScope::default()))
         );
         assert_eq!(
             serde_json::to_string(&Reply::ok()).expect("ser"),
@@ -614,14 +805,18 @@ mod tests {
 
     #[test]
     fn reply_serialization_omits_empty_fields() {
-        let ok = serde_json::to_value(Reply::service("datamancerd/v4/data/3")).expect("ser");
+        let ok = serde_json::to_value(Reply::from_service("datamancerd/v4/data/3")).expect("ser");
         assert_eq!(ok["ok"], serde_json::Value::Bool(true));
         assert_eq!(ok["service"], "datamancerd/v4/data/3");
         assert!(ok.get("code").is_none());
         assert!(ok.get("snapshot").is_none());
 
-        let err =
-            serde_json::to_value(Reply::error(crate::codes::BAD_REQUEST, "nope")).expect("ser");
+        let err = serde_json::to_value(Reply::refused(Refusal::new(
+            Code::BadRequest,
+            Verdict::Refused,
+            "nope",
+        )))
+        .expect("ser");
         assert_eq!(err["ok"], serde_json::Value::Bool(false));
         assert_eq!(err["code"], "bad_request");
         assert!(err.get("service").is_none());
@@ -703,11 +898,12 @@ mod tests {
     #[test]
     fn credentials_reply_and_backend_carrying_pong() {
         use datamancer_core::ProviderCredentials;
-        let reply = serde_json::to_value(Reply::credentials(ProviderCredentials::ApiKeyPair {
-            key_id: "AKID".to_string(),
-            secret: "s".to_string(),
-        }))
-        .unwrap();
+        let reply =
+            serde_json::to_value(Reply::from_credentials(ProviderCredentials::ApiKeyPair {
+                key_id: "AKID".to_string(),
+                secret: "s".to_string(),
+            }))
+            .unwrap();
         assert_eq!(reply["ok"], serde_json::Value::Bool(true));
         assert_eq!(reply["credentials"]["type"], "api_key_pair");
         assert!(reply.get("version").is_none());
@@ -720,17 +916,16 @@ mod tests {
 
     #[test]
     fn the_session_busy_code_is_stable() {
-        assert_eq!(crate::codes::SESSION_BUSY, "session_busy");
+        assert_eq!(Code::SessionBusy.as_str(), "session_busy");
     }
 
     #[test]
     fn new_credential_codes_are_stable() {
-        assert_eq!(crate::codes::CREDENTIALS_MISSING, "credentials_missing");
         assert_eq!(
-            crate::codes::CREDENTIAL_BACKEND_UNAVAILABLE,
+            Code::CredentialBackendUnavailable.as_str(),
             "credential_backend_unavailable"
         );
-        assert_eq!(crate::codes::PERMISSION_DENIED, "permission_denied");
+        assert_eq!(Code::PermissionDenied.as_str(), "permission_denied");
     }
 
     #[test]
@@ -747,7 +942,7 @@ mod tests {
             vec![EventKind::Trade],
             vec![],
         );
-        let bare = Reply::instruments(InstrumentCatalog::new(vec![row.clone()], Vec::new()));
+        let bare = Reply::from_instruments(InstrumentCatalog::new(vec![row.clone()], Vec::new()));
         let line = serde_json::to_string(&bare).unwrap();
         assert!(!line.contains("notes"), "{line}");
         let back: Reply = serde_json::from_str(&line).unwrap();
@@ -764,7 +959,7 @@ mod tests {
                 "a note",
             )],
         )];
-        let with_notes = Reply::instruments(InstrumentCatalog::new(vec![row], notes.clone()));
+        let with_notes = Reply::from_instruments(InstrumentCatalog::new(vec![row], notes.clone()));
         let back: Reply =
             serde_json::from_str(&serde_json::to_string(&with_notes).unwrap()).unwrap();
         assert_eq!(back.notes, Some(notes));
@@ -813,7 +1008,7 @@ mod tests {
             Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
             InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
         )];
-        let reply = Reply::capabilities(entries.clone());
+        let reply = Reply::from_capabilities(entries.clone());
         let back: Reply = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         assert_eq!(back.capabilities, Some(entries));
         assert!(back.ok);
@@ -850,8 +1045,11 @@ mod tests {
 
     #[test]
     fn config_replies_carry_payloads_and_omit_when_absent() {
-        let reply =
-            serde_json::to_value(Reply::config(serde_json::json!({"provider": {}}), true)).unwrap();
+        let reply = serde_json::to_value(Reply::from_config(
+            serde_json::json!({"provider": {}}),
+            true,
+        ))
+        .unwrap();
         assert_eq!(reply["ok"], serde_json::Value::Bool(true));
         assert_eq!(reply["restart_required"], serde_json::Value::Bool(true));
         assert!(reply.get("applied").is_none());
@@ -863,6 +1061,11 @@ mod tests {
         let restart = serde_json::to_value(Reply::applied_restart_required()).unwrap();
         assert_eq!(restart["applied"], "restart_required");
 
+        let later: Reply =
+            serde_json::from_value(serde_json::json!({"ok": true, "applied": "some_new_way"}))
+                .expect("parses");
+        assert_eq!(later.applied(), Some(Applied::Live));
+
         let plain = serde_json::to_value(Reply::ok()).unwrap();
         assert!(plain.get("config").is_none());
         assert!(plain.get("restart_required").is_none());
@@ -870,11 +1073,10 @@ mod tests {
 
     #[test]
     fn new_config_codes_are_stable() {
-        assert_eq!(crate::codes::RESTART_REQUIRED, "restart_required");
-        assert_eq!(crate::codes::PROVIDER_DISABLED, "provider_disabled");
-        assert_eq!(crate::codes::UNKNOWN_CONFIG_FIELD, "unknown_config_field");
-        assert_eq!(crate::codes::BACKFILL_NOT_IN_PAST, "backfill_not_in_past");
-        assert_eq!(crate::codes::BACKFILL_TOO_OLD, "backfill_too_old");
+        assert_eq!(Code::ProviderDisabled.as_str(), "provider_disabled");
+        assert_eq!(Code::UnknownConfigField.as_str(), "unknown_config_field");
+        assert_eq!(Code::BackfillNotInPast.as_str(), "backfill_not_in_past");
+        assert_eq!(Code::BackfillTooOld.as_str(), "backfill_too_old");
     }
 
     #[test]
@@ -891,7 +1093,7 @@ mod tests {
             vec![],
         );
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        let line = serde_json::to_string(&Reply::health(view.clone())).unwrap();
+        let line = serde_json::to_string(&Reply::from_health(view.clone())).unwrap();
         let back: Reply = serde_json::from_str(&line).unwrap();
         assert!(back.ok);
         assert_eq!(back.health, Some(view));
@@ -899,13 +1101,13 @@ mod tests {
 
     #[test]
     fn integrity_code_is_stable() {
-        assert_eq!(crate::codes::INTEGRITY_REJECTED, "integrity_rejected");
+        assert_eq!(Code::IntegrityRejected.as_str(), "integrity_rejected");
     }
 
     #[test]
     fn unsupported_on_windows_code_is_stable() {
         assert_eq!(
-            crate::codes::UNSUPPORTED_ON_WINDOWS,
+            Code::UnsupportedOnWindows.as_str(),
             "unsupported_on_windows"
         );
     }
@@ -976,7 +1178,7 @@ mod tests {
 
     #[test]
     fn query_reply_carries_id_and_service_and_omits_absent_fields() {
-        let reply = Reply::query(7, "datamancerd/v4/data/7".to_string());
+        let reply = Reply::from_query(7, "datamancerd/v4/data/7".to_string());
         let json = serde_json::to_string(&reply).expect("serialize");
         assert!(json.contains(r#""query":7"#), "got {json}");
         assert!(
@@ -991,7 +1193,7 @@ mod tests {
 
     #[test]
     fn queries_reply_lists_ids() {
-        let json = serde_json::to_string(&Reply::queries(vec![1, 4])).expect("serialize");
+        let json = serde_json::to_string(&Reply::from_queries(vec![1, 4])).expect("serialize");
         assert!(json.contains(r#""queries":[1,4]"#), "got {json}");
     }
 

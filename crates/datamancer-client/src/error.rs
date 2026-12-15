@@ -5,6 +5,7 @@
 
 use datamancer_core::LiveScope;
 
+use crate::codes::Refusal;
 use crate::spec::QueryId;
 
 /// Error from a [`crate::Client`] operation.
@@ -14,10 +15,11 @@ use crate::spec::QueryId;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientError<E: std::error::Error> {
-    /// The daemon rejected the request. `code` is one of the stable
-    /// [`crate::codes`] strings; identical across transports.
-    #[error("daemon rejected request ({code}): {message}")]
-    Control { code: String, message: String },
+    /// The request was refused: by the daemon, identically across transports,
+    /// or by the client itself for an op its transport does not carry. The
+    /// refusal's [`verdict`](Refusal::verdict) says what it calls for.
+    #[error("request refused: {0}")]
+    Refused(Refusal),
     /// The transport itself failed (socket, handshake, shared-memory attach,
     /// codec).
     #[error(transparent)]

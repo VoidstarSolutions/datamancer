@@ -71,6 +71,13 @@ pub trait Provider: Send + Sync + 'static {
     /// keeping the per-message path monomorphized inside the provider crate.
     /// Datamancer assigns final `seq` values downstream — the provider's job
     /// is to surface ordered, decoded events.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`](crate::Error::Provider),
+    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
+    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
+    /// variant says what its caller may do, so which one is returned matters.
     async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>>;
 
     /// Fetch a bounded historical range, pushing events into `sink` in
@@ -81,6 +88,13 @@ pub trait Provider: Send + Sync + 'static {
     /// [`Self::enabled`]; it reports that range as a failed fetch. A provider
     /// that is disabled when a fetch reaches it refuses with an error, never an
     /// `Ok` for a range it did not fetch.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`](crate::Error::Provider),
+    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
+    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
+    /// variant says what its caller may do, so which one is returned matters.
     async fn fetch_history(
         &self,
         request: HistoryRequest,
@@ -203,6 +217,13 @@ pub trait Provider: Send + Sync + 'static {
     /// Default returns `None` — providers without a snapshot/latest endpoint
     /// (test fakes, replay-only sources) leave this alone and the live-seed step
     /// gracefully no-ops.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`](crate::Error::Provider),
+    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
+    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
+    /// variant says what its caller may do, so which one is returned matters.
     async fn latest(
         &self,
         instrument: &Instrument,
@@ -251,6 +272,15 @@ pub trait LiveHandle: Send + Sync {
     /// before returning. A `ControlKind::SubscriptionChanged` entry on the
     /// sink is the in-band notification of the same change, not a substitute
     /// for returning after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`](crate::Error::Provider),
+    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
+    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
+    /// variant says what its caller may do, so which one is returned matters.
+    /// A handle that carries one pair and is asked for another reports
+    /// [`Error::HandleInUse`](crate::Error::HandleInUse).
     async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()>;
 
     /// Deactivate `(instrument, kind)`.

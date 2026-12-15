@@ -288,7 +288,7 @@ async fn fetch_history_refuses_other_kinds() {
 fn is_split_only_refusal(err: &Error) -> bool {
     matches!(
         err,
-        Error::Provider { provider, message }
+        Error::ProviderRefused { provider, message }
             if provider == &PROVIDER_ID
                 && message.contains("split-adjusted only")
                 && message.contains("Adjustment::Split")
@@ -417,7 +417,7 @@ fn the_pinned_clock_stands_a_day_after_every_recording() {
 fn is_unserved_type_refusal(err: &Error, symbol: &str, kind: &str) -> bool {
     matches!(
         err,
-        Error::Provider { provider, message }
+        Error::ProviderRefused { provider, message }
             if provider == &PROVIDER_ID
                 && message.contains(symbol)
                 && message.contains(kind)

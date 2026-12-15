@@ -10,6 +10,7 @@ use datamancer_core::{Subscribed, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 
 use super::SubscribedFields;
+use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{SubscriptionSpec, UnsubscribeSpec};
 
 /// A WS control request (one JSON text frame).
@@ -85,8 +86,12 @@ impl WsRequest {
 pub struct WsReply {
     pub id: u64,
     pub ok: bool,
+    /// Why the request was refused (on failure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
+    pub code: Option<Code>,
+    /// What the refusal calls for (on failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +129,7 @@ impl WsReply {
             id,
             ok: true,
             code: None,
+            verdict: None,
             message: None,
             snapshot: None,
             instruments: None,
@@ -133,33 +139,51 @@ impl WsReply {
         }
     }
 
+    /// A refusal: its code, its verdict and its message.
     #[must_use]
-    pub fn error(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn refused(id: u64, refusal: Refusal) -> Self {
         Self {
-            id,
             ok: false,
-            code: Some(code.into()),
-            message: Some(message.into()),
-            snapshot: None,
-            instruments: None,
-            notes: None,
-            capabilities: None,
-            subscribed: SubscribedFields::default(),
+            code: Some(refusal.code),
+            verdict: Some(refusal.verdict),
+            message: Some(refusal.message),
+            ..Self::ok(id)
         }
+    }
+
+    /// The answer to a subscribe of a pair held as asked: a
+    /// [`Code::DuplicateSubscription`] refusal with [`Verdict::AlreadySo`]
+    /// that also says what the held subscription opened, read with
+    /// [`subscribed`](Self::subscribed).
+    #[must_use]
+    pub fn already_subscribed(id: u64, message: impl Into<String>, held: Subscribed) -> Self {
+        Self {
+            subscribed: held.into(),
+            ..Self::refused(
+                id,
+                Refusal::new(Code::DuplicateSubscription, Verdict::AlreadySo, message),
+            )
+        }
+    }
+
+    /// The reply itself if it is a success, or else its refusal, read as
+    /// [`Reply::into_result`](super::uds::Reply::into_result) reads one.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of a reply that is not `ok`.
+    pub fn into_result(self) -> Result<Self, Refusal> {
+        if self.ok {
+            return Ok(self);
+        }
+        Err(super::refusal_read(self.code, self.verdict, self.message))
     }
 
     #[must_use]
     pub fn snapshot(id: u64, snapshot: SystemSnapshot) -> Self {
         Self {
-            id,
-            ok: true,
-            code: None,
-            message: None,
             snapshot: Some(snapshot),
-            instruments: None,
-            notes: None,
-            capabilities: None,
-            subscribed: SubscribedFields::default(),
+            ..Self::ok(id)
         }
     }
 
@@ -174,30 +198,17 @@ impl WsReply {
     #[must_use]
     pub fn instruments(id: u64, catalog: datamancer_core::InstrumentCatalog) -> Self {
         Self {
-            id,
-            ok: true,
-            code: None,
-            message: None,
-            snapshot: None,
             instruments: Some(catalog.instruments),
             notes: (!catalog.notes.is_empty()).then_some(catalog.notes),
-            capabilities: None,
-            subscribed: SubscribedFields::default(),
+            ..Self::ok(id)
         }
     }
 
     #[must_use]
     pub fn capabilities(id: u64, entries: Vec<datamancer_core::InstrumentEntry>) -> Self {
         Self {
-            id,
-            ok: true,
-            code: None,
-            message: None,
-            snapshot: None,
-            instruments: None,
-            notes: None,
             capabilities: Some(entries),
-            subscribed: SubscribedFields::default(),
+            ..Self::ok(id)
         }
     }
 
@@ -210,11 +221,20 @@ impl WsReply {
         }
     }
 
-    /// What a successful `subscribe` reply says the subscription opened. Check
-    /// `ok` first: on an error reply, or a reply to another op, this reads as a
-    /// created pure-live session and means nothing.
+    /// What a successful `subscribe` reply says the subscription opened, or
+    /// what a [`Code::DuplicateSubscription`] refusal says the held one
+    /// opened, when it says so. `None` on any other refusal. An ok reply to
+    /// another op cannot be told from a subscribe's, and reads as a created
+    /// pure-live session.
     #[must_use]
-    pub fn subscribed(&self) -> Subscribed {
+    pub fn subscribed(&self) -> Option<Subscribed> {
+        self.subscribed.said(self.ok, self.code)
+    }
+
+    /// The subscribe fields as they stand, for a reply known to be a
+    /// subscribe's.
+    #[cfg(feature = "ws")]
+    pub(crate) fn opened(&self) -> Subscribed {
         Subscribed::from(&self.subscribed)
     }
 }
@@ -222,6 +242,7 @@ impl WsReply {
 #[cfg(test)]
 mod tests {
     use super::{WsHealthPush, WsReply, WsRequest};
+    use crate::codes::{Code, Refusal, Verdict};
     use datamancer_core::EventKind;
     use datamancer_core::{LiveScope, Subscribed, Timestamp};
 
@@ -236,17 +257,31 @@ mod tests {
             r#"{"id":4,"ok":true,"scope":"live_backfill","backfill_from":99}"#
         );
         let back: WsReply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), Subscribed::created(backfill));
+        assert_eq!(back.subscribed(), Some(Subscribed::created(backfill)));
         let joined = Subscribed::joined(LiveScope::default());
         let json = serde_json::to_string(&WsReply::from_subscribed(5, joined)).unwrap();
         assert_eq!(json, r#"{"id":5,"ok":true,"scope":"live","joined":true}"#);
         let back: WsReply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), joined);
+        assert_eq!(back.subscribed(), Some(joined));
         let unseeded = Subscribed::created(LiveScope::unseeded());
         let json = serde_json::to_string(&WsReply::from_subscribed(6, unseeded)).unwrap();
         assert_eq!(json, r#"{"id":6,"ok":true,"scope":"live","seed":false}"#);
         let back: WsReply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), unseeded);
+        assert_eq!(back.subscribed(), Some(unseeded));
+    }
+
+    #[test]
+    fn only_a_duplicate_ws_refusal_says_what_is_held() {
+        let held = Subscribed::created(LiveScope::unseeded());
+        assert_eq!(
+            WsReply::already_subscribed(1, "m", held).subscribed(),
+            Some(held)
+        );
+        let other = WsReply::refused(
+            2,
+            Refusal::new(Code::SubscriptionDiffers, Verdict::Refused, "m"),
+        );
+        assert_eq!(other.subscribed(), None);
     }
 
     #[test]
@@ -254,7 +289,7 @@ mod tests {
         let reply: WsReply = serde_json::from_str(r#"{"id":4,"ok":true}"#).unwrap();
         assert_eq!(
             reply.subscribed(),
-            Subscribed::created(LiveScope::default())
+            Some(Subscribed::created(LiveScope::default()))
         );
     }
 
@@ -308,10 +343,15 @@ mod tests {
         assert!(ok.get("code").is_none());
         assert!(ok.get("snapshot").is_none());
 
-        let err = serde_json::to_value(WsReply::error(6, "bad_request", "nope")).unwrap();
+        let err = serde_json::to_value(WsReply::refused(
+            6,
+            Refusal::new(Code::BadRequest, Verdict::Refused, "nope"),
+        ))
+        .unwrap();
         assert_eq!(err["id"], 6);
         assert_eq!(err["ok"], serde_json::Value::Bool(false));
         assert_eq!(err["code"], "bad_request");
+        assert_eq!(err["verdict"], "refused");
     }
 
     #[test]
@@ -394,7 +434,7 @@ mod tests {
         let json = serde_json::to_string(&WsReply::from_subscribed(5, pending)).unwrap();
         assert!(json.contains(r#""seed_pending":true"#), "{json}");
         let back: WsReply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), pending);
+        assert_eq!(back.subscribed(), Some(pending));
     }
 
     #[test]
@@ -403,7 +443,7 @@ mod tests {
         let json = serde_json::to_string(&WsReply::from_subscribed(5, in_flight)).unwrap();
         assert!(json.contains(r#""backfill_in_flight":true"#), "{json}");
         let back: WsReply = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.subscribed(), in_flight);
+        assert_eq!(back.subscribed(), Some(in_flight));
     }
 
     #[test]

@@ -371,7 +371,7 @@ impl Provider for AlpacaCryptoProvider {
         _request: HistoryRequest,
         _sink: mpsc::Sender<MarketEvent>,
     ) -> Result<()> {
-        Err(Error::Provider {
+        Err(Error::ProviderRefused {
             provider: PROVIDER_ID,
             message: "crypto historical fetch is not wired up in this provider".to_string(),
         })

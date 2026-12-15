@@ -20,8 +20,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse, Request as HsRequest, Response as HsResponse,
 };
 
-use crate::control::codes;
-use crate::ws::protocol::ws_reply_from_library_error;
+use crate::control::{Code, refusal, unsubscribe_refusal};
+use crate::ws::protocol::{ws_reply_from_library_error, ws_subscribe_refused};
 use crate::ws::{WsHealthPush, WsReply, WsRequest};
 
 /// Accept the WS handshake (enforcing the bearer token if configured), then run
@@ -273,7 +273,10 @@ fn invalid_frame_reply(line: &str, error: &serde_json::Error) -> WsReply {
         id: u64,
     }
     let id = serde_json::from_str::<FrameId>(line).map_or(0, |frame| frame.id);
-    WsReply::error(id, codes::BAD_REQUEST, format!("invalid request: {error}"))
+    WsReply::refused(
+        id,
+        refusal(Code::BadRequest, format!("invalid request: {error}")),
+    )
 }
 
 /// Parse one control frame, or the `bad_request` answer to it. A frame
@@ -288,8 +291,12 @@ fn parse_frame(line: &str) -> Result<WsRequest, Box<WsReply>> {
     ) {
         return Ok(req);
     }
-    crate::server::reject_keys_not_round_tripped(line, &req)
-        .map_err(|detail| Box::new(WsReply::error(req.id(), codes::BAD_REQUEST, detail)))?;
+    crate::server::reject_keys_not_round_tripped(line, &req).map_err(|detail| {
+        Box::new(WsReply::refused(
+            req.id(),
+            refusal(Code::BadRequest, detail),
+        ))
+    })?;
     Ok(req)
 }
 
@@ -316,13 +323,13 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
                 .await
             {
                 Ok(subscribed) => WsReply::from_subscribed(id, subscribed),
-                Err(e) => ws_reply_from_library_error(id, &e),
+                Err(e) => ws_subscribe_refused(id, &e),
             }
         }
         WsRequest::Unsubscribe { spec, .. } => {
             match session.unsubscribe(spec.instrument, spec.kind).await {
                 Ok(()) => WsReply::ok(id),
-                Err(e) => ws_reply_from_library_error(id, &e),
+                Err(e) => WsReply::refused(id, unsubscribe_refusal(&e)),
             }
         }
         WsRequest::Snapshot { .. } => match dm.snapshot().await {
@@ -403,7 +410,7 @@ fn spawn_health_push(
 
 #[cfg(test)]
 mod tests {
-    use super::{WsReply, WsRequest, codes, ct_eq, invalid_frame_reply, parse_frame};
+    use super::{Code, WsReply, WsRequest, ct_eq, invalid_frame_reply, parse_frame};
 
     fn reply_to(line: &str) -> WsReply {
         let error = serde_json::from_str::<WsRequest>(line).expect_err("must not parse");
@@ -432,7 +439,7 @@ mod tests {
             let line = format!(r#"{{"id":7,{SUBSCRIBE},{fields}}}"#);
             let reply = reply_to(&line);
             assert_eq!(reply.id, 7);
-            assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+            assert_eq!(reply.code, Some(Code::BadRequest));
             let detail = reply.message.expect("message");
             assert!(detail.contains(message), "{detail}");
         }
@@ -453,7 +460,7 @@ mod tests {
                 Err(reply) => {
                     assert!(!ok, "{line}: {reply:?}");
                     assert_eq!(reply.id, 7);
-                    assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+                    assert_eq!(reply.code, Some(Code::BadRequest));
                 }
             }
         }
@@ -497,7 +504,7 @@ mod tests {
                 Err(reply) => {
                     assert!(!ok, "{line}: {reply:?}");
                     assert_eq!(reply.id, 7);
-                    assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+                    assert_eq!(reply.code, Some(Code::BadRequest));
                 }
             }
         }
@@ -510,7 +517,7 @@ mod tests {
         let line = r#"{"id":7,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":" AAPL"}]}"#;
         let reply = parse_frame(line).expect_err("a malformed symbol must be refused");
         assert_eq!(reply.id, 7);
-        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        assert_eq!(reply.code, Some(Code::BadRequest));
         assert!(
             reply
                 .message

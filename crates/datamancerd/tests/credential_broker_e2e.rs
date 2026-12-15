@@ -7,9 +7,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, EnsureConfig};
-use datamancer_client::codes;
 use datamancer_client::spec::SubscriptionSpec;
 use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
 
@@ -142,13 +140,14 @@ async fn broker_provisions_credentials_and_provider_connects() {
     );
 
     // 3. Without any credentials provisioned (env scrubbed, nothing in the
-    //    store yet), get-credentials must fail with credentials_missing.
-    match handle.get_credentials(&ALPACA_CRYPTO).await {
-        Err(ClientError::Control { code, .. }) => {
-            assert_eq!(code, codes::CREDENTIALS_MISSING);
-        }
-        other => panic!("expected credentials_missing, got {other:?}"),
-    }
+    //    store yet), get-credentials answers that none are stored.
+    assert_eq!(
+        handle
+            .get_credentials(&ALPACA_CRYPTO)
+            .await
+            .expect("get_credentials with none stored"),
+        None
+    );
 
     // 4. set_credentials with the TEST's own paper key pair (never the
     //    daemon's environment — the daemon has none).
@@ -178,25 +177,26 @@ async fn broker_provisions_credentials_and_provider_connects() {
     );
 
     // 6. get_credentials round-trips the pair; clear_credentials ok; a
-    //    second get is credentials_missing again, and the running provider
+    //    second get finds none stored again, and the running provider
     //    has the key withdrawn: it ends unauthenticated and parks.
     let got = handle
         .get_credentials(&ALPACA_CRYPTO)
         .await
         .expect("get_credentials");
-    assert_eq!(got, creds);
+    assert_eq!(got, Some(creds));
 
     handle
         .clear_credentials(&ALPACA_CRYPTO)
         .await
         .expect("clear_credentials");
 
-    match handle.get_credentials(&ALPACA_CRYPTO).await {
-        Err(ClientError::Control { code, .. }) => {
-            assert_eq!(code, codes::CREDENTIALS_MISSING);
-        }
-        other => panic!("expected credentials_missing after clear, got {other:?}"),
-    }
+    assert_eq!(
+        handle
+            .get_credentials(&ALPACA_CRYPTO)
+            .await
+            .expect("get_credentials after clear"),
+        None
+    );
 
     // Clear withdraws the key from the running provider: it leaves Connected
     // for Unauthenticated within a bounded wait.

@@ -28,14 +28,7 @@ pub struct DaemonConfig {
     pub restart_required: bool,
 }
 
-/// How a mutating config op took effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Applied {
-    /// Applied to the running daemon.
-    Live,
-    /// Persisted; the daemon's config takes a restart to fully apply.
-    RestartRequired,
-}
+pub use crate::protocol::uds::Applied;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -46,6 +39,7 @@ use datamancer_core::{
 };
 
 use crate::Client as _;
+use crate::codes::Code;
 use crate::error::ClientError;
 #[cfg(not(windows))]
 use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError, Iceoryx2Config};
@@ -73,7 +67,7 @@ pub type AppEvents = <WsClient as crate::Client>::Events;
 /// Transport error surfaced by the admin (control-plane) methods —
 /// `ping`/`health`/credentials/config/`shutdown`. Unix: the iceoryx2 client's
 /// error (control is UDS). Windows: the named-pipe control error (admin stays
-/// on the owner-DACL pipe). Daemon rejections are `ClientError::Control` with a
+/// on the owner-DACL pipe). Daemon rejections are `ClientError::Refused` with a
 /// stable code regardless; this is only the transport-failure type.
 #[cfg(not(windows))]
 pub type AdminError = Iceoryx2ClientError;
@@ -282,7 +276,7 @@ impl AppHandle {
 
     /// Route an admin (control-plane) request and map the reply to the
     /// two-layer error model. Unix: the iceoryx2 client's UDS control. Windows:
-    /// the owner-DACL named pipe — the reject-to-`ClientError::Control` mapping
+    /// the owner-DACL named pipe — the reject-to-`ClientError::Refused` mapping
     /// (which `Iceoryx2Client::control_request` does on unix) is applied here.
     #[cfg(not(windows))]
     async fn admin_request(&mut self, req: &Request) -> Result<Reply, ClientError<AdminError>> {
@@ -296,14 +290,7 @@ impl AppHandle {
             .request(req)
             .await
             .map_err(ClientError::Transport)?;
-        if reply.ok {
-            Ok(reply)
-        } else {
-            Err(ClientError::Control {
-                code: reply.code.unwrap_or_default(),
-                message: reply.message.unwrap_or_default(),
-            })
-        }
+        reply.into_result().map_err(ClientError::Refused)
     }
 
     /// The data-plane client. Unix: the shared iceoryx2 client (control + shm).
@@ -339,9 +326,9 @@ impl AppHandle {
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with the stable codes (`unknown_provider`,
-    /// `bad_request`, `credential_backend_unavailable`, `permission_denied`)
-    /// or a transport failure.
+    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
+    /// [`Code::BadRequest`], [`Code::CredentialBackendUnavailable`] or
+    /// [`Code::PermissionDenied`]; or a transport failure.
     pub async fn set_credentials(
         &mut self,
         provider: &ProviderId,
@@ -355,26 +342,24 @@ impl AppHandle {
         .map(|_| ())
     }
 
-    /// Read back stored credentials for `provider`.
+    /// Read back stored credentials for `provider`; `None` when none are
+    /// stored.
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with `unknown_provider`, `credentials_missing`,
-    /// `credential_backend_unavailable`, or `permission_denied`; or a
-    /// transport failure (including a malformed ok reply missing the
-    /// `credentials` payload).
+    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
+    /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`]; or
+    /// a transport failure.
     pub async fn get_credentials(
         &mut self,
         provider: &ProviderId,
-    ) -> Result<ProviderCredentials, ClientError<AdminError>> {
+    ) -> Result<Option<ProviderCredentials>, ClientError<AdminError>> {
         let reply = self
             .admin_request(&Request::GetCredentials {
                 provider: provider.clone(),
             })
             .await?;
-        reply.credentials.ok_or_else(|| {
-            admin_protocol_error("ok get-credentials reply missing credentials payload")
-        })
+        Ok(reply.credentials)
     }
 
     /// Remove stored credentials for `provider` and withdraw them from the
@@ -385,9 +370,9 @@ impl AppHandle {
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with the stable codes (`unknown_provider`,
-    /// `credential_backend_unavailable`, `permission_denied`) or a transport
-    /// failure.
+    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
+    /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`]; or
+    /// a transport failure.
     pub async fn clear_credentials(
         &mut self,
         provider: &ProviderId,
@@ -403,7 +388,7 @@ impl AppHandle {
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with stable codes, or a transport failure
+    /// [`ClientError::Refused`] for a refusal, or a transport failure
     /// (including a malformed ok reply missing the `config` payload).
     pub async fn get_config(&mut self) -> Result<DaemonConfig, ClientError<AdminError>> {
         let reply = self.admin_request(&Request::GetConfig).await?;
@@ -416,9 +401,9 @@ impl AppHandle {
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with `unknown_provider`,
-    /// `unknown_config_field`, `bad_request`, or `permission_denied`; or a
-    /// transport failure.
+    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
+    /// [`Code::UnknownConfigField`], [`Code::BadRequest`] or
+    /// [`Code::PermissionDenied`]; or a transport failure.
     pub async fn configure_provider(
         &mut self,
         provider: &ProviderId,
@@ -438,8 +423,8 @@ impl AppHandle {
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with `unknown_provider` or
-    /// `permission_denied`; or a transport failure.
+    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`] or
+    /// [`Code::PermissionDenied`]; or a transport failure.
     pub async fn remove_provider(
         &mut self,
         provider: &ProviderId,
@@ -457,18 +442,16 @@ impl AppHandle {
     /// came with this handle ends, and need not carry its own
     /// [`ControlKind::SessionClosing`] first. Returns `Ok` too when another
     /// shutdown or a stop signal got there first (the daemon answers
-    /// [`SHUTTING_DOWN`]), since the daemon is stopping either way.
+    /// [`Code::ShuttingDown`]), since the daemon is stopping either way.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Control`] with [`PERMISSION_DENIED`]; or
+    /// [`ClientError::Refused`] with [`Code::PermissionDenied`]; or
     /// [`ClientError::Transport`] for a failure sending the request or
     /// reading its reply, which can also mean the daemon finished stopping
     /// before it could answer.
     ///
     /// [`ControlKind::SessionClosing`]: datamancer_core::ControlKind::SessionClosing
-    /// [`PERMISSION_DENIED`]: crate::codes::PERMISSION_DENIED
-    /// [`SHUTTING_DOWN`]: crate::codes::SHUTTING_DOWN
     pub async fn shutdown_daemon(mut self) -> Result<(), ClientError<AdminError>> {
         shutdown_outcome(self.admin_request(&Request::Shutdown).await)
     }
@@ -703,22 +686,21 @@ fn shutdown_outcome(
 ) -> Result<(), ClientError<AdminError>> {
     match reply {
         Ok(_) => Ok(()),
-        Err(ClientError::Control { code, .. }) if code == crate::codes::SHUTTING_DOWN => Ok(()),
+        Err(ClientError::Refused(refusal)) if refusal.code == Code::ShuttingDown => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-/// Map an ok config-mutation reply's `applied` field to [`Applied`].
+/// How an ok config-mutation reply says it took effect; a reply that does
+/// not say reads [`Applied::Live`].
 fn applied_from(reply: &Reply) -> Applied {
-    match reply.applied.as_deref() {
-        Some(crate::codes::RESTART_REQUIRED) => Applied::RestartRequired,
-        _ => Applied::Live,
-    }
+    reply.applied.unwrap_or(Applied::Live)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codes::{Refusal, Verdict};
 
     #[test]
     fn app_query_alias_matches_the_platform_data_client() {
@@ -766,24 +748,24 @@ mod tests {
     /// the asker hears it succeeded; other refusals and failures stay errors.
     #[test]
     fn a_shutdown_already_under_way_counts_as_done() {
-        let refused = |code: &str| -> Result<Reply, ClientError<AdminError>> {
-            Err(ClientError::Control {
-                code: code.to_string(),
-                message: String::new(),
-            })
+        let refused = |code: Code| -> Result<Reply, ClientError<AdminError>> {
+            Err(ClientError::Refused(Refusal::new(
+                code,
+                Verdict::Relink,
+                "",
+            )))
         };
         assert!(shutdown_outcome(Ok(Reply::ok())).is_ok());
-        assert!(shutdown_outcome(refused(crate::codes::SHUTTING_DOWN)).is_ok());
+        assert!(shutdown_outcome(refused(Code::ShuttingDown)).is_ok());
         assert!(matches!(
-            shutdown_outcome(refused(crate::codes::PERMISSION_DENIED)),
-            Err(ClientError::Control { code, .. }) if code == crate::codes::PERMISSION_DENIED
+            shutdown_outcome(refused(Code::PermissionDenied)),
+            Err(ClientError::Refused(Refusal { code, .. })) if code == Code::PermissionDenied
         ));
     }
 
     #[test]
     fn applied_from_maps_restart_required() {
-        let mut reply = Reply::ok();
-        reply.applied = Some("restart_required".to_string());
+        let reply = Reply::applied_restart_required();
         assert_eq!(applied_from(&reply), Applied::RestartRequired);
     }
 
@@ -795,14 +777,14 @@ mod tests {
 
     #[test]
     fn applied_from_defaults_to_live_when_absent() {
-        let reply = Reply::config(serde_json::json!({}), false);
+        let reply = Reply::from_config(serde_json::json!({}), false);
         assert!(reply.applied.is_none());
         assert_eq!(applied_from(&reply), Applied::Live);
     }
 
     #[test]
     fn daemon_config_from_reads_config_and_restart_flag() {
-        let reply = Reply::config(serde_json::json!({"providers": {}}), true);
+        let reply = Reply::from_config(serde_json::json!({"providers": {}}), true);
         let config = daemon_config_from(&reply).expect("config payload present");
         assert_eq!(config.config, serde_json::json!({"providers": {}}));
         assert!(config.restart_required);

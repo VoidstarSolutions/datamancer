@@ -21,8 +21,9 @@ Every implementation upholds the same contract (from the doc comment on
   `(instrument, kind, seq)`; per-instrument demux is the consumer's concern.
 - The timestamp triple (`source_ts`, `seq`, `rx_ts`) crosses verbatim;
   `rx_ts` is observability-only and never synthesized client-side.
-- Control rejections surface as `ClientError::Control` with the stable
-  `codes` strings — identical across transports.
+- A refused request surfaces as `ClientError::Refused` with a `Refusal`: its
+  `code`, the daemon's `verdict` on what it calls for, and a message —
+  identical across transports.
 - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
   consumer is disconnected — the stream ends — and on an event frame of a
@@ -74,22 +75,43 @@ on Windows cannot run historical queries at all. Consumers that need history on
 Windows must currently go through an in-process `datamancer` session rather than
 the daemon.
 
-## Stable codes
+## Refusals: codes and verdicts
 
-Control rejections carry one of the strings in `codes` — identical across both
-transports and regression-guarded by tests. Treat these as an operator contract:
-**match on the string, not on transport-specific error text.**
+A refusal carries a `Code` and a `Verdict` — identical across both transports
+and regression-guarded by tests. The daemon decides what each refusal calls
+for and states it as the verdict, so **act on the verdict**; match on the code
+only to tell a person why. Neither is to be read out of the message.
+
+| Verdict | Means |
+| --- | --- |
+| `already_so` | The state asked for already holds; a caller may treat it as success. The daemon states it for a subscribe of a pair held as asked (`duplicate_subscription`; the reply says what the held subscription opened), an unsubscribe of a pair not held (`not_subscribed`) and a cancel of a query that is gone (`unknown_query`). |
+| `relink` | This session is finished; connect again. |
+| `later` | The same request may succeed later, unchanged. |
+| `refused` | The same request will be refused again by this daemon as it is now. |
+
+Which verdict a code usually carries is the daemon's to decide and is listed
+in its README; a client reads the verdict it was sent.
+
+A verdict this build does not know, or a reply without one, reads `refused`; a
+code it does not know reads `Code::Unknown`. `provider` is `later` because not
+every provider can tell a refusal for good from a fault; one that can answers
+`provider_refused`. The client states a verdict itself for the one refusal it
+makes without the daemon: `unsupported_transport` is `refused`.
+
+The codes, by subject:
 
 | Group | Codes |
 | --- | --- |
-| Subscription | `duplicate_subscription`, `not_subscribed`, `unsupported_event_kind`, `backfill_too_old`, `backfill_not_in_past`, `persistence_required` |
+| Subscription | `duplicate_subscription`, `subscription_differs`, `not_subscribed`, `pair_closed`, `teardown_pending`, `unsupported_event_kind`, `backfill_too_old`, `backfill_not_in_past`, `persistence_required` |
 | Session / client | `session_closed`, `session_busy`, `unknown_client`, `duplicate_client`, `events_already_taken`, `service_cap_exceeded` |
 | Queries | `unknown_query`, `unsupported_transport`, `unsupported_on_windows` |
-| Credentials / config | `credentials_missing`, `credential_backend_unavailable`, `unknown_config_field`, `restart_required` |
+| Credentials / config | `credential_backend_unavailable`, `unknown_config_field` |
 | Access control | `permission_denied`, `integrity_rejected` |
-| Generic | `unknown_provider`, `provider_disabled`, `bad_request`, `storage`, `config`, `provider`, `shutting_down`, `internal` |
+| Generic | `unknown_provider`, `provider_disabled`, `unauthenticated`, `provider_refused`, `bad_request`, `storage`, `config`, `provider`, `shutting_down`, `internal` |
 
-`codes.rs` is authoritative; adding or removing one is a breaking change.
+`codes.rs` is authoritative. A code a later daemon adds reads `Code::Unknown`
+with the daemon's verdict, so a client that acts on verdicts needs no change
+for it; removing or renaming one is a breaking change.
 
 ## Loss contract
 
@@ -356,8 +378,8 @@ handle.clear_credentials(&alpaca).await?;
 - **`set_credentials`** stores (creating or rotating) credentials for a
   configured provider and applies **live**: a configured provider reconnects
   with the new credentials immediately, no daemon restart.
-- **`get_credentials`** reads back the stored credentials; a provider with
-  none stored rejects with the `credentials_missing` code.
+- **`get_credentials`** reads back the stored credentials, or `None` for a
+  provider with none stored.
 - **`clear_credentials`** removes the stored credentials and withdraws them
   from a running provider, which parks until `set_credentials` delivers new
   ones. The reply does not wait for the key to be out of use; the full
@@ -368,7 +390,7 @@ handle.clear_credentials(&alpaca).await?;
   `permission_denied` before it ever touches the credential backend. They are
   deliberately **not** on the transport-generic `Client` trait: credential
   ops are a facade/app-level concept, and the WS client must not grow them.
-- Rejections surface as `ClientError::Control` with the stable codes above
+- Rejections surface as `ClientError::Refused` with the stable codes above
   (plus `unknown_provider`, `bad_request`, `credential_backend_unavailable`)
   — the same two-layer error model as every other `AppHandle` method.
 

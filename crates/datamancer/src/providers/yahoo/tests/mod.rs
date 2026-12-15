@@ -186,7 +186,7 @@ fn with_instrument_type(body: impl AsRef<[u8]>, kind: &str) -> Vec<u8> {
 fn is_spelling_refusal(err: &Error, asked: &str, answered: &str) -> bool {
     matches!(
         err,
-        Error::Provider { provider, message }
+        Error::ProviderRefused { provider, message }
             if provider == &PROVIDER_ID
                 && message.contains(&format!("`{asked}`"))
                 && message.contains(&format!("`{answered}`"))

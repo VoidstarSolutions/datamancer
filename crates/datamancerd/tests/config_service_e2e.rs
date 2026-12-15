@@ -119,7 +119,7 @@ fn control_socket_path(dir: &Path) -> PathBuf {
 
 use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, Applied, EnsureConfig};
-use datamancer_client::codes;
+use datamancer_client::codes::Code;
 use datamancer_client::spec::SubscriptionSpec;
 use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
 
@@ -255,7 +255,8 @@ fn config_service_boots_disabled_and_shuts_down_cleanly() {
         r#"{"op":"configure-provider","provider":"alpaca-crypto","settings":{"not_a_real_field":true}}"#,
     );
     assert_eq!(bad["ok"], serde_json::Value::Bool(false));
-    assert_eq!(bad["code"], codes::UNKNOWN_CONFIG_FIELD);
+    assert_eq!(bad["code"], Code::UnknownConfigField.as_str());
+    assert_eq!(bad["verdict"], "refused");
 
     let after_bad = round_trip(&socket, r#"{"op":"get-config"}"#);
     let providers_after = after_bad["config"]["provider"]
@@ -312,7 +313,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
     let pre_configure = handle.subscribe(&spec).await;
     match pre_configure {
-        Err(ClientError::Control { .. }) => {}
+        Err(ClientError::Refused(_)) => {}
         other => panic!(
             "expected a control error subscribing to a disabled/unconfigured provider, got {other:?}"
         ),
@@ -407,13 +408,13 @@ async fn config_service_enables_and_disables_a_provider_live() {
         .expect("get_credentials must still work after remove-provider");
     assert_eq!(
         creds,
-        ProviderCredentials::ApiKeyPair { key_id, secret },
+        Some(ProviderCredentials::ApiKeyPair { key_id, secret }),
         "remove-provider must leave stored credentials untouched"
     );
 
     // A fresh subscribe on a fresh client now fails (disabled again).
     match handle.subscribe(&spec).await {
-        Err(ClientError::Control { .. }) => {}
+        Err(ClientError::Refused(_)) => {}
         other => panic!(
             "expected a control error subscribing to a just-disabled provider, got {other:?}"
         ),
