@@ -453,14 +453,24 @@ impl AppHandle {
     }
 
     /// Deliberately stop the daemon (graceful drain). Consumes the handle:
-    /// the connection is gone once the daemon exits.
+    /// the connection is gone once the daemon exits. The event stream that
+    /// came with this handle ends, and need not carry its own
+    /// [`ControlKind::SessionClosing`] first. Returns `Ok` too when another
+    /// shutdown or a stop signal got there first (the daemon answers
+    /// [`SHUTTING_DOWN`]), since the daemon is stopping either way.
     ///
     /// # Errors
     ///
-    /// `ClientError::Control` with `permission_denied`, or a transport
-    /// failure sending the request.
+    /// [`ClientError::Control`] with [`PERMISSION_DENIED`]; or
+    /// [`ClientError::Transport`] for a failure sending the request or
+    /// reading its reply, which can also mean the daemon finished stopping
+    /// before it could answer.
+    ///
+    /// [`ControlKind::SessionClosing`]: datamancer_core::ControlKind::SessionClosing
+    /// [`PERMISSION_DENIED`]: crate::codes::PERMISSION_DENIED
+    /// [`SHUTTING_DOWN`]: crate::codes::SHUTTING_DOWN
     pub async fn shutdown_daemon(mut self) -> Result<(), ClientError<AdminError>> {
-        self.admin_request(&Request::Shutdown).await.map(|_| ())
+        shutdown_outcome(self.admin_request(&Request::Shutdown).await)
     }
 
     /// See [`crate::Client::subscribe`].
@@ -686,6 +696,18 @@ fn daemon_config_from(reply: &Reply) -> Result<DaemonConfig, ClientError<AdminEr
     })
 }
 
+/// A shutdown's outcome: the daemon stopping because of an earlier shutdown
+/// or a stop signal is the outcome the asker wanted.
+fn shutdown_outcome(
+    reply: Result<Reply, ClientError<AdminError>>,
+) -> Result<(), ClientError<AdminError>> {
+    match reply {
+        Ok(_) => Ok(()),
+        Err(ClientError::Control { code, .. }) if code == crate::codes::SHUTTING_DOWN => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Map an ok config-mutation reply's `applied` field to [`Applied`].
 fn applied_from(reply: &Reply) -> Applied {
     match reply.applied.as_deref() {
@@ -739,6 +761,24 @@ mod tests {
     // runtime (no existing `dispatch` arm has a unit test for the same
     // reason), so the stamping assertions move to the Task 11 daemon e2e
     // test instead.
+
+    /// A shutdown someone else already started still stops the daemon, so
+    /// the asker hears it succeeded; other refusals and failures stay errors.
+    #[test]
+    fn a_shutdown_already_under_way_counts_as_done() {
+        let refused = |code: &str| -> Result<Reply, ClientError<AdminError>> {
+            Err(ClientError::Control {
+                code: code.to_string(),
+                message: String::new(),
+            })
+        };
+        assert!(shutdown_outcome(Ok(Reply::ok())).is_ok());
+        assert!(shutdown_outcome(refused(crate::codes::SHUTTING_DOWN)).is_ok());
+        assert!(matches!(
+            shutdown_outcome(refused(crate::codes::PERMISSION_DENIED)),
+            Err(ClientError::Control { code, .. }) if code == crate::codes::PERMISSION_DENIED
+        ));
+    }
 
     #[test]
     fn applied_from_maps_restart_required() {
