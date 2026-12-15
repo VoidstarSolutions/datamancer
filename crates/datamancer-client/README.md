@@ -306,7 +306,7 @@ re-exported via the orchestrator too): a versioned, per-`(instrument, kind)`
 reduction of the daemon's snapshot for app rendering. Stream health is per
 pair — there is no aggregate of it across pairs, though each provider's state
 summarizes that provider's pairs — and its latency/liveness fields are
-wall-clock observability, never engine-decision inputs. Schema 3 judges
+wall-clock observability, never engine-decision inputs. It judges
 health on evidence, not silence: a provider enabled with nothing requested is
 `Idle` (not an error), except that a known fault — `Unauthenticated` — wins
 over it, because the next request would hit it too; `Connecting` means a
