@@ -481,7 +481,7 @@ pub enum CheckKind<'a> {
     },
 }
 
-/// Whether a brokerage's key was accepted: a verdict on the one key the
+/// Whether a brokerage's key was accepted: a judgement of the one key the
 /// row's [`key_id`](BrokerageStatus::key_id) names. How the daemon reaches
 /// it, from streams and `check-credentials`, is its control protocol's
 /// `provider-status` section. A text this build does not know reads
@@ -508,11 +508,12 @@ pub enum Keys {
     Unknown,
 }
 
-/// The verdict on a key some entry holds: [`Keys`] without
+/// The judgement of a key some entry holds: [`Keys`] without
 /// [`NoKey`](Keys::NoKey), which a row with no key says itself
 /// ([`BrokerageStatus::no_key`]), and without [`Unknown`](Keys::Unknown),
 /// which only a reader meets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Judged {
     /// As [`Keys::Accepted`].
     Accepted,
@@ -561,25 +562,25 @@ impl BrokerageStatus {
         }
     }
 
-    /// The row of a brokerage whose key was judged: the verdict and the key
+    /// The row of a brokerage whose key was judged: the judgement and the key
     /// it is about, together.
     ///
     /// # Arguments
     ///
     /// - `brokerage`: the brokerage.
     /// - `key_id`: the id of the key judged (never its secret).
-    /// - `verdict`: whether that key was accepted.
+    /// - `judged`: whether that key was accepted.
     /// - `entries`: one sub-row per datamancer entry of the brokerage.
     #[must_use]
     pub fn judged(
         brokerage: datamancer_core::ProviderId,
         key_id: impl Into<String>,
-        verdict: Judged,
+        judged: Judged,
         entries: Vec<EntryStatus>,
     ) -> Self {
         Self {
             brokerage,
-            keys: verdict.into(),
+            keys: judged.into(),
             key_id: Some(key_id.into()),
             entries,
         }
@@ -2184,7 +2185,7 @@ mod tests {
         }
 
         #[test]
-        fn a_row_takes_its_verdict_and_key_together() {
+        fn a_row_takes_its_judgement_and_key_together() {
             let none = BrokerageStatus::no_key(alpaca(), vec![]);
             assert_eq!((none.keys(), none.key_id()), (Keys::NoKey, None));
             let judged = BrokerageStatus::judged(alpaca(), "AK1", Judged::Rejected, vec![]);
