@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datamancer::providers::AccountType;
-use datamancer::{AlpacaCredentials, CredentialsSource, ProviderId};
+use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId};
 use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
 use tokio::sync::watch;
 
 use crate::control::{Code, Reply, refuse};
 use crate::error::{DaemonError, Result};
+use crate::key_check::KeyChecks;
 
 /// Whether a control connection's peer is the daemon's owner: the one
 /// decision behind the credential, config-mutation and `shutdown` ops. Its
@@ -72,6 +73,8 @@ pub(crate) struct CredentialHub {
     /// ends on A). `get` stays lock-free: it is a single atomic-enough store
     /// read and never touches the watch.
     locks: HashMap<ProviderId, tokio::sync::Mutex<()>>,
+    /// Each brokerage's last decisive `check-credentials` check.
+    checks: KeyChecks,
 }
 
 /// The Alpaca shape of a wire credential; `None` for any other shape (both
@@ -107,6 +110,14 @@ fn env_credentials(account_type: AccountType) -> Option<AlpacaCredentials> {
     }
 }
 
+/// A key an entry holds, without its secret: its public id and its
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldKey {
+    pub(crate) key_id: String,
+    pub(crate) identity: KeyIdentity,
+}
+
 impl CredentialHub {
     /// The env-free constructor: one watch channel per provider id, seeded
     /// from the store (`Some` when stored, else `None`). Returns the hub plus
@@ -139,6 +150,7 @@ impl CredentialHub {
                 store: Arc::new(store),
                 senders,
                 locks,
+                checks: KeyChecks::default(),
             },
             sources,
         )
@@ -185,6 +197,32 @@ impl CredentialHub {
             }
         }
         Ok((Arc::new(hub), sources))
+    }
+
+    /// The id and identity of the key `provider`'s watch was last given,
+    /// which is the key the provider uses; `None` when it holds none or is
+    /// not a provider here. Copies no secret. Never reads the store.
+    pub(crate) fn held(&self, provider: &ProviderId) -> Option<HeldKey> {
+        self.senders.get(provider).and_then(|sender| {
+            sender.borrow().as_ref().map(|key| HeldKey {
+                key_id: key.key_id.clone(),
+                identity: KeyIdentity::of(key),
+            })
+        })
+    }
+
+    /// The key `provider`'s watch was last given, secret and all, for a
+    /// check that sends it; `None` when it holds none or is not a provider
+    /// here. Never reads the store.
+    pub(crate) fn held_credentials(&self, provider: &ProviderId) -> Option<AlpacaCredentials> {
+        self.senders
+            .get(provider)
+            .and_then(|sender| sender.borrow().clone())
+    }
+
+    /// Each brokerage's last decisive `check-credentials` check.
+    pub(crate) fn key_checks(&self) -> &KeyChecks {
+        &self.checks
     }
 
     /// The active store backend's name (threaded into the actor for `ping`).

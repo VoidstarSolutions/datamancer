@@ -2724,8 +2724,13 @@ async fn serve_connection<R, W>(
                                 mode,
                                 credentials,
                             }) => {
-                                drop((brokerage, mode, credentials));
-                                refuse(Code::Internal, "check-credentials is not served yet")
+                                crate::key_check::check_credentials(
+                                    brokerage,
+                                    mode,
+                                    credentials,
+                                    &hub,
+                                )
+                                .await
                             }
                             Ok(OwnerOp::ProviderStatus) => {
                                 refuse(Code::Internal, "provider-status is not served yet")
@@ -4565,7 +4570,7 @@ always_on = true
             remove,
             _shutdown,
             set_mode,
-            _check,
+            check,
             _status,
         ] = owner_only_requests().map(|(_, request)| request);
         let (replies, reached_actor) = exchange(
@@ -4580,6 +4585,7 @@ always_on = true
                 remove,
                 Request::GetConfig,
                 set_mode,
+                check,
             ],
         )
         .await;
@@ -4593,10 +4599,16 @@ always_on = true
             removed,
             disabled,
             switched,
+            checked,
         ] = &replies[..]
         else {
-            panic!("nine replies expected: {replies:?}");
+            panic!("ten replies expected: {replies:?}");
         };
+        assert_eq!(
+            *checked,
+            serde_json::json!({"ok": true, "check": {"outcome": "nothing_held", "code": "nothing_held"}}),
+            "check-credentials is answered by its handler: {checked}"
+        );
         assert_eq!(
             switched["switch"],
             serde_json::json!({"state": "standalone", "mode": "live", "from": "chosen"}),
@@ -4752,6 +4764,41 @@ always_on = true
         let line = r#"{"op":"ping","seed":true}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         assert!(reject_unknown_keys(line, &request).is_err());
+    }
+
+    /// A `check-credentials` line whose credentials do not decode is
+    /// refused as `bad_request` naming what was wrong, never quoting the
+    /// value.
+    #[tokio::test]
+    async fn a_malformed_credential_is_refused_without_its_value() {
+        let (client, _task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(c_read).lines();
+        for (line, names) in [
+            (
+                r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK1","secret":12345}}"#,
+                "secret",
+            ),
+            (
+                r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"bogus12345","key_id":"AK1","secret":"s"}}"#,
+                "type",
+            ),
+        ] {
+            c_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("write");
+            let reply = lines.next_line().await.expect("read").expect("a reply");
+            let reply: serde_json::Value = serde_json::from_str(&reply).expect("json");
+            assert_eq!(
+                reply["code"],
+                serde_json::json!(Code::BadRequest),
+                "{reply}"
+            );
+            let message = reply["message"].as_str().expect("a message");
+            assert!(message.contains(names), "{message}");
+            assert!(!message.contains("12345"), "{message}");
+        }
     }
 
     #[test]

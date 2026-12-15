@@ -38,6 +38,7 @@ mod config_hub;
 mod control;
 mod credentials;
 mod error;
+mod key_check;
 mod mode_file;
 mod paths;
 mod provider_entries;
