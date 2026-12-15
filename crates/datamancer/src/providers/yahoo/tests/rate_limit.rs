@@ -68,10 +68,10 @@ async fn any_rate_limit_ends_the_round_and_only_a_clean_round_eases_the_interval
         (200, AAPL.into()),
         (200, SPY.into()),
         (429, b"Too Many Requests".into()),
-        (200, AAPL.into()),
-        (429, b"Too Many Requests".into()),
-        (200, AAPL.into()),
         (200, SPY.into()),
+        (429, b"Too Many Requests".into()),
+        (200, SPY.into()),
+        (200, AAPL.into()),
         (200, SPY.into()),
         (200, AAPL.into()),
     ])
@@ -468,7 +468,7 @@ async fn a_poll_rate_limit_holds_the_direct_calls_back_too() {
 
 #[tokio::test(start_paused = true)]
 async fn requests_are_spaced_by_the_minimum_gap_whoever_makes_them() {
-    let mut script = serve_script(vec![(200, AAPL.into())]).await;
+    let mut script = serve_script(vec![(200, AAPL.into()), (200, SPY.into())]).await;
     let provider = provider_at(&script.base, 10);
     let t0 = Instant::now();
     provider.latest(&aapl(), DAILY).await.unwrap();
@@ -703,15 +703,15 @@ async fn concurrent_server() -> (String, std::sync::mpsc::Sender<()>) {
             };
             tokio::spawn(async move {
                 let head = read_head(&mut stream).await;
-                let (status, body): (u16, &[u8]) = if head.contains("/LIMIT?") {
-                    (429, b"Too Many Requests")
+                let (status, body) = if head.contains("/LIMIT?") {
+                    (429, b"Too Many Requests".to_vec())
                 } else {
-                    (200, AAPL)
+                    (200, answered_for(AAPL, asked(&head)))
                 };
                 if head.contains("/SLOW?") {
                     tokio::time::sleep(SECOND).await;
                 }
-                answer(&mut stream, status, body).await;
+                answer(&mut stream, status, &body).await;
             });
         }
     });
@@ -733,8 +733,8 @@ async fn a_direct_calls_rate_limit_during_a_round_is_not_eased_by_that_round() {
     let (base, _hold) = concurrent_server().await;
     let provider = provider_at(&base, 10);
     let (handle, _rx) = live(&provider, 64).await;
-    let slow = yahoo_instrument(AssetClass::Equity, "SLOW");
-    let limit = yahoo_instrument(AssetClass::Equity, "LIMIT");
+    let slow = yahoo_instrument("SLOW");
+    let limit = yahoo_instrument("LIMIT");
     let t0 = Instant::now();
     // The subscribe's own fetch is slow too: answered at t0 + 1 s.
     let subscribe = handle.subscribe(slow, DAILY);
@@ -765,4 +765,37 @@ async fn a_direct_calls_rate_limit_during_a_round_is_not_eased_by_that_round() {
         20 * SECOND,
         "half a second after a rate limit, with no round run since"
     );
+}
+
+/// A symbol refused without asking is refused at once whatever the hold:
+/// `latest` and `capabilities` do not answer it with the rate-limit error,
+/// and history does not wait the hold out first.
+#[tokio::test(start_paused = true)]
+async fn a_dot_symbol_is_refused_at_once_during_a_hold() {
+    let mut script = serve_script(vec![(429, b"Too Many Requests".into())]).await;
+    let provider = provider_at(&script.base, 10);
+    let err = provider.latest(&aapl(), DAILY).await.unwrap_err();
+    assert!(is_rate_limited(&err), "{err:?}");
+    served(&mut script).await;
+    let t0 = Instant::now();
+    let dot = yahoo_instrument(".");
+    let err = provider.latest(&dot, DAILY).await.unwrap_err();
+    assert!(err.to_string().contains("`.`"), "latest: {err:?}");
+    assert!(provider.capabilities(&dot).await.unwrap().is_none());
+    let provider = std::sync::Arc::new(provider);
+    let call = tokio::spawn({
+        let provider = std::sync::Arc::clone(&provider);
+        let (tx, _rx) = mpsc::channel(64);
+        async move {
+            provider
+                .fetch_history(history(dot, DAILY, Adjustment::Split), tx)
+                .await
+        }
+    });
+    settle().await;
+    assert!(call.is_finished(), "history waited out the hold");
+    let err = call.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("`.`"), "history: {err:?}");
+    assert_eq!(Instant::now(), t0, "nothing waited");
+    quiet_until(&mut script, t0 + 30 * SECOND).await;
 }

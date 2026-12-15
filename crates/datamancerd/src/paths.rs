@@ -143,7 +143,6 @@ port = 8080
 # nothing until a client subscribes or an anchor is added.
 # [[startup_session]]
 # provider = "alpaca-crypto"
-# asset_class = "crypto"
 # symbol = "BTC/USD"
 # kind = "trade"
 # always_on = true

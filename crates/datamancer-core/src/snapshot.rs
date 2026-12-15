@@ -578,8 +578,8 @@ mod tests {
         StreamConnection, SubscriptionRef, SurfaceOutcome, SystemSnapshot,
     };
     use crate::{
-        Adjustment, AssetClass, BarInterval, CacheCatalogEntry, DisconnectCause, EventKind,
-        GapSpan, Instrument, ProviderId, Seq, Timestamp,
+        Adjustment, BarInterval, CacheCatalogEntry, DisconnectCause, EventKind, GapSpan,
+        Instrument, ProviderId, Seq, Timestamp,
     };
 
     #[test]
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn snapshot_enrichment_defaults_and_builders() {
-        let inst = Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL");
+        let inst = Instrument::from_static(ProviderId::from_static("p"), "AAPL");
         let s = AuthoritativeSessionSnapshot::new(inst.clone(), EventKind::Trade, 1, 0);
         assert!(s.recent_gaps.is_empty());
         assert_eq!(s.last_gap_rx_ts, None);
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn snapshot_serde_round_trips() {
-        let inst = Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL");
+        let inst = Instrument::from_static(ProviderId::from_static("p"), "AAPL");
         let snapshot = SystemSnapshot {
             captured_at: Timestamp(1_700_000_000),
             providers: vec![ProviderSnapshot {
@@ -685,8 +685,7 @@ mod tests {
             cache: CacheSnapshot {
                 entries: vec![
                     CacheCatalogEntry::new(
-                        ProviderId::from_static("p"),
-                        "AAPL".to_string(),
+                        Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
                         EventKind::Bar(BarInterval::OneMinute),
                         Adjustment::All,
                         vec![GapSpan {
@@ -695,7 +694,6 @@ mod tests {
                         }],
                         10,
                     )
-                    .with_asset_class(Some(AssetClass::Equity))
                     .with_est_bytes(Some(560)),
                 ],
                 total_disk_bytes: None,
@@ -768,7 +766,7 @@ mod tests {
     fn authoritative_session_snapshot_gap_and_backfill_fields_default_on_old_frames() {
         // A pre-cycle-4 frame has no `recent_gaps`/`backfilling` keys.
         // `last_gap_rx_ts` was already an `Option` and is fine as-is.
-        let inst = Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL");
+        let inst = Instrument::from_static(ProviderId::from_static("p"), "AAPL");
         let json = serde_json::to_string(&AuthoritativeSessionSnapshot::new(
             inst,
             EventKind::Trade,

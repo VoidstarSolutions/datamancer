@@ -307,14 +307,14 @@ mod tests {
     use super::{ConnectionChange, ProviderAccounting};
     use datamancer_core::EventKind;
     use datamancer_core::{
-        AssetClass, ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument,
-        MarketEvent, Price, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome,
-        Timestamp, Trade,
+        ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument, MarketEvent,
+        Price, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome, Timestamp,
+        Trade,
     };
 
     fn trade() -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(0),
@@ -371,13 +371,13 @@ mod tests {
 
     fn connected() -> ControlKind {
         ControlKind::ProviderConnected {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
         }
     }
 
     fn disconnected(reason: &str, cause: DisconnectCause) -> ControlKind {
         ControlKind::ProviderDisconnected {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
             reason: reason.to_string(),
             cause,
         }
@@ -523,12 +523,12 @@ mod tests {
     fn live_outcomes_follow_connects_faults_and_open_failures() {
         let a = ProviderAccounting::default();
         let refused = datamancer_core::Error::Unauthenticated {
-            provider: "p".to_string(),
+            provider: ProviderId::from_static("p"),
             message: "no credentials".to_string(),
         };
         a.record_open_failure(
             &datamancer_core::Error::ProviderDisabled {
-                provider: "p".to_string(),
+                provider: ProviderId::from_static("p"),
             },
             Timestamp(4),
         );
@@ -558,8 +558,7 @@ mod tests {
         // A provider error frame is not an outcome on either surface.
         a.record_provider_control(
             &ControlKind::subscription_error(
-                "p",
-                Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+                Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",
             ),
@@ -586,12 +585,8 @@ mod tests {
         let a = ProviderAccounting::default();
         a.record_forwarded(
             &control(ControlKind::Gap {
-                provider: "p".to_string(),
-                instrument: Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(1),
-                    to_source_ts: Timestamp(2),
-                },
+                instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
+                span: GapSpan::new(Timestamp(1), Timestamp(2)),
             }),
             true,
         );
@@ -599,8 +594,7 @@ mod tests {
         assert_eq!(a.last_error(), None);
         a.record_provider_control(
             &ControlKind::subscription_error(
-                "p",
-                Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "X"),
+                Instrument::from_static(ProviderId::from_static("p"), "X"),
                 EventKind::Trade,
                 "boom",
             ),

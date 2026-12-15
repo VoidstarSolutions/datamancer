@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use datamancer_core::{
-    HealthView, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
-    SystemSnapshot,
+    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId,
+    Subscribed, SystemSnapshot,
 };
-use datamancer_transport_ws::{EventFrame, WS_SUBPROTOCOL, from_wire};
+use datamancer_transport_ws::{Decoded, EventFrame, WS_SUBPROTOCOL, from_wire};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
@@ -29,6 +29,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`WsClient`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WsConfig {
     /// `ws://host:port` (TLS terminates at a reverse proxy; see the daemon's
     /// security posture).
@@ -50,8 +51,29 @@ pub struct WsConfig {
     pub event_buffer: usize,
 }
 
+impl WsConfig {
+    /// The event buffer bound a new config starts with.
+    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+
+    /// A config for `url` with no auth token and a
+    /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `url` - the daemon's WS endpoint.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            auth_token: None,
+            event_buffer: Self::DEFAULT_EVENT_BUFFER,
+        }
+    }
+}
+
 /// Transport-layer failures for [`WsClient`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WsClientError {
     #[error("websocket error: {0}")]
     Socket(#[from] tokio_tungstenite::tungstenite::Error),
@@ -66,6 +88,10 @@ pub enum WsClientError {
 }
 
 type WriteHalf = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+
+/// The write half, shared by the client's requests and the reader task,
+/// which closes the connection on lost data.
+type SharedWrite = Arc<tokio::sync::Mutex<WriteHalf>>;
 
 /// The pending-request table plus a `closed` latch, both behind the one
 /// mutex. The reader task sets `closed` and clears the map atomically (with
@@ -89,7 +115,7 @@ const HEALTH_CHANNEL_DEPTH: usize = 8;
 /// A connected WebSocket client. See [`Client`] for the transport-agnostic
 /// contract.
 pub struct WsClient {
-    write: WriteHalf,
+    write: SharedWrite,
     pending: Pending,
     next_id: u64,
     /// The health-push receiver, created at connect and handed out once by
@@ -97,19 +123,20 @@ pub struct WsClient {
     health_rx: Option<mpsc::Receiver<HealthView>>,
 }
 
-/// Inbound frame demux: event frames are internally tagged (`"type"`), replies
-/// carry `"id"`/`"ok"`, and a health push carries only `"view"` — the untagged
-/// union tries in that order; the three shapes are disjoint so order is safe.
+/// Inbound non-event frame demux: replies carry `"id"`/`"ok"` and a health
+/// push carries only `"view"`; the untagged union tries in that order, and
+/// the two shapes are disjoint so order is safe. Event frames are read first,
+/// by their `"type"` tag ([`EventFrame::decode`]).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Inbound {
-    Event(EventFrame),
     Reply(WsReply),
     Health(WsHealthPush),
 }
 
 async fn run_reader(
     mut read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    write: SharedWrite,
     pending: Pending,
     events: mpsc::Sender<MarketEvent>,
     health: mpsc::Sender<HealthView>,
@@ -118,18 +145,34 @@ async fn run_reader(
     // socket is still healthy and replies still need demuxing (the iceoryx2
     // transport behaves this way too — its poll thread dying doesn't touch
     // the control connection). So a failed event send disables forwarding
-    // but keeps this loop alive; only the socket dying ends it.
+    // but keeps this loop alive; only the socket dying, or lost data, ends it.
     let mut events = Some(events);
+    let mut lost = false;
     while let Some(Ok(msg)) = read.next().await {
         let Message::Text(text) = msg else { continue };
-        match serde_json::from_str::<Inbound>(&text) {
-            Ok(Inbound::Event(frame)) => {
+        match EventFrame::decode(&text) {
+            Ok(Decoded::Frame(frame)) => {
                 if let Some(tx) = &events
                     && tx.send(from_wire(&frame)).await.is_err()
                 {
                     events = None; // consumer dropped the stream
                 }
+                continue;
             }
+            // A text that is not JSON, or a known event frame this client
+            // cannot read, is lost data. Loss on WS is the connection's end
+            // (see `Client`): the reader stops and closes the connection
+            // below, so the daemon drops this client's subscriptions.
+            Err(_) => {
+                lost = true;
+                break;
+            }
+            // A frame type from a newer server: skipped.
+            Ok(Decoded::UnknownType) => continue,
+            // A reply or a health push.
+            Ok(Decoded::NotAnEventFrame) => {}
+        }
+        match serde_json::from_str::<Inbound>(&text) {
             Ok(Inbound::Reply(reply)) => {
                 if let Some(tx) = pending
                     .lock()
@@ -147,18 +190,25 @@ async fn run_reader(
                 // way the event stream deliberately does.
                 let _ = health.try_send(push.view);
             }
-            // Unknown frame shape: skipped, so old clients stay readable,
-            // unless it is the reply a request is waiting on.
+            // Another unknown frame shape: skipped, so old clients stay
+            // readable, unless it is the reply a request is waiting on.
             Err(_) => fail_unreadable_reply(&text, &pending),
         }
     }
-    // Socket gone: fail every pending request, latch `closed` so any request
-    // that races this exit is rejected immediately instead of hanging, and
-    // end the stream (the events sender drops here, so the consumer's stream
-    // yields None).
-    let mut table = pending.lock().expect("pending poisoned");
-    table.closed = true;
-    table.map.clear();
+    // Socket gone or data lost: fail every pending request, latch `closed`
+    // so any request that races this exit is rejected immediately instead of
+    // hanging, and end the stream (the events sender drops here, so the
+    // consumer's stream yields None).
+    {
+        let mut table = pending.lock().expect("pending poisoned");
+        table.closed = true;
+        table.map.clear();
+    }
+    drop(events);
+    if lost {
+        // Best effort: a socket that is already failing has nothing to close.
+        let _ = write.lock().await.close().await;
+    }
 }
 
 /// Fail the request an unreadable reply answers, so its caller gets an error
@@ -200,7 +250,13 @@ impl WsClient {
             }
             table.map.insert(id, tx);
         }
-        if let Err(e) = self.write.send(Message::Text(json.into())).await {
+        let sent = self
+            .write
+            .lock()
+            .await
+            .send(Message::Text(json.into()))
+            .await;
+        if let Err(e) = sent {
             // The request never reached the wire, so no reply will ever
             // resolve this entry — and the reader task only clears the map
             // when the *read* half dies. Remove it here or a half-open
@@ -298,7 +354,14 @@ impl Client for WsClient {
         let (ev_tx, ev_rx) = mpsc::channel(cfg.event_buffer.max(1));
         let (health_tx, health_rx) = mpsc::channel(HEALTH_CHANNEL_DEPTH);
         let pending: Pending = Arc::new(Mutex::new(PendingTable::default()));
-        tokio::spawn(run_reader(read, Arc::clone(&pending), ev_tx, health_tx));
+        let write = Arc::new(tokio::sync::Mutex::new(write));
+        tokio::spawn(run_reader(
+            read,
+            Arc::clone(&write),
+            Arc::clone(&pending),
+            ev_tx,
+            health_tx,
+        ));
         Ok((
             WsClient {
                 write,
@@ -362,7 +425,7 @@ impl Client for WsClient {
     ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
         let req = WsRequest::Instruments {
             id: self.next_id(),
-            provider: provider.map(|p| p.as_str().to_string()),
+            provider: provider.cloned(),
         };
         let reply = self.request(&req).await?;
         let instruments = reply.instruments.ok_or_else(|| {
@@ -378,13 +441,11 @@ impl Client for WsClient {
 
     async fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let req = WsRequest::Capabilities {
             id: self.next_id(),
-            provider: provider.as_str().to_string(),
-            symbols: symbols.to_vec(),
+            instruments: instruments.to_vec(),
         };
         let reply = self.request(&req).await?;
         reply.capabilities.ok_or_else(|| {
@@ -426,6 +487,14 @@ impl Client for WsClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ws_config_new_sets_defaults() {
+        let cfg = super::WsConfig::new("ws://127.0.0.1:9001");
+        assert_eq!(cfg.url, "ws://127.0.0.1:9001");
+        assert_eq!(cfg.auth_token, None);
+        assert_eq!(cfg.event_buffer, 8192);
+    }
+
     use super::{WsClient, WsClientError, WsConfig};
     use crate::client::Client;
     use crate::error::ClientError;
@@ -486,11 +555,10 @@ mod tests {
     }
 
     fn trade() -> MarketEvent {
-        use datamancer_core::{AssetClass, Instrument, ProviderId, Trade};
+        use datamancer_core::{Instrument, ProviderId, Trade};
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(
+            instrument: Instrument::from_static(
                 ProviderId::from_static("alpaca-crypto"),
-                AssetClass::Crypto,
                 "BTC/USD",
             ),
             source_ts: Timestamp(111),
@@ -512,7 +580,7 @@ mod tests {
             let WsRequest::Subscribe { id, spec } = req else {
                 panic!("expected subscribe")
             };
-            assert_eq!(spec.symbol, "BTC/USD");
+            assert_eq!(spec.instrument.symbol(), "BTC/USD");
             // Interleave: event frame BEFORE the reply — correlation must
             // still resolve, and the event must land on the stream.
             let frame = to_wire(&trade()).unwrap();
@@ -536,7 +604,7 @@ mod tests {
 
         let (mut client, mut events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let actual = client.subscribe(&spec).await.expect("subscribe acked");
@@ -594,7 +662,7 @@ mod tests {
 
     fn unseeded_spec() -> SubscriptionSpec {
         serde_json::from_str::<SubscriptionSpec>(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap()
         .without_seed()
@@ -612,7 +680,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.symbol == "BTC/USD"),
+            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }
@@ -637,7 +705,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.symbol == "BTC/USD"),
+            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }
@@ -676,7 +744,7 @@ mod tests {
 
         let (mut client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -783,13 +851,142 @@ mod tests {
         let (mut client, events) = WsClient::connect(cfg(url)).await.expect("connect");
         drop(events);
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         client
             .subscribe(&spec)
             .await
             .expect("control plane must survive the consumer dropping the event stream");
+    }
+
+    #[tokio::test]
+    async fn an_event_frame_that_does_not_decode_ends_the_event_stream() {
+        let url = fake_server(|mut ws| async move {
+            let good = serde_json::to_value(to_wire(&trade()).unwrap()).unwrap();
+            assert_eq!(good["instrument"]["symbol"], "BTC/USD");
+            let mut malformed = good.clone();
+            malformed["instrument"]["symbol"] = serde_json::json!(" BTC/USD");
+            for frame in [&good, &malformed, &good] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            // Hold the socket open: only the undecodable frame may end the
+            // stream.
+            let _ = ws.next().await;
+        })
+        .await;
+        let (_client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends at the undecodable frame, not at a timeout");
+        assert_eq!(received, vec![trade()]);
+    }
+
+    #[tokio::test]
+    async fn a_text_that_is_not_json_ends_the_event_stream() {
+        let url = fake_server(|mut ws| async move {
+            let good = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
+            let truncated = good[..good.len() / 2].to_owned();
+            for frame in [&good, &truncated, &good] {
+                ws.send(Message::Text(frame.clone().into())).await.unwrap();
+            }
+            // Hold the socket open: only the truncated frame may end the
+            // stream.
+            let _ = ws.next().await;
+        })
+        .await;
+        let (_client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends at the truncated frame, not at a timeout");
+        assert_eq!(received, vec![trade()]);
+    }
+
+    #[tokio::test]
+    async fn a_decode_error_closes_the_connection_and_fails_later_requests() {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let url = fake_server(|mut ws| async move {
+            let good = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
+            for frame in [&good, &"not json".to_owned()] {
+                ws.send(Message::Text(frame.clone().into())).await.unwrap();
+            }
+            // What the client sends next: a close, or the request a client
+            // that kept the connection would send.
+            let next = ws.next().await;
+            let closed = matches!(next, None | Some(Ok(Message::Close(_)) | Err(_)));
+            let _ = closed_tx.send((closed, format!("{next:?}")));
+        })
+        .await;
+        let (mut client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends at the text that is not JSON");
+        assert_eq!(received, vec![trade()]);
+        let spec = SubscriptionSpec::new(
+            datamancer_core::Instrument::from_static(
+                datamancer_core::ProviderId::from_static("alpaca-crypto"),
+                "BTC/USD",
+            ),
+            datamancer_core::EventKind::Trade,
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), client.subscribe(&spec))
+            .await
+            .expect("a request after the connection is gone must not hang");
+        assert!(
+            matches!(
+                outcome,
+                Err(ClientError::Transport(WsClientError::ConnectionClosed))
+            ),
+            "{outcome:?}"
+        );
+        let (closed, next) = tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .expect("the server sees the client's next frame")
+            .unwrap();
+        assert!(closed, "the client kept the connection: {next}");
+    }
+
+    #[tokio::test]
+    async fn an_event_frame_with_a_duplicated_type_key_ends_the_event_stream() {
+        let url = fake_server(|mut ws| async move {
+            let good = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
+            let duplicated = format!("{},\"type\":\"trade\"}}", &good[..good.len() - 1]);
+            for frame in [&good, &duplicated, &good] {
+                ws.send(Message::Text(frame.clone().into())).await.unwrap();
+            }
+            // Hold the socket open: only the undecodable frame may end the
+            // stream.
+            let _ = ws.next().await;
+        })
+        .await;
+        let (_client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends at the duplicated frame, not at a timeout");
+        assert_eq!(received, vec![trade()]);
+    }
+
+    #[tokio::test]
+    async fn an_event_frame_of_an_unknown_type_is_skipped() {
+        let url = fake_server(|mut ws| async move {
+            let good = serde_json::to_value(to_wire(&trade()).unwrap()).unwrap();
+            let mut newer = good.clone();
+            newer["type"] = serde_json::json!("a_type_from_a_newer_server");
+            for frame in [&good, &newer, &good] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            // Closing ends the stream, after every frame that was read.
+        })
+        .await;
+        let (_client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends when the server closes");
+        assert_eq!(received, vec![trade(), trade()]);
     }
 
     #[tokio::test]
@@ -820,7 +1017,7 @@ mod tests {
 
         let (mut client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let outcome =
@@ -879,13 +1076,13 @@ mod tests {
         drop(read);
         let pending = Arc::new(Mutex::new(PendingTable::default()));
         let mut client = WsClient {
-            write,
+            write: Arc::new(tokio::sync::Mutex::new(write)),
             pending: Arc::clone(&pending),
             next_id: 1,
             health_rx: None,
         };
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         match client.subscribe(&spec).await {
@@ -941,7 +1138,7 @@ mod tests {
         );
 
         let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         let result =

@@ -42,7 +42,7 @@ path = "./.datamancerd/taplog.db"
 # ── Session knobs ──────────────────────────────────────────────────────────
 [session]
 resume_buffer_events = 65536      # bounded per-client resume buffer
-adjustment = "all"                # raw | split | dividend | spin_off | all
+adjustment = "all"                # raw | split | dividend | spinoff | all
 query_persistence = "cached"      # cache policy for every open-query; same values as a startup session's persistence
 max_backfill_days = 7             # oldest start a client's live_backfill may ask for
 
@@ -77,7 +77,6 @@ cache_catalog_cadence_ms = 30000  # slow: cache-catalog swap (/api/cache)
 # churn. Omit [[startup_session]] entirely to bring sessions up on demand.
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"            # equity | crypto | future
 symbol = "BTC/USD"
 kind = "trade"                    # trade | quote | bar1s | bar1m | bar5m | bar15m | bar1h | bar1d
 scope = "live"                    # live | live_backfill

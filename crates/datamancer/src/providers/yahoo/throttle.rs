@@ -146,7 +146,7 @@ impl Throttle {
         let held_until = gate.hold_back(after(Instant::now(), stretched));
         gate.limits = gate.limits.wrapping_add(1);
         if gate.backoff.replace(stretched).is_none() {
-            tracing::warn!(provider = PROVIDER_ID, "rate limited; polling backs off");
+            tracing::warn!(provider = %PROVIDER_ID, "rate limited; polling backs off");
         }
         held_until
     }
@@ -175,7 +175,7 @@ impl Throttle {
             gate.backoff = Some(eased);
         } else {
             gate.backoff = None;
-            tracing::info!(provider = PROVIDER_ID, "rate limit over; polling restored");
+            tracing::info!(provider = %PROVIDER_ID, "rate limit over; polling restored");
         }
     }
 }

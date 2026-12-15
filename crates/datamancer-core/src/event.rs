@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Instrument, Price, Quantity, SubscriptionRef};
+use crate::{Instrument, Price, ProviderId, Quantity, SubscriptionRef};
 
 /// A per-`(instrument, kind)` ordering identifier stamped **once at the
 /// source** of that pair's authoritative session, in the session's canonical
@@ -111,9 +111,9 @@ pub struct Timestamp(pub i64);
 /// Bar interval. Skeletal — extended as additional intervals become first-class.
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
-/// is `1s`, `1m`, `5m`, `15m`, `1h` or `1d`. The serde form is separate and
-/// keeps the variant names (`"OneMinute"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// is `1s`, `1m`, `5m`, `15m`, `1h` or `1d`, and serde writes and reads the
+/// same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BarInterval {
     OneSecond,
     OneMinute,
@@ -166,6 +166,8 @@ impl fmt::Display for BarInterval {
 #[error("unknown bar interval")]
 pub struct UnknownBarInterval;
 
+crate::text_serde::serde_as_text!(BarInterval, "bar interval");
+
 /// Reads an interval from its text; see [`BarInterval`]. The match is exact:
 /// case matters and nothing is trimmed.
 ///
@@ -188,9 +190,8 @@ impl FromStr for BarInterval {
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
 /// is `trade`, `quote`, or `bar` followed by the [`BarInterval`]'s text, such
-/// as `bar1m`. The serde form is separate and keeps the variant names
-/// (`"Trade"`, `{"Bar":"OneMinute"}`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// as `bar1m`, and serde writes and reads the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     Trade,
     Quote,
@@ -234,6 +235,8 @@ impl fmt::Display for EventKind {
 #[error("unknown event kind")]
 pub struct UnknownEventKind;
 
+crate::text_serde::serde_as_text!(EventKind, "event kind");
+
 /// Reads a kind from its text; see [`EventKind`]. The match is exact: case
 /// matters and nothing is trimmed.
 ///
@@ -273,7 +276,10 @@ impl FromStr for EventKind {
 /// surface a compile error every provider must consciously answer.
 /// [`crate::Provider::latest`] is such a future variant: it is a third surface
 /// in all but name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
+/// is `live` or `history`, and serde writes and reads the same text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Surface {
     /// The streaming subscription path ([`crate::Provider::start_live`]).
     Live,
@@ -285,6 +291,45 @@ impl Surface {
     /// Both surfaces, in declaration order. Lets callers probe the full
     /// capability matrix without hard-coding the variant list.
     pub const ALL: [Surface; 2] = [Surface::Live, Surface::History];
+}
+
+/// Writes the surface's text; see [`Surface`]. Format flags apply as they do
+/// to a `str`.
+impl fmt::Display for Surface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Live => "live",
+            Self::History => "history",
+        })
+    }
+}
+
+/// The text names no [`Surface`].
+/// It does not carry the text it refused, as [`std::num::ParseIntError`] does
+/// not: report it beside the input.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown surface")]
+pub struct UnknownSurface;
+
+crate::text_serde::serde_as_text!(Surface, "surface");
+
+/// Reads a surface from its text; see [`Surface`]. The match is exact: case
+/// matters and nothing is trimmed.
+///
+/// # Errors
+///
+/// [`UnknownSurface`] for any other text.
+impl FromStr for Surface {
+    type Err = UnknownSurface;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "live" => Ok(Self::Live),
+            "history" => Ok(Self::History),
+            _ => Err(UnknownSurface),
+        }
+    }
 }
 
 /// The unified output stream entry.
@@ -405,10 +450,14 @@ pub enum DisconnectCause {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlKind {
     /// Provider connection established or re-established.
-    ProviderConnected { provider: String },
+    ProviderConnected {
+        /// The provider whose connection this is.
+        provider: ProviderId,
+    },
     /// Provider connection lost; a reconnect attempt is scheduled or in flight.
     ProviderDisconnected {
-        provider: String,
+        /// The provider whose connection this is.
+        provider: ProviderId,
         reason: String,
         /// Classified cause; `Error` on frames that predate the field.
         #[serde(default)]
@@ -416,9 +465,9 @@ pub enum ControlKind {
     },
     /// Subscription state changed (acknowledged by the provider). Each
     /// session subscribes to exactly one `(instrument, kind)` pair, so the
-    /// notification carries the same shape.
+    /// notification carries the same shape; the instrument names the
+    /// provider.
     SubscriptionChanged {
-        provider: String,
         instrument: Instrument,
         kind: EventKind,
         active: bool,
@@ -426,9 +475,8 @@ pub enum ControlKind {
     /// Datamancer detected a gap in a provider's stream (sequence break,
     /// dropped messages, or a reconnect with missed window). It names the
     /// instrument only, so with two kinds on one instrument it does not say
-    /// which kind.
+    /// which kind. The instrument names the provider.
     Gap {
-        provider: String,
         instrument: Instrument,
         span: GapSpan,
     },
@@ -443,7 +491,7 @@ pub enum ControlKind {
     #[non_exhaustive]
     ProviderError {
         /// The provider that reported the error.
-        provider: String,
+        provider: ProviderId,
         /// The provider's error text.
         message: String,
         /// Where the error came from; [`ErrorOrigin::Subscription`] on frames
@@ -489,7 +537,7 @@ pub enum ControlKind {
     /// use std::collections::HashMap;
     ///
     /// use datamancer_core::{
-    ///     AssetClass, Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
+    ///     Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
     ///     ProviderId, Seq, Timestamp,
     /// };
     ///
@@ -509,7 +557,7 @@ pub enum ControlKind {
     ///     states.get(pair).copied().unwrap_or_default()
     /// }
     ///
-    /// let aapl = Instrument::new(ProviderId::from_static("alpaca"), AssetClass::Equity, "AAPL");
+    /// let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
     /// let pair = (aapl, EventKind::Trade);
     /// let mut states = States::new();
     /// assert_eq!(state_of(&states, &pair), MarketDataState::Unknown);
@@ -585,17 +633,18 @@ impl ControlKind {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_core::ControlKind;
+    /// use datamancer_core::{ControlKind, ProviderId};
     ///
-    /// let error = ControlKind::fanout_error("venue", "HTTP 403");
+    /// let venue = ProviderId::from_static("venue");
+    /// let error = ControlKind::fanout_error(venue.clone(), "HTTP 403");
     /// let copy_for_another_route = error.clone();
     /// assert_eq!(error, copy_for_another_route);
     ///
-    /// let built_again = ControlKind::fanout_error("venue", "HTTP 403");
+    /// let built_again = ControlKind::fanout_error(venue, "HTTP 403");
     /// assert_ne!(error, built_again);
     /// ```
     #[must_use]
-    pub fn fanout_error(provider: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn fanout_error(provider: ProviderId, message: impl Into<String>) -> Self {
         Self::provider_error(
             provider,
             message,
@@ -607,23 +656,21 @@ impl ControlKind {
     /// Builds a [`ControlKind::ProviderError`] about one subscription, which a
     /// client session never drops as a copy of another. It names the
     /// subscription, so a consumer of a multiplexed stream can tell which
-    /// pair failed.
+    /// pair failed. The error's provider is the instrument's.
     ///
     /// # Arguments
     ///
-    /// * `provider` - the provider that reported the error.
     /// * `instrument` - the subscription's instrument.
     /// * `kind` - the subscription's event kind.
     /// * `message` - the provider's error text.
     #[must_use]
     pub fn subscription_error(
-        provider: impl Into<String>,
         instrument: Instrument,
         kind: EventKind,
         message: impl Into<String>,
     ) -> Self {
         Self::provider_error(
-            provider,
+            instrument.provider().clone(),
             message,
             ErrorOrigin::Subscription,
             Some(SubscriptionRef { instrument, kind }),
@@ -631,13 +678,13 @@ impl ControlKind {
     }
 
     fn provider_error(
-        provider: impl Into<String>,
+        provider: ProviderId,
         message: impl Into<String>,
         origin: ErrorOrigin,
         subscription: Option<SubscriptionRef>,
     ) -> Self {
         Self::ProviderError {
-            provider: provider.into(),
+            provider,
             message: message.into(),
             origin,
             subscription,
@@ -747,21 +794,45 @@ pub enum MarketDataState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GapSpan {
     pub from_source_ts: Timestamp,
     pub to_source_ts: Timestamp,
 }
 
+impl GapSpan {
+    /// The span from `from_source_ts` to `to_source_ts`.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_source_ts` - where the span starts, included.
+    /// * `to_source_ts` - where the span ends, excluded.
+    #[must_use]
+    pub const fn new(from_source_ts: Timestamp, to_source_ts: Timestamp) -> Self {
+        Self {
+            from_source_ts,
+            to_source_ts,
+        }
+    }
+}
+
 #[cfg(test)]
 mod serde_tests {
+    #[test]
+    fn gap_span_new_holds_both_ends() {
+        let span = GapSpan::new(Timestamp(1), Timestamp(2));
+        assert_eq!(span.from_source_ts, Timestamp(1));
+        assert_eq!(span.to_source_ts, Timestamp(2));
+    }
+
     use super::{
         BarInterval, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId, GapSpan,
         MarketDataState, Seq, Timestamp,
     };
-    use crate::{AssetClass, Instrument, ProviderId, SubscriptionRef};
+    use crate::{Instrument, ProviderId, SubscriptionRef};
 
     fn aapl() -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL")
+        Instrument::from_static(ProviderId::from_static("p"), "AAPL")
     }
 
     /// A fan-out error is about no one subscription, so it names no pair
@@ -769,7 +840,6 @@ mod serde_tests {
     #[test]
     fn a_fanout_error_names_no_pair() {
         let mut json = serde_json::to_value(ControlKind::subscription_error(
-            "p",
             aapl(),
             EventKind::Trade,
             "x",
@@ -793,7 +863,6 @@ mod serde_tests {
     #[test]
     fn a_control_names_its_pair_only_when_it_has_one() {
         let changed = ControlKind::SubscriptionChanged {
-            provider: "p".into(),
             instrument: aapl(),
             kind: EventKind::Trade,
             active: true,
@@ -805,17 +874,65 @@ mod serde_tests {
             state: MarketDataState::Delayed,
         };
         assert_eq!(state.pair(), Some((&aapl(), EventKind::Quote)));
-        let refused = ControlKind::subscription_error("p", aapl(), EventKind::Trade, "refused");
+        let refused = ControlKind::subscription_error(aapl(), EventKind::Trade, "refused");
         assert_eq!(refused.pair(), Some((&aapl(), EventKind::Trade)));
-        assert_eq!(ControlKind::fanout_error("p", "down").pair(), None);
+        assert_eq!(
+            ControlKind::fanout_error(ProviderId::from_static("p"), "down").pair(),
+            None
+        );
         assert_eq!(
             ControlKind::ProviderConnected {
-                provider: "p".into()
+                provider: ProviderId::from_static("p")
             }
             .pair(),
             None
         );
         assert_eq!(ControlKind::SessionClosing.pair(), None);
+    }
+
+    /// A gap and a subscription change name their provider once, inside
+    /// their instrument.
+    #[test]
+    fn a_gap_and_a_subscription_change_name_their_provider_through_their_instrument() {
+        let gap: ControlKind = serde_json::from_str(
+            r#"{"Gap":{"instrument":{"provider":"p","symbol":"AAPL"},"span":{"from_source_ts":1,"to_source_ts":2}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(&gap, ControlKind::Gap { instrument, .. } if *instrument == aapl()));
+        let changed: ControlKind = serde_json::from_str(
+            r#"{"SubscriptionChanged":{"instrument":{"provider":"p","symbol":"AAPL"},"kind":"trade","active":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(changed.pair(), Some((&aapl(), EventKind::Trade)));
+    }
+
+    /// A connection control spells its provider as the id's text, and an
+    /// ill-formed id does not read.
+    #[test]
+    fn a_connection_control_names_its_provider_by_a_well_formed_id() {
+        for text in [
+            r#"{"ProviderConnected":{"provider":"alpaca"}}"#,
+            r#"{"ProviderDisconnected":{"provider":"alpaca","reason":"x","cause":"error"}}"#,
+            r#"{"ProviderError":{"provider":"alpaca","message":"x","origin":"subscription"}}"#,
+        ] {
+            let kind: ControlKind = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+            let ill_formed = text.replace("alpaca", "Alpaca");
+            assert!(
+                serde_json::from_str::<ControlKind>(&ill_formed).is_err(),
+                "{ill_formed}"
+            );
+        }
+    }
+
+    /// A subscription error names the provider of the instrument it is about.
+    #[test]
+    fn a_subscription_error_names_its_instruments_provider() {
+        let refused = ControlKind::subscription_error(aapl(), EventKind::Trade, "refused");
+        assert!(
+            matches!(&refused, ControlKind::ProviderError { provider, .. } if provider.as_str() == "p"),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -868,7 +985,6 @@ mod serde_tests {
     #[test]
     fn a_subscription_error_names_its_pair_on_the_wire() {
         let error = ControlKind::subscription_error(
-            "p",
             aapl(),
             EventKind::Bar(BarInterval::OneDay),
             "HTTP 403",
@@ -890,15 +1006,18 @@ mod serde_tests {
 
     #[test]
     fn provider_error_round_trips_with_its_origin() {
-        let subscription =
-            ControlKind::subscription_error("p", aapl(), EventKind::Trade, "HTTP 403");
+        let subscription = ControlKind::subscription_error(aapl(), EventKind::Trade, "HTTP 403");
         let json = serde_json::to_string(&subscription).unwrap();
         assert_eq!(
             serde_json::from_str::<ControlKind>(&json).unwrap(),
             subscription
         );
 
-        let json = serde_json::to_string(&ControlKind::fanout_error("p", "HTTP 403")).unwrap();
+        let json = serde_json::to_string(&ControlKind::fanout_error(
+            ProviderId::from_static("p"),
+            "HTTP 403",
+        ))
+        .unwrap();
         assert!(matches!(
             serde_json::from_str::<ControlKind>(&json).unwrap(),
             ControlKind::ProviderError {
@@ -1018,6 +1137,56 @@ mod serde_tests {
 #[cfg(test)]
 mod text_tests {
     use super::{BarInterval, EventKind, UnknownBarInterval, UnknownEventKind};
+
+    #[test]
+    fn event_kind_serializes_as_its_text() {
+        let kind = EventKind::Bar(BarInterval::OneMinute);
+        assert_eq!(serde_json::to_string(&kind).unwrap(), "\"bar1m\"");
+        assert_eq!(
+            serde_json::to_string(&EventKind::Trade).unwrap(),
+            "\"trade\""
+        );
+        assert_eq!(
+            serde_json::from_str::<EventKind>("\"bar1m\"").unwrap(),
+            kind
+        );
+        assert!(serde_json::from_str::<EventKind>("\"Trade\"").is_err());
+    }
+
+    #[test]
+    fn bar_interval_serializes_as_its_text() {
+        let interval = BarInterval::OneMinute;
+        assert_eq!(serde_json::to_string(&interval).unwrap(), "\"1m\"");
+        assert_eq!(
+            serde_json::from_str::<BarInterval>("\"1m\"").unwrap(),
+            interval
+        );
+        assert!(serde_json::from_str::<BarInterval>("\"OneMinute\"").is_err());
+    }
+
+    #[test]
+    fn surface_serializes_as_its_text() {
+        use super::Surface;
+        for (surface, json) in [
+            (Surface::Live, "\"live\""),
+            (Surface::History, "\"history\""),
+        ] {
+            assert_eq!(serde_json::to_string(&surface).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Surface>(json).unwrap(), surface);
+        }
+        for surface in Surface::ALL {
+            assert_eq!(surface.to_string().parse(), Ok(surface));
+        }
+        assert_eq!("Live".parse::<Surface>(), Err(super::UnknownSurface));
+        let err = serde_json::from_str::<Surface>("\"Live\"").unwrap_err();
+        assert!(err.to_string().contains("unknown surface `Live`"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_kind_text_is_a_serde_error() {
+        let err = serde_json::from_str::<EventKind>("\"bar2m\"").unwrap_err();
+        assert!(err.to_string().contains("bar2m"), "{err}");
+    }
 
     #[test]
     fn a_bar_interval_has_its_text() {

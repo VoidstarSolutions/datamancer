@@ -184,7 +184,7 @@ async fn subscribe_reply_echoes_id_and_snapshot_returns() {
 
     // subscribe paper crypto BTC/USD trade -> reply echoes id 8, ok.
     ws.send(Message::text(
-        r#"{"id":8,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+        r#"{"id":8,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
     ))
     .await
     .expect("send subscribe");
@@ -225,7 +225,7 @@ async fn graceful_shutdown_closes_live_connection() {
 
     // Subscribe so the connection holds a live client session before shutdown.
     ws.send(Message::text(
-        r#"{"id":1,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+        r#"{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
     ))
     .await
     .expect("send subscribe");
@@ -488,7 +488,7 @@ async fn slow_consumer_overrun_tears_down_connection() {
     // Subscribe to an active paper symbol (same as the subscribe test), then stop
     // reading so events queue and overrun the depth-1 channel.
     ws.send(Message::text(
-        r#"{"id":1,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+        r#"{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
     ))
     .await
     .expect("send subscribe");

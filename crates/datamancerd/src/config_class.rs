@@ -65,7 +65,8 @@ fn leaf_paths(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
 
 /// What keeps `current` from fully applying without a restart, against
 /// `baseline` (the boot-applied config): each Cold-classified leaf that
-/// differs, and `startup_session.<provider>.<symbol>.<kind>` for each
+/// differs, and `startup_session.<instrument key>.<kind>` (such as
+/// `startup_session.alpaca:AAPL.trade`) for each
 /// `always_on` startup session whose provider `baseline` lacks and `current`
 /// enables. Sorted, without duplicates; empty when no restart is required.
 pub(crate) fn restart_divergence(baseline: &Config, current: &Config) -> Vec<String> {
@@ -83,14 +84,10 @@ pub(crate) fn restart_divergence(baseline: &Config, current: &Config) -> Vec<Str
             .iter()
             .filter(|s| {
                 s.always_on
-                    && !enabled_at_boot.contains(&s.provider.as_str())
-                    && enabled_now.contains(&s.provider.as_str())
+                    && !enabled_at_boot.contains(s.instrument.provider())
+                    && enabled_now.contains(s.instrument.provider())
             })
-            .map(|s| {
-                let kind = serde_json::to_value(s.kind).expect("EventKindCfg serializes");
-                let kind = kind.as_str().expect("EventKindCfg serializes as a string");
-                format!("startup_session.{}.{}.{kind}", s.provider, s.symbol)
-            }),
+            .map(|s| format!("startup_session.{}.{}", s.instrument.key(), s.kind)),
     );
     paths.sort();
     paths.dedup();
@@ -163,7 +160,6 @@ format = "json"
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live_backfill"
@@ -229,7 +225,6 @@ persistence = "none"
                 r#"
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "trade"
 always_on = {always_on}
@@ -241,7 +236,7 @@ always_on = {always_on}
         enabled.provider = Config::parse(FULL).expect("parse").provider;
         assert_eq!(
             restart_divergence(&boot, &enabled),
-            vec!["startup_session.alpaca.AAPL.trade".to_string()]
+            vec!["startup_session.alpaca:AAPL.trade".to_string()]
         );
         assert!(restart_divergence(&enabled, &enabled).is_empty());
 
@@ -261,21 +256,18 @@ path = "/tmp/dmc-taplog"
 
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "trade"
 always_on = true
 
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "quote"
 always_on = true
 
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "quote"
 scope = "live_backfill"
@@ -290,8 +282,8 @@ always_on = true
         assert_eq!(
             restart_divergence(&boot, &enabled),
             vec![
-                "startup_session.alpaca.AAPL.quote".to_string(),
-                "startup_session.alpaca.AAPL.trade".to_string(),
+                "startup_session.alpaca:AAPL.quote".to_string(),
+                "startup_session.alpaca:AAPL.trade".to_string(),
                 "tap_log.path".to_string(),
             ]
         );

@@ -12,8 +12,7 @@
 //!   commit, so a crash resumes the counters exactly (tighter than the
 //!   prior backend's batch reservation; still satisfies "gaps allowed,
 //!   reuse never").
-//! - `streams` — registry `(id, provider, asset_class, symbol, kind_tag,
-//!   shard_table)`; drives write-path shard resolution and replay
+//! - `streams` — registry `(id, provider, symbol, kind_tag, shard_table)`; drives write-path shard resolution and replay
 //!   enumeration. (`shard_table`, not `table`: `table` is an SQL keyword.)
 //! - `tap_NNNNNN` — one shard table per `(instrument, kind)`, homogeneous
 //!   per-kind rows keyed by `ord`.
@@ -38,15 +37,15 @@ use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
 use super::turso_common::{
-    DbLocation, asset_class_from_tag, asset_class_tag, connect, event_columns, execute_retry,
-    open_database, preflight_user_version, query_rows, stamp_user_version,
+    DbLocation, connect, event_columns, execute_retry, open_database, preflight_user_version,
+    query_rows, stamp_user_version,
 };
 
 /// `PRAGMA user_version` for the tap log's schema. Deliberately disjoint from
 /// the cache's range (tap log uses the `2x` band, cache the `1x` band) so a
 /// file opened as the wrong store type is refused by the version guard
 /// instead of silently colliding.
-const TAP_SCHEMA_VERSION: i64 = 20;
+const TAP_SCHEMA_VERSION: i64 = 21;
 
 /// Where the tap log is stored. Mirrors `TursoCacheConfig`.
 #[derive(Clone, Debug)]
@@ -71,34 +70,6 @@ impl TursoTapLogConfig {
 // with it in Task 9).
 // ---------------------------------------------------------------------------
 
-fn kind_tag(kind: EventKind) -> &'static str {
-    match kind {
-        EventKind::Trade => "trade",
-        EventKind::Quote => "quote",
-        EventKind::Bar(datamancer_core::BarInterval::OneSecond) => "bar_1s",
-        EventKind::Bar(datamancer_core::BarInterval::OneMinute) => "bar_1m",
-        EventKind::Bar(datamancer_core::BarInterval::FiveMinute) => "bar_5m",
-        EventKind::Bar(datamancer_core::BarInterval::FifteenMinute) => "bar_15m",
-        EventKind::Bar(datamancer_core::BarInterval::OneHour) => "bar_1h",
-        EventKind::Bar(datamancer_core::BarInterval::OneDay) => "bar_1d",
-    }
-}
-
-fn kind_from_tag(tag: &str) -> Option<EventKind> {
-    use datamancer_core::BarInterval;
-    Some(match tag {
-        "trade" => EventKind::Trade,
-        "quote" => EventKind::Quote,
-        "bar_1s" => EventKind::Bar(BarInterval::OneSecond),
-        "bar_1m" => EventKind::Bar(BarInterval::OneMinute),
-        "bar_5m" => EventKind::Bar(BarInterval::FiveMinute),
-        "bar_15m" => EventKind::Bar(BarInterval::FifteenMinute),
-        "bar_1h" => EventKind::Bar(BarInterval::OneHour),
-        "bar_1d" => EventKind::Bar(BarInterval::OneDay),
-        _ => return None,
-    })
-}
-
 /// Deterministic, **injective** record id for a `(instrument, kind)` registry
 /// entry. Each component is length-prefixed (`<byte-len>:<bytes>`) before
 /// concatenation, so distinct tuples can never alias onto one id even when
@@ -112,9 +83,8 @@ fn registry_id(instrument: &Instrument, kind: EventKind) -> String {
     let mut id = String::new();
     for part in [
         instrument.provider().as_str(),
-        asset_class_tag(instrument.asset_class()),
         instrument.symbol(),
-        kind_tag(kind),
+        &kind.to_string(),
     ] {
         // `<byte-len>:<bytes>` — reading the count then exactly that many bytes
         // is unambiguous regardless of what the bytes contain.
@@ -191,7 +161,7 @@ async fn recompute_next_shard(conn: &::turso::Connection, persisted: u64) -> Res
 async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, EventKind, String)>> {
     let rows = query_rows(
         conn,
-        "SELECT provider, asset_class, symbol, kind_tag, shard_table FROM streams",
+        "SELECT provider, symbol, kind_tag, shard_table FROM streams",
         (),
         |row| {
             Ok((
@@ -199,17 +169,13 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
                 row.get::<String>(1)?,
                 row.get::<String>(2)?,
                 row.get::<String>(3)?,
-                row.get::<String>(4)?,
             ))
         },
     )
     .await?;
     let mut registry = Vec::new();
-    for (provider, asset_class, symbol, kind_tag_s, shard_table) in rows {
-        let (Some(asset), Some(kind)) = (
-            asset_class_from_tag(&asset_class),
-            kind_from_tag(&kind_tag_s),
-        ) else {
+    for (provider, symbol, kind_tag_s, shard_table) in rows {
+        let Ok(kind) = kind_tag_s.parse::<EventKind>() else {
             continue;
         };
         if !is_valid_shard_name(&shard_table) {
@@ -218,7 +184,19 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
                 "skipping streams row whose shard_table is not a generated tap_N name");
             continue;
         }
-        let instrument = Instrument::new(ProviderId::new(provider), asset, &symbol);
+        let Ok(provider_id) = provider.parse::<ProviderId>() else {
+            tracing::warn!(provider = %provider, symbol = %symbol,
+                "skipping streams row whose provider is not a well-formed id");
+            continue;
+        };
+        // Every instrument this version writes reads back, and preflight
+        // refuses an older version's file, so only a hand edit reaches this
+        // skip.
+        let Ok(instrument) = Instrument::new(provider_id, &symbol) else {
+            tracing::warn!(provider = %provider, symbol = %symbol,
+                "skipping streams row whose symbol is not a well-formed symbol");
+            continue;
+        };
         registry.push((instrument, kind, shard_table));
     }
     Ok(registry)
@@ -267,7 +245,7 @@ impl TursoTapLog {
         execute_retry(
             &conn,
             "CREATE TABLE IF NOT EXISTS streams (id TEXT PRIMARY KEY, \
-             provider TEXT NOT NULL, asset_class TEXT NOT NULL, symbol TEXT NOT NULL, \
+             provider TEXT NOT NULL, symbol TEXT NOT NULL, \
              kind_tag TEXT NOT NULL, shard_table TEXT NOT NULL)",
             (),
         )
@@ -523,16 +501,6 @@ impl Writer {
         {
             return Ok(());
         }
-        // Refuse an asset class with no stable on-disk encoding — a row that
-        // cannot round-trip would orphan the shard on reopen. (Port of the
-        // prior backend's guard; see asset_class_tag.)
-        if asset_class_tag(instrument.asset_class()) == "unknown" {
-            return Err(Error::Storage(format!(
-                "tap log: asset class of {instrument} has no stable on-disk encoding; \
-                 refusing to tap it. Add the variant to asset_class_tag/asset_class_from_tag \
-                 in lockstep."
-            )));
-        }
         self.commit_if_open().await?;
         let ordinal = self.next_shard;
         self.next_shard += 1;
@@ -557,14 +525,13 @@ impl Writer {
         execute_retry(
             &self.conn,
             "INSERT OR REPLACE INTO streams \
-             (id, provider, asset_class, symbol, kind_tag, shard_table) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (id, provider, symbol, kind_tag, shard_table) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             (
                 registry_id(instrument, kind),
                 instrument.provider().as_str(),
-                asset_class_tag(instrument.asset_class()),
                 instrument.symbol(),
-                kind_tag(kind),
+                kind.to_string(),
                 name.as_str(),
             ),
         )
@@ -729,8 +696,8 @@ impl ReplaySource for TursoTapReplaySource {
 #[cfg(test)]
 mod tests {
     use datamancer_core::{
-        AssetClass, Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, TapLog as _,
-        Timestamp, Trade,
+        Instrument, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, TapLog as _, Timestamp,
+        Trade,
     };
 
     use super::super::turso::{TursoCache, TursoCacheConfig};
@@ -738,11 +705,81 @@ mod tests {
     use super::{TursoTapLog, TursoTapLogConfig};
 
     fn inst() -> Instrument {
-        Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
+        Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL")
+    }
+
+    #[tokio::test]
+    async fn tap_log_stores_core_kind_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.db");
+        {
+            let log = TursoTapLog::open(TursoTapLogConfig::embedded(&path))
+                .await
+                .unwrap();
+            log.append(&MarketEvent::Bar(datamancer_core::Bar {
+                instrument: inst(),
+                interval: datamancer_core::BarInterval::OneMinute,
+                source_ts: Timestamp(1),
+                rx_ts: Timestamp(1),
+                seq: Seq(1),
+                open: Price::from_units(1),
+                high: Price::from_units(1),
+                low: Price::from_units(1),
+                close: Price::from_units(1),
+                volume: Quantity::from_units(1),
+            }))
+            .await
+            .unwrap();
+            log.flush().await.unwrap();
+        }
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        let kinds: Vec<String> =
+            query_rows(&conn, "SELECT kind_tag FROM streams", (), |row| row.get(0))
+                .await
+                .unwrap();
+        assert_eq!(kinds, ["bar1m"]);
+    }
+
+    #[tokio::test]
+    async fn a_streams_row_with_a_malformed_symbol_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.db");
+        drop(
+            TursoTapLog::open(TursoTapLogConfig::embedded(&path))
+                .await
+                .unwrap(),
+        );
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        conn.execute(
+            "INSERT INTO streams (id, provider, symbol, kind_tag, shard_table) \
+             VALUES ('x', 'alpaca', ' AAPL', 'trade', 'tap_1')",
+            (),
         )
+        .await
+        .unwrap();
+        assert!(super::load_registry(&conn).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_schema_tap_log_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute("PRAGMA user_version = 20", ()).await.unwrap();
+        }
+        let Err(err) = TursoTapLog::open(TursoTapLogConfig::embedded(&path)).await else {
+            panic!("a schema-20 tap log must be refused");
+        };
+        assert!(
+            err.to_string().contains("schema version 20"),
+            "unexpected error: {err}"
+        );
     }
 
     fn trade(n: i64) -> MarketEvent {

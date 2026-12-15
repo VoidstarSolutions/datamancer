@@ -50,6 +50,7 @@ impl std::fmt::Display for ReadyDiagnosis {
 
 /// Failure to find-or-spawn-and-connect a daemon.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EnsureError {
     /// Also returned when the daemon-log path can't be resolved
     /// (`EnsureConfig::log_path` unset and `paths::default_daemon_log`

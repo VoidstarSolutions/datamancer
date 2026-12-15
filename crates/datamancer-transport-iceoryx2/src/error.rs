@@ -10,6 +10,8 @@ use iceoryx2::service::builder::publish_subscribe::{
     PublishSubscribeOpenError, PublishSubscribeOpenOrCreateError,
 };
 
+use crate::symbol_table::SymbolDecodeError;
+
 /// An error originating in the iceoryx2 transport.
 ///
 /// `#[non_exhaustive]`: a consumer matches with a wildcard arm, so a variant
@@ -35,8 +37,9 @@ pub enum TransportError {
     Send(String),
     /// Receiving a sample failed.
     Receive(String),
-    /// An instrument could not be interned for transport (tuple too long).
-    Interning(String),
+    /// A received [`SymbolAnnouncement`](crate::SymbolAnnouncement) does not
+    /// hold an instrument key; no sink of this build sends one.
+    Announcement(SymbolDecodeError),
     /// A `MarketEvent` variant this transport build cannot encode reached the
     /// sink (the core event model gained a data variant newer than this
     /// transport). Surfaced rather than silently acknowledged as delivered.
@@ -56,13 +59,20 @@ impl std::fmt::Display for TransportError {
             ),
             Self::Send(m) => write!(f, "iceoryx2 send error: {m}"),
             Self::Receive(m) => write!(f, "iceoryx2 receive error: {m}"),
-            Self::Interning(m) => write!(f, "symbol interning error: {m}"),
+            Self::Announcement(_) => f.write_str("malformed symbol announcement"),
             Self::Unsupported(m) => write!(f, "unsupported event for transport: {m}"),
         }
     }
 }
 
-impl std::error::Error for TransportError {}
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Announcement(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// Classify a publish-subscribe `open` failure on service `name`:
 /// `DoesNotExist` is [`TransportError::ServiceNotFound`],
@@ -96,7 +106,7 @@ pub(crate) fn open_or_create_error(
 
 impl From<TransportError> for datamancer_core::Error {
     fn from(e: TransportError) -> Self {
-        datamancer_core::Error::Io(std::io::Error::other(e.to_string()))
+        datamancer_core::Error::Io(std::io::Error::other(e))
     }
 }
 
@@ -156,6 +166,19 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "iceoryx2 receive error: ExceedsMaxBorrows"
+        );
+    }
+
+    #[test]
+    fn a_malformed_announcement_leaves_its_cause_to_source() {
+        use std::error::Error as _;
+
+        let cause = crate::SymbolDecodeError::ClaimedLengthOverCapacity { len: 999 };
+        let err = TransportError::Announcement(cause.clone());
+        assert!(!err.to_string().contains(&cause.to_string()), "{err}");
+        assert_eq!(
+            err.source().map(ToString::to_string),
+            Some(cause.to_string())
         );
     }
 

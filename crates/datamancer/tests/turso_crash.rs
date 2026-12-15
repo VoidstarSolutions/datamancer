@@ -13,8 +13,7 @@ use std::io::{BufRead as _, Write as _};
 
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    AssetClass, EventKind, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, TapLog,
-    Timestamp, Trade,
+    EventKind, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, TapLog, Timestamp, Trade,
 };
 use datamancer_core::ReplayRequest;
 use futures::StreamExt as _;
@@ -22,11 +21,7 @@ use futures::StreamExt as _;
 const EVENTS_PER_BATCH: u64 = 10;
 
 fn inst() -> Instrument {
-    Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        "AAPL",
-    )
+    Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL")
 }
 
 fn trade(n: u64) -> MarketEvent {

@@ -30,7 +30,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Control, ControlKind, DisconnectCause, Error, EventKind, HistoryRequest, Instrument,
-    LiveHandle, MarketEvent, Price, Provider, Quantity, Result, Seq, Surface, Timestamp, Trade,
+    LiveHandle, MarketEvent, Price, Provider, ProviderId, Quantity, Result, Seq, Surface,
+    Timestamp, Trade,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -45,7 +46,7 @@ use crate::provider_entries::DaemonProvider;
 
 /// The provider id, as `Provider::id` reports it and as `[provider.scripted]`
 /// names it.
-pub const PROVIDER_ID: &str = "scripted";
+pub const PROVIDER_ID: ProviderId = ProviderId::from_static("scripted");
 
 /// The price every `latest` trade carries.
 pub const LATEST_PRICE: f64 = 999.0;
@@ -101,11 +102,9 @@ impl ScriptedProvider {
     }
 
     fn settings(&self) -> Result<ScriptedSettings> {
-        self.settings
-            .current()
-            .ok_or_else(|| Error::ProviderDisabled {
-                provider: PROVIDER_ID.to_string(),
-            })
+        self.settings.current().ok_or(Error::ProviderDisabled {
+            provider: PROVIDER_ID,
+        })
     }
 }
 
@@ -130,7 +129,7 @@ fn wall_clock() -> Timestamp {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn id(&self) -> &str {
+    fn id(&self) -> ProviderId {
         PROVIDER_ID
     }
 
@@ -139,7 +138,7 @@ impl Provider for ScriptedProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {
-        instrument.provider().as_str() == PROVIDER_ID && kind == EventKind::Trade
+        instrument.provider() == &PROVIDER_ID && kind == EventKind::Trade
     }
 
     async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
@@ -161,7 +160,7 @@ impl Provider for ScriptedProvider {
         let symbol = request.instrument.symbol();
         if settings.failing_symbol.as_deref() == Some(symbol) {
             return Err(Error::Provider {
-                provider: PROVIDER_ID.to_string(),
+                provider: PROVIDER_ID,
                 message: format!("scripted history failure for {symbol}"),
             });
         }
@@ -256,7 +255,7 @@ async fn emit(
         let Some(current) = settings.current() else {
             if sink
                 .send(control(ControlKind::ProviderDisconnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: PROVIDER_ID,
                     reason: "provider disabled".to_string(),
                     cause: DisconnectCause::Disabled,
                 }))
@@ -270,7 +269,7 @@ async fn emit(
             }
             if sink
                 .send(control(ControlKind::ProviderConnected {
-                    provider: PROVIDER_ID.to_string(),
+                    provider: PROVIDER_ID,
                 }))
                 .await
                 .is_err()
@@ -307,14 +306,14 @@ impl LiveHandle for ScriptedLiveHandle {
     async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
         let Some(settings) = self.settings.current() else {
             return Err(Error::ProviderDisabled {
-                provider: PROVIDER_ID.to_string(),
+                provider: PROVIDER_ID,
             });
         };
         tokio::time::sleep(Duration::from_millis(settings.connect_delay_ms)).await;
         let _ = self
             .sink
             .send(control(ControlKind::ProviderConnected {
-                provider: PROVIDER_ID.to_string(),
+                provider: PROVIDER_ID,
             }))
             .await;
         let task = tokio::spawn(emit(
@@ -350,7 +349,7 @@ impl LiveHandle for ScriptedLiveHandle {
 pub(crate) struct ScriptedEntry;
 
 impl DaemonProvider for ScriptedEntry {
-    const ID: &'static str = PROVIDER_ID;
+    const ID: ProviderId = PROVIDER_ID;
     type Section = ScriptedSettings;
     type Settings = ScriptedSettings;
 
@@ -388,17 +387,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use datamancer::providers::SettingsSource;
-    use datamancer_core::{AssetClass, Error, EventKind, Instrument, Provider as _, ProviderId};
+    use datamancer_core::{Error, EventKind, Instrument, Provider as _};
     use tokio::sync::{mpsc, watch};
 
     use super::{PROVIDER_ID, ScriptedProvider, ScriptedSettings};
 
     fn aapl() -> Instrument {
-        Instrument::new(
-            ProviderId::from_static(PROVIDER_ID),
-            AssetClass::Equity,
-            "AAPL",
-        )
+        Instrument::from_static(PROVIDER_ID, "AAPL")
     }
 
     /// A `connect_delay_ms` change reaches the next subscribe on a live
@@ -439,7 +434,7 @@ mod tests {
         tx.send_replace(None);
         let result = live.subscribe(aapl(), EventKind::Trade).await;
         assert!(
-            matches!(result, Err(Error::ProviderDisabled { ref provider }) if provider == PROVIDER_ID),
+            matches!(result, Err(Error::ProviderDisabled { ref provider }) if provider == &PROVIDER_ID),
             "expected ProviderDisabled, got {result:?}"
         );
         live.close().await.expect("close");

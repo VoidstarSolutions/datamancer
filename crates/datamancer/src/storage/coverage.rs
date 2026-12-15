@@ -8,11 +8,6 @@ pub(crate) struct CoverageDoc {
     /// Sorted, non-overlapping [from, to] (in nanos).
     pub(crate) segments: Vec<(i64, i64)>,
     pub(crate) event_count: u64,
-    /// Asset class of the covered instrument, recorded so the catalog can
-    /// reconstruct a faithful `Instrument`. `None` for rows written before this
-    /// field existed (the id and row shapes do not otherwise carry it).
-    #[serde(default)]
-    pub(crate) asset_class: Option<String>,
 }
 
 impl CoverageDoc {

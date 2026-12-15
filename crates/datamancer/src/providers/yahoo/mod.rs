@@ -3,9 +3,8 @@
 //!
 //! # What is served
 //!
-//! Stocks, ETFs and crypto, as Yahoo itself types the symbol: the class a
-//! caller's [`Instrument`] carries may be a placeholder and is not what
-//! decides. A symbol Yahoo gives any other type, such as a mutual fund, an
+//! Stocks, ETFs and crypto, as Yahoo itself types the symbol: Yahoo's answer
+//! decides the class, since an [`Instrument`] carries none. A symbol Yahoo gives any other type, such as a mutual fund, an
 //! index, a future or a currency pair, is refused by
 //! [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
 //! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's type
@@ -14,7 +13,16 @@
 //!
 //! Symbols are Yahoo's own, such as `BRK-B` and `BTC-USD`, and are passed to
 //! Yahoo as given. Another provider's grammar is not translated: Yahoo does
-//! not find `BTC/USD`.
+//! not find `BTC/USD`. Yahoo answers a symbol in another case, such as
+//! `aapl`, with the chart of its own spelling, `AAPL`; only Yahoo's spelling
+//! is served, so one security is one instrument. Any other spelling is
+//! refused by [`LiveHandle::subscribe`], [`Provider::fetch_history`] and
+//! [`Provider::latest`] with an [`Error::Provider`] that names Yahoo's
+//! spelling, and [`Provider::capabilities`] answers `None` for it. Yahoo is
+//! asked before the refusal, since only its answer names its spelling. The
+//! symbols `.` and `..` cannot be carried in Yahoo's URL and are refused the
+//! same way, at once and without asking, whatever rate limit holds requests
+//! back.
 //!
 //! Only daily bars are served; trades and quotes are not. Crypto daily bars
 //! carry no volume ([`Quantity::ZERO`](crate::Quantity::ZERO)): Yahoo
@@ -146,7 +154,8 @@
 //! give, and never holds for longer than that constant. Meanwhile
 //! [`LiveHandle::subscribe`], [`Provider::latest`] and
 //! [`Provider::capabilities`] fail at once with the rate-limit error,
-//! without asking Yahoo, and a fetch the hold refuses does not double the
+//! without asking Yahoo (a symbol refused without asking is refused as
+//! such, see What is served), and a fetch the hold refuses does not double the
 //! interval again. The error's text says how many seconds the hold has
 //! left. Each round with a success and no rate limit then halves the
 //! stretched interval, down to the configured one.
@@ -185,7 +194,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, AssetClass, Bar, BarInterval, DataNote, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentEntry, LiveHandle, MarketDataState, MarketEvent, Provider, ProviderId,
+    Instrument, InstrumentMetadata, LiveHandle, MarketDataState, MarketEvent, Provider, ProviderId,
     ProviderMetrics, Result, Seq, Surface, Timestamp,
 };
 use reqwest::Url;
@@ -198,7 +207,7 @@ use self::throttle::Throttle;
 use super::runtime::{SettingsSource, wall_clock_ts};
 
 /// Stable provider identifier for the Yahoo demo provider.
-pub const PROVIDER_ID: &str = "yahoo";
+pub const PROVIDER_ID: ProviderId = ProviderId::from_static("yahoo");
 
 const PRODUCTION_BASE_URL: &str = "https://query1.finance.yahoo.com";
 const DAILY: EventKind = EventKind::Bar(BarInterval::OneDay);
@@ -367,6 +376,7 @@ impl YahooProvider {
     /// caller's own: it holds nothing the poller or another call needs. A
     /// provider disabled during the wait is not asked.
     async fn fetch_waiting(&self, symbol: &str, range: Range) -> Result<Chart> {
+        client::askable(symbol)?;
         let mut tries = 1;
         loop {
             self.client.throttle().hold_over().await;
@@ -398,21 +408,20 @@ fn require_enabled(settings: &SettingsSource<YahooSettings>) -> Result<()> {
 
 fn disabled() -> Error {
     Error::ProviderDisabled {
-        provider: PROVIDER_ID.to_string(),
+        provider: PROVIDER_ID,
     }
 }
 
 fn provider_error(message: String) -> Error {
     Error::Provider {
-        provider: PROVIDER_ID.to_string(),
+        provider: PROVIDER_ID,
         message,
     }
 }
 
 /// The class Yahoo gives `symbol` in `chart`, or the refusal of a symbol
 /// whose Yahoo instrument type is not one of [`SERVED_CLASSES`], naming that
-/// type. The class the caller's [`Instrument`] carries is not looked at: it
-/// may be a placeholder.
+/// type.
 fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass> {
     chart.class.ok_or_else(|| {
         provider_error(format!(
@@ -430,7 +439,7 @@ impl From<FetchError> for Error {
 
 #[async_trait]
 impl Provider for YahooProvider {
-    fn id(&self) -> &str {
+    fn id(&self) -> ProviderId {
         PROVIDER_ID
     }
 
@@ -448,13 +457,13 @@ impl Provider for YahooProvider {
                     ADJUSTED_NOTE
                 };
                 notes.push(DataNote::new(
-                    class,
+                    Some(class),
                     DAILY,
                     surface,
                     format!("{SOURCE_NOTE} {detail}"),
                 ));
                 for kind in [EventKind::Trade, EventKind::Quote] {
-                    notes.push(DataNote::new(class, kind, surface, NO_TRADE_NOTE));
+                    notes.push(DataNote::new(Some(class), kind, surface, NO_TRADE_NOTE));
                 }
             }
         }
@@ -544,18 +553,21 @@ impl Provider for YahooProvider {
         }
     }
 
-    async fn list_instruments(&self) -> Result<Vec<InstrumentEntry>> {
+    async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
         require_enabled(&self.settings)?;
-        Ok(starter::starter_entries())
+        Ok(starter::starter_rows())
     }
 
-    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentEntry>> {
+    async fn capabilities(&self, instrument: &Instrument) -> Result<Option<InstrumentMetadata>> {
         require_enabled(&self.settings)?;
         match self.client.fetch(instrument.symbol(), Range::Recent).await {
             Ok(chart) => Ok(chart
                 .class
-                .map(|class| InstrumentEntry::bare(yahoo_instrument(class, instrument.symbol())))),
+                .map(|class| InstrumentMetadata::default().with_asset_class(class))),
+            // An unknown symbol, or one Yahoo spells otherwise, names no
+            // instrument.
             Err(FetchError::Chart(e)) if e.is_not_found() => Ok(None),
+            Err(FetchError::Spelling { .. } | FetchError::Unaskable(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -579,10 +591,6 @@ impl Provider for YahooProvider {
             .last()
             .map(|bar| bar_event(instrument, bar, wall_clock_ts())))
     }
-}
-
-fn yahoo_instrument(class: AssetClass, symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static(PROVIDER_ID), class, symbol)
 }
 
 /// One daily bar as a [`MarketEvent`], stamped at the bar's start.

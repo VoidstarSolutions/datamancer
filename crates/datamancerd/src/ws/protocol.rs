@@ -7,11 +7,11 @@
 
 pub use datamancer_client::protocol::ws::{WsHealthPush, WsReply, WsRequest};
 
-use crate::control::error_code;
+use crate::control::{error_code, error_message};
 
-/// An error reply derived from a library error (stable code + display),
-/// echoing the request `id`.
+/// An error reply derived from a library error (stable code + message, see
+/// [`error_message`]), echoing the request `id`.
 #[must_use]
 pub fn ws_reply_from_library_error(id: u64, err: &datamancer::Error) -> WsReply {
-    WsReply::error(id, error_code(err), err.to_string())
+    WsReply::error(id, error_code(err), error_message(err))
 }

@@ -11,6 +11,8 @@ const NOT_FOUND_CODE: &str = "Not Found";
 /// bars, oldest first.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Chart {
+    /// The symbol Yahoo answered for, in its own spelling.
+    pub symbol: String,
     /// `None` when Yahoo's instrument type is not one datamancer serves.
     pub class: Option<AssetClass>,
     /// Yahoo's own name for the instrument's type, such as `EQUITY` or
@@ -246,6 +248,7 @@ pub(crate) fn parse_chart(body: &[u8]) -> Result<Chart, ChartError> {
     let unsplit = unsplit_candidate(&days, &result.timestamp, &quote)
         .and_then(|unsplit| seconds(unsplit).ok());
     Ok(Chart {
+        symbol: meta.symbol,
         class,
         instrument_type: meta.instrument_type,
         market_time,
@@ -378,10 +381,6 @@ mod wire {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub(super) struct Meta {
-        #[expect(
-            dead_code,
-            reason = "decoded so an answer that names no symbol is refused"
-        )]
         pub symbol: String,
         pub instrument_type: String,
         pub regular_market_time: i64,

@@ -40,11 +40,7 @@ async fn live_test_feed_yields_an_event() {
         .unwrap();
     let session = dm
         .session(
-            Instrument::new(
-                ProviderId::from_static("alpaca"),
-                AssetClass::Equity,
-                "FAKEPACA",
-            ),
+            Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA"),
             EventKind::Trade,
             Scope::live(),
             PersistenceOptions::none(),
@@ -91,11 +87,7 @@ async fn live_test_feed_delivers_a_trade() {
         .unwrap();
     let session = dm
         .session(
-            Instrument::new(
-                ProviderId::from_static("alpaca"),
-                AssetClass::Equity,
-                "FAKEPACA",
-            ),
+            Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA"),
             EventKind::Trade,
             Scope::live(),
             PersistenceOptions::none(),
@@ -213,7 +205,9 @@ async fn paper_keys_authenticate_on_the_iex_stream() {
     };
 
     match control.kind {
-        datamancer::ControlKind::ProviderConnected { provider } => assert_eq!(provider, "alpaca"),
+        datamancer::ControlKind::ProviderConnected { provider } => {
+            assert_eq!(provider.as_str(), "alpaca");
+        }
         other => panic!("expected ProviderConnected on the IEX stream, got {other:?}"),
     }
 
@@ -248,13 +242,7 @@ async fn two_live_sessions_share_one_stream_connection() {
         .provider(Box::new(provider))
         .build()
         .unwrap();
-    let fakepaca = || {
-        Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "FAKEPACA",
-        )
-    };
+    let fakepaca = || Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA");
     let open = |kind| dm.session(fakepaca(), kind, Scope::live(), PersistenceOptions::none());
     let trades = open(EventKind::Trade).await.expect("trade session open");
     let quotes = open(EventKind::Quote).await.expect("quote session open");
@@ -382,11 +370,7 @@ async fn recent_daily_bars_fetch_on_the_default_history_feed() {
     .unwrap();
     let thirty_days = 30 * 24 * 60 * 60 * 1_000_000_000_i64;
     let request = HistoryRequest {
-        instrument: Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        ),
+        instrument: Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
         kind: EventKind::Bar(BarInterval::OneDay),
         from: Timestamp(now_nanos - thirty_days),
         to: Timestamp(now_nanos),
@@ -422,11 +406,7 @@ async fn recent_daily_bars_fetch_on_the_default_history_feed() {
 #[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
 async fn stock_latest_returns_snapshot_event() {
     let provider = AlpacaProvider::new(AlpacaProviderConfig::default());
-    let inst = Instrument::new(
-        ProviderId::from_static("alpaca"),
-        AssetClass::Equity,
-        "AAPL",
-    );
+    let inst = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
     let got = provider
         .latest(&inst, EventKind::Trade)
         .await
@@ -451,11 +431,7 @@ async fn stock_latest_returns_snapshot_event() {
 #[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
 async fn crypto_latest_returns_snapshot_event() {
     let provider = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig::default());
-    let inst = Instrument::new(
-        ProviderId::from_static("alpaca-crypto"),
-        AssetClass::Crypto,
-        "BTC/USD",
-    );
+    let inst = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
     let got = provider
         .latest(&inst, EventKind::Trade)
         .await
@@ -480,30 +456,26 @@ async fn crypto_latest_returns_snapshot_event() {
 #[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
 async fn list_instruments_returns_known_symbols() {
     let provider = AlpacaProvider::new(AlpacaProviderConfig::default());
-    let instruments = provider
+    let rows = provider
         .list_instruments()
         .await
         .expect("list_instruments succeeds with real credentials");
-    eprintln!("alpaca returned {} tradable equities", instruments.len());
+    eprintln!("alpaca returned {} tradable equities", rows.len());
     assert!(
-        instruments.len() > 1000,
+        rows.len() > 1000,
         "expected a sizable equity catalog, got {}",
-        instruments.len()
+        rows.len()
     );
-    let symbols: std::collections::HashSet<&str> = instruments
-        .iter()
-        .map(|entry| entry.instrument.symbol())
-        .collect();
+    let symbols: std::collections::HashSet<&str> =
+        rows.iter().map(|(symbol, _)| symbol.as_str()).collect();
     for expected in ["AAPL", "MSFT", "SPY"] {
         assert!(
             symbols.contains(expected),
             "expected {expected} in the Alpaca equity catalog"
         );
     }
-    // Every returned instrument should be stamped with our provider id and
-    // (for the equity surface) the Equity asset class.
-    for entry in &instruments {
-        assert_eq!(entry.instrument.provider().as_str(), "alpaca");
-        assert_eq!(entry.instrument.asset_class(), AssetClass::Equity);
+    // Every row of the equity surface carries the Equity asset class.
+    for (_, metadata) in &rows {
+        assert_eq!(metadata.asset_class, Some(AssetClass::Equity));
     }
 }

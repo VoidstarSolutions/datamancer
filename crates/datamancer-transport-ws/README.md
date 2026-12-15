@@ -38,8 +38,8 @@ socket.
 Requests are tagged JSON, `op` field, kebab-case:
 
 ```jsonc
-{"id":1,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
-{"id":2,"op":"unsubscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}
+{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
+{"id":2,"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"id":3,"op":"snapshot"}
 {"id":4,"op":"close-client"}
 ```
@@ -71,7 +71,7 @@ synthesized on decode, and `Seq::SYNTHETIC` (`u64::MAX`) round-trips verbatim.
 ### Wire version negotiation
 
 The event-frame version is negotiated as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v2`, `WS_SUBPROTOCOL`). The daemon
+(`Sec-WebSocket-Protocol: datamancer.v3`, `WS_SUBPROTOCOL`). The daemon
 rejects a handshake that does not offer it (HTTP 400) and echoes it on
 acceptance; tungstenite-based clients get the echo validated for free. This
 exists because the JSON shape alone cannot reject a *reinterpretation* of a
@@ -91,9 +91,30 @@ integer support (Rust `serde_json` does; JS needs a BigInt-aware parser).
 Tagged JSON, `type` field, snake_case: `trade`, `quote`, `bar`, `gap`,
 `subscription_changed`, `market_data_state`, `session_closing`.
 
+Every frame that names an instrument names its provider there and nowhere
+else:
+
+```json
+{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"seq":9,"source_ts":1,"rx_ts":2,"from_source_ts":100,"to_source_ts":200}
+{"type":"subscription_changed","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","active":true,"seq":9,"source_ts":1,"rx_ts":2}
+```
+
 A client that does not know a frame type (for example one built before
 `market_data_state` existed) skips the frame, and sees its `seq` slot as a
-hole with no `gap`.
+hole with no `gap`. In Rust, `EventFrame` is `#[non_exhaustive]` for the
+same reason: a `match` on it outside this crate needs a wildcard arm, which
+should skip the frame the way an `UnknownType` is skipped.
+
+`EventFrame` serializes through serde but has no `Deserialize` impl: reading
+one through serde (on its own or inside a caller's own type) would turn a
+frame type a newer server added into an error, which ends the stream, where
+the subprotocol promises a skip. `EventFrame::decode` is the only way to read
+one. It reads one inbound text into a `Decoded`: a `Frame` of a
+type this version knows, `NotAnEventFrame` (JSON that is not an object, or an
+object with no `type`: control replies share the socket), or `UnknownType`
+(skip it). A text that is not JSON, or a frame of a known type whose body does
+not decode, is a `DecodeError`: its data is lost, and `datamancer-client`
+closes the connection, which ends the event stream.
 
 Control routing matches the iceoryx2 transport's rule: connection-scoped
 controls (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are

@@ -5,7 +5,15 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 - **Data plane** — one pub-sub service per client carrying a flat `#[repr(C)]`
   `DataPayload` that holds a compact `SymbolId` instead of the heap-backed
   `Instrument`. A second per-client announcement service publishes
-  `SymbolAnnouncement`s (`SymbolId -> Instrument`).
+  `SymbolAnnouncement`s (`SymbolId -> Instrument`), each carrying the
+  instrument's `Instrument::key()` (`provider:symbol`) as UTF-8 bytes in a
+  fixed `[u8; INSTRUMENT_KEY_CAPACITY]` with its length beside it. The
+  capacity is the longest valid key (`ProviderId::MAX_LEN` + 1 +
+  `Instrument::MAX_SYMBOL_LEN`), so every instrument interns and announces;
+  there is no second spelling and no interning error. Decoding checks the
+  length (it comes from another process), then `str::from_utf8`, then
+  `Instrument::from_key`; a failure is a `SymbolDecodeError`, surfaced by
+  `DataSubscriber::poll` as `TransportError::Announcement`.
 - **Diagnostics plane** — a single byte-slice service publishing the serialized
   Phase-3 `SystemSnapshot` (not the zero-copy hot path).
 
@@ -13,7 +21,9 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 
 - **`#![forbid(unsafe_code)]`.** The EXT-1 gate holds: every wire payload uses
   the `#[derive(ZeroCopySend)]` derive (a *safe* generated impl) plus
-  fixed-size `iceoryx2-bb-container` types (`StaticString`, `StaticVec`) only —
+  fixed-size plain fields and arrays only (`iceoryx2-bb-container`'s
+  `StaticVec` trusts its stored length in its slice view, so the announcement
+  keeps a bare array and checks the length itself) —
   **no** hand-written `unsafe impl`. The two core crates keep their forbid
   untouched, and so does this one. If a future payload ever needs a hand-written
   `unsafe impl ZeroCopySend`, relax *only this crate* to `#![deny(unsafe_code)]`
@@ -61,7 +71,8 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 ## Tests
 
 Unit tests (normal CI) protect the wire format: POD round-trips per variant,
-symbol-table round-trip, capacity rejection, control routing, diagnostics codec
+symbol-table round-trip (longest key, non-ASCII), malformed-announcement
+refusal, control routing, diagnostics codec
 + cap. iceoryx2 runtime integration tests live in `tests/iceoryx2_runtime.rs`
 and are `#[ignore]`d (run with `--ignored`); they need a live iceoryx2 runtime,
 and CI runs them in a step of their own.

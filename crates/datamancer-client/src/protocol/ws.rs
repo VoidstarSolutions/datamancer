@@ -36,15 +36,25 @@ pub enum WsRequest {
     /// restricted to one provider.
     Instruments {
         id: u64,
+        /// The provider whose instruments to list; every enabled provider's
+        /// when absent. A malformed provider id fails the frame's decode.
         #[serde(default)]
-        provider: Option<String>,
+        provider: Option<datamancer_core::ProviderId>,
     },
-    /// On-demand per-instrument capabilities for a named provider's symbols.
+    /// On-demand per-instrument capabilities for `instruments`, each asked
+    /// of its own provider. Each instrument is nested as
+    /// `{"provider":…,"symbol":…}`, as events, snapshots and the catalog
+    /// carry one, while `subscribe` and `unsubscribe` flatten the
+    /// instrument's two keys into the frame (as the UDS `open-query` and a
+    /// daemon config's `[[startup_session]]` table do). A malformed symbol
+    /// fails the frame's decode.
     Capabilities {
         id: u64,
-        provider: String,
+        /// The instruments to look up, each asked of the provider it names;
+        /// the reply holds one entry per instrument, in this order. Empty when
+        /// absent.
         #[serde(default)]
-        symbols: Vec<String>,
+        instruments: Vec<datamancer_core::Instrument>,
     },
     /// Subscribe to the daemon's periodic `HealthView` push (the Windows
     /// same-host health plane — the iceoryx2 health service is not available on
@@ -212,7 +222,7 @@ impl WsReply {
 #[cfg(test)]
 mod tests {
     use super::{WsHealthPush, WsReply, WsRequest};
-    use crate::spec::EventKindCfg;
+    use datamancer_core::EventKind;
     use datamancer_core::{LiveScope, Subscribed, Timestamp};
 
     /// A subscribe reply carries what was opened, echoing the id.
@@ -250,13 +260,13 @@ mod tests {
 
     #[test]
     fn ws_subscribe_parses_with_id_and_shared_spec() {
-        let line = r#"{"id":7,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#;
+        let line = r#"{"id":7,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#;
         let req: WsRequest = serde_json::from_str(line).expect("de");
         match req {
             WsRequest::Subscribe { id, spec } => {
                 assert_eq!(id, 7);
-                assert_eq!(spec.symbol, "BTC/USD");
-                assert_eq!(spec.kind, EventKindCfg::Trade);
+                assert_eq!(spec.instrument.symbol(), "BTC/USD");
+                assert_eq!(spec.kind, EventKind::Trade);
             }
             other => panic!("wrong variant: {other:?}"),
         }
@@ -264,7 +274,7 @@ mod tests {
 
     #[test]
     fn ws_subscribe_accepts_seed_false() {
-        let line = r#"{"id":8,"op":"subscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","seed":false}"#;
+        let line = r#"{"id":8,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","seed":false}"#;
         match serde_json::from_str::<WsRequest>(line).expect("de") {
             WsRequest::Subscribe { spec, .. } => {
                 assert_eq!(spec.scope, LiveScope::unseeded());
@@ -284,7 +294,7 @@ mod tests {
             WsRequest::CloseClient { id: 2 }
         ));
         let u = serde_json::from_str::<WsRequest>(
-            r#"{"id":3,"op":"unsubscribe","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"id":3,"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .unwrap();
         assert!(matches!(u, WsRequest::Unsubscribe { id: 3, .. }));
@@ -310,7 +320,7 @@ mod tests {
             serde_json::from_str(r#"{"id":4,"op":"instruments","provider":"alpaca-crypto"}"#)
                 .unwrap();
         assert!(
-            matches!(&req, WsRequest::Instruments { id: 4, provider: Some(p) } if p == "alpaca-crypto")
+            matches!(&req, WsRequest::Instruments { id: 4, provider: Some(p) } if p.as_str() == "alpaca-crypto")
         );
         let all: WsRequest = serde_json::from_str(r#"{"id":5,"op":"instruments"}"#).unwrap();
         assert!(matches!(
@@ -323,17 +333,23 @@ mod tests {
     }
 
     #[test]
-    fn ws_capabilities_parses_and_carries_id() {
-        let req: WsRequest = serde_json::from_str(
-            r#"{"id":9,"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            &req,
-            WsRequest::Capabilities { id: 9, provider, symbols }
-                if provider == "alpaca" && symbols == &["AAPL", "MSFT"]
-        ));
+    fn ws_capabilities_round_trips_and_carries_id() {
+        let line = r#"{"id":9,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca-crypto","symbol":"BTC/USD"}]}"#;
+        let req: WsRequest = serde_json::from_str(line).unwrap();
         assert_eq!(req.id(), 9);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        );
+    }
+
+    /// A malformed symbol fails the frame's decode, which the daemon answers
+    /// `bad_request`.
+    #[test]
+    fn ws_capabilities_refuses_a_malformed_symbol() {
+        let line = r#"{"id":9,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":" AAPL"}]}"#;
+        let error = serde_json::from_str::<WsRequest>(line).expect_err(line);
+        assert!(error.to_string().contains("invalid symbol"), "{error}");
     }
 
     #[test]
@@ -346,7 +362,7 @@ mod tests {
     #[test]
     fn ws_health_push_round_trips_and_is_disjoint_from_reply() {
         let view: datamancer_core::HealthView = serde_json::from_str(
-            r#"{"schema_version":3,"daemon":{"version":"1.0.0","credential_backend":null,"captured_at":0},"providers":[{"provider":"alpaca","state":"idle","detail":null}],"streams":[]}"#,
+            r#"{"schema_version":4,"daemon":{"version":"1.0.0","credential_backend":null,"captured_at":0},"providers":[{"provider":"alpaca","state":"idle","detail":null}],"streams":[]}"#,
         )
         .expect("HealthView fixture");
         let push = WsHealthPush { view: view.clone() };
@@ -360,10 +376,9 @@ mod tests {
 
     #[test]
     fn ws_capabilities_reply_round_trips() {
-        use datamancer_core::{AssetClass, Instrument, InstrumentEntry, ProviderId};
-        let entries = vec![InstrumentEntry::bare(Instrument::new(
+        use datamancer_core::{Instrument, InstrumentEntry, ProviderId};
+        let entries = vec![InstrumentEntry::bare(Instrument::from_static(
             ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
             "AAPL",
         ))];
         let reply = WsReply::capabilities(9, entries.clone());
@@ -395,7 +410,7 @@ mod tests {
     fn ws_control_vocabulary_shares_subscription_spec_with_uds() {
         // The same subscribe spec body parses under both control surfaces,
         // guarding the "one control vocabulary" claim.
-        let spec_json = r#"{"provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#;
+        let spec_json = r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#;
         let uds: crate::spec::SubscriptionSpec = serde_json::from_str(spec_json).unwrap();
         let ws_line = format!(
             r#"{{"id":1,"op":"subscribe",{}}}"#,

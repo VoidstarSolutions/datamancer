@@ -28,8 +28,7 @@ use datamancer::transport::{
     Iceoryx2HealthPublisher, ServicePrefix,
 };
 use datamancer::{
-    AssetClass, ClientSession, Datamancer, HealthView, Instrument, ProviderId, Scope, Session,
-    TapLog, traits::EventSink,
+    ClientSession, Datamancer, HealthView, Instrument, Scope, Session, TapLog, traits::EventSink,
 };
 // Named only by the unix `open-client` arm.
 #[cfg(not(windows))]
@@ -186,10 +185,9 @@ impl ClientEntry {
         session: &ClientSession,
         spec: &SubscriptionSpec,
     ) -> Refused<InFlight<datamancer::Subscribed>> {
-        let instrument = spec_instrument(spec);
         self.in_flight(session.queue_subscribe(
-            instrument,
-            spec.kind.into(),
+            spec.instrument.clone(),
+            spec.kind,
             spec.scope,
             crate::config::persistence_options(spec.persistence),
         ))
@@ -202,12 +200,7 @@ impl ClientEntry {
         session: &ClientSession,
         spec: datamancer_client::spec::UnsubscribeSpec,
     ) -> Refused<InFlight<()>> {
-        let instrument = Instrument::new(
-            ProviderId::new(spec.provider),
-            spec.asset_class.into(),
-            spec.symbol,
-        );
-        self.in_flight(session.queue_unsubscribe(instrument, spec.kind.into()))
+        self.in_flight(session.queue_unsubscribe(spec.instrument, spec.kind))
     }
 
     /// The command the session took, or the refusal if it took none.
@@ -570,8 +563,8 @@ async fn open_anchor(
 ) -> Result<Option<Session>> {
     let opened = dm
         .session(
-            startup.instrument(),
-            startup.kind.into(),
+            startup.instrument.clone(),
+            startup.kind,
             Scope::Live(startup.resolve_scope()?),
             crate::config::persistence_options(startup.persistence),
         )
@@ -581,14 +574,14 @@ async fn open_anchor(
         Err(datamancer::Error::ProviderDisabled { provider }) => {
             tracing::warn!(
                 %provider,
-                symbol = %startup.symbol,
+                symbol = %startup.instrument.symbol(),
                 kind = ?startup.kind,
                 "skipping always_on startup session: its provider is disabled; restart after enabling it"
             );
             Ok(None)
         }
         Err(error @ datamancer::Error::BackfillFromNotInPast { .. }) => Err(
-            DaemonError::ConfigInvalid(format!("startup_session {}: {error}", startup.symbol)),
+            DaemonError::ConfigInvalid(format!("startup_session {}: {error}", startup.instrument)),
         ),
         Err(error) => Err(error.into()),
     }
@@ -666,13 +659,13 @@ impl Server {
         for s in &startup_sessions {
             if !s.always_on {
                 tracing::debug!(
-                    symbol = %s.symbol,
+                    symbol = %s.instrument.symbol(),
                     "startup_session is refcount-driven (always_on=false); deferring to first client"
                 );
                 continue;
             }
             if let Some(session) = open_anchor(&dm, s).await? {
-                tracing::info!(symbol = %s.symbol, "anchored always_on startup session");
+                tracing::info!(symbol = %s.instrument.symbol(), "anchored always_on startup session");
                 anchors.push(session);
             }
         }
@@ -1252,8 +1245,7 @@ impl Server {
             // arm only exists for match exhaustiveness / defense in depth —
             // it should be unreachable in normal operation.
             Request::Instruments { provider } => {
-                let filter = provider.map(ProviderId::new);
-                match self.dm.instrument_catalog(filter.as_ref()).await {
+                match self.dm.instrument_catalog(provider.as_ref()).await {
                     Ok(catalog) => Reply::instruments(catalog),
                     Err(e) => reply_from_library_error(&e),
                 }
@@ -1263,8 +1255,8 @@ impl Server {
             // actor). This arm only exists for match exhaustiveness /
             // defense in depth — it should be unreachable in normal
             // operation.
-            Request::Capabilities { provider, symbols } => {
-                dispatch_capabilities(&self.dm, &provider, &symbols).await
+            Request::Capabilities { instruments } => {
+                dispatch_capabilities(&self.dm, &instruments).await
             }
             // Dispatched off-actor in `handle_connection` (blocking store I/O
             // behind `spawn_blocking`, peer-cred gated there — the gate needs
@@ -1455,14 +1447,14 @@ impl Server {
         {
             return reply;
         }
-        let instrument = query_instrument(&spec);
+        let instrument = spec.instrument.clone();
         let scope = Scope::Historical {
             from: spec.from,
             to: spec.to,
         };
         let session = match self
             .dm
-            .session(instrument, spec.kind.into(), scope, self.query_persistence)
+            .session(instrument, spec.kind, scope, self.query_persistence)
             .await
         {
             Ok(session) => session,
@@ -1790,26 +1782,6 @@ fn answer_from_task<T: Send + 'static>(
     }
 }
 
-/// The instrument for a subscription spec.
-fn spec_instrument(spec: &SubscriptionSpec) -> Instrument {
-    Instrument::new(
-        ProviderId::new(spec.provider.clone()),
-        spec.asset_class.into(),
-        spec.symbol.clone(),
-    )
-}
-
-/// The `Instrument` a query names. Mirrors `spec_instrument` for queries.
-/// Unix/macOS only — its sole non-test caller is the unix `open_query`.
-#[cfg(not(windows))]
-fn query_instrument(spec: &QuerySpec) -> Instrument {
-    Instrument::new(
-        ProviderId::new(spec.provider.clone()),
-        spec.asset_class.into(),
-        spec.symbol.clone(),
-    )
-}
-
 /// Validate an `open-query` request *before* any session or sink is
 /// allocated: the range must not be inverted, and the concurrent-query cap
 /// must not already be met. `Some(reply)` means reject with that reply;
@@ -1850,64 +1822,44 @@ fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<
                 codes::BAD_REQUEST,
                 format!(
                     "open-client subscription {} is not live; subscribe after opening to backfill",
-                    spec.symbol
+                    spec.instrument.symbol()
                 ),
             )
         })
 }
 
-/// Reject a control request that carries unknown JSON keys, at its top level
-/// or in an `open-client` `subscriptions` element. `serde`'s
-/// `deny_unknown_fields` cannot cover `Request` directly (it is an
-/// internally-tagged enum, and `Subscribe` `#[serde(flatten)]`s its spec — both
-/// disable the attribute), so compare the input object's keys against the keys
-/// the parsed request round-trips to. Any input key absent from the canonical
-/// form was silently ignored and is reported as an error.
+/// Reject a control request that carries unknown JSON keys at its top level.
+/// `serde`'s `deny_unknown_fields` cannot cover `Request` (it is an
+/// internally-tagged enum, which disables the attribute), so compare the
+/// input object's keys against the keys the parsed request round-trips to.
+/// Any input key absent from the canonical form was silently ignored and is
+/// reported as an error. A request that flattens a spec needs no comparison:
+/// the spec refuses every key left over while decoding
+/// ([`datamancer_client::spec::NoOtherKeys`]), as does each `open-client`
+/// subscriptions element.
 fn reject_unknown_keys(line: &str, request: &Request) -> std::result::Result<(), String> {
+    if matches!(
+        request,
+        Request::Subscribe { .. } | Request::Unsubscribe { .. } | Request::OpenQuery { .. }
+    ) {
+        return Ok(());
+    }
+    reject_keys_not_round_tripped(line, request)
+}
+
+/// The first key of the JSON object `line` that `parsed` (what `line`
+/// decoded to) does not write back, as an error.
+pub(crate) fn reject_keys_not_round_tripped(
+    line: &str,
+    parsed: &impl serde::Serialize,
+) -> std::result::Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_str(line).map_err(|e| format!("invalid request: {e}"))?;
-    let canonical = serde_json::to_value(request).map_err(|e| format!("invalid request: {e}"))?;
-    reject_unknown_object_keys(
-        &input,
-        &canonical,
-        matches!(request, Request::Subscribe { .. }),
-    )?;
-    if let Request::OpenClient { subscriptions, .. } = request
-        && let Some(elements) = input.get("subscriptions").and_then(|v| v.as_array())
+    let canonical = serde_json::to_value(parsed).map_err(|e| format!("invalid request: {e}"))?;
+    if let (Some(input), Some(canonical)) = (input.as_object(), canonical.as_object())
+        && let Some(key) = input.keys().find(|key| !canonical.contains_key(*key))
     {
-        for (element, spec) in elements.iter().zip(subscriptions) {
-            reject_spec_keys(element, spec)
-                .map_err(|detail| format!("subscriptions element {}: {detail}", spec.symbol))?;
-        }
-    }
-    Ok(())
-}
-
-/// Reject a JSON object that carries a key its parsed [`SubscriptionSpec`]
-/// does not declare.
-fn reject_spec_keys(
-    input: &serde_json::Value,
-    spec: &SubscriptionSpec,
-) -> std::result::Result<(), String> {
-    let canonical = serde_json::to_value(spec).map_err(|e| format!("invalid request: {e}"))?;
-    reject_unknown_object_keys(input, &canonical, true)
-}
-
-/// The first key of `input` that `canonical` lacks, as an error. With
-/// `spec`, the canonical form leaves out a `null` `backfill_from` and any
-/// `seed` but `false`, so neither is unknown.
-pub(crate) fn reject_unknown_object_keys(
-    input: &serde_json::Value,
-    canonical: &serde_json::Value,
-    spec: bool,
-) -> std::result::Result<(), String> {
-    if let (Some(input), Some(canonical)) = (input.as_object(), canonical.as_object()) {
-        for (key, value) in input {
-            let elided = spec && (key == "seed" || (key == "backfill_from" && value.is_null()));
-            if !elided && !canonical.contains_key(key) {
-                return Err(format!("unknown field `{key}`"));
-            }
-        }
+        return Err(format!("unknown field `{key}`"));
     }
     Ok(())
 }
@@ -2068,19 +2020,10 @@ async fn accept_loop(
     }
 }
 
-/// Look up per-instrument capabilities for a provider's symbols. Ungated
-/// (a read op, like `Instruments`); awaits live provider REST, hence
-/// dispatched off-actor.
-async fn dispatch_capabilities(dm: &Datamancer, provider: &str, symbols: &[String]) -> Reply {
-    let pid = ProviderId::new(provider.to_string());
-    // `capabilities` is keyed on symbol; the asset class here is a placeholder
-    // the provider overwrites with the authoritative class on the returned
-    // entry (see `Provider::capabilities`). Do not treat it as a real class.
-    let instruments: Vec<Instrument> = symbols
-        .iter()
-        .map(|s| Instrument::new(pid.clone(), AssetClass::Equity, s.clone()))
-        .collect();
-    match dm.instrument_capabilities(&pid, &instruments).await {
+/// Look up per-instrument capabilities. Ungated (a read op, like
+/// `Instruments`); awaits live provider REST, hence dispatched off-actor.
+async fn dispatch_capabilities(dm: &Datamancer, instruments: &[Instrument]) -> Reply {
+    match dm.instrument_capabilities(instruments).await {
         Ok(entries) => Reply::capabilities(entries),
         Err(e) => reply_from_library_error(&e),
     }
@@ -2435,13 +2378,12 @@ async fn serve_connection<R, W>(
                 if let Err(detail) = reject_unknown_keys(&line, &request) {
                     Reply::error(codes::BAD_REQUEST, detail)
                 } else if let Request::Instruments { provider } = &request {
-                    let filter = provider.clone().map(ProviderId::new);
-                    match dm.instrument_catalog(filter.as_ref()).await {
+                    match dm.instrument_catalog(provider.as_ref()).await {
                         Ok(catalog) => Reply::instruments(catalog),
                         Err(e) => reply_from_library_error(&e),
                     }
-                } else if let Request::Capabilities { provider, symbols } = &request {
-                    dispatch_capabilities(&dm, provider, symbols).await
+                } else if let Request::Capabilities { instruments } = &request {
+                    dispatch_capabilities(&dm, instruments).await
                 } else if matches!(
                     &request,
                     Request::SetCredentials { .. }
@@ -2750,7 +2692,7 @@ mod tests {
     #[ignore = "needs the iceoryx2 runtime"]
     async fn a_pump_waiting_on_a_stalled_reader_ends_when_aborted() {
         use datamancer::transport::DataSubscriber;
-        use datamancer::{Price, Quantity, Seq, Trade};
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
 
         let node = create_node().expect("node");
         let prefix = effective_service_prefix("pump-abort-test").expect("prefix");
@@ -2762,11 +2704,7 @@ mod tests {
             let released = Arc::downgrade(&sink);
             let events = futures::stream::iter((0_i64..).map(|ts| {
                 datamancer::MarketEvent::Trade(Trade {
-                    instrument: Instrument::new(
-                        ProviderId::from_static("fake"),
-                        AssetClass::Equity,
-                        "AAPL",
-                    ),
+                    instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
                     source_ts: Timestamp(ts),
                     rx_ts: Timestamp(ts),
                     seq: Seq(u64::try_from(ts).expect("non-negative")),
@@ -2936,10 +2874,9 @@ mod tests {
             reclaimed: false,
             ended: None,
         };
-        let spec: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"scripted","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
-        )
-        .expect("spec");
+        let spec: SubscriptionSpec =
+            serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec");
         let in_flight = entry
             .queue_subscribe(&session, &spec)
             .expect("the session takes the subscribe");
@@ -3079,7 +3016,8 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("creds.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, _sources) =
+            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
             Config::parse("").expect("empty config parses to defaults"),
             dir.path().join("config.toml"),
@@ -3151,7 +3089,8 @@ mod tests {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.join("creds.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &["alpaca"]);
+        let (hub, _sources) =
+            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) =
             crate::config_hub::ConfigHub::bootstrap(config.clone(), dir.join("config.toml"));
         Server {
@@ -3306,16 +3245,14 @@ mod tests {
         let anchors = r#"
 [[startup_session]]
 provider = "alpaca"
-asset_class = "equity"
 symbol = "AAPL"
 kind = "trade"
 always_on = true
 
 [[startup_session]]
 provider = "alpaca"
-asset_class = "crypto"
-symbol = "BTC/USD"
-kind = "trade"
+symbol = "AAPL"
+kind = "bar5m"
 always_on = true
 "#;
         let disabled = Config::parse(anchors).expect("a compiled provider with no section parses");
@@ -3341,6 +3278,129 @@ always_on = true
         }
     }
 
+    /// A `capabilities` symbol with outer whitespace fails the request's
+    /// decode on the connection, answered `bad_request` naming the symbol.
+    #[tokio::test]
+    async fn a_capabilities_symbol_with_outer_whitespace_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line =
+            r#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL "}]}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an untrimmed symbol is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST), "{reply:?}");
+        assert!(
+            reply
+                .message
+                .unwrap_or_default()
+                .contains("invalid symbol `AAPL `")
+        );
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_with_an_untrimmed_symbol_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL ","kind":"trade"}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an untrimmed symbol is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_carrying_asset_class_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("a subscribe with asset_class is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        let detail = reply.message.unwrap_or_default();
+        assert!(detail.contains("asset_class"), "{detail}");
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_naming_an_invalid_provider_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"Alpaca","symbol":"AAPL","kind":"trade"}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an invalid provider is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST));
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    /// The admin ops carry a typed provider id, so a malformed one fails the
+    /// request's decode and is answered `bad_request`, not `unknown_provider`.
+    #[tokio::test]
+    async fn a_set_credentials_naming_a_malformed_provider_is_bad_request() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(true);
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#;
+        c_write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("a malformed provider is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code.as_deref(), Some(codes::BAD_REQUEST), "{reply:?}");
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
     #[tokio::test]
     async fn serve_connection_answers_a_disagreeing_scope_pair_bad_request() {
         let (client, task, mut cmd_rx, _dir) = spawn_connection(true);
@@ -3362,7 +3422,7 @@ always_on = true
             ),
         ] {
             let line = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade",{fields}}}"#
+                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade",{fields}}}"#
             );
             c_write
                 .write_all(format!("{line}\n").as_bytes())
@@ -3623,7 +3683,7 @@ always_on = true
     #[cfg(not(windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_close_cut_off_by_the_limit_still_drops_the_sink_before_the_connection() {
-        use datamancer::{Price, Quantity, Seq, Trade};
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
 
         let published = Arc::new(AtomicBool::new(false));
         let sink: Arc<dyn EventSink> = Arc::new(SlowPublishSink {
@@ -3634,11 +3694,7 @@ always_on = true
         // One event, then the stream stays open: the pump is mid-publish
         // when the drain's limit cuts the close off.
         let events = futures::stream::iter([datamancer::MarketEvent::Trade(Trade {
-            instrument: Instrument::new(
-                ProviderId::from_static("fake"),
-                AssetClass::Equity,
-                "AAPL",
-            ),
+            instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(1),
             seq: Seq(1),
@@ -3793,7 +3849,7 @@ always_on = true
             (
                 "clear-credentials",
                 Request::ClearCredentials {
-                    provider: "alpaca".to_string(),
+                    provider: datamancer::providers::alpaca::PROVIDER_ID,
                 },
             ),
             ("shutdown", Request::Shutdown),
@@ -3840,6 +3896,14 @@ always_on = true
         );
     }
 
+    /// Read a control line as the connection loop does: decode, then refuse
+    /// an unknown top-level key.
+    fn read_request(line: &str) -> std::result::Result<Request, String> {
+        let request: Request = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        reject_unknown_keys(line, &request)?;
+        Ok(request)
+    }
+
     #[test]
     fn reject_unknown_keys_accepts_omitted_settings_on_configure_provider() {
         let line = r#"{"op":"configure-provider","provider":"alpaca"}"#;
@@ -3853,10 +3917,9 @@ always_on = true
     #[cfg(not(windows))]
     #[test]
     fn an_initial_subscription_that_is_not_live_is_refused() {
-        let live: SubscriptionSpec = serde_json::from_str(
-            r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#,
-        )
-        .expect("parse");
+        let live: SubscriptionSpec =
+            serde_json::from_str(r#"{"provider":"alpaca","symbol":"AAPL","kind":"trade"}"#)
+                .expect("parse");
         let unseeded = live.clone().without_seed();
         assert!(validate_initial_subscriptions(&[live.clone(), unseeded]).is_none());
 
@@ -3867,22 +3930,21 @@ always_on = true
 
     #[test]
     fn reject_unknown_keys_accepts_a_live_backfill_frame() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":7}"#;
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":7}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         assert!(reject_unknown_keys(line, &request).is_ok());
     }
 
     #[test]
     fn reject_unknown_keys_reads_a_null_backfill_from_as_absent() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","backfill_from":null}"#;
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","backfill_from":null}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         assert!(
             reject_unknown_keys(line, &request).is_ok(),
             "`backfill_from: null` is the absent form, not an unknown field"
         );
-        let bogus = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","backfill_from":null,"bogus":1}"#;
-        let request: Request = serde_json::from_str(bogus).expect("parse");
-        assert!(reject_unknown_keys(bogus, &request).is_err());
+        let bogus = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","backfill_from":null,"bogus":1}"#;
+        assert!(read_request(bogus).is_err());
     }
 
     #[test]
@@ -3891,10 +3953,9 @@ always_on = true
             r#"{"op":"ping","bogus":null}"#,
             r#"{"op":"ping","backfill_from":null}"#,
             r#"{"op":"configure-provider","provider":"alpaca","acount_type":null}"#,
-            r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","backfil_from":null}"#,
+            r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","backfil_from":null}"#,
         ] {
-            let request: Request = serde_json::from_str(line).expect("parse");
-            assert!(reject_unknown_keys(line, &request).is_err(), "{line}");
+            assert!(read_request(line).is_err(), "{line}");
         }
     }
 
@@ -3902,7 +3963,7 @@ always_on = true
     fn reject_unknown_keys_accepts_seed_under_live_in_every_spelling() {
         for seed in ["true", "false", "null"] {
             let line = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","scope":"live","seed":{seed}}}"#
+                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":{seed}}}"#
             );
             let request: Request = serde_json::from_str(&line).expect("parse");
             assert!(reject_unknown_keys(&line, &request).is_ok(), "{line}");
@@ -3911,8 +3972,7 @@ always_on = true
 
     #[test]
     fn an_unknown_key_in_a_subscriptions_element_is_refused() {
-        let element =
-            r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade""#;
+        let element = r#"{"provider":"alpaca","symbol":"AAPL","kind":"trade""#;
         for (extra, ok) in [
             ("", true),
             (r#","seed":true"#, true),
@@ -3923,8 +3983,7 @@ always_on = true
             let line = format!(
                 r#"{{"op":"open-client","client":"exec-1","subscriptions":[{element}}},{element}{extra}}}]}}"#
             );
-            let request: Request = serde_json::from_str(&line).expect("parse");
-            let result = reject_unknown_keys(&line, &request);
+            let result = read_request(&line);
             assert_eq!(result.is_ok(), ok, "{line}: {result:?}");
         }
     }
@@ -3977,34 +4036,33 @@ always_on = true
 
     #[test]
     fn open_query_frame_round_trips_through_unknown_key_rejection() {
-        let line = r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#;
+        let line = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         assert!(reject_unknown_keys(line, &request).is_ok());
     }
 
     #[test]
     fn open_query_rejects_an_unknown_top_level_key() {
-        let line = r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1,"to":2,"persistence":"cached"}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
+        let line = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1,"to":2,"persistence":"cached"}"#;
         assert!(
-            reject_unknown_keys(line, &request).is_err(),
+            read_request(line).is_err(),
             "queries carry no persistence selector; it must be rejected, not ignored"
         );
     }
 
-    // `query_instrument` is unix/macOS only (see its definition); Windows has
-    // no `open_query` arm that calls it.
-    #[cfg(not(windows))]
     #[test]
-    fn query_instrument_maps_the_wire_tuple() {
+    fn a_query_spec_parses_to_its_instrument_and_kind() {
         let spec: QuerySpec = serde_json::from_str(
-            r#"{"provider":"alpaca","asset_class":"crypto","symbol":"BTC/USD","kind":"bar1d","from":1,"to":2}"#,
+            r#"{"provider":"alpaca","symbol":"BTC/USD","kind":"bar1d","from":1,"to":2}"#,
         )
         .expect("parse");
-        let instrument = query_instrument(&spec);
+        let instrument = &spec.instrument;
+        assert_eq!(
+            spec.kind,
+            datamancer::EventKind::Bar(datamancer::BarInterval::OneDay)
+        );
         assert_eq!(instrument.symbol(), "BTC/USD");
         assert_eq!(instrument.provider().as_str(), "alpaca");
-        assert_eq!(instrument.asset_class(), AssetClass::Crypto);
     }
 
     // `validate_query_open` is unix/macOS only (see its definition); Windows

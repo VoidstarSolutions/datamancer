@@ -14,9 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
-    AssetClass, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
-    MarketDataState, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope,
-    Seq, Subscribed, Timestamp, Trade,
+    ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope, MarketDataState,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq, Subscribed,
+    Timestamp, Trade,
 };
 use datamancer_core::{
     CacheCoverage, CacheKey, HistoricalCache, HistoryRequest, ReplaySource, TapLog,
@@ -52,7 +52,7 @@ struct Shared {
 }
 
 struct FakeProvider {
-    id: String,
+    id: ProviderId,
     shared: Arc<Mutex<Shared>>,
     /// When false, suppress `ProviderConnected` / `SubscriptionChanged` so a
     /// test can reason about a data-only stream.
@@ -70,13 +70,13 @@ struct Ctrl {
 }
 
 impl FakeProvider {
-    fn new(id: &str, chatty: bool) -> (Arc<Self>, Ctrl) {
+    fn new(id: &'static str, chatty: bool) -> (Arc<Self>, Ctrl) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let live_starts = Arc::new(AtomicUsize::new(0));
         let unsubscribes = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(Self {
-            id: id.to_string(),
+            id: ProviderId::from_static(id),
             shared: shared.clone(),
             chatty,
             live_starts: live_starts.clone(),
@@ -141,8 +141,8 @@ impl Ctrl {
 
 #[async_trait]
 impl Provider for FakeProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -162,7 +162,6 @@ impl Provider for FakeProvider {
                 .await;
         }
         Ok(Box::new(FakeLiveHandle {
-            id: self.id.clone(),
             shared: self.shared.clone(),
             sink,
             chatty: self.chatty,
@@ -213,7 +212,6 @@ impl Provider for FakeProvider {
 }
 
 struct FakeLiveHandle {
-    id: String,
     shared: Arc<Mutex<Shared>>,
     sink: mpsc::Sender<MarketEvent>,
     chatty: bool,
@@ -244,7 +242,6 @@ impl LiveHandle for FakeLiveHandle {
                     rx_ts: Timestamp(0),
                     seq: Seq(0),
                     kind: ControlKind::SubscriptionChanged {
-                        provider: self.id.clone(),
                         instrument,
                         kind,
                         active: true,
@@ -278,7 +275,7 @@ impl LiveHandle for FakeLiveHandle {
 // ---------------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn trade(symbol: &str, ts: i64) -> MarketEvent {
@@ -492,7 +489,7 @@ async fn a_resubscribe_gives_up_on_an_old_session_that_never_finishes() {
         .await;
 
     assert!(
-        matches!(&stalled, Err(datamancer::Error::Provider { provider, .. }) if provider == "fake"),
+        matches!(&stalled, Err(datamancer::Error::Provider { provider, .. }) if provider.as_str() == "fake"),
         "{stalled:?}"
     );
     assert_eq!(started.elapsed(), Duration::from_secs(30));
@@ -1327,7 +1324,7 @@ fn provider_control(kind: ControlKind, rx_ts: i64) -> MarketEvent {
 
 /// A fan-out error from the fake provider; each copy is a clone of it.
 fn fanout(message: &str) -> ControlKind {
-    ControlKind::fanout_error("fake", message)
+    ControlKind::fanout_error(ProviderId::from_static("fake"), message)
 }
 
 /// One copy of the fan-out error `kind`.
@@ -1338,7 +1335,7 @@ fn fanout_error(kind: &ControlKind, rx_ts: i64) -> MarketEvent {
 /// An error about the one subscription it arrives on.
 fn subscription_error(symbol: &str, message: &str, rx_ts: i64) -> MarketEvent {
     provider_control(
-        ControlKind::subscription_error("fake", inst(symbol), EventKind::Trade, message),
+        ControlKind::subscription_error(inst(symbol), EventKind::Trade, message),
         rx_ts,
     )
 }
@@ -1347,7 +1344,7 @@ fn subscription_error(symbol: &str, message: &str, rx_ts: i64) -> MarketEvent {
 fn connected(rx_ts: i64) -> MarketEvent {
     provider_control(
         ControlKind::ProviderConnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
         },
         rx_ts,
     )
@@ -1357,7 +1354,7 @@ fn connected(rx_ts: i64) -> MarketEvent {
 fn disconnected(rx_ts: i64) -> MarketEvent {
     provider_control(
         ControlKind::ProviderDisconnected {
-            provider: "fake".to_string(),
+            provider: ProviderId::from_static("fake"),
             reason: "reset".to_string(),
             cause: datamancer::DisconnectCause::Error,
         },
@@ -1617,7 +1614,6 @@ async fn a_late_joiner_is_replayed_the_data_state_then_the_subscription_state() 
     ctrl.push(
         "AAPL",
         control(ControlKind::SubscriptionChanged {
-            provider: "fake".to_string(),
             instrument: inst("AAPL"),
             kind: EventKind::Trade,
             active: true,
@@ -2218,7 +2214,7 @@ async fn a_refused_disconnect_arrives_when_the_reader_drains() {
             rx_ts: Timestamp(10_001),
             seq: Seq(0),
             kind: ControlKind::ProviderDisconnected {
-                provider: "fake".to_string(),
+                provider: ProviderId::from_static("fake"),
                 reason: "reset".to_string(),
                 cause: datamancer_core::DisconnectCause::Error,
             },

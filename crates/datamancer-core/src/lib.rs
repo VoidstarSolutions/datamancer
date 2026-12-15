@@ -24,9 +24,10 @@ mod price;
 mod quantity;
 mod snapshot;
 mod subscription;
+mod text_serde;
 pub mod traits;
 
-pub use adjustment::Adjustment;
+pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use credentials::ProviderCredentials;
 pub use decimal::ParseDecimalError;
@@ -34,14 +35,15 @@ pub use error::{Error, Result};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
     GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
-    UnknownBarInterval, UnknownEventKind,
+    UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ProviderHealth, ProviderState, StreamHealth,
 };
 pub use instrument::{
     AssetClass, DataNote, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
-    InvalidProviderId, ProviderId, ProviderNotes, UnknownAssetClass,
+    InstrumentMetadata, InvalidProviderId, InvalidSymbol, ParseInstrumentError, ProviderId,
+    ProviderNotes, UnknownAssetClass,
 };
 pub use price::Price;
 pub use quantity::Quantity;

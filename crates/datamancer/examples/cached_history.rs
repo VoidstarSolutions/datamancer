@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument,
-    LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq,
-    Session, Timestamp,
+    Bar, BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq, Session,
+    Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -64,8 +64,8 @@ impl SyntheticProvider {
 
 #[async_trait]
 impl Provider for SyntheticProvider {
-    fn id(&self) -> &str {
-        PROVIDER
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static(PROVIDER)
     }
 
     // History only: `start_live` below rejects outright, so advertising the live
@@ -76,7 +76,7 @@ impl Provider for SyntheticProvider {
 
     async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
         Err(datamancer::Error::Provider {
-            provider: PROVIDER.to_string(),
+            provider: ProviderId::from_static(PROVIDER),
             message: "synthetic provider is historical-only".to_string(),
         })
     }
@@ -101,11 +101,7 @@ impl Provider for SyntheticProvider {
 }
 
 fn instrument(symbol: &str) -> Instrument {
-    Instrument::new(
-        ProviderId::from_static(PROVIDER),
-        AssetClass::Equity,
-        symbol,
-    )
+    Instrument::new(ProviderId::from_static(PROVIDER), symbol).expect("a well-formed symbol")
 }
 
 async fn run_once(dm: &Datamancer, label: &str) -> usize {

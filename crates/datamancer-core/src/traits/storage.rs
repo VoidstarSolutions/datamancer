@@ -22,7 +22,7 @@ use crate::{
     adjustment::Adjustment,
     error::Result,
     event::{EventKind, GapSpan, MarketEvent, Seq, Timestamp},
-    instrument::{AssetClass, Instrument, ProviderId},
+    instrument::Instrument,
 };
 
 /// Append-only log of events received in a live session.
@@ -114,20 +114,13 @@ pub trait HistoricalCache: Send + Sync {
 }
 
 /// One enumerated cache key, as reported by [`HistoricalCache::catalog`].
-///
-/// Carries the *recoverable* identity components rather than a fabricated
-/// [`Instrument`]: the legacy cache row/coverage shapes do not all store
-/// `asset_class`, so a faithful instrument cannot always be reconstructed.
-/// Consumers needing a full `Instrument` rebuild it only when `asset_class` is
-/// `Some`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheCatalogEntry {
-    pub provider: ProviderId,
-    pub symbol: String,
-    /// `Some` only when the backend records it; `None` for rows written before
-    /// the catalog write-path change.
-    pub asset_class: Option<AssetClass>,
+    /// The cached instrument; serialized nested, as
+    /// `"instrument": {"provider": ..., "symbol": ...}`, like every other
+    /// snapshot type that names one.
+    pub instrument: Instrument,
     pub kind: EventKind,
     /// The adjustment the rows are *stored* under. Trades/quotes always store
     /// under [`Adjustment::Raw`] regardless of the requested mode; only bars
@@ -144,37 +137,26 @@ pub struct CacheCatalogEntry {
 
 impl CacheCatalogEntry {
     /// Construct an entry from its required identity + coverage components.
-    /// `asset_class` defaults to `None` and `est_bytes` to `None`; set them with
-    /// [`with_asset_class`](Self::with_asset_class) /
+    /// `est_bytes` defaults to `None`; set it with
     /// [`with_est_bytes`](Self::with_est_bytes). This constructor (rather than a
     /// struct literal) lets backend crates build entries while the type stays
     /// `#[non_exhaustive]` for forward-compatible field additions.
     #[must_use]
     pub fn new(
-        provider: ProviderId,
-        symbol: String,
+        instrument: Instrument,
         kind: EventKind,
         adjustment: Adjustment,
         segments: Vec<GapSpan>,
         event_count: u64,
     ) -> Self {
         Self {
-            provider,
-            symbol,
-            asset_class: None,
+            instrument,
             kind,
             adjustment,
             segments,
             event_count,
             est_bytes: None,
         }
-    }
-
-    /// Set the recovered asset class (`None` for legacy rows that did not record it).
-    #[must_use]
-    pub fn with_asset_class(mut self, asset_class: Option<AssetClass>) -> Self {
-        self.asset_class = asset_class;
-        self
     }
 
     /// Set the best-effort logical volume estimate.
@@ -234,10 +216,10 @@ pub struct ReplayRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetClass, CacheCatalogEntry, CacheKey, EventKind, GapSpan, HistoricalCache, ProviderId,
-        ReplaySource, Result, Timestamp,
+        CacheCatalogEntry, CacheKey, EventKind, GapSpan, HistoricalCache, Instrument, ReplaySource,
+        Result, Timestamp,
     };
-    use crate::{Adjustment, BarInterval, MarketEvent};
+    use crate::{Adjustment, BarInterval, MarketEvent, ProviderId};
     use async_trait::async_trait;
 
     struct BareCache;
@@ -263,23 +245,25 @@ mod tests {
 
     #[test]
     fn cache_catalog_entry_serde_round_trips() {
-        for asset_class in [None, Some(AssetClass::Equity)] {
-            let entry = CacheCatalogEntry {
-                provider: ProviderId::from_static("p"),
-                symbol: "AAPL".to_string(),
-                asset_class,
-                kind: EventKind::Bar(BarInterval::OneMinute),
-                adjustment: Adjustment::All,
-                segments: vec![GapSpan {
-                    from_source_ts: Timestamp(0),
-                    to_source_ts: Timestamp(100),
-                }],
-                event_count: 42,
-                est_bytes: Some(1024),
-            };
-            let json = serde_json::to_string(&entry).unwrap();
-            let back: CacheCatalogEntry = serde_json::from_str(&json).unwrap();
-            assert_eq!(entry, back);
-        }
+        let entry = CacheCatalogEntry::new(
+            Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
+            EventKind::Bar(BarInterval::OneMinute),
+            Adjustment::All,
+            vec![GapSpan {
+                from_source_ts: Timestamp(0),
+                to_source_ts: Timestamp(100),
+            }],
+            42,
+        )
+        .with_est_bytes(Some(1024));
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["instrument"],
+            serde_json::json!({"provider": "p", "symbol": "AAPL"})
+        );
+        assert!(json.get("provider").is_none(), "{json}");
+        assert!(json.get("symbol").is_none(), "{json}");
+        let back: CacheCatalogEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(entry, back);
     }
 }

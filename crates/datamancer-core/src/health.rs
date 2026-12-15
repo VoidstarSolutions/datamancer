@@ -203,7 +203,7 @@ pub struct LatencySummary {
 
 impl HealthView {
     /// Shape version of the current reduction.
-    pub const SCHEMA_VERSION: u32 = 3;
+    pub const SCHEMA_VERSION: u32 = 4;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
     /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
     /// does not affect `Stale`, which is judged on fault evidence alone.
@@ -320,9 +320,9 @@ fn fault_since(s: &AuthoritativeSessionSnapshot) -> Option<Timestamp> {
 mod tests {
     use super::{HealthView, Liveness, ProviderState};
     use crate::{
-        AssetClass, AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause,
-        EventKind, GapSpan, Instrument, ProviderId, ProviderSnapshot, ProviderSurfaces,
-        StreamConnection, SurfaceOutcome, SystemSnapshot, Timestamp,
+        AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, EventKind,
+        GapSpan, Instrument, ProviderId, ProviderSnapshot, ProviderSurfaces, StreamConnection,
+        SurfaceOutcome, SystemSnapshot, Timestamp,
     };
 
     fn provider_snapshot(state: ConnectionState, last_error: Option<&str>) -> ProviderSnapshot {
@@ -345,11 +345,7 @@ mod tests {
     }
 
     fn stream_snapshot(last_rx_ns: Option<i64>) -> AuthoritativeSessionSnapshot {
-        let inst = Instrument::new(
-            ProviderId::from_static("alpaca-crypto"),
-            AssetClass::Crypto,
-            "BTC/USD",
-        );
+        let inst = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
         AuthoritativeSessionSnapshot::new(inst, EventKind::Trade, 1, 2).with_timestamps(
             last_rx_ns.map(|n| Timestamp(n - 7)),
             last_rx_ns.map(Timestamp),
@@ -530,10 +526,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_3() {
+    fn schema_version_is_4() {
         let snap = snapshot(vec![], vec![], 0);
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        assert_eq!(view.schema_version, 3);
+        assert_eq!(view.schema_version, 4);
     }
 
     #[test]

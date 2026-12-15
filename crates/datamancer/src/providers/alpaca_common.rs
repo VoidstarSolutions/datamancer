@@ -7,13 +7,80 @@
 use std::future::Future;
 
 use datamancer_core::{
-    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Timestamp,
+    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, ProviderId,
+    Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::StreamErrorCode;
 
 use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream};
 use super::runtime::control_event;
+
+/// The instrument `symbol` names under `provider`, read from an Alpaca stream
+/// message, or `None`, with a warning naming the provider and the text, when
+/// it is not a symbol [`Instrument::new`] accepts. The caller skips that
+/// message, so one malformed symbol never spoils a whole stream.
+pub(super) fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Option<Instrument> {
+    match Instrument::new(provider.clone(), symbol) {
+        Ok(instrument) => Some(instrument),
+        Err(e) => {
+            tracing::warn!(%provider, symbol = ?symbol, error = %e,
+                "skipping a message whose symbol is refused");
+            None
+        }
+    }
+}
+
+/// A symbol with the shape of an Alpaca symbol: a stock symbol (`AAPL`,
+/// `BRK.B`) is one segment, a crypto pair (`BTC/USD`) two segments joined by
+/// one `/`, and every segment is non-empty, neither `.` nor `..`, and only
+/// ASCII capital letters, digits, `.` and `-`. Each feed takes only its own
+/// shape, so a pair is never sent to the stock feed nor a stock symbol to the
+/// crypto feed. Alpaca names every symbol in capitals and its stream answers
+/// in capitals, so a lowercase symbol would subscribe and then hear nothing;
+/// it is refused instead.
+///
+/// Every Alpaca request takes its symbol as this type, so none reaches a
+/// request unchecked. Alpaca's REST client puts some symbols into a URL path
+/// unencoded, and Alpaca's servers resolve a `..` segment even when it is
+/// percent-encoded, so an unchecked symbol could address another endpoint
+/// with the user's keys; the stream reads `*` as every symbol. A symbol that
+/// does not parse is served nothing: no live data, no history, no snapshot,
+/// no asset lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AlpacaSymbol<'a>(&'a str);
+
+impl<'a> AlpacaSymbol<'a> {
+    /// `symbol` as an Alpaca stock symbol, or `None` when it is not one
+    /// segment of Alpaca's shape.
+    pub(super) fn stock(symbol: &'a str) -> Option<Self> {
+        is_segment(symbol).then_some(Self(symbol))
+    }
+
+    /// `symbol` as an Alpaca crypto pair, or `None` when it is not two
+    /// segments of Alpaca's shape joined by one `/`.
+    pub(super) fn pair(symbol: &'a str) -> Option<Self> {
+        // A second `/` stays in the quote, which then fails the byte check.
+        let (base, quote) = symbol.split_once('/')?;
+        (is_segment(base) && is_segment(quote)).then_some(Self(symbol))
+    }
+
+    /// The symbol's text, for a request.
+    pub(super) const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+/// Whether `segment` is one segment of an Alpaca symbol: non-empty, neither
+/// `.` nor `..`, and only ASCII capital letters, digits, `.` and `-`.
+fn is_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
 
 /// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
 /// (before 1677 or after 2262) reads as the epoch, as it did under chrono.
@@ -268,7 +335,7 @@ pub(super) mod tests {
     use oxidized_alpaca::Error;
     use oxidized_alpaca::streaming::StreamError;
 
-    use super::{AlpacaStream, AlpacaSubs, AlpacaUpstream};
+    use super::{AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream};
     use crate::providers::hub::{SubscriptionSet, Upstream};
 
     /// A scripted streaming client: it takes every subscribe unless
@@ -368,6 +435,42 @@ pub(super) mod tests {
             .map(|events| events.expect("next_events succeeds"))
     }
 
+    /// Alpaca's streaming wildcard `*`, or any symbol that is not
+    /// Alpaca-shaped, is refused at routing as not served live, before
+    /// `provider` (built with no credentials) connects: a subscribe that
+    /// reached the hub would answer `Unauthenticated` instead.
+    pub(in crate::providers) async fn check_unshaped_live_symbols_refused(
+        provider: std::sync::Arc<dyn crate::Provider>,
+        provider_id: datamancer_core::ProviderId,
+    ) {
+        let dm = crate::Datamancer::builder()
+            .provider_arc(provider)
+            .build()
+            .expect("build");
+        for symbol in ["*", "../v2", "A B", "aapl", "btc/usd"] {
+            let err = dm
+                .client_session()
+                .subscribe(
+                    Instrument::from_static(provider_id.clone(), symbol),
+                    EventKind::Trade,
+                    datamancer_core::LiveScope::default(),
+                    crate::PersistenceOptions::none(),
+                )
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(
+                    err,
+                    crate::Error::UnsupportedEventKind {
+                        surface: datamancer_core::Surface::Live,
+                        ..
+                    }
+                ),
+                "{symbol}: {err:?}"
+            );
+        }
+    }
+
     /// The checks both providers run on an upstream they built, whose data
     /// for every pair is `state`, over a stream that has `data` waiting: an
     /// applied set's next events are one report per applied pair, before
@@ -426,5 +529,46 @@ pub(super) mod tests {
     fn envelope(code: u16) -> StreamError {
         serde_json::from_value(serde_json::json!({ "code": code, "msg": "refused" }))
             .expect("a streaming error envelope")
+    }
+
+    /// Alpaca names every symbol in capitals and its stream answers in
+    /// capitals, so a lowercase symbol would subscribe and then hear nothing.
+    #[test]
+    fn a_symbol_with_a_lowercase_letter_is_refused() {
+        for bad in ["aapl", "Aapl", "brk.b"] {
+            assert_eq!(AlpacaSymbol::stock(bad), None, "{bad} passed as a stock");
+        }
+        for bad in ["btc/usd", "BTC/usd", "btc/USD"] {
+            assert_eq!(AlpacaSymbol::pair(bad), None, "{bad} passed as a pair");
+        }
+    }
+
+    #[test]
+    fn only_an_alpaca_shaped_symbol_passes_the_check() {
+        for ok in ["AAPL", "BRK.B", "BF-B"] {
+            assert_eq!(AlpacaSymbol::stock(ok).map(AlpacaSymbol::as_str), Some(ok));
+            assert_eq!(AlpacaSymbol::pair(ok), None, "{ok} passed as a pair");
+        }
+        for ok in ["BTC/USD", "ETH/BTC"] {
+            assert_eq!(AlpacaSymbol::pair(ok).map(AlpacaSymbol::as_str), Some(ok));
+            assert_eq!(AlpacaSymbol::stock(ok), None, "{ok} passed as a stock");
+        }
+        for bad in [
+            "../account",
+            "AAPL/../../account",
+            ".",
+            "..",
+            "AAPL/",
+            "/USD",
+            "A/B/C",
+            "AAPL?x=1",
+            "AAPL#x",
+            "A%2F..",
+            "AAPL USD",
+            "",
+        ] {
+            assert_eq!(AlpacaSymbol::stock(bad), None, "{bad} passed as a stock");
+            assert_eq!(AlpacaSymbol::pair(bad), None, "{bad} passed as a pair");
+        }
     }
 }

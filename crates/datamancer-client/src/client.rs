@@ -2,7 +2,8 @@
 //! transport chosen at compile time.
 
 use datamancer_core::{
-    InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
+    Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
+    SystemSnapshot,
 };
 use futures::Stream;
 
@@ -21,8 +22,14 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   [`crate::codes`] strings — identical across transports.
 /// - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
 ///   in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
-///   consumer is disconnected — the stream ends. A stream that ends after a
-///   `SessionClosing` control closed gracefully; one that ends without it
+///   consumer is disconnected — the stream ends — and on an event frame of a
+///   known `type` that the client cannot decode, or a text that is not JSON,
+///   the client closes the connection: the stream ends, pending and later
+///   control calls fail, and the daemon drops the client's subscriptions.
+///   A frame of a `type` the client does not know (one
+///   a newer server added) is skipped, and its `seq` slot reads as a hole,
+///   as the WS wire's `WS_SUBPROTOCOL` documents. A stream that ends after
+///   a `SessionClosing` control closed gracefully; one that ends without it
 ///   lost its connection. Reconnect policy is the consumer's choice.
 /// - Connection-scoped provider controls are suppressed from the stream;
 ///   read connectivity from [`Client::snapshot`].
@@ -89,11 +96,19 @@ pub trait Client: Sized + Send {
         provider: Option<&ProviderId>,
     ) -> impl Future<Output = Result<InstrumentCatalog, ClientError<Self::Error>>> + Send;
 
-    /// On-demand per-instrument capabilities for a named provider's symbols.
+    /// On-demand per-instrument capabilities for `instruments`, each asked
+    /// of its own provider: one [`InstrumentEntry`] per instrument, in input
+    /// order. An instrument its provider does not resolve comes back as
+    /// asked, with no asset class and no capabilities.
+    ///
+    /// The lookup is fail-fast: a provider that is unknown or disabled, or
+    /// whose lookup fails, fails the whole request with its stable code. A
+    /// disabled provider is never asked. An unknown provider anywhere in the
+    /// request wins, then a disabled one anywhere, then the first failing
+    /// lookup in input order.
     fn capabilities(
         &mut self,
-        provider: &ProviderId,
-        symbols: &[String],
+        instruments: &[Instrument],
     ) -> impl Future<Output = Result<Vec<InstrumentEntry>, ClientError<Self::Error>>> + Send;
 
     /// Graceful close: the daemon emits a terminal `SessionClosing` on the
@@ -161,7 +176,8 @@ mod tests {
     use crate::error::ClientError;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{
-        InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed, SystemSnapshot,
+        Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
+        SystemSnapshot,
     };
     use futures::stream::{self, Empty};
 
@@ -207,8 +223,7 @@ mod tests {
         }
         async fn capabilities(
             &mut self,
-            _provider: &ProviderId,
-            _symbols: &[String],
+            _instruments: &[Instrument],
         ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
             Ok(Vec::new())
         }
@@ -263,7 +278,7 @@ mod tests {
         match client
             .unsubscribe(
                 &serde_json::from_str::<UnsubscribeSpec>(
-                    r#"{"provider":"p","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+                    r#"{"provider":"p","symbol":"BTC/USD","kind":"trade"}"#,
                 )
                 .unwrap(),
             )
@@ -283,7 +298,7 @@ mod tests {
     #[tokio::test]
     async fn query_reports_unsupported_transport_code() {
         let spec: QuerySpec = serde_json::from_str(
-            r#"{"provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#,
+            r#"{"provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#,
         )
         .expect("parse");
         let mut client = FakeClient;

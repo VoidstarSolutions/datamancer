@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use datamancer_core::{AssetClass, BarInterval, Error, EventKind, Result};
+use datamancer_core::{BarInterval, Error, EventKind, Result};
 
 /// Bounded busy-retry budget: writes are serialized by design, so `Busy`
 /// here is unexpected; retry briefly, then fail loudly.
@@ -212,59 +212,14 @@ pub(crate) const ALL_KINDS: [EventKind; 8] = [
     EventKind::Bar(BarInterval::OneDay),
 ];
 
-/// Stable on-disk tag for an asset class. `AssetClass` is `#[non_exhaustive]`,
-/// so the wildcard is mandatory — but a new variant tagged `"unknown"` would
-/// not round-trip through [`asset_class_from_tag`]. Writers refuse to persist
-/// an `"unknown"` class rather than store an unreadable row. **Adding an
-/// `AssetClass` variant requires updating this function and
-/// [`asset_class_from_tag`] in lockstep.**
-pub(crate) fn asset_class_tag(asset: AssetClass) -> &'static str {
-    match asset {
-        AssetClass::Equity => "equity",
-        AssetClass::Etf => "etf",
-        AssetClass::Crypto => "crypto",
-        AssetClass::Future => "future",
-        _ => "unknown",
-    }
-}
-
-/// Inverse of [`asset_class_tag`]. Returns `None` for an unrecognized tag;
-/// keep the two in lockstep when adding an `AssetClass` variant.
-pub(crate) fn asset_class_from_tag(tag: &str) -> Option<AssetClass> {
-    Some(match tag {
-        "equity" => AssetClass::Equity,
-        "etf" => AssetClass::Etf,
-        "crypto" => AssetClass::Crypto,
-        "future" => AssetClass::Future,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DbLocation, asset_class_from_tag, asset_class_tag, connect, execute_retry, open_database,
-        preflight_user_version, query_rows, stamp_user_version,
+        DbLocation, connect, execute_retry, open_database, preflight_user_version, query_rows,
+        stamp_user_version,
     };
-    use datamancer_core::AssetClass;
 
     fn assert_send_sync<T: Send + Sync>() {}
-
-    /// Every asset class round-trips through its stored tag, `Future`
-    /// included, and none is stored as the unknown tag.
-    #[test]
-    fn every_asset_class_round_trips_through_its_tag() {
-        for asset in [
-            AssetClass::Equity,
-            AssetClass::Etf,
-            AssetClass::Crypto,
-            AssetClass::Future,
-        ] {
-            let tag = asset_class_tag(asset);
-            assert_ne!(tag, "unknown", "{asset:?}");
-            assert_eq!(asset_class_from_tag(tag), Some(asset), "{asset:?}");
-        }
-    }
 
     /// The whole design holds handles across `.await` in spawned tasks; if
     /// this stops compiling the single-writer layout needs rethinking, not an

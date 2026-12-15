@@ -2,7 +2,7 @@
 //! view of the backfill seam, over the same-host iceoryx2 transport.
 //!
 //! Connects to an **already-running** daemon's control socket, subscribes one
-//! `(provider, asset_class, symbol, kind)` with `scope: live_backfill` and
+//! `(provider, symbol, kind)` with `scope: live_backfill` and
 //! `backfill_from = now - lookback`, and prints what arrives: each event
 //! compactly, tagged `hist` or `LIVE` by its `source_ts` against the time the
 //! daemon's reply arrived, every in-band control, every `seq` hole as it is
@@ -18,12 +18,11 @@
 //!
 //! # terminal 2 — this tape (every argument is positional and optional)
 //! cargo run -p datamancer-client --features iceoryx2 --example backfill_tape -- \
-//!     /path/to/control.sock alpaca equity AAPL trade 90 25
+//!     /path/to/control.sock alpaca AAPL trade 90 25
 //! ```
 //!
 //! Arguments, in order: the control socket path (default: the platform's
-//! well-known endpoint), provider id (`alpaca`), asset class (`equity`,
-//! `crypto` or `future`), symbol (`AAPL`), event kind (`trade`, `quote`, `bar1s`,
+//! well-known endpoint), provider id (`alpaca`), symbol (`AAPL`), event kind (`trade`, `quote`, `bar1s`,
 //! `bar1m`, `bar5m`, `bar15m`, `bar1h`, `bar1d`), lookback in seconds (`90`)
 //! and run time in seconds (`25`). A lookback past the daemon's
 //! `max_backfill_days` is refused as `backfill_too_old`.
@@ -65,8 +64,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datamancer_client::Client;
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
-use datamancer_client::spec::{AssetClassCfg, EventKindCfg, SubscriptionSpec};
-use datamancer_core::{ControlKind, Instrument, MarketEvent, Seq, Subscribed, Timestamp};
+use datamancer_client::spec::SubscriptionSpec;
+use datamancer_core::{
+    ControlKind, EventKind, Instrument, MarketEvent, ProviderId, Seq, Subscribed, Timestamp,
+};
 use futures::StreamExt as _;
 
 /// How many history and how many live events to print before going quiet
@@ -80,13 +81,13 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse()?;
 
-    let (mut client, mut events) = Iceoryx2Client::connect(Iceoryx2Config {
-        control_socket: args.socket.clone(),
-        client_name: format!("backfill-tape-{}", std::process::id()),
-        poll_interval: Duration::from_millis(5),
-        event_buffer: 65_536,
-    })
-    .await?;
+    let mut config = Iceoryx2Config::new(
+        args.socket.clone(),
+        format!("backfill-tape-{}", std::process::id()),
+    );
+    config.poll_interval = Duration::from_millis(5);
+    config.event_buffer = 65_536;
+    let (mut client, mut events) = Iceoryx2Client::connect(config).await?;
 
     let requested_at = wall_clock_ns();
     let from = args
@@ -95,19 +96,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|ns| requested_at.checked_sub(ns))
         .map(Timestamp)
         .ok_or_else(|| format!("lookback of {} s is out of range\n{USAGE}", args.lookback_s))?;
-    let instrument = Instrument::new(
-        args.provider.clone(),
-        args.asset_class.into(),
-        args.symbol.as_str(),
-    );
-    let spec = SubscriptionSpec::new(&instrument, args.kind.into())?.with_backfill_from(from);
+    let instrument = Instrument::new(args.provider.parse::<ProviderId>()?, args.symbol.as_str())?;
+    let spec = SubscriptionSpec::new(instrument, args.kind).with_backfill_from(from);
     let started = Instant::now();
     let subscribed = client.subscribe(&spec).await?;
     let replied_at = wall_clock_ns();
     println!(
-        "subscribed {} {:?} {} {:?}: {subscribed:?} (asked {}) reply in {:.3?}",
+        "subscribed {} {} {}: {subscribed:?} (asked {}) reply in {:.3?}",
         args.provider,
-        args.asset_class,
         args.symbol,
         args.kind,
         from.0,
@@ -203,17 +199,14 @@ impl Tape {
             MarketEvent::Trade(t) => (
                 t.seq,
                 t.source_ts,
-                format!("price={:.4} size={}", t.price.to_f64(), t.size.to_f64()),
+                format!("price={:.4} size={}", t.price, t.size),
             ),
             MarketEvent::Quote(q) => (
                 q.seq,
                 q.source_ts,
                 format!(
                     "bid={:.4}x{} ask={:.4}x{}",
-                    q.bid.to_f64(),
-                    q.bid_size.to_f64(),
-                    q.ask.to_f64(),
-                    q.ask_size.to_f64()
+                    q.bid, q.bid_size, q.ask, q.ask_size
                 ),
             ),
             MarketEvent::Bar(b) => (
@@ -221,12 +214,7 @@ impl Tape {
                 b.source_ts,
                 format!(
                     "{:?} o={:.4} h={:.4} l={:.4} c={:.4} v={}",
-                    b.interval,
-                    b.open.to_f64(),
-                    b.high.to_f64(),
-                    b.low.to_f64(),
-                    b.close.to_f64(),
-                    b.volume.to_f64()
+                    b.interval, b.open, b.high, b.low, b.close, b.volume
                 ),
             ),
             MarketEvent::Control(c) => {
@@ -323,18 +311,19 @@ fn seq_label(seq: Seq) -> String {
 /// One line per control kind; the Gap span is the part that matters.
 fn describe_control(kind: &ControlKind) -> String {
     match kind {
-        ControlKind::Gap { provider, span, .. } => format!(
-            "Gap provider={provider} span=[{}, {})",
-            span.from_source_ts.0, span.to_source_ts.0
+        ControlKind::Gap { instrument, span } => format!(
+            "Gap {} span=[{}, {})",
+            instrument.key(),
+            span.from_source_ts.0,
+            span.to_source_ts.0
         ),
         ControlKind::SubscriptionChanged {
-            provider,
             instrument,
             kind,
             active,
         } => format!(
-            "SubscriptionChanged provider={provider} {} {kind:?} active={active}",
-            instrument.symbol()
+            "SubscriptionChanged {} {kind:?} active={active}",
+            instrument.key()
         ),
         ControlKind::ProviderConnected { provider } => {
             format!("ProviderConnected provider={provider}")
@@ -377,16 +366,15 @@ fn wall_clock_ns() -> i64 {
 struct Args {
     socket: std::path::PathBuf,
     provider: String,
-    asset_class: AssetClassCfg,
     symbol: String,
-    kind: EventKindCfg,
+    kind: EventKind,
     lookback_s: i64,
     run_s: u64,
 }
 
-const USAGE: &str = "usage: backfill_tape [SOCKET [PROVIDER [ASSET_CLASS [SYMBOL [KIND [LOOKBACK_S [RUN_S]]]]]]]\n\
-    defaults: <platform control socket> alpaca equity AAPL trade 90 25\n\
-    asset classes: equity, crypto, future; kinds: trade, quote, bar1s, bar1m, bar5m, bar15m, bar1h, bar1d";
+const USAGE: &str = "usage: backfill_tape [SOCKET [PROVIDER [SYMBOL [KIND [LOOKBACK_S [RUN_S]]]]]]\n\
+    defaults: <platform control socket> alpaca AAPL trade 90 25\n\
+    kinds: trade, quote, bar1s, bar1m, bar5m, bar15m, bar1h, bar1d";
 
 impl Args {
     fn parse() -> Result<Self, Box<dyn std::error::Error>> {
@@ -401,11 +389,10 @@ impl Args {
                 .ok_or("no default control socket on this platform; pass one")?,
         };
         let provider = argv.get(1).cloned().unwrap_or_else(|| "alpaca".to_string());
-        let asset_class = parse_wire(argv.get(2).map_or("equity", String::as_str), "asset class")?;
-        let symbol = argv.get(3).cloned().unwrap_or_else(|| "AAPL".to_string());
-        let kind = parse_wire(argv.get(4).map_or("trade", String::as_str), "event kind")?;
-        let lookback_s: i64 = argv.get(5).map_or(Ok(90), |s| s.parse())?;
-        let run_s: u64 = argv.get(6).map_or(Ok(25), |s| s.parse())?;
+        let symbol = argv.get(2).cloned().unwrap_or_else(|| "AAPL".to_string());
+        let kind = parse_text(argv.get(3).map_or("trade", String::as_str), "event kind")?;
+        let lookback_s: i64 = argv.get(4).map_or(Ok(90), |s| s.parse())?;
+        let run_s: u64 = argv.get(5).map_or(Ok(25), |s| s.parse())?;
         if lookback_s <= 0 || lookback_s.checked_mul(NANOS_PER_SECOND).is_none() {
             return Err(format!(
                 "lookback must be a positive number of seconds that fits in nanoseconds, \
@@ -416,7 +403,6 @@ impl Args {
         Ok(Self {
             socket,
             provider,
-            asset_class,
             symbol,
             kind,
             lookback_s,
@@ -425,12 +411,12 @@ impl Args {
     }
 }
 
-/// Parse a wire-named enum (`equity`, `bar1m`, …) through its serde form, so
-/// the accepted names are exactly the control protocol's.
-fn parse_wire<T: serde::de::DeserializeOwned>(
+/// Parse a core value from its text (`bar1m`, …), the same text
+/// the control protocol carries.
+fn parse_text<T: std::str::FromStr>(
     name: &str,
     what: &str,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    serde_json::from_value(serde_json::Value::String(name.to_string()))
+    name.parse()
         .map_err(|_| format!("unknown {what} {name:?}\n{USAGE}").into())
 }

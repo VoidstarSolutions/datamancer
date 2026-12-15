@@ -134,14 +134,14 @@ mod tests {
     use axum::http::{Method, Request, StatusCode};
     use datamancer::storage::{TursoCache, TursoCacheConfig};
     use datamancer::{
-        Adjustment, AssetClass, Bar, BarInterval, CacheKey, CacheSnapshot, EventKind,
-        HistoricalCache as _, Instrument, Price, ProviderId, Seq, Timestamp,
+        Adjustment, Bar, BarInterval, CacheKey, CacheSnapshot, EventKind, HistoricalCache as _,
+        Instrument, Price, ProviderId, Seq, Timestamp,
     };
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
     fn inst() -> Instrument {
-        Instrument::new(ProviderId::from_static("rec"), AssetClass::Equity, "AAPL")
+        Instrument::from_static(ProviderId::from_static("rec"), "AAPL")
     }
 
     fn bar(ts: i64) -> datamancer::MarketEvent {
@@ -209,7 +209,7 @@ mod tests {
         let catalog: CacheSnapshot = serde_json::from_slice(&bytes).unwrap();
         assert!(
             catalog.entries.iter().any(|e| {
-                e.symbol == "AAPL"
+                e.instrument.symbol() == "AAPL"
                     && e.kind == EventKind::Bar(BarInterval::OneMinute)
                     && e.adjustment == Adjustment::default()
             }),

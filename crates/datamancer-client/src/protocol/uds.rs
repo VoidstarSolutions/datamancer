@@ -63,14 +63,24 @@ pub enum Request {
     /// restricted to one provider (a full equities catalog is ~10k rows —
     /// prefer the filter).
     Instruments {
+        /// The provider whose instruments to list; every enabled provider's
+        /// when absent. A malformed provider id fails the request's decode.
         #[serde(default)]
-        provider: Option<String>,
+        provider: Option<datamancer_core::ProviderId>,
     },
-    /// On-demand per-instrument capabilities for a named provider's symbols.
+    /// On-demand per-instrument capabilities for `instruments`, each asked
+    /// of its own provider. Each instrument is nested as
+    /// `{"provider":…,"symbol":…}`, as events, snapshots and the catalog
+    /// carry one, while `subscribe`, `unsubscribe` and `open-query` flatten
+    /// the instrument's two keys into the request (as a daemon config's
+    /// `[[startup_session]]` table does). A malformed symbol fails the
+    /// request's decode.
     Capabilities {
-        provider: String,
+        /// The instruments to look up, each asked of the provider it names;
+        /// the reply holds one entry per instrument, in this order. Empty when
+        /// absent.
         #[serde(default)]
-        symbols: Vec<String>,
+        instruments: Vec<datamancer_core::Instrument>,
     },
     /// Liveness/version probe. Answerable before `open-client`; used by the
     /// app facade for spawn-readiness and version-skew detection.
@@ -78,12 +88,16 @@ pub enum Request {
     /// Store (create or rotate) credentials for a configured provider.
     /// UDS-only, peer-cred gated; a configured provider hot-applies.
     SetCredentials {
-        provider: String,
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
         credentials: datamancer_core::ProviderCredentials,
     },
     /// Read the stored credentials (the trade app reuses the same keys for
     /// its own trading connections — the daemon is the one copy).
-    GetCredentials { provider: String },
+    GetCredentials {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Remove stored credentials and withdraw the running provider's
     /// credentials, whether they came from the store or from the
     /// environment: its stream ends as unauthenticated and it parks until
@@ -99,7 +113,10 @@ pub enum Request {
     /// account type is set, a provider that is still configured takes it
     /// at the daemon's next start, since the store is then empty; unset
     /// those too.
-    ClearCredentials { provider: String },
+    ClearCredentials {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Return the daemon's current config (TOML as JSON) plus whether it
     /// takes a restart to fully apply: a cold-classified field differs from
     /// the boot-applied config, or an `always_on` startup session skipped at
@@ -110,14 +127,18 @@ pub enum Request {
     /// unknown fields are rejected with `unknown_config_field`. UDS-only,
     /// peer-cred gated; applies live and persists atomically.
     ConfigureProvider {
-        provider: String,
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
         #[serde(default)]
         settings: serde_json::Value,
     },
     /// Disable a compiled-in provider (its section is removed from the
     /// persisted config; stored credentials are untouched). UDS-only,
     /// peer-cred gated; applies live.
-    RemoveProvider { provider: String },
+    RemoveProvider {
+        /// The provider; a malformed id fails the request's decode.
+        provider: datamancer_core::ProviderId,
+    },
     /// Graceful, deliberate daemon stop (the full drain path). UDS-only,
     /// peer-cred gated.
     Shutdown,
@@ -392,20 +413,21 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{AssetClassCfg, EventKindCfg, PersistenceCfg};
+    use crate::spec::PersistenceCfg;
+    use datamancer_core::{EventKind, Instrument, ProviderId};
     use datamancer_core::{LiveScope, Timestamp};
 
     #[test]
     fn control_protocol_roundtrip_open_client() {
         let req = Request::OpenClient {
             client: "exec-1".to_string(),
-            subscriptions: vec![SubscriptionSpec {
-                provider: "alpaca-crypto".to_string(),
-                asset_class: AssetClassCfg::Crypto,
-                symbol: "BTC/USD".to_string(),
-                kind: EventKindCfg::Trade,
-                scope: LiveScope::default(),
-                persistence: PersistenceCfg::CachedWithTap,
+            subscriptions: vec![{
+                let mut spec = SubscriptionSpec::new(
+                    Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD"),
+                    EventKind::Trade,
+                );
+                spec.persistence = PersistenceCfg::CachedWithTap;
+                spec
             }],
         };
         let line = serde_json::to_string(&req).expect("ser");
@@ -417,7 +439,7 @@ mod tests {
     /// reply that answers it round-trips the actual scope.
     #[test]
     fn control_protocol_parses_backfill_subscribe_and_reply_carries_scope() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":1704067200000000000,"persistence":"cached"}"#;
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":1704067200000000000,"persistence":"cached"}"#;
         let req: Request = serde_json::from_str(line).expect("de");
         let Request::Subscribe { spec, .. } = req else {
             panic!("wrong variant");
@@ -454,13 +476,8 @@ mod tests {
     }
 
     fn aapl_subscribe(spec: impl FnOnce(SubscriptionSpec) -> SubscriptionSpec) -> String {
-        use datamancer_core::{AssetClass, EventKind, Instrument, ProviderId};
-        let aapl = Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        );
-        let spec = spec(SubscriptionSpec::new(&aapl, EventKind::Trade).unwrap());
+        let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+        let spec = spec(SubscriptionSpec::new(aapl, EventKind::Trade));
         serde_json::to_string(&Request::Subscribe {
             client: "exec-1".to_string(),
             spec,
@@ -499,7 +516,7 @@ mod tests {
         };
         for (seed, scope) in [("false", unseeded), ("true", LiveScope::default())] {
             let request = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade","seed":{seed}}}"#
+                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","seed":{seed}}}"#
             );
             let Request::Subscribe { spec, .. } = serde_json::from_str(&request).unwrap() else {
                 panic!("wrong variant");
@@ -557,13 +574,13 @@ mod tests {
 
     #[test]
     fn control_protocol_parses_documented_subscribe() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}"#;
+        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}"#;
         let req: Request = serde_json::from_str(line).expect("de");
         match req {
             Request::Subscribe { client, spec } => {
                 assert_eq!(client, "exec-1");
-                assert_eq!(spec.symbol, "BTC/USD");
-                assert_eq!(spec.kind, EventKindCfg::Trade);
+                assert_eq!(spec.instrument.symbol(), "BTC/USD");
+                assert_eq!(spec.kind, EventKind::Trade);
                 assert_eq!(spec.persistence, PersistenceCfg::CachedWithTap);
             }
             other => panic!("wrong variant: {other:?}"),
@@ -573,7 +590,7 @@ mod tests {
     #[test]
     fn control_protocol_parses_documented_unsubscribe_and_lifecycle() {
         let u: Request = serde_json::from_str(
-            r#"{"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","asset_class":"crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .expect("de");
         assert!(matches!(u, Request::Unsubscribe { .. }));
@@ -615,7 +632,7 @@ mod tests {
         let filtered: Request =
             serde_json::from_str(r#"{"op":"instruments","provider":"alpaca-crypto"}"#).unwrap();
         assert!(
-            matches!(filtered, Request::Instruments { provider: Some(p) } if p == "alpaca-crypto")
+            matches!(filtered, Request::Instruments { provider: Some(p) } if p.as_str() == "alpaca-crypto")
         );
         let all: Request = serde_json::from_str(r#"{"op":"instruments"}"#).unwrap();
         assert!(matches!(all, Request::Instruments { provider: None }));
@@ -648,7 +665,7 @@ mod tests {
                 provider,
                 credentials,
             } => {
-                assert_eq!(provider, "alpaca");
+                assert_eq!(provider.as_str(), "alpaca");
                 assert!(matches!(
                     credentials,
                     ProviderCredentials::ApiKeyPair { .. }
@@ -666,6 +683,21 @@ mod tests {
         let clear: Request =
             serde_json::from_str(r#"{"op":"clear-credentials","provider":"alpaca"}"#).unwrap();
         assert!(matches!(clear, Request::ClearCredentials { .. }));
+    }
+
+    /// Every admin op carries a typed provider id: a malformed one fails the
+    /// decode, which the daemon answers `bad_request`.
+    #[test]
+    fn admin_ops_refuse_a_malformed_provider_id() {
+        for line in [
+            r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#,
+            r#"{"op":"get-credentials","provider":"Alpaca"}"#,
+            r#"{"op":"clear-credentials","provider":""}"#,
+            r#"{"op":"configure-provider","provider":"-alpaca","settings":{}}"#,
+            r#"{"op":"remove-provider","provider":"al paca"}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -704,15 +736,14 @@ mod tests {
     #[test]
     fn instruments_reply_round_trips() {
         use datamancer_core::{
-            AssetClass, DataNote, EventKind, Instrument, InstrumentCatalog, InstrumentInfo,
-            ProviderId, ProviderNotes, Surface,
+            AssetClass, DataNote, EventKind, Instrument, InstrumentCatalog, InstrumentEntry,
+            InstrumentInfo, ProviderId, ProviderNotes, Surface,
         };
         let row = InstrumentInfo::new(
-            Instrument::new(
+            InstrumentEntry::bare(Instrument::from_static(
                 ProviderId::from_static("alpaca-crypto"),
-                AssetClass::Crypto,
                 "BTC/USD",
-            ),
+            )),
             vec![EventKind::Trade],
             vec![],
         );
@@ -727,7 +758,7 @@ mod tests {
         let notes = vec![ProviderNotes::new(
             ProviderId::from_static("alpaca-crypto"),
             vec![DataNote::new(
-                AssetClass::Crypto,
+                Some(AssetClass::Crypto),
                 EventKind::Trade,
                 Surface::Live,
                 "a note",
@@ -739,27 +770,49 @@ mod tests {
         assert_eq!(back.notes, Some(notes));
     }
 
+    /// A `capabilities` request names its instruments in the shape every
+    /// instrument has on the wire, `{"provider":…,"symbol":…}`, each with
+    /// its own provider; it round-trips unchanged.
     #[test]
-    fn capabilities_request_parses() {
-        let req: Request = serde_json::from_str(
-            r#"{"op":"capabilities","provider":"alpaca","symbols":["AAPL","MSFT"]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            &req,
-            Request::Capabilities { provider, symbols }
-                if provider == "alpaca" && symbols == &["AAPL", "MSFT"]
-        ));
+    fn capabilities_request_round_trips() {
+        let line = r#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca-crypto","symbol":"BTC/USD"}]}"#;
+        let req: Request = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        );
+    }
+
+    /// A malformed symbol fails the request's decode, which the daemon
+    /// answers `bad_request`; so does a key an instrument does not declare.
+    #[test]
+    fn capabilities_request_refuses_a_malformed_instrument() {
+        for (instrument, expected) in [
+            (
+                r#"{"provider":"alpaca","symbol":" AAPL"}"#,
+                "invalid symbol",
+            ),
+            (r#"{"provider":"alpaca","symbol":""}"#, "invalid symbol"),
+            (
+                r#"{"provider":"alpaca","symbol":"AAPL","kind":"trade"}"#,
+                "unknown field",
+            ),
+        ] {
+            let line = format!(r#"{{"op":"capabilities","instruments":[{instrument}]}}"#);
+            let error = serde_json::from_str::<Request>(&line).expect_err(&line);
+            assert!(error.to_string().contains(expected), "{line}: {error}");
+        }
     }
 
     #[test]
     fn capabilities_reply_round_trips() {
-        use datamancer_core::{AssetClass, Instrument, InstrumentEntry, ProviderId};
-        let entries = vec![InstrumentEntry::bare(Instrument::new(
-            ProviderId::from_static("alpaca"),
-            AssetClass::Equity,
-            "AAPL",
-        ))];
+        use datamancer_core::{
+            AssetClass, Instrument, InstrumentEntry, InstrumentMetadata, ProviderId,
+        };
+        let entries = vec![InstrumentEntry::new(
+            Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL"),
+            InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
+        )];
         let reply = Reply::capabilities(entries.clone());
         let back: Reply = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         assert_eq!(back.capabilities, Some(entries));
@@ -777,7 +830,7 @@ mod tests {
         .expect("de");
         match &cfg {
             Request::ConfigureProvider { provider, settings } => {
-                assert_eq!(provider, "alpaca");
+                assert_eq!(provider.as_str(), "alpaca");
                 assert_eq!(settings["account_type"], "live");
             }
             other => panic!("wrong variant: {other:?}"),
@@ -857,13 +910,54 @@ mod tests {
         );
     }
 
+    /// A request that flattens a spec refuses, while decoding, any key
+    /// neither the request nor its spec declares; so does an `open-client`
+    /// subscriptions element.
+    #[test]
+    fn a_spec_bearing_request_refuses_an_unknown_key_while_decoding() {
+        let pair = r#""provider":"alpaca","symbol":"AAPL","kind":"trade""#;
+        for (line, ok) in [
+            (format!(r#"{{"op":"subscribe","client":"c",{pair}}}"#), true),
+            (
+                format!(r#"{{"op":"subscribe","client":"c",{pair},"asset_class":"equity"}}"#),
+                false,
+            ),
+            (
+                format!(r#"{{"op":"unsubscribe","client":"c",{pair},"bogus":1}}"#),
+                false,
+            ),
+            (
+                format!(r#"{{"op":"open-query",{pair},"from":1,"to":2,"persistence":"cached"}}"#),
+                false,
+            ),
+            (
+                format!(
+                    r#"{{"op":"open-client","client":"c","subscriptions":[{{{pair},"seed":false}}]}}"#
+                ),
+                true,
+            ),
+            (
+                format!(
+                    r#"{{"op":"open-client","client":"c","subscriptions":[{{{pair},"asset_class":"equity"}}]}}"#
+                ),
+                false,
+            ),
+        ] {
+            let result = serde_json::from_str::<Request>(&line);
+            assert_eq!(result.is_ok(), ok, "{line}: {result:?}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("unknown field"), "{line}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn open_query_parses_with_flattened_spec_fields() {
-        let line = r#"{"op":"open-query","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"bar1d","from":100,"to":200}"#;
+        let line = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":100,"to":200}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         match request {
             Request::OpenQuery { spec } => {
-                assert_eq!(spec.symbol, "AAPL");
+                assert_eq!(spec.instrument.symbol(), "AAPL");
                 assert_eq!(spec.from, datamancer_core::Timestamp(100));
                 assert_eq!(spec.to, datamancer_core::Timestamp(200));
             }

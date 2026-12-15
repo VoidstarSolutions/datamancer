@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
-    GapSpan, HealthView, Instrument, LiveHandle, LiveScope, Liveness, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderId, ProviderSnapshot, ProviderState, Result,
-    Scope, Seq, StreamConnection, SurfaceOutcome, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
+    HealthView, Instrument, LiveHandle, LiveScope, Liveness, MarketEvent, PersistenceOptions,
+    Price, Provider, ProviderId, ProviderSnapshot, ProviderState, Result, Scope, Seq,
+    StreamConnection, SurfaceOutcome, Timestamp, Trade,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 // ---------------------------------------------------------------------------
 
 fn inst(symbol: &str) -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), AssetClass::Equity, symbol)
+    Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
 fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
@@ -80,14 +80,14 @@ fn auth_snap(snap: &datamancer_core::SystemSnapshot, symbol: &str) -> Authoritat
 // ---------------------------------------------------------------------------
 
 struct ServingProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
 }
 
 #[async_trait]
 impl Provider for ServingProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -150,7 +150,7 @@ impl LiveHandle for NoopLive {
 #[tokio::test]
 async fn provider_accounting_counts_fetches() {
     let provider = ServingProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         data: vec![bar("AAPL", 100, 1.0)],
     };
     let dm = Datamancer::builder()
@@ -184,7 +184,7 @@ async fn provider_accounting_counts_fetches() {
 // ---------------------------------------------------------------------------
 
 struct GatedProvider {
-    id: String,
+    id: ProviderId,
     data: Vec<MarketEvent>,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
@@ -192,8 +192,8 @@ struct GatedProvider {
 
 #[async_trait]
 impl Provider for GatedProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -233,7 +233,7 @@ async fn provider_accounting_counts_coalesced_fetches() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (release_tx, release_rx) = watch::channel(false);
     let provider = GatedProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         data: vec![bar("AAPL", 100, 1.0), bar("AAPL", 200, 2.0)],
         started: started.clone(),
         release: release_rx,
@@ -304,7 +304,7 @@ struct Shared {
 }
 
 struct LiveProvider {
-    id: String,
+    id: ProviderId,
     shared: Arc<Mutex<Shared>>,
     live_starts: Arc<AtomicUsize>,
     /// When set, `fetch_history` parks until released, so a creation-time
@@ -339,11 +339,11 @@ impl LiveCtrl {
 }
 
 impl LiveProvider {
-    fn new(id: &str) -> (Arc<Self>, LiveCtrl) {
+    fn new(id: &'static str) -> (Arc<Self>, LiveCtrl) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         (
             Arc::new(Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 shared: shared.clone(),
                 live_starts: Arc::new(AtomicUsize::new(0)),
                 fetch_gate: None,
@@ -355,13 +355,13 @@ impl LiveProvider {
 
     /// A provider whose backfill fetch parks until `FetchGate::release` sends
     /// `true`; `FetchGate::started` fires once the fetch is parked.
-    fn gated(id: &str) -> (Arc<Self>, LiveCtrl, FetchGate) {
+    fn gated(id: &'static str) -> (Arc<Self>, LiveCtrl, FetchGate) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let started = Arc::new(tokio::sync::Notify::new());
         let (release, gate) = watch::channel(false);
         (
             Arc::new(Self {
-                id: id.to_string(),
+                id: ProviderId::from_static(id),
                 shared: shared.clone(),
                 live_starts: Arc::new(AtomicUsize::new(0)),
                 fetch_gate: Some(gate),
@@ -375,8 +375,8 @@ impl LiveProvider {
 
 #[async_trait]
 impl Provider for LiveProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -444,7 +444,7 @@ fn connected(id: &str) -> MarketEvent {
         rx_ts: Timestamp(0),
         seq: Seq(0),
         kind: ControlKind::ProviderConnected {
-            provider: id.to_string(),
+            provider: id.parse().expect("a provider id"),
         },
     })
 }
@@ -455,19 +455,19 @@ fn disconnected(id: &str) -> MarketEvent {
         rx_ts: Timestamp(0),
         seq: Seq(0),
         kind: ControlKind::ProviderDisconnected {
-            provider: id.to_string(),
+            provider: id.parse().expect("a provider id"),
             reason: "drop".to_string(),
             cause: DisconnectCause::Error,
         },
     })
 }
 
-fn provider_error(id: &str, message: &str) -> MarketEvent {
+fn provider_error(message: &str) -> MarketEvent {
     MarketEvent::Control(Control {
         source_ts: Timestamp(0),
         rx_ts: Timestamp(0),
         seq: Seq(0),
-        kind: ControlKind::subscription_error(id, inst("AAPL"), EventKind::Trade, message),
+        kind: ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, message),
     })
 }
 
@@ -477,12 +477,8 @@ fn gap(symbol: &str) -> MarketEvent {
         rx_ts: Timestamp(5),
         seq: Seq(0),
         kind: ControlKind::Gap {
-            provider: "fake".to_string(),
             instrument: inst(symbol),
-            span: GapSpan {
-                from_source_ts: Timestamp(1),
-                to_source_ts: Timestamp(4),
-            },
+            span: GapSpan::new(Timestamp(1), Timestamp(4)),
         },
     })
 }
@@ -577,7 +573,7 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
     // start_live already emitted one ProviderConnected (the initial connect).
     ctrl.push("AAPL", disconnected("fake")).await;
     ctrl.push("AAPL", connected("fake")).await; // the reconnect
-    ctrl.push("AAPL", provider_error("fake", "boom")).await;
+    ctrl.push("AAPL", provider_error("boom")).await;
     ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
 
@@ -824,7 +820,7 @@ fn disconnected_with(id: &str, cause: DisconnectCause, reason: &str) -> MarketEv
         rx_ts: Timestamp(0),
         seq: Seq(0),
         kind: ControlKind::ProviderDisconnected {
-            provider: id.to_string(),
+            provider: id.parse().expect("a provider id"),
             reason: reason.to_string(),
             cause,
         },
@@ -955,8 +951,8 @@ struct RefusingLive {
 
 #[async_trait]
 impl Provider for RefusingProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1010,7 +1006,7 @@ async fn open_fails(error: fn() -> datamancer::Error) -> datamancer_core::System
 async fn open_refused_for_want_of_credentials_reads_unauthenticated() {
     // No controller, no substream: the failed open itself is the evidence.
     let snap = open_fails(|| datamancer::Error::Unauthenticated {
-        provider: "fake".to_string(),
+        provider: ProviderId::from_static("fake"),
         message: "waiting for credentials".to_string(),
     })
     .await;
@@ -1044,7 +1040,7 @@ async fn open_refused_for_another_reason_reads_idle_with_detail() {
     // A non-credential refusal (a disabled park, a transport fault) is kept
     // as detail; with nothing requested the provider reads Idle.
     let snap = open_fails(|| datamancer::Error::Provider {
-        provider: "fake".to_string(),
+        provider: ProviderId::from_static("fake"),
         message: "provider disabled".to_string(),
     })
     .await;
@@ -1073,8 +1069,8 @@ struct RefusesUnsubscribe {
 
 #[async_trait]
 impl Provider for RefusesUnsubscribe {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1135,7 +1131,7 @@ async fn teardown_refused(error: fn() -> datamancer::Error) -> datamancer_core::
 #[tokio::test]
 async fn a_teardown_unsubscribe_the_provider_refuses_records_no_error() {
     let snap = teardown_refused(|| datamancer::Error::Provider {
-        provider: "fake".to_string(),
+        provider: ProviderId::from_static("fake"),
         message: "venue said no".to_string(),
     })
     .await;
@@ -1205,7 +1201,7 @@ async fn snapshot_carries_stream_connection_evidence_and_active_subscriptions() 
     // A provider error is connection-scoped (a shared connection fans it out
     // to every stream): it lands on the provider as detail and leaves the
     // stream's own evidence alone, so the stream is judged on its data.
-    ctrl.push("AAPL", received_at(provider_error("fake", "boom"), 40))
+    ctrl.push("AAPL", received_at(provider_error("boom"), 40))
         .await;
     ctrl.push("AAPL", trade("AAPL", 2, 2)).await;
     drain_until_marker(&mut stream, 2).await;
@@ -1357,13 +1353,13 @@ async fn snapshot_does_not_block_under_load() {
 // ---------------------------------------------------------------------------
 
 struct DisabledProvider {
-    id: String,
+    id: ProviderId,
 }
 
 #[async_trait]
 impl Provider for DisabledProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn enabled(&self) -> bool {
         false
@@ -1387,7 +1383,7 @@ impl Provider for DisabledProvider {
 async fn snapshot_reflects_provider_enabled_false() {
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(DisabledProvider {
-            id: "fake".to_string(),
+            id: ProviderId::from_static("fake"),
         }))
         .build()
         .unwrap();
@@ -1416,15 +1412,15 @@ async fn snapshot_reflects_provider_enabled_true_by_default() {
 // ---------------------------------------------------------------------------
 
 struct GatedBackfillProvider {
-    id: String,
+    id: ProviderId,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
 }
 
 #[async_trait]
 impl Provider for GatedBackfillProvider {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> ProviderId {
+        self.id.clone()
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1451,7 +1447,7 @@ async fn snapshot_reflects_backfilling_flag_while_seam_pending() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (release_tx, release_rx) = watch::channel(false);
     let provider = GatedBackfillProvider {
-        id: "fake".to_string(),
+        id: ProviderId::from_static("fake"),
         started: started.clone(),
         release: release_rx,
     };
@@ -1527,8 +1523,8 @@ struct FlakyHistoryProvider {
 
 #[async_trait]
 impl Provider for FlakyHistoryProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
@@ -1543,7 +1539,7 @@ impl Provider for FlakyHistoryProvider {
     ) -> Result<()> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(datamancer::Error::Provider {
-                provider: "fake".to_string(),
+                provider: ProviderId::from_static("fake"),
                 message: "HTTP 401 from the history endpoint".to_string(),
             });
         }
@@ -1697,11 +1693,8 @@ async fn live_surface_follows_the_connect_evidence() {
     assert_eq!(surfaces_of(&dm.snapshot().await.unwrap()).live, dropped);
 
     // A provider error frame is detail, not live-surface evidence.
-    ctrl.push(
-        "AAPL",
-        received_at(provider_error("fake", "boom"), base + 60),
-    )
-    .await;
+    ctrl.push("AAPL", received_at(provider_error("boom"), base + 60))
+        .await;
     ctrl.push("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();
@@ -1731,7 +1724,7 @@ impl LiveHandle for PickyLive {
     async fn subscribe(&self, instrument: Instrument, _kind: EventKind) -> Result<()> {
         if instrument.symbol() == "BAD" {
             return Err(datamancer::Error::Provider {
-                provider: "fake".to_string(),
+                provider: ProviderId::from_static("fake"),
                 message: "symbol rejected".to_string(),
             });
         }
@@ -1747,8 +1740,8 @@ impl LiveHandle for PickyLive {
 
 #[async_trait]
 impl Provider for PickyLiveProvider {
-    fn id(&self) -> &'static str {
-        "fake"
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true

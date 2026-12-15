@@ -288,14 +288,10 @@ impl DatamancerInner {
     /// registered provider gets a handle at build time, so an unknown id
     /// (only test fakes routed outside the registry) falls back to a detached
     /// handle whose counters are never read.
-    fn accounting_for(&self, provider_id: &str) -> Arc<ProviderAccounting> {
+    fn accounting_for(&self, provider_id: &ProviderId) -> Arc<ProviderAccounting> {
         self.provider_accounting
-            .iter()
-            .find(|(id, _)| id.as_str() == provider_id)
-            .map_or_else(
-                || Arc::new(ProviderAccounting::default()),
-                |(_, a)| a.clone(),
-            )
+            .get(provider_id)
+            .map_or_else(|| Arc::new(ProviderAccounting::default()), Arc::clone)
     }
 }
 
@@ -354,7 +350,7 @@ impl Datamancer {
                 // Historical sessions do not participate in the live registry
                 // (concurrent reads for the same pair run independently) and keep
                 // the single-consumer controller verbatim.
-                let provider = self.registered(instrument.provider().as_str())?.clone();
+                let provider = self.registered(instrument.provider())?.clone();
                 self.admit(
                     provider.as_ref(),
                     &instrument,
@@ -364,7 +360,7 @@ impl Datamancer {
                     Door::Create,
                     Caller::Operator,
                 )?;
-                let accounting = self.inner.accounting_for(provider.id());
+                let accounting = self.inner.accounting_for(&provider.id());
                 let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(8);
                 let (events_tx, events_rx) = mpsc::channel::<MarketEvent>(default_buffer());
                 let inner = Arc::new(SessionInner {
@@ -413,11 +409,10 @@ impl Datamancer {
                 } = self
                     .authoritative(instrument.clone(), kind, scope, options, Caller::Operator)
                     .await?;
-                let provider = authoritative.provider_id.clone();
                 let handle = spawn_client(
                     self.clone(),
                     self.inner.resume_buffer_events,
-                    Some(((instrument.clone(), kind), guard, rx, provider)),
+                    Some(((instrument.clone(), kind), guard, rx)),
                 );
                 Ok(Session {
                     variant: SessionVariant::Live(LiveSession {
@@ -465,7 +460,7 @@ impl Datamancer {
                 }
             }
 
-            let provider = self.registered(instrument.provider().as_str())?.clone();
+            let provider = self.registered(instrument.provider())?.clone();
             self.admit(
                 provider.as_ref(),
                 &instrument,
@@ -478,7 +473,7 @@ impl Datamancer {
 
             // Another opener claimed the slot while this one waited for the
             // pair's turn: look again, and join it.
-            let Some(turn) = self.live_turn(&key, provider.id()).await? else {
+            let Some(turn) = self.live_turn(&key, &provider.id()).await? else {
                 continue;
             };
             match self
@@ -505,7 +500,7 @@ impl Datamancer {
     async fn live_turn(
         &self,
         key: &(Instrument, EventKind),
-        provider: &str,
+        provider: &ProviderId,
     ) -> Result<Option<OwnedMutexGuard<()>>> {
         let deadline = tokio::time::Instant::now() + LIVE_TURN_LIMIT;
         loop {
@@ -527,7 +522,7 @@ impl Datamancer {
                 () = &mut claimed => {}
                 () = tokio::time::sleep_until(deadline) => {
                     return Err(Error::Provider {
-                        provider: provider.to_string(),
+                        provider: provider.clone(),
                         message: format!(
                             "the previous session for {} is still tearing down after {} s",
                             key.0,
@@ -579,7 +574,7 @@ impl Datamancer {
         options: PersistenceOptions,
         caller: Caller,
     ) -> Result<Attached> {
-        let provider = self.registered(&existing.provider_id)?;
+        let provider = self.registered(existing.instrument.provider())?;
         self.admit(
             provider.as_ref(),
             &existing.instrument,
@@ -641,7 +636,7 @@ impl Datamancer {
         let served_from_cache = matches!(scope, Scope::Historical { .. }) && options.read_cache;
         if !served_from_cache && !provider.enabled() {
             return Err(Error::ProviderDisabled {
-                provider: provider.id().to_string(),
+                provider: provider.id(),
             });
         }
         Ok(())
@@ -686,14 +681,13 @@ impl Datamancer {
         live_turn: OwnedMutexGuard<()>,
     ) -> Result<Attached> {
         let (instrument, kind) = key.clone();
-        let accounting = self.inner.accounting_for(provider.id());
+        let accounting = self.inner.accounting_for(&provider.id());
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(default_buffer());
         let (remove_tx, remove_rx) = mpsc::unbounded_channel::<SubscriberId>();
         let stats = Arc::new(LiveStats::new());
         let authoritative = Arc::new(AuthoritativeSession::new(
             instrument.clone(),
             kind,
-            provider.id().to_string(),
             scope,
             options,
             cmd_tx.clone(),
@@ -904,22 +898,25 @@ impl Datamancer {
     /// Kinds are derived by probing [`Provider::supports`] over
     /// [`EventKind::enumerate`] once per [`Surface`] for every instrument
     /// returned by [`Provider::list_instruments`] — the kind space is finite and
-    /// closed, so no provider-side enumeration surface is needed. The live and
+    /// closed, so no provider-side enumeration surface is needed. Each row's
+    /// instrument is built from the listing provider's id and the row's
+    /// symbol, so a row always names the provider that listed it; a symbol
+    /// [`Instrument::new`] refuses is skipped with a warning. The live and
     /// history lists are reported separately because they genuinely differ;
     /// there is no combined field. Pass `provider` to
     /// restrict the catalog (a full equities list is ~10k rows).
     ///
     /// Unfiltered (`provider: None`), the catalog covers only providers whose
     /// [`Provider::enabled`] is `true`: a parked provider is absent rather than
-    /// failing the call. A named `provider` is asked whether or not it is
-    /// enabled.
+    /// failing the call. A named `provider` that is disabled is refused
+    /// without being asked.
     ///
     /// Beside the rows, the catalog carries each asked provider's
     /// [`Provider::data_notes`] as one [`ProviderNotes`] table, omitted for a
     /// provider with nothing to disclose; look a row's note up with
-    /// [`InstrumentCatalog::note`]. A table holds one note per asset class,
-    /// kind and surface: of notes a provider repeats for one, the first
-    /// stands.
+    /// [`InstrumentCatalog::note`]. A table holds one note per asset class
+    /// (or none), kind and surface: of notes a provider repeats for one, the
+    /// first stands. Each row carries its entry's asset class as metadata.
     ///
     /// Freshness is pass-through: every call hits the provider's
     /// reference-data path live. Requests are startup/operator-time, not
@@ -928,13 +925,22 @@ impl Datamancer {
     /// # Errors
     ///
     /// - [`Error::UnknownProvider`] — `provider` names no registered provider.
+    /// - [`Error::ProviderDisabled`] — `provider` names a disabled provider.
     /// - Any error surfaced by an asked provider's `list_instruments` call.
     pub async fn instrument_catalog(
         &self,
         provider: Option<&ProviderId>,
     ) -> Result<InstrumentCatalog> {
         let providers: Vec<&Arc<dyn Provider>> = match provider {
-            Some(id) => vec![self.registered(id.as_str())?],
+            Some(id) => {
+                let named = self.registered(id)?;
+                if !named.enabled() {
+                    return Err(Error::ProviderDisabled {
+                        provider: named.id(),
+                    });
+                }
+                vec![named]
+            }
             // Unfiltered: a parked provider is absent, never poisoning.
             None => self
                 .inner
@@ -950,61 +956,87 @@ impl Datamancer {
             let mut keys = std::collections::HashSet::new();
             notes.retain(|n| keys.insert((n.asset_class, n.kind, n.surface)));
             if !notes.is_empty() {
-                catalog
-                    .notes
-                    .push(ProviderNotes::new(ProviderId::new(p.id()), notes));
+                catalog.notes.push(ProviderNotes::new(p.id(), notes));
             }
-            for entry in p.list_instruments().await? {
+            let id = p.id();
+            for (symbol, metadata) in p.list_instruments().await? {
+                let instrument = match Instrument::new(id.clone(), symbol.as_str()) {
+                    Ok(instrument) => instrument,
+                    Err(e) => {
+                        tracing::warn!(provider = %id, symbol = ?symbol, error = %e,
+                            "skipping a listing row whose symbol is refused");
+                        continue;
+                    }
+                };
+                let entry = InstrumentEntry::new(instrument, metadata);
                 let live_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::Live))
                     .collect();
                 let history_kinds: Vec<EventKind> = EventKind::enumerate()
                     .filter(|kind| p.supports(&entry.instrument, *kind, Surface::History))
                     .collect();
-                let mut info = InstrumentInfo::new(entry.instrument, live_kinds, history_kinds);
-                info.capabilities = entry.capabilities;
-                catalog.instruments.push(info);
+                catalog
+                    .instruments
+                    .push(InstrumentInfo::new(entry, live_kinds, history_kinds));
             }
         }
         Ok(catalog)
     }
 
-    /// Enrich a specific set of instruments with on-demand capabilities from a
-    /// single named provider.
+    /// Enrich a specific set of instruments with on-demand capabilities, each
+    /// asked of its own provider (the one its [`Instrument::provider`] names).
     ///
     /// Loops [`Provider::capabilities`] over `instruments`, returning one
-    /// [`InstrumentEntry`] per input (input order preserved; `capabilities:
-    /// None` where the provider reported nothing). This is the expensive path
-    /// for providers without a bulk reference-data surface — the caller chooses
-    /// the subset, the provider paces itself.
+    /// [`InstrumentEntry`] per input, built from the asked instrument and the
+    /// provider's metadata (input order preserved; no asset class and
+    /// `capabilities: None` where the provider reported nothing). This is the
+    /// expensive path for providers without a bulk reference-data surface —
+    /// the caller chooses the subset, the provider paces itself. A disabled
+    /// provider (its [`Provider::enabled`] is `false`) is never asked.
     ///
-    /// This op is **fail-fast**: any single instrument's capability-lookup
-    /// error aborts the whole batch and is returned as the error (which
-    /// identifies the failing symbol); callers wanting per-symbol resilience
+    /// This op is **fail-fast**: every instrument's provider is resolved and
+    /// checked before any lookup, so an unknown provider anywhere in the
+    /// request fails it, and otherwise a disabled provider anywhere fails it,
+    /// both without asking any provider; otherwise the first capability
+    /// lookup to fail, in input order, aborts the whole batch and is returned
+    /// as [`Error::InstrumentLookup`], naming the instrument, with the
+    /// provider's error as its source. Callers wanting per-symbol resilience
     /// should request symbols individually.
     ///
     /// # Errors
     ///
-    /// - [`Error::UnknownProvider`] — `provider` names no registered provider.
-    /// - Any error surfaced by the provider's `capabilities` call.
+    /// - [`Error::UnknownProvider`] — an instrument names no registered
+    ///   provider (the first such instrument's provider is named).
+    /// - [`Error::ProviderDisabled`] — every provider is registered and an
+    ///   instrument's provider is disabled (the first such instrument's
+    ///   provider is named).
+    /// - [`Error::InstrumentLookup`] — a provider's `capabilities` call
+    ///   failed for the instrument it names; its source is the provider's
+    ///   error.
     pub async fn instrument_capabilities(
         &self,
-        provider: &ProviderId,
         instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>> {
-        let p = self.registered(provider.as_str())?;
+        let providers = instruments
+            .iter()
+            .map(|instrument| self.registered(instrument.provider()))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(parked) = providers.iter().find(|p| !p.enabled()) {
+            return Err(Error::ProviderDisabled {
+                provider: parked.id(),
+            });
+        }
         let mut out = Vec::with_capacity(instruments.len());
-        for instrument in instruments {
-            // The provider is the authority on asset class: when it resolves
-            // the symbol it returns an entry whose instrument carries the real
-            // class, correcting the daemon's placeholder. Providers with no
-            // reference-data surface return `None`, so we keep the caller's
-            // instrument (placeholder class and all — no better answer exists).
-            let entry = p
+        for (instrument, p) in instruments.iter().zip(providers) {
+            let metadata = p
                 .capabilities(instrument)
-                .await?
-                .unwrap_or_else(|| InstrumentEntry::bare(instrument.clone()));
-            out.push(entry);
+                .await
+                .map_err(|source| Error::InstrumentLookup {
+                    instrument: instrument.clone(),
+                    source: Box::new(source),
+                })?
+                .unwrap_or_default();
+            out.push(InstrumentEntry::new(instrument.clone(), metadata));
         }
         Ok(out)
     }
@@ -1035,7 +1067,6 @@ impl Datamancer {
                         let refcount =
                             u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
                         (
-                            auth.provider_id.clone(),
                             auth.instrument.clone(),
                             auth.kind,
                             refcount,
@@ -1052,7 +1083,7 @@ impl Datamancer {
             .provider_accounting
             .iter()
             .map(|(id, acc)| {
-                let provider = self.registered(id.as_str()).ok();
+                let provider = self.registered(id).ok();
                 let metrics = provider.and_then(|p| p.metrics());
                 let (bytes, rate_limit_hits) = metrics.map_or((None, None), |m| {
                     (Some(m.bytes()), Some(m.rate_limit_hits()))
@@ -1064,7 +1095,7 @@ impl Datamancer {
                 // never disagree with the streams reported beside it.
                 let own = auth_handles
                     .iter()
-                    .filter(|(provider_id, ..)| provider_id.as_str() == id.as_str());
+                    .filter(|(instrument, ..)| instrument.provider() == id);
                 let active = own.clone().count();
                 let connection_state =
                     acc.connection_state(own.map(|(.., stats)| stats.connection()));
@@ -1095,7 +1126,7 @@ impl Datamancer {
         // 3. Authoritative sessions, from the handles sampled above.
         let authoritative_sessions = auth_handles
             .into_iter()
-            .map(|(_, instrument, kind, refcount, stats)| {
+            .map(|(instrument, kind, refcount, stats)| {
                 AuthoritativeSessionSnapshot::new(instrument, kind, refcount, stats.gap_count())
                     .with_seq_position(stats.seq_position())
                     .with_timestamps(stats.last_source_ts(), stats.last_rx_ts())
@@ -1140,19 +1171,19 @@ impl Datamancer {
     ///
     /// Returns `Error::UnknownProvider` if no provider with that id is
     /// registered.
-    pub fn provider(&self, id: &str) -> Result<&dyn Provider> {
+    pub fn provider(&self, id: &ProviderId) -> Result<&dyn Provider> {
         self.registered(id).map(AsRef::as_ref)
     }
 
     /// The registered provider with id `id`.
     ///
     /// [`Error::UnknownProvider`] when no registered provider has that id.
-    fn registered(&self, id: &str) -> Result<&Arc<dyn Provider>> {
+    fn registered(&self, id: &ProviderId) -> Result<&Arc<dyn Provider>> {
         self.inner
             .providers
             .iter()
-            .find(|p| p.id() == id)
-            .ok_or_else(|| Error::UnknownProvider(id.to_string()))
+            .find(|p| p.id() == *id)
+            .ok_or_else(|| Error::UnknownProvider(id.clone()))
     }
 }
 
@@ -1275,24 +1306,19 @@ impl DatamancerBuilder {
     ///
     /// Returns `Error::Config` if two registered providers share an id.
     pub fn build(self) -> Result<Datamancer> {
-        let mut ids: Vec<&str> = self.providers.iter().map(|p| p.id()).collect();
-        ids.sort_unstable();
-        for window in ids.windows(2) {
+        let ids: Vec<ProviderId> = self.providers.iter().map(|p| p.id()).collect();
+        let mut sorted: Vec<&ProviderId> = ids.iter().collect();
+        sorted.sort_unstable();
+        for window in sorted.windows(2) {
             if let [a, b] = window
                 && a == b
             {
                 return Err(Error::Config(format!("duplicate provider id: {a}")));
             }
         }
-        let provider_accounting = self
-            .providers
-            .iter()
-            .map(|p| {
-                (
-                    datamancer_core::ProviderId::new(p.id().to_string()),
-                    Arc::new(ProviderAccounting::default()),
-                )
-            })
+        let provider_accounting = ids
+            .into_iter()
+            .map(|id| (id, Arc::new(ProviderAccounting::default())))
             .collect();
         Ok(Datamancer {
             inner: Arc::new(DatamancerInner {
@@ -1860,12 +1886,8 @@ impl Controller {
             rx_ts: source_ts,
             seq: Seq(0),
             kind: ControlKind::Gap {
-                provider: self.provider.id().to_string(),
                 instrument: self.inner.instrument.clone(),
-                span: GapSpan {
-                    from_source_ts: from,
-                    to_source_ts: to,
-                },
+                span: GapSpan::new(from, to),
             },
         }))
         .await;
@@ -1886,7 +1908,6 @@ impl Controller {
             rx_ts: source_ts,
             seq: Seq(0),
             kind: ControlKind::subscription_error(
-                self.provider.id(),
                 self.inner.instrument.clone(),
                 self.inner.kind,
                 message,
@@ -2003,7 +2024,7 @@ impl Controller {
         };
         if !enabled {
             fetched.error = Some(provider_error_message(&Error::ProviderDisabled {
-                provider: self.provider.id().to_string(),
+                provider: self.provider.id(),
             }));
             return Some(fetched);
         }
@@ -2256,12 +2277,7 @@ impl Controller {
         // concurrent sessions over *overlapping but non-identical* ranges take
         // different slots and may each fetch the overlap — range-precise
         // coalescing is a deliberate non-goal (coverage dedups it next time).
-        let whole_range = || {
-            vec![GapSpan {
-                from_source_ts: from,
-                to_source_ts: to,
-            }]
-        };
+        let whole_range = || vec![GapSpan::new(from, to)];
         let mut fetch_guard = None;
         let mut planned = None;
         let gaps = if options.read_cache {
@@ -2355,10 +2371,7 @@ impl Controller {
             .lock()
             .expect("persistence mutex poisoned");
 
-        let whole = vec![GapSpan {
-            from_source_ts: from,
-            to_source_ts: edge,
-        }];
+        let whole = vec![GapSpan::new(from, edge)];
         let mut pending = EventRing::seam(self.ring_capacity);
         // The live lifecycle anchor is the subscriber refcount. Thread the real
         // removal channel through so a referrer that leaves mid-backfill is
@@ -3212,10 +3225,7 @@ impl EventRing {
                 span.to_source_ts = span.to_source_ts.max(to);
             }
             None => {
-                self.dropped = Some(GapSpan {
-                    from_source_ts: from,
-                    to_source_ts: to,
-                });
+                self.dropped = Some(GapSpan::new(from, to));
             }
         }
     }
@@ -3424,10 +3434,7 @@ mod tile_tests {
     use datamancer_core::{GapSpan, Timestamp};
 
     fn gap(a: i64, b: i64) -> GapSpan {
-        GapSpan {
-            from_source_ts: Timestamp(a),
-            to_source_ts: Timestamp(b),
-        }
+        GapSpan::new(Timestamp(a), Timestamp(b))
     }
 
     fn segs(v: &[Segment]) -> Vec<(char, i64, i64)> {
@@ -3490,13 +3497,12 @@ mod tile_tests {
 mod event_ring_tests {
     use super::{EventRing, stamp_seq};
     use datamancer_core::{
-        AssetClass, Control, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq,
-        Timestamp, Trade,
+        Control, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
     };
 
     fn trade(ts: i64) -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
             seq: Seq(0),
@@ -3525,12 +3531,8 @@ mod event_ring_tests {
             rx_ts: Timestamp(ts),
             seq: Seq(0),
             kind: ControlKind::Gap {
-                provider: "t".to_string(),
-                instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
-                span: GapSpan {
-                    from_source_ts: Timestamp(from),
-                    to_source_ts: Timestamp(to),
-                },
+                instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                span: GapSpan::new(Timestamp(from), Timestamp(to)),
             },
         })
     }
@@ -3703,14 +3705,14 @@ mod event_ring_tests {
 mod sink_tests {
     use super::InProcessSink;
     use datamancer_core::{
-        AssetClass, EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Seq,
-        Timestamp, Trade,
+        EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Seq, Timestamp,
+        Trade,
     };
     use tokio::sync::mpsc;
 
     fn trade(ts: i64) -> MarketEvent {
         MarketEvent::Trade(Trade {
-            instrument: Instrument::new(ProviderId::from_static("t"), AssetClass::Equity, "X"),
+            instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
             source_ts: Timestamp(ts),
             rx_ts: Timestamp(ts),
             seq: Seq(0),
@@ -3819,7 +3821,7 @@ mod conclude_fetch_tests {
         accounting.record_history_outcome(SurfaceOutcome::ok(Timestamp(1)));
         let task = tokio::spawn(async {
             Err(Error::ProviderDisabled {
-                provider: "p".to_string(),
+                provider: ProviderId::from_static("p"),
             })
         });
         let conclusion = record_fetch(&accounting, task.await);
@@ -3849,7 +3851,7 @@ mod conclude_fetch_tests {
 #[cfg(test)]
 mod backfill_window_tests {
     use super::*;
-    use datamancer_core::AssetClass;
+
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Counts what a confirmed subscribe's undo asks of the provider.
@@ -3874,7 +3876,7 @@ mod backfill_window_tests {
             }
             if self.refuse_unsubscribe {
                 return Err(Error::Provider {
-                    provider: "p".to_string(),
+                    provider: ProviderId::from_static("p"),
                     message: "venue said no".to_string(),
                 });
             }
@@ -3887,7 +3889,7 @@ mod backfill_window_tests {
             }
             if self.refuse_close {
                 return Err(Error::Provider {
-                    provider: "p".to_string(),
+                    provider: ProviderId::from_static("p"),
                     message: "venue kept the pair".to_string(),
                 });
             }
@@ -3896,7 +3898,7 @@ mod backfill_window_tests {
     }
 
     fn pair() -> Instrument {
-        Instrument::new(ProviderId::from_static("p"), AssetClass::Equity, "AAPL")
+        Instrument::from_static(ProviderId::from_static("p"), "AAPL")
     }
 
     /// Runs `live` through a window that cannot exist, checking the undo

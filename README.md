@@ -172,7 +172,6 @@ port = 8080
 
 [[startup_session]]
 provider = "alpaca-crypto"
-asset_class = "crypto"
 symbol = "BTC/USD"
 kind = "trade"
 scope = "live"

@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 
 mod client;
+
+/// The local event buffer bound every client config starts with.
+#[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
+pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
 
 #[cfg(feature = "app")]
@@ -40,6 +44,11 @@ pub use client::Client;
 pub use datamancer_core::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use error::ClientError;
 pub use paths::default_control_socket;
+
+// The README's examples compile as doctests, so they cannot drift from the API.
+#[cfg(all(doctest, feature = "app"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// This crate's version — the client side of the daemon's ping version gate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
