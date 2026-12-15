@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datamancer::providers::AccountType;
-use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId};
+use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
 use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
 use tokio::sync::watch;
@@ -75,6 +75,9 @@ pub(crate) struct CredentialHub {
     locks: HashMap<ProviderId, tokio::sync::Mutex<()>>,
     /// Each brokerage's last decisive `check-credentials` check.
     checks: KeyChecks,
+    /// Each provider's record of when its stream last refused each key, shared
+    /// with the provider through its credential source.
+    refusals: HashMap<ProviderId, Refusals>,
 }
 
 /// The Alpaca shape of a wire credential; `None` for any other shape (both
@@ -132,6 +135,7 @@ impl CredentialHub {
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
+        let mut refusals = HashMap::new();
         for id in provider_ids {
             locks.insert(id.clone(), tokio::sync::Mutex::new(()));
             let seed = match store.get(id.as_str()) {
@@ -142,8 +146,16 @@ impl CredentialHub {
                 }
             };
             let (tx, keys) = watch::channel(seed);
+            let refused = Refusals::new();
             senders.insert(id.clone(), tx);
-            sources.insert(id.clone(), CredentialsSource::watch(keys));
+            sources.insert(
+                id.clone(),
+                CredentialsSource::Watch {
+                    keys,
+                    refusals: refused.clone(),
+                },
+            );
+            refusals.insert(id.clone(), refused);
         }
         (
             Self {
@@ -151,6 +163,7 @@ impl CredentialHub {
                 senders,
                 locks,
                 checks: KeyChecks::default(),
+                refusals,
             },
             sources,
         )
@@ -218,6 +231,12 @@ impl CredentialHub {
         self.senders
             .get(provider)
             .and_then(|sender| sender.borrow().clone())
+    }
+
+    /// The record of when `provider`'s stream last refused each key; `None`
+    /// when it is not a provider here.
+    pub(crate) fn refusals(&self, provider: &ProviderId) -> Option<&Refusals> {
+        self.refusals.get(provider)
     }
 
     /// Each brokerage's last decisive `check-credentials` check.

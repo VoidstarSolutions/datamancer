@@ -27,10 +27,6 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(windows, deny(unsafe_code))]
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "check-credentials and provider-status read it")
-)]
 mod brokerage;
 mod config;
 mod config_class;

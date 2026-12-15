@@ -2733,7 +2733,7 @@ async fn serve_connection<R, W>(
                                 .await
                             }
                             Ok(OwnerOp::ProviderStatus) => {
-                                refuse(Code::Internal, "provider-status is not served yet")
+                                crate::key_check::provider_status(&hub, &config_hub, &dm).await
                             }
                             Ok(OwnerOp::Shutdown) => {
                                 match answer_shutdown(&cmd_tx, &mut write).await {
@@ -4571,7 +4571,7 @@ always_on = true
             _shutdown,
             set_mode,
             check,
-            _status,
+            status,
         ] = owner_only_requests().map(|(_, request)| request);
         let (replies, reached_actor) = exchange(
             Peer::owner(),
@@ -4586,6 +4586,7 @@ always_on = true
                 Request::GetConfig,
                 set_mode,
                 check,
+                status,
             ],
         )
         .await;
@@ -4600,10 +4601,16 @@ always_on = true
             disabled,
             switched,
             checked,
+            statused,
         ] = &replies[..]
         else {
-            panic!("ten replies expected: {replies:?}");
+            panic!("eleven replies expected: {replies:?}");
         };
+        assert_eq!(
+            statused["brokerages"][0]["brokerage"],
+            serde_json::json!("alpaca"),
+            "provider-status is answered by its handler: {statused}"
+        );
         assert_eq!(
             *checked,
             serde_json::json!({"ok": true, "check": {"outcome": "nothing_held", "code": "nothing_held"}}),

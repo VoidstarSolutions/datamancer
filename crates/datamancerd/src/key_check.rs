@@ -241,6 +241,137 @@ fn held_keys(hub: &CredentialHub, brokerage: &BrokerageId) -> Vec<KeyIdentity> {
         .collect()
 }
 
+/// Answer `provider-status`: one row per brokerage, read from the keys its
+/// entries' watches hold (never the store), the config, live health and
+/// the brokerage's last decisive check.
+pub(crate) async fn provider_status(
+    hub: &CredentialHub,
+    config_hub: &ConfigHub,
+    dm: &datamancer::Datamancer,
+) -> Reply {
+    let config = config_hub.current().await;
+    let health = HealthView::from_snapshot(&dm.snapshot_live(), HealthView::DEFAULT_QUIET_AFTER_NS);
+    Reply::from_status(status_rows(hub, &config, &health.providers))
+}
+
+/// The `provider-status` rows for the keys `hub` holds, `config`'s sections
+/// and `health`'s provider rows.
+fn status_rows(
+    hub: &CredentialHub,
+    config: &Config,
+    health: &[ProviderHealth],
+) -> Vec<BrokerageStatus> {
+    brokerage::all()
+        .map(|brokerage| {
+            let rows: Vec<_> = brokerage
+                .entries()
+                .iter()
+                .map(|entry| {
+                    let (state, detail) = health
+                        .iter()
+                        .find(|row| row.provider == *entry)
+                        .map_or((ProviderState::Disabled, None), |row| {
+                            (row.state, row.detail.clone())
+                        });
+                    EntryRow {
+                        entry,
+                        held: hub.held(entry),
+                        environment: provider_entries::find(&config.provider, entry)
+                            .and_then(|found| found.environment(&config.provider)),
+                        state,
+                        detail,
+                        refusals: hub.refusals(entry),
+                    }
+                })
+                .collect();
+            let judged = brokerage
+                .key_of(|entry| rows.iter().find(|row| row.entry == entry)?.held.as_ref())
+                .map(|key| (key.clone(), keys(hub, &brokerage, key, &rows)));
+            let entries = rows
+                .into_iter()
+                .map(|row| {
+                    let holds_judged = judged.as_ref().is_some_and(|(judged, _)| {
+                        row.held
+                            .as_ref()
+                            .is_some_and(|held| held.identity == judged.identity)
+                    });
+                    let held = row
+                        .held
+                        .map(|key| Held::new(Some(key.key_id), row.environment));
+                    let entry = EntryStatus::new(row.entry.clone(), held, row.state, row.detail);
+                    if holds_judged {
+                        entry.holding_the_judged_key()
+                    } else {
+                        entry
+                    }
+                })
+                .collect();
+            match judged {
+                Some((key, verdict)) => {
+                    BrokerageStatus::judged(brokerage.id().clone(), key.key_id, verdict, entries)
+                }
+                None => BrokerageStatus::no_key(brokerage.id().clone(), entries),
+            }
+        })
+        .collect()
+}
+
+/// One entry's row before it is written.
+struct EntryRow<'a> {
+    /// The entry.
+    entry: &'a ProviderId,
+    /// The key it holds.
+    held: Option<HeldKey>,
+    /// Its config section's environment.
+    environment: Option<Mode>,
+    /// Its state, as health reports it.
+    state: ProviderState,
+    /// Health's detail for it.
+    detail: Option<String>,
+    /// Its stream's record of when it last refused each key.
+    refusals: Option<&'a Refusals>,
+}
+
+/// Whether `brokerage`'s key was accepted, by the rule the README's
+/// `provider-status` section states: judged on `key`, the brokerage's key
+/// ([`BrokerageId::key_of`]).
+fn keys(
+    hub: &CredentialHub,
+    brokerage: &BrokerageId,
+    key: &HeldKey,
+    rows: &[EntryRow<'_>],
+) -> Judged {
+    let holding = || {
+        rows.iter().filter(|row| {
+            row.held
+                .as_ref()
+                .is_some_and(|held| held.identity == key.identity)
+        })
+    };
+    if holding().any(|row| row.state == ProviderState::Connected) {
+        return Judged::Accepted;
+    }
+    // The environment the key is used in: that of the first entry holding
+    // it whose config section names one.
+    let environment = holding().find_map(|row| row.environment);
+    let checked = hub
+        .key_checks()
+        .last_of(brokerage, &key.identity, environment);
+    let refused = holding()
+        .filter_map(|row| row.refusals?.refused_at(&key.identity))
+        .max();
+    if let Some(refused) = refused
+        && checked.as_ref().is_none_or(|last| refused >= last.at)
+    {
+        return Judged::Rejected;
+    }
+    match checked.map(|last| last.verdict) {
+        Some(Verdict::Accepted) => Judged::Accepted,
+        Some(Verdict::Refused) => Judged::Rejected,
+        None => Judged::Unchecked,
+    }
+}
+
 /// The Alpaca shape of a launcher's credentials; `None` for any other
 /// shape.
 fn to_alpaca(credentials: ProviderCredentials) -> Option<AlpacaCredentials> {
@@ -625,5 +756,736 @@ mod tests {
         assert_eq!(check.outcome(), Outcome::Unreachable);
         assert_eq!(check.code(), Some(CheckCode::Deadline));
         assert_eq!(started.elapsed(), Duration::from_secs(10));
+    }
+
+    mod status {
+        use datamancer::providers::{alpaca, alpaca_crypto};
+        use datamancer_client::protocol::uds::Keys;
+        use datamancer_core::{ProviderHealth, Timestamp};
+        use datamancer_provider::Mode;
+
+        use datamancer::{AlpacaCredentials, KeyIdentity};
+
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use datamancer::providers::alpaca::{KeyCheck, ShownReason, UnsendableCause};
+
+        use super::super::{LastCheck, Verdict, check_with, held_keys, status_rows, wall_clock_ts};
+        use super::{alpaca_brokerage, answering, hub, pair};
+        use crate::config::Config;
+        use crate::credentials::CredentialHub;
+
+        fn health(states: &[(&str, &str, Option<&str>)]) -> Vec<ProviderHealth> {
+            states
+                .iter()
+                .map(|(provider, state, detail)| {
+                    serde_json::from_value(serde_json::json!({
+                        "provider": provider, "state": state, "detail": detail
+                    }))
+                    .expect("a provider health row")
+                })
+                .collect()
+        }
+
+        async fn hold(hub: &CredentialHub, entry: &datamancer_core::ProviderId, key_id: &str) {
+            let key = datamancer_core::ProviderCredentials::ApiKeyPair {
+                key_id: key_id.into(),
+                secret: "s".into(),
+            };
+            assert!(hub.set(entry, key).await.is_ok());
+        }
+
+        fn paper_alpaca() -> Config {
+            Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n").expect("parse")
+        }
+
+        fn record(hub: &CredentialHub, key_id: &str, secret: &str, mode: Mode, verdict: Verdict) {
+            record_at(hub, key_id, secret, mode, verdict, Timestamp(0));
+        }
+
+        fn record_at(
+            hub: &CredentialHub,
+            key_id: &str,
+            secret: &str,
+            mode: Mode,
+            verdict: Verdict,
+            at: Timestamp,
+        ) {
+            let held = held_keys(hub, &alpaca_brokerage());
+            hub.key_checks().record(
+                &alpaca_brokerage(),
+                LastCheck {
+                    identity: KeyIdentity::of(&AlpacaCredentials {
+                        key_id: key_id.into(),
+                        secret: secret.into(),
+                    }),
+                    mode,
+                    verdict,
+                    at,
+                },
+                &held,
+            );
+        }
+
+        #[tokio::test]
+        async fn the_status_has_the_spec_shape() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let rows = status_rows(
+                &hub,
+                &paper_alpaca(),
+                &health(&[
+                    ("alpaca", "connected", None),
+                    (
+                        "alpaca-crypto",
+                        "unauthenticated",
+                        Some("waiting for credentials"),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                serde_json::to_value(&rows).unwrap(),
+                serde_json::json!([{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[
+                    {"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},
+                    {"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}])
+            );
+        }
+
+        #[tokio::test]
+        async fn the_row_names_the_key_its_verdict_judged() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            assert_eq!(status_rows(&hub, &paper_alpaca(), &[])[0].key_id(), None);
+            hold(&hub, &alpaca_crypto::PROVIDER_ID, "AK2").await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].key_id(),
+                Some("AK2")
+            );
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].key_id(),
+                Some("AK1"),
+                "the first entry holding a key is the one judged"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_held_key_without_a_section_has_no_environment_and_an_entry_not_running_is_disabled()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca_crypto::PROVIDER_ID, "AK1").await;
+            let rows = status_rows(&hub, &paper_alpaca(), &[]);
+            let entries = serde_json::to_value(rows[0].entries()).unwrap();
+            assert_eq!(
+                entries,
+                serde_json::json!([
+                    {"entry":"alpaca","held":null,"state":"disabled","detail":null},
+                    {"entry":"alpaca-crypto","held":{"key_id":"AK1"},"state":"disabled","detail":null,"judged":true}
+                ])
+            );
+        }
+
+        #[tokio::test]
+        async fn a_check_of_another_key_keeps_the_held_keys_check() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let asked = Arc::default();
+            let _ = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                None,
+                &hub,
+                answering(KeyCheck::Accepted, &asked),
+            )
+            .await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted
+            );
+            let _ = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                Some(pair("AK2", "typo")),
+                &hub,
+                answering(
+                    KeyCheck::Rejected {
+                        reason: ShownReason::for_tests("forbidden"),
+                    },
+                    &asked,
+                ),
+            )
+            .await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted,
+                "the held key's last check was accepted"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_held_by_an_entry_without_a_section_is_judged_in_the_holders_environment() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            hold(&hub, &alpaca_crypto::PROVIDER_ID, "AK1").await;
+            let crypto_paper =
+                Config::parse("[provider.alpaca_crypto]\naccount_type = \"paper\"\n")
+                    .expect("parse");
+            let idle = health(&[("alpaca-crypto", "idle", None)]);
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(1),
+            );
+            assert_eq!(
+                status_rows(&hub, &crypto_paper, &idle)[0].keys(),
+                Keys::Accepted
+            );
+            record_at(&hub, "AK1", "s", Mode::Live, Verdict::Refused, Timestamp(2));
+            assert_eq!(
+                status_rows(&hub, &crypto_paper, &idle)[0].keys(),
+                Keys::Accepted,
+                "a live check says nothing of the key held in paper"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_check_of_the_held_key_in_another_mode_keeps_this_modes() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let asked = Arc::default();
+            let _ = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                None,
+                &hub,
+                answering(KeyCheck::Accepted, &asked),
+            )
+            .await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted
+            );
+            // The operator asks whether the same (paper) key works on live; it does not.
+            let _ = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Live,
+                None,
+                &hub,
+                answering(
+                    KeyCheck::Rejected {
+                        reason: ShownReason::for_tests("forbidden"),
+                    },
+                    &asked,
+                ),
+            )
+            .await;
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted,
+                "the last check of the key in its entry's environment (paper) was accepted"
+            );
+        }
+
+        #[tokio::test]
+        async fn checks_of_other_keys_never_push_out_the_held_keys() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let keys = || status_rows(&hub, &paper_alpaca(), &[])[0].keys();
+            refuse(&hub, "AK1", "s", Timestamp(1));
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(2),
+            );
+            for n in 0..16 {
+                record_at(
+                    &hub,
+                    &format!("TRY{n}"),
+                    "x",
+                    Mode::Paper,
+                    Verdict::Refused,
+                    Timestamp(3 + n),
+                );
+            }
+            assert_eq!(
+                keys(),
+                Keys::Accepted,
+                "the held key's newer acceptance still counts"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_brokerage_keeps_its_last_sixteen_checks_of_a_key_and_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let keys = || status_rows(&hub, &paper_alpaca(), &[])[0].keys();
+            record(&hub, "AK1", "s", Mode::Paper, Verdict::Accepted);
+            record(&hub, "AK1", "s", Mode::Live, Verdict::Refused);
+            for other in 2..=8 {
+                for mode in [Mode::Paper, Mode::Live] {
+                    record(&hub, &format!("AK{other}"), "s", mode, Verdict::Refused);
+                }
+            }
+            assert_eq!(keys(), Keys::Accepted, "sixteen checks are kept");
+            record(&hub, "AK9", "s", Mode::Paper, Verdict::Refused);
+            assert_eq!(keys(), Keys::Accepted, "the held key's check stays");
+            let oldest_other = AlpacaCredentials {
+                key_id: "AK2".into(),
+                secret: "s".into(),
+            };
+            assert!(
+                hub.key_checks()
+                    .last_of(
+                        &alpaca_brokerage(),
+                        &KeyIdentity::of(&oldest_other),
+                        Some(Mode::Paper)
+                    )
+                    .is_none(),
+                "the seventeenth pushes out the oldest of another key"
+            );
+        }
+
+        #[tokio::test]
+        async fn keys_reads_none_unchecked_accepted_or_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
+            let keys =
+                |health: &[ProviderHealth]| status_rows(&hub, &paper_alpaca(), health)[0].keys();
+            assert_eq!(keys(&idle), Keys::NoKey);
+
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            assert_eq!(keys(&idle), Keys::Unchecked);
+
+            record(&hub, "AK1", "s", Mode::Paper, Verdict::Accepted);
+            assert_eq!(keys(&idle), Keys::Accepted);
+            record(&hub, "AK1", "s", Mode::Paper, Verdict::Refused);
+            assert_eq!(keys(&idle), Keys::Rejected);
+
+            // A check of another key says nothing about the key held, and
+            // leaves its own check standing; one of the held key in
+            // another mode says nothing of this mode and leaves it too.
+            record(&hub, "AK2", "s", Mode::Paper, Verdict::Accepted);
+            assert_eq!(keys(&idle), Keys::Rejected);
+            record(&hub, "AK1", "s", Mode::Live, Verdict::Accepted);
+            assert_eq!(keys(&idle), Keys::Rejected);
+
+            assert_eq!(
+                keys(&health(&[
+                    ("alpaca", "connected", None),
+                    ("alpaca-crypto", "idle", None)
+                ])),
+                Keys::Accepted
+            );
+            refuse(&hub, "AK1", "s", Timestamp(1));
+            assert_eq!(keys(&idle), Keys::Rejected);
+        }
+
+        /// Record that alpaca's stream refused the key `key_id`/`secret` at
+        /// `at`.
+        fn refuse(hub: &CredentialHub, key_id: &str, secret: &str, at: Timestamp) {
+            hub.refusals(&alpaca::PROVIDER_ID)
+                .expect("alpaca")
+                .record_for_tests(
+                    KeyIdentity::of(&AlpacaCredentials {
+                        key_id: key_id.into(),
+                        secret: secret.into(),
+                    }),
+                    at,
+                );
+        }
+
+        #[tokio::test]
+        async fn the_later_check_of_a_key_counts_when_an_earlier_one_finishes_after_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let (earlier_tx, earlier_rx) = tokio::sync::oneshot::channel::<KeyCheck>();
+            let (later_tx, later_rx) = tokio::sync::oneshot::channel::<KeyCheck>();
+            let earlier = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                None,
+                &hub,
+                |_, _| async move { earlier_rx.await.expect("an answer") },
+            );
+            let later = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                None,
+                &hub,
+                |_, _| async move { later_rx.await.expect("an answer") },
+            );
+            let driver = async {
+                later_tx
+                    .send(KeyCheck::Rejected {
+                        reason: ShownReason::for_tests("forbidden"),
+                    })
+                    .expect("sent");
+                while hub.key_checks().last(&alpaca_brokerage()).is_none() {
+                    tokio::task::yield_now().await;
+                }
+                earlier_tx.send(KeyCheck::Accepted).expect("sent");
+            };
+            let _ = tokio::join!(earlier, later, driver);
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Rejected,
+                "the later check was rejected; an earlier one finishing after it must not stand in for it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_refusal_while_a_check_is_answered_outranks_its_late_acceptance() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<KeyCheck>();
+            let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
+            let check = check_with(
+                alpaca::PROVIDER_ID,
+                Mode::Paper,
+                None,
+                &hub,
+                |_, _| async move {
+                    sent_tx.send(()).expect("told");
+                    answer_rx.await.expect("an answer")
+                },
+            );
+            let driver = async {
+                sent_rx.await.expect("sent");
+                // The key is revoked after the provider took the check, and the
+                // stream is refused before the check's answer comes back.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                refuse(&hub, "AK1", "s", wall_clock_ts());
+                answer_tx.send(KeyCheck::Accepted).expect("sent");
+            };
+            let _ = tokio::join!(check, driver);
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Rejected,
+                "the key was refused after it was checked"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_no_environment_the_later_sent_check_in_either_mode_counts() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let no_section = Config::parse("").expect("parse");
+            // A live check sent at 2 is answered first: rejected.
+            record_at(&hub, "AK1", "s", Mode::Live, Verdict::Refused, Timestamp(2));
+            // A paper check sent earlier, at 1, is answered after it: accepted.
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(1),
+            );
+            assert_eq!(
+                status_rows(&hub, &no_section, &[])[0].keys(),
+                Keys::Rejected,
+                "with no environment, the later-sent check (live, rejected) is the last check"
+            );
+        }
+
+        #[tokio::test]
+        async fn only_the_entries_holding_the_judged_key_say_so() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            for (entry, secret) in [
+                (alpaca::PROVIDER_ID, "s1"),
+                (alpaca_crypto::PROVIDER_ID, "s2"),
+            ] {
+                let key = datamancer_core::ProviderCredentials::ApiKeyPair {
+                    key_id: "AK1".into(),
+                    secret: secret.into(),
+                };
+                assert!(hub.set(&entry, key).await.is_ok());
+            }
+            let rows = status_rows(&hub, &paper_alpaca(), &[]);
+            let judged: Vec<bool> = rows[0]
+                .entries()
+                .iter()
+                .map(datamancer_client::protocol::uds::EntryStatus::holds_judged_key)
+                .collect();
+            assert_eq!(judged, [true, false], "the same id with another secret");
+        }
+
+        #[tokio::test]
+        async fn an_earlier_sent_check_never_stands_once_the_later_one_was_pushed_out() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            // The later-sent check of AK1 (sent at 10) is answered first: rejected.
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Refused,
+                Timestamp(10),
+            );
+            // Sixteen checks of other keys push it out.
+            for n in 0..16 {
+                record_at(
+                    &hub,
+                    &format!("TRY{n}"),
+                    "x",
+                    Mode::Paper,
+                    Verdict::Refused,
+                    Timestamp(11 + n),
+                );
+            }
+            // The earlier-sent check (sent at 5) is answered last: accepted.
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(5),
+            );
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            assert_ne!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted,
+                "the later-sent check of AK1 was rejected; the earlier-sent one must not stand"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_earlier_sent_check_never_stands_once_the_later_one_was_pushed_out_and_its_key_set()
+         {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Refused,
+                Timestamp(10),
+            );
+            for n in 0..16 {
+                record_at(
+                    &hub,
+                    &format!("TRY{n}"),
+                    "x",
+                    Mode::Paper,
+                    Verdict::Refused,
+                    Timestamp(11 + n),
+                );
+            }
+            // AK1 is set before the earlier-sent check is answered.
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(5),
+            );
+            assert_ne!(
+                status_rows(&hub, &paper_alpaca(), &[])[0].keys(),
+                Keys::Accepted,
+                "the later-sent check of AK1 was rejected; the earlier-sent one must not stand"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_held_key_never_sent_leaves_keys_as_it_was() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let keys = || status_rows(&hub, &paper_alpaca(), &[])[0].keys();
+            let unsendable = |hub| {
+                check_with(alpaca::PROVIDER_ID, Mode::Paper, None, hub, |_, _| {
+                    std::future::ready(KeyCheck::Unsendable {
+                        cause: UnsendableCause::Character,
+                    })
+                })
+            };
+            let _ = unsendable(&hub).await;
+            assert_eq!(keys(), Keys::Unchecked, "no provider judged the key");
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(1),
+            );
+            let _ = unsendable(&hub).await;
+            assert_eq!(keys(), Keys::Accepted, "the provider's last verdict stands");
+        }
+
+        #[tokio::test]
+        async fn a_keys_refusal_survives_a_later_refusal_of_another_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
+            let keys = || status_rows(&hub, &paper_alpaca(), &idle)[0].keys();
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(1_000),
+            );
+            refuse(&hub, "AK1", "s", Timestamp(2_000));
+            assert_eq!(keys(), Keys::Rejected, "refused after its check");
+            hold(&hub, &alpaca::PROVIDER_ID, "AK2").await;
+            refuse(&hub, "AK2", "s", Timestamp(3_000));
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            assert_eq!(
+                keys(),
+                Keys::Rejected,
+                "AK1 was refused at 2000 and no check of it came later"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_newer_of_the_streams_refusal_and_the_check_counts() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
+            let keys = || status_rows(&hub, &paper_alpaca(), &idle)[0].keys();
+            refuse(&hub, "AK1", "s", Timestamp(1_000));
+            assert_eq!(keys(), Keys::Rejected, "a refusal with no check");
+            record_at(
+                &hub,
+                "AK1",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(2_000),
+            );
+            assert_eq!(keys(), Keys::Accepted, "a check after the refusal");
+            refuse(&hub, "AK1", "s", Timestamp(3_000));
+            assert_eq!(keys(), Keys::Rejected, "a refusal after the check");
+        }
+
+        #[tokio::test]
+        async fn a_refusal_of_another_key_says_nothing_of_the_held_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK2").await;
+            let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
+            let keys = || status_rows(&hub, &paper_alpaca(), &idle)[0].keys();
+            refuse(&hub, "AK1", "s", Timestamp(1_000));
+            assert_eq!(keys(), Keys::Unchecked);
+            refuse(&hub, "AK2", "mistyped", Timestamp(2_000));
+            assert_eq!(keys(), Keys::Unchecked, "the same id with another secret");
+        }
+
+        /// An unauthenticated health row whose live surface last failed at
+        /// `at`, for a reason that is no refusal.
+        fn failing_at(provider: &str, at: i64) -> ProviderHealth {
+            serde_json::from_value(serde_json::json!({
+                "provider": provider, "state": "unauthenticated", "detail": null,
+                "surfaces": {
+                    "history": {"state": "unknown"},
+                    "live": {"state": "failing", "at": at, "error": "connection reset"},
+                },
+            }))
+            .expect("a provider health row")
+        }
+
+        #[tokio::test]
+        async fn a_network_failure_after_an_old_keys_refusal_is_no_refusal_of_the_held_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            refuse(&hub, "AK1", "s", Timestamp(1_000));
+            hold(&hub, &alpaca::PROVIDER_ID, "AK2").await;
+            record_at(
+                &hub,
+                "AK2",
+                "s",
+                Mode::Paper,
+                Verdict::Accepted,
+                Timestamp(2_000),
+            );
+            let idle_crypto = health(&[("alpaca-crypto", "idle", None)]).remove(0);
+            let rows = [failing_at("alpaca", 3_000), idle_crypto];
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &rows)[0].keys(),
+                Keys::Accepted
+            );
+        }
+
+        #[tokio::test]
+        async fn a_check_of_the_same_key_id_with_another_secret_says_nothing_of_the_held_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
+            record(&hub, "AK1", "mistyped", Mode::Paper, Verdict::Refused);
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &idle)[0].keys(),
+                Keys::Unchecked
+            );
+            record(&hub, "AK1", "mistyped", Mode::Paper, Verdict::Accepted);
+            assert_eq!(
+                status_rows(&hub, &paper_alpaca(), &idle)[0].keys(),
+                Keys::Unchecked
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unauthenticated_entry_holding_no_key_says_nothing_of_the_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            let rows = status_rows(
+                &hub,
+                &paper_alpaca(),
+                &health(&[
+                    ("alpaca", "connecting", None),
+                    (
+                        "alpaca-crypto",
+                        "unauthenticated",
+                        Some("waiting for credentials"),
+                    ),
+                ]),
+            );
+            assert_eq!(rows[0].keys(), Keys::Unchecked);
+            assert_eq!(rows[0].entries().len(), 2, "no sub-row merged");
+        }
+
+        #[tokio::test]
+        async fn a_rotated_key_shows_once_set_answers() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let held = |hub: &CredentialHub| {
+                status_rows(hub, &paper_alpaca(), &[])[0].entries()[0]
+                    .held()
+                    .and_then(|held| held.key_id().map(str::to_owned))
+            };
+            hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
+            assert_eq!(held(&hub).as_deref(), Some("AK1"));
+            hold(&hub, &alpaca::PROVIDER_ID, "AK2").await;
+            assert_eq!(held(&hub).as_deref(), Some("AK2"));
+        }
     }
 }
