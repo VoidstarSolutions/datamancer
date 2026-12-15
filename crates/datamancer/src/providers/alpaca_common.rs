@@ -82,10 +82,14 @@ fn is_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
-/// An Alpaca time as a [`Timestamp`]. A time outside `i64` nanoseconds
-/// (before 1677 or after 2262) reads as the epoch, as it did under chrono.
-pub(super) fn alpaca_ts(t: jiff::Timestamp) -> Timestamp {
-    Timestamp(i64::try_from(t.as_nanosecond()).unwrap_or(0))
+/// An Alpaca event's time as a [`Timestamp`], or `None`, logged as a dropped
+/// event, when a `Timestamp` cannot hold it.
+pub(super) fn alpaca_event_ts(t: jiff::Timestamp) -> Option<Timestamp> {
+    let Ok(nanos) = i64::try_from(t.as_nanosecond()) else {
+        tracing::warn!(time = %t, "dropping an Alpaca event whose time a Timestamp cannot hold");
+        return None;
+    };
+    Some(Timestamp(nanos))
 }
 
 /// A [`Timestamp`] as the time an Alpaca request takes.
@@ -109,11 +113,11 @@ pub(super) trait AlpacaStream: Send {
         &mut self,
         list: &Self::List,
     ) -> impl Future<Output = std::result::Result<(), oxidized_alpaca::Error>> + Send;
-    /// The next message, translated into 0..N events; dropping it mid-await
-    /// must not lose a message.
-    fn next_events(
+    /// The next message, translated into at most one event; dropping it
+    /// mid-await must not lose a message.
+    fn next_event(
         &mut self,
-    ) -> impl Future<Output = std::result::Result<Vec<MarketEvent>, oxidized_alpaca::Error>> + Send;
+    ) -> impl Future<Output = std::result::Result<Option<MarketEvent>, oxidized_alpaca::Error>> + Send;
     /// Close the connection.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
@@ -217,7 +221,10 @@ impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
         if !self.reports.is_empty() {
             return Ok(std::mem::take(&mut self.reports));
         }
-        self.stream.next_events().await
+        self.stream
+            .next_event()
+            .await
+            .map(|event| event.into_iter().collect())
     }
 
     async fn shut_down(self) {
@@ -335,23 +342,23 @@ pub(super) mod tests {
     use oxidized_alpaca::Error;
     use oxidized_alpaca::streaming::StreamError;
 
-    use super::{AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream};
+    use super::{AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, alpaca_event_ts};
     use crate::providers::hub::{SubscriptionSet, Upstream};
 
     /// A scripted streaming client: it takes every subscribe unless
     /// `refuse` is set, then refuses it as over the symbol limit, and its
-    /// `next_events` yields `events` in order, then pends.
+    /// `next_event` yields `events` in order, then pends.
     pub(in crate::providers) struct ScriptedStream<L> {
-        events: VecDeque<Vec<MarketEvent>>,
+        events: VecDeque<MarketEvent>,
         refuse: bool,
         list: PhantomData<fn() -> L>,
     }
 
     impl<L> ScriptedStream<L> {
-        /// A client that yields `events`, one message each, then pends.
+        /// A client that yields `events` in order, then pends.
         fn yielding(events: Vec<MarketEvent>) -> Self {
             Self {
-                events: events.into_iter().map(|ev| vec![ev]).collect(),
+                events: events.into(),
                 refuse: false,
                 list: PhantomData,
             }
@@ -373,9 +380,9 @@ pub(super) mod tests {
             Ok(())
         }
 
-        async fn next_events(&mut self) -> std::result::Result<Vec<MarketEvent>, Error> {
+        async fn next_event(&mut self) -> std::result::Result<Option<MarketEvent>, Error> {
             match self.events.pop_front() {
-                Some(events) => Ok(events),
+                Some(event) => Ok(Some(event)),
                 None => std::future::pending().await,
             }
         }
@@ -570,5 +577,45 @@ pub(super) mod tests {
             assert_eq!(AlpacaSymbol::stock(bad), None, "{bad} passed as a stock");
             assert_eq!(AlpacaSymbol::pair(bad), None, "{bad} passed as a pair");
         }
+    }
+
+    #[test]
+    fn alpaca_event_ts_passes_a_time_through_and_refuses_one_it_cannot_hold() {
+        let in_range: jiff::Timestamp = "2024-01-02T14:30:00Z".parse().unwrap();
+        assert_eq!(
+            alpaca_event_ts(in_range),
+            Some(Timestamp(1_704_205_800_000_000_000))
+        );
+        for out_of_range in [
+            "0001-01-01T00:00:00Z",
+            "1677-09-21T00:12:43.145224191Z",
+            "2262-04-11T23:47:16.854775808Z",
+            "2300-01-01T00:00:00Z",
+        ] {
+            let t: jiff::Timestamp = out_of_range.parse().unwrap();
+            assert_eq!(alpaca_event_ts(t), None, "{out_of_range}");
+        }
+    }
+
+    #[test]
+    fn alpaca_event_ts_holds_a_time_to_the_nanosecond_at_each_end_of_the_range() {
+        for (held, ts) in [
+            ("1677-09-21T00:12:43.145224192Z", Timestamp::MIN),
+            ("2262-04-11T23:47:16.854775807Z", Timestamp::MAX),
+        ] {
+            let t: jiff::Timestamp = held.parse().unwrap();
+            assert_eq!(alpaca_event_ts(t), Some(ts), "{held}");
+        }
+    }
+
+    #[test]
+    fn a_frame_with_a_time_alpacas_client_cannot_parse_is_refused() {
+        let frame = r#"[{"T":"b","S":"AAPL","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1,"vw":1.0,"n":1,"t":"9999-12-31T00:00:00Z"}]"#;
+        let decoded: Result<Vec<oxidized_alpaca::streaming::StockStreamMessage>, _> =
+            serde_json::from_str(frame);
+        assert!(
+            decoded.is_err(),
+            "a time past jiff's range decoded: {decoded:?}"
+        );
     }
 }
