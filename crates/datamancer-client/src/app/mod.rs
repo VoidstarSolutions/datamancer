@@ -43,7 +43,7 @@ use crate::codes::Code;
 use crate::error::ClientError;
 #[cfg(not(windows))]
 use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError, Iceoryx2Config};
-use crate::protocol::uds::{Reply, Request};
+use crate::protocol::uds::{BrokerageStatus, Check, Reply, Request};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 // Windows hybrid: admin ops ride the owner-DACL named pipe, the data plane
@@ -340,6 +340,91 @@ impl AppHandle {
     ) -> Result<(), ClientError<AdminError>> {
         self.admin_request(&Request::SetMode { mode }).await?;
         Ok(())
+    }
+
+    /// Check `credentials` against `brokerage` for `mode`. Nothing is stored
+    /// or applied, and the running providers are not touched. The daemon
+    /// answers within
+    /// [`CHECK_DEADLINE`](crate::protocol::uds::CHECK_DEADLINE): a
+    /// provider that has not answered by then
+    /// gives [`Outcome::Unreachable`](crate::protocol::uds::Outcome::Unreachable).
+    ///
+    /// # Arguments
+    ///
+    /// - `brokerage`: the brokerage, such as `alpaca`.
+    /// - `mode`: the mode to check the key for, whatever mode the daemon
+    ///   runs in.
+    /// - `credentials`: the key to check.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] for a refusal, among them
+    /// [`Code::UnknownProvider`] (no such brokerage), [`Code::BadRequest`]
+    /// (credentials of a shape the brokerage does not take) or
+    /// [`Code::PermissionDenied`]; or a transport failure.
+    pub async fn check_credentials(
+        &mut self,
+        brokerage: &ProviderId,
+        mode: datamancer_provider::Mode,
+        credentials: datamancer_provider::ProviderCredentials,
+    ) -> Result<Check, ClientError<AdminError>> {
+        self.check(brokerage, mode, Some(credentials)).await
+    }
+
+    /// Check the key `brokerage`'s entries hold for `mode`, as
+    /// [`check_credentials`](Self::check_credentials) checks a given key.
+    /// When no entry holds one, the check's outcome is
+    /// [`Outcome::NothingHeld`](crate::protocol::uds::Outcome::NothingHeld).
+    ///
+    /// # Arguments
+    ///
+    /// - `brokerage`: the brokerage, such as `alpaca`.
+    /// - `mode`: the mode to check the key for, whatever mode the daemon
+    ///   runs in.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] for a refusal, among them
+    /// [`Code::UnknownProvider`] (no such brokerage) or
+    /// [`Code::PermissionDenied`]; or a transport failure.
+    pub async fn check_held_credentials(
+        &mut self,
+        brokerage: &ProviderId,
+        mode: datamancer_provider::Mode,
+    ) -> Result<Check, ClientError<AdminError>> {
+        self.check(brokerage, mode, None).await
+    }
+
+    /// One `check-credentials` request: of `credentials`, or with `None` of
+    /// the held key.
+    async fn check(
+        &mut self,
+        brokerage: &ProviderId,
+        mode: datamancer_provider::Mode,
+        credentials: Option<datamancer_provider::ProviderCredentials>,
+    ) -> Result<Check, ClientError<AdminError>> {
+        let reply = self
+            .admin_request(&Request::CheckCredentials {
+                brokerage: brokerage.clone(),
+                mode,
+                credentials,
+            })
+            .await?;
+        check_from(reply)
+    }
+
+    /// Report, per brokerage, whether its key was accepted, and per entry
+    /// the key it holds and its state.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] for a refusal, among them
+    /// [`Code::PermissionDenied`]; or a transport failure.
+    pub async fn provider_status(
+        &mut self,
+    ) -> Result<Vec<BrokerageStatus>, ClientError<AdminError>> {
+        let reply = self.admin_request(&Request::ProviderStatus).await?;
+        status_from(reply)
     }
 
     /// Store (create or rotate) provider credentials in the daemon's broker.
@@ -713,6 +798,20 @@ fn shutdown_outcome(
     }
 }
 
+/// The check carried by an ok `check-credentials` reply.
+fn check_from(reply: Reply) -> Result<Check, ClientError<AdminError>> {
+    reply
+        .check
+        .ok_or_else(|| admin_protocol_error("ok check-credentials reply missing check payload"))
+}
+
+/// The rows carried by an ok `provider-status` reply.
+fn status_from(reply: Reply) -> Result<Vec<BrokerageStatus>, ClientError<AdminError>> {
+    reply
+        .brokerages
+        .ok_or_else(|| admin_protocol_error("ok provider-status reply missing brokerages payload"))
+}
+
 /// How an ok config-mutation reply says it took effect; a reply that does
 /// not say reads [`Applied::Live`].
 fn applied_from(reply: &Reply) -> Applied {
@@ -822,6 +921,37 @@ mod tests {
             Err(ClientError::Transport(e)) => {
                 assert!(e.to_string().contains("config"));
             }
+            other => panic!("expected Transport(_), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_from_reads_the_check() {
+        let check = Check::accepted();
+        let reply = Reply::checked(check.clone());
+        assert_eq!(check_from(reply).expect("check present"), check);
+    }
+
+    #[test]
+    fn check_from_missing_check_is_transport_error() {
+        match check_from(Reply::ok()) {
+            Err(ClientError::Transport(e)) => assert!(e.to_string().contains("check")),
+            other => panic!("expected Transport(_), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn status_from_reads_the_brokerages() {
+        assert_eq!(
+            status_from(Reply::from_status(Vec::new())).expect("brokerages present"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn status_from_missing_brokerages_is_transport_error() {
+        match status_from(Reply::ok()) {
+            Err(ClientError::Transport(e)) => assert!(e.to_string().contains("brokerages")),
             other => panic!("expected Transport(_), got {other:?}"),
         }
     }

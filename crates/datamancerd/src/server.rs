@@ -513,6 +513,14 @@ enum OwnerOp {
     SetMode {
         mode: datamancer_provider::Mode,
     },
+    /// Takes keys, so it is the owner's even though it changes nothing.
+    CheckCredentials {
+        brokerage: ProviderId,
+        mode: datamancer_provider::Mode,
+        credentials: Option<datamancer_provider::ProviderCredentials>,
+    },
+    /// Names key ids.
+    ProviderStatus,
     /// Put to the actor as [`ServerCommand::Shutdown`] once authorized: the
     /// actor answers it, since ending the run loop is its decision.
     Shutdown,
@@ -544,6 +552,10 @@ mod owner_gate {
                 OwnerOp::Credential(_) => "credential ops require the daemon owner's uid",
                 OwnerOp::Config(_) => "config mutation ops require the daemon owner's uid",
                 OwnerOp::SetMode { .. } => "set-mode requires the daemon owner's uid",
+                OwnerOp::CheckCredentials { .. } => {
+                    "check-credentials requires the daemon owner's uid"
+                }
+                OwnerOp::ProviderStatus => "provider-status requires the daemon owner's uid",
                 OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
             };
             Err(Box::new(refuse(Code::PermissionDenied, message)))
@@ -659,6 +671,16 @@ impl From<Request> for Route {
             Request::Ping => Self::Actor(ActorRequest::Ping),
             Request::Health => Self::Actor(ActorRequest::Health),
             Request::SetMode { mode } => Self::from(OwnerOp::SetMode { mode }),
+            Request::CheckCredentials {
+                brokerage,
+                mode,
+                credentials,
+            } => Self::from(OwnerOp::CheckCredentials {
+                brokerage,
+                mode,
+                credentials,
+            }),
+            Request::ProviderStatus => Self::from(OwnerOp::ProviderStatus),
         }
     }
 }
@@ -2697,6 +2719,17 @@ async fn serve_connection<R, W>(
                                     Err(not_kept) => not_kept.into_reply(),
                                 }
                             }
+                            Ok(OwnerOp::CheckCredentials {
+                                brokerage,
+                                mode,
+                                credentials,
+                            }) => {
+                                drop((brokerage, mode, credentials));
+                                refuse(Code::Internal, "check-credentials is not served yet")
+                            }
+                            Ok(OwnerOp::ProviderStatus) => {
+                                refuse(Code::Internal, "provider-status is not served yet")
+                            }
                             Ok(OwnerOp::Shutdown) => {
                                 match answer_shutdown(&cmd_tx, &mut write).await {
                                     std::ops::ControlFlow::Continue(()) => continue,
@@ -4410,12 +4443,10 @@ always_on = true
                 serde_json::json!(Code::PermissionDenied),
                 "{label} must be denied with PERMISSION_DENIED: {v}"
             );
-            if *label == "set-mode" {
+            if ["set-mode", "check-credentials", "provider-status"].contains(label) {
                 assert!(
-                    v["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("set-mode")),
-                    "the set-mode denial names it: {v}"
+                    v["message"].as_str().is_some_and(|m| m.contains(*label)),
+                    "the {label} denial names it: {v}"
                 );
             }
         }
@@ -4427,7 +4458,7 @@ always_on = true
     }
 
     /// Each owner-only request, labelled for assertion messages.
-    fn owner_only_requests() -> [(&'static str, Request); 7] {
+    fn owner_only_requests() -> [(&'static str, Request); 9] {
         let provider = || datamancer::providers::alpaca::PROVIDER_ID;
         [
             (
@@ -4472,6 +4503,15 @@ always_on = true
                     mode: datamancer_provider::Mode::Live,
                 },
             ),
+            (
+                "check-credentials",
+                Request::CheckCredentials {
+                    brokerage: provider(),
+                    mode: datamancer_provider::Mode::Paper,
+                    credentials: None,
+                },
+            ),
+            ("provider-status", Request::ProviderStatus),
         ]
     }
 
@@ -4517,8 +4557,17 @@ always_on = true
     /// to the actor.
     #[tokio::test]
     async fn serve_connection_answers_owner_ops_for_the_owner() {
-        let [set, get, clear, configure, remove, _shutdown, set_mode] =
-            owner_only_requests().map(|(_, request)| request);
+        let [
+            set,
+            get,
+            clear,
+            configure,
+            remove,
+            _shutdown,
+            set_mode,
+            _check,
+            _status,
+        ] = owner_only_requests().map(|(_, request)| request);
         let (replies, reached_actor) = exchange(
             Peer::owner(),
             &[
@@ -4703,6 +4752,23 @@ always_on = true
         let line = r#"{"op":"ping","seed":true}"#;
         let request: Request = serde_json::from_str(line).expect("parse");
         assert!(reject_unknown_keys(line, &request).is_err());
+    }
+
+    #[test]
+    fn check_credentials_takes_omitted_or_null_credentials_but_no_unknown_key() {
+        for line in [
+            r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live"}"#,
+            r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":null}"#,
+            r#"{"op":"provider-status"}"#,
+        ] {
+            assert!(read_request(line).is_ok(), "{line}");
+        }
+        for line in [
+            r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","bogus":1}"#,
+            r#"{"op":"provider-status","brokerage":"alpaca"}"#,
+        ] {
+            assert!(read_request(line).is_err(), "{line}");
+        }
     }
 
     #[test]

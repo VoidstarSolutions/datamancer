@@ -16,6 +16,12 @@ use super::SubscribedFields;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
+/// How long the daemon lets a `check-credentials` check run: a provider
+/// that has not answered by then gives [`Outcome::Unreachable`] with
+/// [`CheckCode::Deadline`]. An app sizing its own wait for the reply reads
+/// this rather than a number of its own.
+pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A control request (one per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -154,6 +160,606 @@ pub enum Request {
         /// The mode to run in.
         mode: datamancer_provider::Mode,
     },
+    /// Check a key against its brokerage for a mode, whatever mode the
+    /// daemon runs in. Nothing is stored or applied, and the running
+    /// providers are not touched: for Alpaca the check is one read-only
+    /// request to the trading host for `mode`, never a stream connect.
+    /// UDS-only, peer-cred gated.
+    ///
+    /// The reply comes within [`CHECK_DEADLINE`]: a provider that has not
+    /// answered by then gives the outcome `unreachable`. The reply's
+    /// [`check`](Reply::check) says what the check came to.
+    CheckCredentials {
+        /// The brokerage; a malformed id fails the request's decode, and a
+        /// brokerage this daemon does not have is `unknown_provider`.
+        brokerage: datamancer_core::ProviderId,
+        /// The mode to check the key for.
+        mode: datamancer_provider::Mode,
+        /// The key to check. Left out, the daemon checks the key its
+        /// brokerage's entries hold; holding none gives the outcome
+        /// `nothing_held`. A decode failure names the field, never its
+        /// value.
+        #[serde(default)]
+        credentials: Option<datamancer_provider::ProviderCredentials>,
+    },
+    /// Report, per brokerage, whether its key was accepted, and per entry the
+    /// key the entry holds and its state. UDS-only, peer-cred gated, since it
+    /// names key ids. The reply's [`brokerages`](Reply::brokerages) carries
+    /// the rows.
+    ProviderStatus,
+}
+
+/// What a `check-credentials` check came to.
+///
+/// A text this build does not know reads [`Unknown`](Self::Unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The provider accepted the key for the mode.
+    Accepted,
+    /// The key cannot work for the mode: the provider refused it, or it was
+    /// never sent, since it cannot be a brokerage's key. The
+    /// [`CheckCode`] says which.
+    Rejected,
+    /// The provider could not be reached, or did not answer in time.
+    Unreachable,
+    /// No key was given and the brokerage's entries hold none.
+    NothingHeld,
+    /// An outcome this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The stable code beside a check's [`Outcome`], telling apart the ways a
+/// check can end where the outcome alone does not.
+///
+/// A text this build does not know reads [`Unknown`](Self::Unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CheckCode {
+    /// Beside [`Outcome::Rejected`]: the provider refused the key.
+    KeyRejected,
+    /// Beside [`Outcome::Rejected`]: the key was never sent, since it
+    /// cannot be a brokerage's key; the reason says why. Pasting it again
+    /// may fix it; a refused key needs a new one.
+    KeyUnsendable,
+    /// Beside [`Outcome::Unreachable`]: the provider did not answer within
+    /// [`CHECK_DEADLINE`].
+    Deadline,
+    /// Beside [`Outcome::Unreachable`]: the provider could not be reached,
+    /// was rate limited, or answered with an error of its own.
+    ProviderUnreachable,
+    /// Beside [`Outcome::NothingHeld`]: no key was given and none is held.
+    NothingHeld,
+    /// A code this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a key was rejected, as a person reads it: the provider's own words,
+/// or why the key was never sent. Never empty, and at most
+/// [`MAX_CHARS`](Self::MAX_CHARS) characters, however it was built or read.
+/// Never a secret: the producer removes it before building one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Reason(String);
+
+impl Reason {
+    /// The most characters a reason holds.
+    pub const MAX_CHARS: usize = 200;
+
+    /// `text` cut to [`MAX_CHARS`](Self::MAX_CHARS) characters on a
+    /// character boundary; `None` when it is empty.
+    ///
+    /// # Arguments
+    ///
+    /// - `text`: the reason, which the caller has already rid of any
+    ///   secret and of control and default-ignorable characters.
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let cut: String = text.chars().take(Self::MAX_CHARS).collect();
+        (!cut.is_empty()).then_some(Self(cut))
+    }
+
+    /// The reason's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A reply's reason read through [`Reason::new`], so one a daemon sent
+/// longer than the bound is cut and an empty one reads as none.
+fn read_reason<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<Reason>, D::Error> {
+    Ok(Option::<String>::deserialize(reader)?.and_then(|text| Reason::new(&text)))
+}
+
+/// The result of a `check-credentials` check: its [`Outcome`], the
+/// [`CheckCode`] beside it, for a rejection its [`Reason`], and for a check
+/// of the held key that key's id.
+///
+/// Built by one constructor per way a check ends, so a check built here
+/// never pairs an outcome with another outcome's code. One read off the
+/// wire carries what the daemon sent: match [`kind`](Self::kind), which
+/// reads the outcome and code together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Check {
+    outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<CheckCode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_reason"
+    )]
+    reason: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_by: Vec<datamancer_core::ProviderId>,
+}
+
+impl Check {
+    /// The provider accepted the key: no code, no reason.
+    #[must_use]
+    pub fn accepted() -> Self {
+        Self::of(Outcome::Accepted, None, None)
+    }
+
+    /// The provider refused the key, with code
+    /// [`KeyRejected`](CheckCode::KeyRejected).
+    ///
+    /// # Arguments
+    ///
+    /// - `reason`: why, when there is a reason to show.
+    #[must_use]
+    pub fn rejected(reason: Option<Reason>) -> Self {
+        Self::of(Outcome::Rejected, Some(CheckCode::KeyRejected), reason)
+    }
+
+    /// The key was never sent, since it cannot be a brokerage's key, with code
+    /// [`KeyUnsendable`](CheckCode::KeyUnsendable).
+    ///
+    /// # Arguments
+    ///
+    /// - `reason`: why, when there is a reason to show.
+    #[must_use]
+    pub fn unsendable(reason: Option<Reason>) -> Self {
+        Self::of(Outcome::Rejected, Some(CheckCode::KeyUnsendable), reason)
+    }
+
+    /// The provider did not answer in time, with code
+    /// [`Deadline`](CheckCode::Deadline).
+    #[must_use]
+    pub fn past_deadline() -> Self {
+        Self::of(Outcome::Unreachable, Some(CheckCode::Deadline), None)
+    }
+
+    /// The provider could not be reached, with code
+    /// [`ProviderUnreachable`](CheckCode::ProviderUnreachable).
+    #[must_use]
+    pub fn provider_unreachable() -> Self {
+        Self::of(
+            Outcome::Unreachable,
+            Some(CheckCode::ProviderUnreachable),
+            None,
+        )
+    }
+
+    /// No key was given and none is held, with code
+    /// [`NothingHeld`](CheckCode::NothingHeld).
+    #[must_use]
+    pub fn nothing_held() -> Self {
+        Self::of(Outcome::NothingHeld, Some(CheckCode::NothingHeld), None)
+    }
+
+    /// This check, of the key the brokerage's entries hold, naming that
+    /// key's id and the entries holding it, since the brokerage's entries
+    /// can hold different keys. A check that found
+    /// [nothing held](Self::nothing_held) checked no key, so it stays as it
+    /// is and names none.
+    ///
+    /// # Arguments
+    ///
+    /// - `key_id`: the held key's id (never its secret).
+    /// - `held_by`: the entries holding that very key, id and secret.
+    #[must_use]
+    pub fn of_held_key(
+        mut self,
+        key_id: impl Into<String>,
+        held_by: Vec<datamancer_core::ProviderId>,
+    ) -> Self {
+        if self.outcome != Outcome::NothingHeld {
+            self.key_id = Some(key_id.into());
+            self.held_by = held_by;
+        }
+        self
+    }
+
+    fn of(outcome: Outcome, code: Option<CheckCode>, reason: Option<Reason>) -> Self {
+        Self {
+            outcome,
+            code,
+            reason,
+            key_id: None,
+            held_by: Vec::new(),
+        }
+    }
+
+    /// What the check came to.
+    #[must_use]
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// The outcome's stable code, when there is one.
+    #[must_use]
+    pub fn code(&self) -> Option<CheckCode> {
+        self.code
+    }
+
+    /// Why the key was rejected, when there is a reason to show.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_ref().map(Reason::as_str)
+    }
+
+    /// For a check of the key the brokerage's entries hold, the id of the
+    /// key it judged; `None` for a check of a given key, and from a daemon
+    /// that does not send it.
+    #[must_use]
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// For a check of the key the brokerage's entries hold, the entries
+    /// holding that very key (id and secret), so a reader matches the check
+    /// to entries by key, never by key id; empty for a check of a given key,
+    /// and from a daemon that does not send it.
+    #[must_use]
+    pub fn held_by(&self) -> &[datamancer_core::ProviderId] {
+        &self.held_by
+    }
+
+    /// The check as one value: its outcome and code read together, so a
+    /// reader matches one enum and never pairs them itself.
+    #[must_use]
+    pub fn kind(&self) -> CheckKind<'_> {
+        let reason = self.reason();
+        match (self.outcome, self.code) {
+            (Outcome::Accepted, None) => CheckKind::Accepted,
+            (Outcome::Rejected, Some(CheckCode::KeyRejected)) => CheckKind::Refused { reason },
+            (Outcome::Rejected, Some(CheckCode::KeyUnsendable)) => CheckKind::Unsendable { reason },
+            (Outcome::Unreachable, Some(CheckCode::Deadline)) => CheckKind::PastDeadline,
+            (Outcome::Unreachable, Some(CheckCode::ProviderUnreachable)) => CheckKind::Unreachable,
+            (Outcome::NothingHeld, Some(CheckCode::NothingHeld)) => CheckKind::NothingHeld,
+            (outcome, _) => CheckKind::Unknown { outcome },
+        }
+    }
+}
+
+/// A [`Check`] read as one value, from [`Check::kind`]: one variant per
+/// way a check ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckKind<'a> {
+    /// The provider accepted the key for the mode.
+    Accepted,
+    /// The provider refused the key: it needs a new one.
+    Refused {
+        /// The provider's words, when there are any to show.
+        reason: Option<&'a str>,
+    },
+    /// The key was never sent, since it cannot be a brokerage's key:
+    /// pasting it again may fix it.
+    Unsendable {
+        /// Why, when there is a reason to show.
+        reason: Option<&'a str>,
+    },
+    /// The provider did not answer within [`CHECK_DEADLINE`].
+    PastDeadline,
+    /// The provider could not be reached, was rate limited, or answered
+    /// with an error of its own.
+    Unreachable,
+    /// No key was given and the brokerage's entries hold none.
+    NothingHeld,
+    /// An outcome, or an outcome and code together, that this build does
+    /// not know, as a newer daemon may send.
+    Unknown {
+        /// The outcome as read, so a reader can still tell a rejection
+        /// from an unreachable provider.
+        outcome: Outcome,
+    },
+}
+
+/// Whether a brokerage's key was accepted: a verdict on the one key the
+/// row's [`key_id`](BrokerageStatus::key_id) names. How the daemon reaches
+/// it, from streams and `check-credentials`, is its control protocol's
+/// `provider-status` section. A text this build does not know reads
+/// [`Unknown`](Self::Unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Keys {
+    /// The brokerage took the key: it is good for the brokerage's data.
+    Accepted,
+    /// The brokerage refused the key, so it needs a new one. Alpaca's
+    /// connection limit met as a stream first connects reads this way too;
+    /// a `check-credentials` of the held key, which opens no stream, tells
+    /// the two apart.
+    Rejected,
+    /// A key is held and nothing has shown yet whether it is accepted: a
+    /// `check-credentials` of it answers.
+    Unchecked,
+    /// No entry of the brokerage holds a key. On the wire, `none`.
+    #[serde(rename = "none")]
+    NoKey,
+    /// A value this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The verdict on a key some entry holds: [`Keys`] without
+/// [`NoKey`](Keys::NoKey), which a row with no key says itself
+/// ([`BrokerageStatus::no_key`]), and without [`Unknown`](Keys::Unknown),
+/// which only a reader meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judged {
+    /// As [`Keys::Accepted`].
+    Accepted,
+    /// As [`Keys::Rejected`].
+    Rejected,
+    /// As [`Keys::Unchecked`].
+    Unchecked,
+}
+
+impl From<Judged> for Keys {
+    fn from(judged: Judged) -> Self {
+        match judged {
+            Judged::Accepted => Self::Accepted,
+            Judged::Rejected => Self::Rejected,
+            Judged::Unchecked => Self::Unchecked,
+        }
+    }
+}
+
+/// One brokerage's row in a `provider-status` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BrokerageStatus {
+    brokerage: datamancer_core::ProviderId,
+    keys: Keys,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    entries: Vec<EntryStatus>,
+}
+
+impl BrokerageStatus {
+    /// The row of a brokerage none of whose entries holds a key:
+    /// [`Keys::NoKey`], and no key id.
+    ///
+    /// # Arguments
+    ///
+    /// - `brokerage`: the brokerage.
+    /// - `entries`: one sub-row per datamancer entry of the brokerage.
+    #[must_use]
+    pub fn no_key(brokerage: datamancer_core::ProviderId, entries: Vec<EntryStatus>) -> Self {
+        Self {
+            brokerage,
+            keys: Keys::NoKey,
+            key_id: None,
+            entries,
+        }
+    }
+
+    /// The row of a brokerage whose key was judged: the verdict and the key
+    /// it is about, together.
+    ///
+    /// # Arguments
+    ///
+    /// - `brokerage`: the brokerage.
+    /// - `key_id`: the id of the key judged (never its secret).
+    /// - `verdict`: whether that key was accepted.
+    /// - `entries`: one sub-row per datamancer entry of the brokerage.
+    #[must_use]
+    pub fn judged(
+        brokerage: datamancer_core::ProviderId,
+        key_id: impl Into<String>,
+        verdict: Judged,
+        entries: Vec<EntryStatus>,
+    ) -> Self {
+        Self {
+            brokerage,
+            keys: verdict.into(),
+            key_id: Some(key_id.into()),
+            entries,
+        }
+    }
+
+    /// The brokerage.
+    #[must_use]
+    pub fn brokerage(&self) -> &datamancer_core::ProviderId {
+        &self.brokerage
+    }
+
+    /// Whether its key was accepted.
+    #[must_use]
+    pub fn keys(&self) -> Keys {
+        self.keys
+    }
+
+    /// The id of the key [`keys`](Self::keys) judged; which key that is, the
+    /// daemon's control protocol says. An entry holding another key is
+    /// judged by nothing on this row; its own sub-row names its key.
+    /// `None` when no entry holds a key, and from a daemon older than this
+    /// field.
+    #[must_use]
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// One sub-row per datamancer entry of the brokerage, none merged.
+    #[must_use]
+    pub fn entries(&self) -> &[EntryStatus] {
+        &self.entries
+    }
+}
+
+/// One datamancer entry's sub-row in a `provider-status` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EntryStatus {
+    entry: datamancer_core::ProviderId,
+    #[serde(default)]
+    held: Option<Held>,
+    state: WireState,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    judged: bool,
+}
+
+/// An entry's state in a `provider-status` sub-row.
+///
+/// A state this build does not know reads [`Unknown`](Self::Unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EntryState {
+    /// A state this build knows, as health reports it.
+    Known(datamancer_core::ProviderState),
+    /// A state from a daemon newer than this build.
+    Unknown,
+}
+
+/// An entry's state as it travels: a state this build knows, or the text
+/// of one from a newer daemon, kept so the reply writes back unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireState {
+    Known(datamancer_core::ProviderState),
+    Other(String),
+}
+
+impl EntryStatus {
+    /// An entry's sub-row.
+    ///
+    /// # Arguments
+    ///
+    /// - `entry`: the datamancer entry.
+    /// - `held`: the key the entry was last given, or `None` when it holds
+    ///   none.
+    /// - `state`: the entry's state, as health reports it.
+    /// - `detail`: health's detail for the entry.
+    #[must_use]
+    pub fn new(
+        entry: datamancer_core::ProviderId,
+        held: Option<Held>,
+        state: datamancer_core::ProviderState,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            entry,
+            held,
+            state: WireState::Known(state),
+            detail,
+            judged: false,
+        }
+    }
+
+    /// This sub-row, of an entry holding the key its row judged: the same
+    /// key, id and secret, not only the same id.
+    #[must_use]
+    pub fn holding_the_judged_key(mut self) -> Self {
+        self.judged = true;
+        self
+    }
+
+    /// Whether the entry holds the key its row's [`keys`](BrokerageStatus::keys)
+    /// judged. Matched by the whole key, so an entry holding another key
+    /// under the same id says no; pair a sub-row with its row by this, never
+    /// by key id. `false` from a daemon older than this field.
+    #[must_use]
+    pub fn holds_judged_key(&self) -> bool {
+        self.judged
+    }
+
+    /// The datamancer entry.
+    #[must_use]
+    pub fn entry(&self) -> &datamancer_core::ProviderId {
+        &self.entry
+    }
+
+    /// The key the entry was last given, which is the key it uses, or `None`
+    /// when it holds none.
+    #[must_use]
+    pub fn held(&self) -> Option<&Held> {
+        self.held.as_ref()
+    }
+
+    /// The entry's state, as health reports it.
+    #[must_use]
+    pub fn state(&self) -> EntryState {
+        match self.state {
+            WireState::Known(state) => EntryState::Known(state),
+            WireState::Other(_) => EntryState::Unknown,
+        }
+    }
+
+    /// Health's detail for the entry.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+}
+
+/// The key an entry holds. Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Held {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
+}
+
+impl Held {
+    /// A held key.
+    ///
+    /// # Arguments
+    ///
+    /// - `key_id`: the key's public name, for credentials that have one.
+    /// - `environment`: the key's environment, for an entry whose config
+    ///   section names one; it travels as the mode's wire name.
+    #[must_use]
+    pub fn new(key_id: Option<String>, environment: Option<datamancer_provider::Mode>) -> Self {
+        Self {
+            key_id,
+            environment: environment.map(|mode| mode.as_str().to_owned()),
+        }
+    }
+
+    /// The key's public name, for credentials that have one.
+    #[must_use]
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// The key's environment as its wire name. It is the key's, apart from
+    /// the daemon's own [`Switch`] mode; [`Mode`](crate::Mode) reads it
+    /// back.
+    #[must_use]
+    pub fn environment(&self) -> Option<&str> {
+        self.environment.as_deref()
+    }
 }
 
 /// How a mutating config op took effect.
@@ -243,6 +849,12 @@ pub struct Reply {
     /// The app-facing health view (on `health`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) health: Option<HealthView>,
+    /// The check's result (on `check-credentials`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) check: Option<Check>,
+    /// One row per brokerage (on `provider-status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) brokerages: Option<Vec<BrokerageStatus>>,
     /// What the subscription opened (on `subscribe`).
     #[serde(flatten)]
     pub(crate) subscribed: SubscribedFields,
@@ -273,6 +885,8 @@ impl Reply {
             restart_required: None,
             applied: None,
             health: None,
+            check: None,
+            brokerages: None,
             subscribed: SubscribedFields::default(),
         }
     }
@@ -389,6 +1003,32 @@ impl Reply {
         }
     }
 
+    /// Success carrying a `check-credentials` result.
+    ///
+    /// # Arguments
+    ///
+    /// - `check`: what the check came to.
+    #[must_use]
+    pub fn checked(check: Check) -> Self {
+        Self {
+            check: Some(check),
+            ..Self::ok()
+        }
+    }
+
+    /// Success carrying the `provider-status` rows.
+    ///
+    /// # Arguments
+    ///
+    /// - `brokerages`: one row per brokerage.
+    #[must_use]
+    pub fn from_status(brokerages: Vec<BrokerageStatus>) -> Self {
+        Self {
+            brokerages: Some(brokerages),
+            ..Self::ok()
+        }
+    }
+
     /// A refusal: its code, its verdict and its message.
     #[must_use]
     pub fn refused(refusal: Refusal) -> Self {
@@ -490,6 +1130,18 @@ impl Reply {
     #[must_use]
     pub fn credential_backend(&self) -> Option<&str> {
         self.credential_backend.as_deref()
+    }
+
+    /// The `check-credentials` result.
+    #[must_use]
+    pub fn check(&self) -> Option<&Check> {
+        self.check.as_ref()
+    }
+
+    /// The `provider-status` rows, one per brokerage.
+    #[must_use]
+    pub fn brokerages(&self) -> Option<&[BrokerageStatus]> {
+        self.brokerages.as_deref()
     }
 
     /// The daemon's live/paper [`Switch`] (on `ping` and `set-mode`); absent
@@ -1309,6 +1961,331 @@ mod tests {
         fn a_reply_without_switch_reads_none() {
             let reply: Reply = serde_json::from_str(r#"{"ok":true,"version":"0.1.0"}"#).unwrap();
             assert_eq!(reply.switch(), None);
+        }
+    }
+
+    mod check {
+        use datamancer_core::{ProviderId, ProviderState};
+        use datamancer_provider::{Mode, ProviderCredentials, Secret};
+
+        use super::super::{
+            BrokerageStatus, Check, CheckCode, CheckKind, EntryState, EntryStatus, Held, Judged,
+            Keys, Outcome, Reason, Reply, Request,
+        };
+
+        fn alpaca() -> ProviderId {
+            ProviderId::from_static("alpaca")
+        }
+
+        #[test]
+        fn check_credentials_wire_with_credentials() {
+            let request = Request::CheckCredentials {
+                brokerage: alpaca(),
+                mode: Mode::Live,
+                credentials: Some(ProviderCredentials::ApiKeyPair {
+                    key_id: "AK1".into(),
+                    secret: Secret::new("s3".to_owned()),
+                }),
+            };
+            let json = r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3"}}"#;
+            assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
+            let back: Request =
+                serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+            assert_eq!(back, request);
+        }
+
+        #[test]
+        fn check_credentials_wire_without_credentials() {
+            let request = Request::CheckCredentials {
+                brokerage: alpaca(),
+                mode: Mode::Paper,
+                credentials: None,
+            };
+            let json = r#"{"op":"check-credentials","brokerage":"alpaca","mode":"paper"}"#;
+            assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
+            let back: Request =
+                serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+            assert_eq!(back, request);
+        }
+
+        #[test]
+        fn provider_status_wire() {
+            let json = r#"{"op":"provider-status"}"#;
+            assert_eq!(
+                serde_json::to_string(&Request::ProviderStatus).unwrap(),
+                json
+            );
+            assert_eq!(
+                serde_json::from_str::<Request>(json).unwrap(),
+                Request::ProviderStatus
+            );
+        }
+
+        #[test]
+        fn a_bad_secret_is_refused_without_its_value() {
+            let json = r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK1","secret":12345}}"#;
+            let error = serde_json::from_str::<Request>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("12345"), "{error}");
+            assert!(error.contains("secret"), "{error}");
+        }
+
+        #[test]
+        fn check_reply_wire() {
+            for (check, json) in [
+                (Check::accepted(), r#"{"outcome":"accepted"}"#),
+                (
+                    Check::rejected(Reason::new("forbidden")),
+                    r#"{"outcome":"rejected","code":"key_rejected","reason":"forbidden"}"#,
+                ),
+                (
+                    Check::rejected(None),
+                    r#"{"outcome":"rejected","code":"key_rejected"}"#,
+                ),
+                (
+                    Check::unsendable(Reason::new("a line break")),
+                    r#"{"outcome":"rejected","code":"key_unsendable","reason":"a line break"}"#,
+                ),
+                (
+                    Check::past_deadline(),
+                    r#"{"outcome":"unreachable","code":"deadline"}"#,
+                ),
+                (
+                    Check::provider_unreachable(),
+                    r#"{"outcome":"unreachable","code":"provider_unreachable"}"#,
+                ),
+                (
+                    Check::nothing_held(),
+                    r#"{"outcome":"nothing_held","code":"nothing_held"}"#,
+                ),
+                (
+                    Check::accepted().of_held_key(
+                        "AKHELD",
+                        vec![datamancer_core::ProviderId::from_static("alpaca")],
+                    ),
+                    r#"{"outcome":"accepted","key_id":"AKHELD","held_by":["alpaca"]}"#,
+                ),
+            ] {
+                let wire = serde_json::to_string(&Reply::checked(check.clone())).unwrap();
+                assert_eq!(wire, format!(r#"{{"ok":true,"check":{json}}}"#));
+                let back: Reply = serde_json::from_str(&wire).unwrap();
+                assert_eq!(back.check(), Some(&check));
+            }
+            let rejected = Check::rejected(Reason::new("forbidden"));
+            assert_eq!(rejected.outcome(), Outcome::Rejected);
+            assert_eq!(rejected.code(), Some(CheckCode::KeyRejected));
+            assert_eq!(rejected.reason(), Some("forbidden"));
+            assert_eq!(Check::accepted().code(), None);
+        }
+
+        #[test]
+        fn each_way_a_check_ends_reads_as_one_kind() {
+            for (check, kind) in [
+                (Check::accepted(), CheckKind::Accepted),
+                (
+                    Check::rejected(Reason::new("forbidden")),
+                    CheckKind::Refused {
+                        reason: Some("forbidden"),
+                    },
+                ),
+                (
+                    Check::unsendable(Reason::new("a line break")),
+                    CheckKind::Unsendable {
+                        reason: Some("a line break"),
+                    },
+                ),
+                (Check::past_deadline(), CheckKind::PastDeadline),
+                (Check::provider_unreachable(), CheckKind::Unreachable),
+                (Check::nothing_held(), CheckKind::NothingHeld),
+            ] {
+                assert_eq!(check.kind(), kind, "{check:?}");
+            }
+        }
+
+        #[test]
+        fn an_accepted_outcome_with_a_code_reads_unknown() {
+            for json in [
+                r#"{"outcome":"accepted","code":"key_rejected"}"#,
+                r#"{"outcome":"accepted","code":"nothing_held"}"#,
+            ] {
+                let check: Check = serde_json::from_str(json).unwrap();
+                assert_eq!(
+                    check.kind(),
+                    CheckKind::Unknown {
+                        outcome: Outcome::Accepted
+                    },
+                    "{json}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_pairing_this_build_does_not_know_reads_unknown_with_its_outcome() {
+            for (json, outcome) in [
+                (
+                    r#"{"outcome":"rejected","code":"key_expired"}"#,
+                    Outcome::Rejected,
+                ),
+                (r#"{"outcome":"unreachable"}"#, Outcome::Unreachable),
+                (
+                    r#"{"outcome":"rejected","code":"deadline"}"#,
+                    Outcome::Rejected,
+                ),
+                (r#"{"outcome":"vanished"}"#, Outcome::Unknown),
+            ] {
+                let check: Check = serde_json::from_str(json).unwrap();
+                assert_eq!(check.kind(), CheckKind::Unknown { outcome }, "{json}");
+            }
+        }
+
+        #[test]
+        fn a_reason_is_cut_to_its_bound_on_a_character_boundary() {
+            assert_eq!(Reason::MAX_CHARS, 200);
+            assert_eq!(Reason::new(""), None);
+            let long = "x".repeat(1_000);
+            assert_eq!(Reason::new(&long).unwrap().as_str().chars().count(), 200);
+            let fits = format!("{}é漢", "x".repeat(198));
+            assert_eq!(Reason::new(&fits).unwrap().as_str(), fits);
+            let over = format!("{}é漢z", "x".repeat(198));
+            assert_eq!(Reason::new(&over).unwrap().as_str(), fits);
+        }
+
+        #[test]
+        fn a_reason_read_off_the_wire_is_held_to_its_bound() {
+            let long = format!(
+                r#"{{"outcome":"rejected","code":"key_rejected","reason":"{}"}}"#,
+                "x".repeat(300)
+            );
+            let check: Check = serde_json::from_str(&long).unwrap();
+            assert_eq!(check.reason().map(|r| r.chars().count()), Some(200));
+            let empty: Check =
+                serde_json::from_str(r#"{"outcome":"rejected","code":"key_rejected","reason":""}"#)
+                    .unwrap();
+            assert_eq!(empty.reason(), None);
+        }
+
+        #[test]
+        fn an_unknown_check_code_reads_unknown() {
+            let reply: Reply = serde_json::from_str(
+                r#"{"ok":true,"check":{"outcome":"unreachable","code":"dns"}}"#,
+            )
+            .unwrap();
+            let check = reply.check().expect("a check");
+            assert_eq!(check.outcome(), Outcome::Unreachable);
+            assert_eq!(check.code(), Some(CheckCode::Unknown));
+        }
+
+        #[test]
+        fn an_unknown_outcome_reads_unknown() {
+            let reply: Reply =
+                serde_json::from_str(r#"{"ok":true,"check":{"outcome":"expired"}}"#).unwrap();
+            assert_eq!(reply.check().map(Check::outcome), Some(Outcome::Unknown));
+        }
+
+        #[test]
+        fn a_row_takes_its_verdict_and_key_together() {
+            let none = BrokerageStatus::no_key(alpaca(), vec![]);
+            assert_eq!((none.keys(), none.key_id()), (Keys::NoKey, None));
+            let judged = BrokerageStatus::judged(alpaca(), "AK1", Judged::Rejected, vec![]);
+            assert_eq!(
+                (judged.keys(), judged.key_id()),
+                (Keys::Rejected, Some("AK1"))
+            );
+        }
+
+        #[test]
+        fn a_check_that_found_nothing_held_names_no_key() {
+            let alpaca = || vec![datamancer_core::ProviderId::from_static("alpaca")];
+            let nothing = Check::nothing_held().of_held_key("AK1", alpaca());
+            assert_eq!((nothing.key_id(), nothing.held_by()), (None, &[][..]));
+            let accepted = Check::accepted().of_held_key("AK1", alpaca());
+            assert_eq!(accepted.key_id(), Some("AK1"));
+            assert_eq!(accepted.held_by(), alpaca());
+        }
+
+        #[test]
+        fn provider_status_reply_wire() {
+            let json = r#"{"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[{"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},{"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}"#;
+            let status = vec![BrokerageStatus::judged(
+                alpaca(),
+                "AK1",
+                Judged::Accepted,
+                vec![
+                    EntryStatus::new(
+                        alpaca(),
+                        Some(Held::new(
+                            Some("AK1".into()),
+                            Some(datamancer_provider::Mode::Paper),
+                        )),
+                        ProviderState::Connected,
+                        None,
+                    )
+                    .holding_the_judged_key(),
+                    EntryStatus::new(
+                        ProviderId::from_static("alpaca-crypto"),
+                        None,
+                        ProviderState::Unauthenticated,
+                        Some("waiting for credentials".into()),
+                    ),
+                ],
+            )];
+            assert_eq!(
+                serde_json::to_string(&Reply::from_status(status.clone())).unwrap(),
+                json
+            );
+            let back: Reply = serde_json::from_str(json).unwrap();
+            assert_eq!(back.brokerages(), Some(status.as_slice()));
+            let row = &status[0];
+            assert_eq!(row.brokerage(), &alpaca());
+            assert_eq!(row.keys(), Keys::Accepted);
+            assert_eq!(row.key_id(), Some("AK1"));
+            let entry = &row.entries()[0];
+            assert_eq!(entry.entry(), &alpaca());
+            assert_eq!(entry.state(), EntryState::Known(ProviderState::Connected));
+            assert_eq!(entry.detail(), None);
+            let held = entry.held().unwrap();
+            assert_eq!(held.key_id(), Some("AK1"));
+            assert_eq!(held.environment(), Some("paper"));
+            assert!(entry.holds_judged_key());
+            assert!(!row.entries()[1].holds_judged_key(), "absent reads false");
+        }
+
+        #[test]
+        fn no_key_travels_as_none() {
+            assert_eq!(serde_json::to_string(&Keys::NoKey).unwrap(), r#""none""#);
+            assert_eq!(
+                serde_json::from_str::<Keys>(r#""none""#).unwrap(),
+                Keys::NoKey
+            );
+        }
+
+        #[test]
+        fn an_entry_state_this_build_does_not_know_keeps_the_reply_readable() {
+            let json = r#"{"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","entries":[{"entry":"alpaca","held":null,"state":"gateway_locked","detail":null}]}]}"#;
+            let reply: Reply = serde_json::from_str(json).expect("the reply still reads");
+            let row = &reply.brokerages().expect("rows")[0];
+            assert_eq!(row.keys(), Keys::Accepted);
+            assert_eq!(
+                row.key_id(),
+                None,
+                "a row from an older daemon names no key"
+            );
+            assert_eq!(row.entries()[0].state(), EntryState::Unknown);
+            assert_eq!(serde_json::to_string(&reply).unwrap(), json);
+        }
+
+        #[test]
+        fn an_unknown_keys_reads_unknown_and_a_held_without_fields_is_empty() {
+            let reply: Reply = serde_json::from_str(
+                r#"{"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"expired","entries":[{"entry":"alpaca","held":{},"state":"idle","detail":null}]}]}"#,
+            )
+            .unwrap();
+            let row = &reply.brokerages().unwrap()[0];
+            assert_eq!(row.keys(), Keys::Unknown);
+            let held = row.entries()[0].held().unwrap();
+            assert_eq!((held.key_id(), held.environment()), (None, None));
+            assert_eq!(serde_json::to_string(held).unwrap(), "{}");
         }
     }
 }
