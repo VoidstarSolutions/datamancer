@@ -176,6 +176,15 @@ pub enum AccountTypeCfg {
     Live,
 }
 
+impl From<AccountTypeCfg> for datamancer_provider::Mode {
+    fn from(value: AccountTypeCfg) -> Self {
+        match value {
+            AccountTypeCfg::Paper => Self::Paper,
+            AccountTypeCfg::Live => Self::Live,
+        }
+    }
+}
+
 impl From<AccountTypeCfg> for AccountType {
     fn from(value: AccountTypeCfg) -> Self {
         match value {

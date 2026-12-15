@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
+use super::credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials};
 use super::runtime::{SettingsSource, WatchRead, Watched, control_event};
 use crate::session::ReconnectPolicy;
 
@@ -637,6 +637,11 @@ struct Hub<C: Connector> {
     routes_heard: Option<DisconnectCause>,
     /// The credentials watch of the current cycle, taken at its read.
     cred_rx: CredentialsRx,
+    /// The identity of the key the current cycle connects with, when it is
+    /// one the source gave (not the environment's), so a refusal can be
+    /// recorded against it. Never the key itself: the hub keeps no copy of a
+    /// secret past the connect.
+    connecting_with: Option<KeyIdentity>,
     /// The settings watch of the current cycle, taken at its read.
     settings_rx: SettingsRx<C::Settings>,
 }
@@ -656,6 +661,7 @@ async fn run_hub<C: Connector>(
         routes: HashMap::new(),
         routes_heard: None,
         cred_rx: Watched(None),
+        connecting_with: None,
         settings_rx: Watched(None),
     };
     let mut next = Next::Reconnect;
@@ -687,6 +693,10 @@ impl<C: Connector> Hub<C> {
         let credentials = match self.sources.credentials.read() {
             WatchRead::Value { value, rx } => {
                 self.cred_rx = rx;
+                self.connecting_with = match &value {
+                    PresentCredentials::Creds(key) => Some(KeyIdentity::of(key)),
+                    PresentCredentials::Env => None,
+                };
                 value
             }
             // No credentials yet: wait for provisioning instead of hammering
@@ -842,6 +852,16 @@ impl<C: Connector> Hub<C> {
             );
         } else {
             tracing::info!(provider = %C::PROVIDER_ID, "{reason}; reconnecting");
+        }
+        // Recorded before the routes hear of it, so a status read once health
+        // shows the refusal finds it, however long the close below takes.
+        if let Ending::Failed {
+            failure: StreamFailure::Unauthenticated,
+            ..
+        } = ending
+            && let Some(identity) = self.connecting_with
+        {
+            self.sources.credentials.refused(identity);
         }
         self.broadcast_disconnected(cause, reason).await;
         if let Some(upstream) = upstream {
@@ -1243,6 +1263,7 @@ pub(super) mod tests {
     use tokio::sync::watch;
 
     use super::*;
+    use crate::providers::credentials::Refusals;
 
     /// The fake connector's failure, carrying how it classifies.
     #[derive(Debug, Clone, Copy)]
@@ -1304,6 +1325,8 @@ pub(super) mod tests {
         /// Whether `shut_down` yields once before returning, as a real
         /// websocket close, network I/O, does.
         yields_on_shut_down: bool,
+        /// Whether `shut_down` never returns, as a close the network holds.
+        hangs_on_shut_down: bool,
     }
 
     impl FakeUpstream {
@@ -1377,6 +1400,9 @@ pub(super) mod tests {
 
         async fn shut_down(self) {
             assert!(!self.panics_on_shut_down, "the scripted shut-down panics");
+            if self.hangs_on_shut_down {
+                std::future::pending::<()>().await;
+            }
             if self.yields_on_shut_down {
                 tokio::task::yield_now().await;
             }
@@ -1445,7 +1471,7 @@ pub(super) mod tests {
     fn watched_credentials() -> (watch::Sender<Option<AlpacaCredentials>>, HubSources<()>) {
         let (creds_tx, creds_rx) = watch::channel(Some(test_credentials()));
         let sources = HubSources {
-            credentials: CredentialsSource::Watch(creds_rx),
+            credentials: CredentialsSource::watch(creds_rx),
             ..static_sources()
         };
         (creds_tx, sources)
@@ -1649,6 +1675,102 @@ pub(super) mod tests {
             Error::Provider { ref message, .. } if message == "provider is reconnecting"
         ));
         drop(hub);
+    }
+
+    /// A watched source with `refusals` to read what the hub records in it.
+    fn reporting_credentials(
+        refusals: &Refusals,
+    ) -> (watch::Sender<Option<AlpacaCredentials>>, HubSources<()>) {
+        let (creds_tx, keys) = watch::channel(Some(test_credentials()));
+        let sources = HubSources {
+            credentials: CredentialsSource::Watch {
+                keys,
+                refusals: refusals.clone(),
+            },
+            ..static_sources()
+        };
+        (creds_tx, sources)
+    }
+
+    /// A stream that refuses the watched key records that key, and when,
+    /// where the source's owner reads it; so does a refused connect.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_watched_key_is_recorded_for_the_sources_owner() {
+        for first in [
+            Ok(FakeUpstream::failing_with(Refused(
+                StreamFailure::Unauthenticated,
+            ))),
+            Err(Refused(StreamFailure::Unauthenticated)),
+        ] {
+            let refusals = Refusals::new();
+            let (_creds_tx, sources) = reporting_credentials(&refusals);
+            assert!(
+                refusals
+                    .refused_at(&KeyIdentity::of(&test_credentials()))
+                    .is_none()
+            );
+            let connector = FakeConnector::scripted(vec![first, Ok(FakeUpstream::idle())]);
+            let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let at = refusals
+                .refused_at(&KeyIdentity::of(&test_credentials()))
+                .expect("the refusal is recorded");
+            assert!(at.0 > 0, "stamped with the wall clock");
+        }
+    }
+
+    /// A refusal is on record by the time the routes hear of it, however
+    /// long the refused connection takes to close.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_recorded_before_the_routes_hear_of_it() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let (_settings_tx, sources) = with_watched_settings(sources);
+        let held_open = FakeUpstream {
+            hangs_on_shut_down: true,
+            ..FakeUpstream::refusing_adds(Refused(StreamFailure::Unauthenticated))
+        };
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(held_open)]);
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let (sink, mut rx) = mpsc::channel(8);
+        let handle = SharedLiveHandle::new(cmd_tx, sink);
+        handle
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribes on the first connection");
+        control_kinds(&mut rx);
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            disconnect_causes(&mut rx).contains(&DisconnectCause::Unauthenticated),
+            "the routes heard of the refused re-subscribe"
+        );
+        assert!(
+            refusals
+                .refused_at(&KeyIdentity::of(&test_credentials()))
+                .is_some(),
+            "the refusal is on record while the connection still closes"
+        );
+    }
+
+    /// A failure that is no refusal of the key records nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_failure_records_no_refusal() {
+        let refusals = Refusals::new();
+        let (_creds_tx, sources) = reporting_credentials(&refusals);
+        let connector = FakeConnector::scripted(vec![
+            Ok(FakeUpstream::failing_with(Refused(
+                StreamFailure::Transient,
+            ))),
+            Err(Refused(StreamFailure::Transient)),
+        ]);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            refusals
+                .refused_at(&KeyIdentity::of(&test_credentials()))
+                .is_none()
+        );
     }
 
     /// A mid-stream rejection of the credentials parks the hub: it does not
@@ -2079,7 +2201,7 @@ pub(super) mod tests {
     async fn a_park_on_missing_credentials_goes_on_once_the_sender_goes() {
         let (creds_tx, creds_rx) = watch::channel(None);
         let sources = HubSources {
-            credentials: CredentialsSource::Watch(creds_rx),
+            credentials: CredentialsSource::watch(creds_rx),
             ..static_sources()
         };
         let (_hub, cmd_tx) = spawn_hub(FakeConnector::never_connects(), sources);
@@ -2106,7 +2228,7 @@ pub(super) mod tests {
     async fn a_park_on_missing_credentials_ends_when_they_arrive() {
         let (creds_tx, creds_rx) = watch::channel(None);
         let sources = HubSources {
-            credentials: CredentialsSource::Watch(creds_rx),
+            credentials: CredentialsSource::watch(creds_rx),
             ..static_sources()
         };
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);

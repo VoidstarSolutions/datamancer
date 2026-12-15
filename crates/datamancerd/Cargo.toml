@@ -89,6 +89,10 @@ windows-sys = { version = "0.59", features = [
 datamancer-winsec = { path = "../datamancer-winsec", version = "0.11.1" }
 
 [dev-dependencies]
+# Paused time for the check-credentials deadline test.
+tokio = { workspace = true, features = ["test-util"] }
+# A refusal recorded by hand, for the provider-status tests.
+datamancer = { path = "../datamancer", version = "0.11.1", features = ["transport-iceoryx2", "test-support"] }
 datamancer-client = { path = "../datamancer-client", version = "0.11.1", features = ["ws", "iceoryx2", "app"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

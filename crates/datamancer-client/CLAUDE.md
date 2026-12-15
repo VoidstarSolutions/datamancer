@@ -54,7 +54,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   an existing control-surface op (`ping`, `open-client`/`connect`,
   `subscribe`, `unsubscribe`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
-  `remove-provider`, `set-mode`, `shutdown`, `health`) — it composes, it does not extend,
+  `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,
+  `shutdown`, `health`) — it composes, it does not extend,
   the vocabulary this crate already owns. `watch_health()` is the one
   exception to "one method, one op": it is a read-only health-push
   subscription, not a control-surface op — it never touches the **control**

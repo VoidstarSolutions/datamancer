@@ -27,12 +27,14 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(windows, deny(unsafe_code))]
 
+mod brokerage;
 mod config;
 mod config_class;
 mod config_hub;
 mod control;
 mod credentials;
 mod error;
+mod key_check;
 mod mode_file;
 mod paths;
 mod provider_entries;

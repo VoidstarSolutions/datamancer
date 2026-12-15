@@ -61,7 +61,10 @@ pub use providers::SettingsSource;
 #[cfg(feature = "provider-yahoo")]
 pub use providers::YahooSettings;
 #[cfg(feature = "provider-alpaca")]
-pub use providers::{AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource};
+pub use providers::{
+    AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource, KeyIdentity,
+    Refusals,
+};
 pub use session::{
     Datamancer, DatamancerBuilder, EventStream, LIVE_TURN_LIMIT, PersistenceOptions,
     ReconnectPolicy, Scope, Session,

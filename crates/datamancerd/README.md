@@ -475,7 +475,7 @@ not.
 - **Unix — Unix-domain socket.** Bound at `admin_socket` (default
   `$XDG_RUNTIME_DIR/datamancer/control.sock`). The socket is world-openable, so
   the privileged ops (credential ops, `configure-provider`/`remove-provider`,
-  `set-mode`, `shutdown`) are gated per-request on the connection's kernel-reported peer uid
+  `set-mode`, `check-credentials`, `provider-status`, `shutdown`) are gated per-request on the connection's kernel-reported peer uid
   (`SO_PEERCRED`) matching the daemon's own effective uid.
 
 - **Windows — owner-only-DACL named pipe.** Bound at `admin_socket` (default
@@ -569,6 +569,10 @@ One JSON object per line; one reply line per request.
   -> {"ok":true,"health":{ /* HealthView, schema_version 4, daemon-stamped */ }}
 {"op":"set-mode","mode":"live"}
   -> {"ok":true,"switch":{"state":"standalone","mode":"live","from":"chosen"}}
+{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
+  -> {"ok":true,"check":{"outcome":"accepted"}}
+{"op":"provider-status"}
+  -> {"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[ /* one per entry */ ]}]}
 ```
 
 The credential ops and `configure-provider`/`remove-provider` carry
@@ -962,6 +966,115 @@ equivalent.
 No provider acts on the mode yet: today's data providers are the same in
 both modes. A provider whose data or account differs by mode will follow the
 switch.
+
+## Key checks and provider status
+
+Both ops are **UDS-only** and **gated** like the credential ops
+(`permission_denied` for another uid): one takes keys and the other names
+key ids. Both name a **brokerage**, what a key belongs to, in a field called
+`brokerage`, apart from the other ops' `provider`, a datamancer entry. One
+Alpaca key pair serves both Alpaca entries, so today there is one
+brokerage, `alpaca`, whose entries are `alpaca` and `alpaca-crypto`. A
+brokerage the daemon does not have, an entry id such as `alpaca-crypto`
+included, is `unknown_provider`.
+
+`check-credentials` checks a key against its brokerage for `mode`
+(`paper` or `live`), whatever mode the daemon runs in. Nothing is stored or
+applied and the running providers are not touched: for Alpaca it is one
+read-only request to the trading host for `mode`, never a stream connect,
+since Alpaca takes one market-data socket per key.
+
+```text
+{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
+  -> {"ok":true,"check":{"outcome":"rejected","code":"key_rejected","reason":"…the provider's words…"}}
+{"op":"check-credentials","brokerage":"alpaca","mode":"paper"}
+  -> {"ok":true,"check":{"outcome":"accepted","key_id":"AK…","held_by":["alpaca"]}}
+{"op":"check-credentials","brokerage":"alpaca","mode":"paper"}
+  -> {"ok":true,"check":{"outcome":"nothing_held","code":"nothing_held"}}
+```
+
+- `credentials` is optional (absent or `null`). Without it the daemon checks
+  the key its brokerage's entries hold, the key the first entry holding one
+  was last given, and the reply's `key_id` names that key (never its
+  secret) and `held_by` the entries holding that very key, id and secret,
+  since the brokerage's entries can hold different keys, even under one
+  id. A check of a given key carries neither.
+- Credentials of a shape the brokerage does not take (a `gateway` for
+  Alpaca) are `bad_request`. A decode failure names the field, never its
+  value.
+- **The reply comes within 10 seconds.** A provider that has not answered
+  by then gives the outcome `unreachable` with code `deadline`. The check
+  runs on the connection, so that connection's next request waits for it;
+  other connections are not held.
+
+| `outcome` | `code` | When |
+|---|---|---|
+| `accepted` | — | The provider accepted the key for `mode`. |
+| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words: at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, with any of its characters written as a JSON escape, or split by a control or default-ignorable character. |
+| `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
+| `unreachable` | `provider_unreachable` | A network or TLS failure, a 429, a 5xx or another status. |
+| `unreachable` | `deadline` | No answer within 10 seconds. |
+| `nothing_held` | `nothing_held` | No key given, and the brokerage's entries hold none. |
+
+An outcome a reader does not know reads as unknown rather than failing the
+reply. Codes are stable; `reason` is free text.
+
+`provider-status` answers one row per brokerage, with one sub-row per entry,
+so no entry's state is merged into another's.
+
+```text
+{"op":"provider-status"}
+  -> {"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[
+       {"entry":"alpaca","held":{"key_id":"AK…","environment":"paper"},"state":"connected","detail":null,"judged":true},
+       {"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}
+```
+
+- `held` is the key the entry was last given, which is the key it uses, or
+  `null` when it holds none. It is read from the running daemon, never from
+  the credential store, so a key taken from the deprecated `ALPACA_*`
+  variables shows too, and a key appears here once `set-credentials`
+  answers. `key_id` is the key's public name; `environment` is its entry's
+  `account_type`, absent for an entry with no config section. It is the
+  key's, named apart from the daemon's own switch `mode`.
+- `state` and `detail` are the entry's, as `health` reports them; an entry
+  that is not running reads `disabled`.
+- `keys` says whether the brokerage's key was accepted, judged on the key
+  the first entry holding one holds; the row's `key_id` names that key, and
+  is absent when no entry holds one. Each sub-row holding that very key
+  (id and secret) says `"judged":true`; pair sub-rows with the row by it,
+  never by `key_id`, which two entries can share with different secrets.
+  An entry holding another key is judged by nothing on the row; its own
+  `held` names its key:
+
+| `keys` | When |
+|---|---|
+| `none` | No entry holds a key. |
+| `accepted` | An entry holding the key is connected; or, with none connected, the last `check-credentials` of that same key (id and secret) in the environment of the first entry holding it whose section names one (any mode when none does) was accepted and came after any refusal of it by a holding entry's stream. |
+| `rejected` | With none connected, a holding entry's stream refused that same key and no check of it came later; or that check was refused by the provider (`key_rejected`). A check that never sent the key (`key_unsendable`), or did not reach the provider, leaves `keys` as it was. |
+| `unchecked` | Nothing has shown yet whether the key is taken. |
+
+A connected stream wins over a check, and so does a refusal after the
+check, since a key can be revoked after it was checked. A check counts from
+when it was sent, not when its answer came back: a refusal while a check is
+answered is newer than it, of two checks of one key in one mode the
+later-sent one stands, whichever is answered last, and with no environment
+the later-sent check in either mode is the last check. Each entry's stream
+records when it last refused each key (the latest 16 keys), so a refusal
+counts only against the key it refused, and a later refusal of another key
+erases none: one of a key held before, or a failure that is no
+refusal (a network fault, a connection limit met while streaming), says
+nothing of the key held now. A connection limit met as the stream first
+connects reads as a refusal: Alpaca's client reports it there the same as
+a refused key, so the two cannot yet be told apart. A check that could
+not reach the provider, or found nothing held, leaves `keys` as it was. The
+daemon keeps only each brokerage's last accepted or rejected check of each
+key in each mode, for every key its entries hold and for the last of the
+others up to 16 in all (a key tried before it is set never pushes out a held
+key's), and each entry's
+last refusal, in memory: a restart forgets them. A check answered after a
+later-sent one was pushed out is not kept unless the book still holds its
+key and mode, so that key reads as before (`unchecked` if nothing else
+judged it) until it is checked again.
 
 ## Credentials
 

@@ -15,6 +15,7 @@ use datamancer::providers::{
     AlpacaProvider, AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
 use datamancer::{CredentialsSource, ProviderId};
+use datamancer_provider::Mode;
 use tokio::sync::watch;
 
 use crate::config::{AlpacaCryptoSection, AlpacaSection, ProviderConfig};
@@ -24,6 +25,9 @@ use crate::error::Result;
 pub(crate) trait DaemonProvider: 'static {
     /// The id the provider registers via `Provider::id()`.
     const ID: ProviderId;
+    /// The brokerage whose key this entry holds, or `None` (the default)
+    /// for an entry that takes no brokerage's key.
+    const BROKERAGE: Option<ProviderId> = None;
     /// The provider's `[provider.*]` config section.
     type Section: serde::de::DeserializeOwned + serde::Serialize;
     /// The runtime settings the provider is built from.
@@ -39,6 +43,12 @@ pub(crate) trait DaemonProvider: 'static {
     /// `None` (the default) when that fallback does not apply to this
     /// provider.
     fn env_fallback_account(_section: &Self::Section) -> Option<AccountType> {
+        None
+    }
+
+    /// The environment, paper or live, the section names for the entry's
+    /// key, or `None` (the default) when it names none.
+    fn environment(_section: &Self::Section) -> Option<Mode> {
         None
     }
 
@@ -66,6 +76,11 @@ pub(crate) trait DaemonProvider: 'static {
 pub(crate) trait ProviderEntry: Send + Sync {
     /// The provider id.
     fn id(&self) -> ProviderId;
+    /// The brokerage whose key the entry holds, if it takes one.
+    fn brokerage(&self) -> Option<ProviderId>;
+    /// The environment the entry's section names for its key, when the
+    /// section is present and names one.
+    fn environment(&self, p: &ProviderConfig) -> Option<Mode>;
     /// Whether the provider's section is present.
     fn enabled(&self, p: &ProviderConfig) -> bool;
     /// The env-fallback account type, when the section is present and the
@@ -145,6 +160,7 @@ pub(crate) struct AlpacaEntry;
 
 impl DaemonProvider for AlpacaEntry {
     const ID: ProviderId = alpaca::PROVIDER_ID;
+    const BROKERAGE: Option<ProviderId> = Some(alpaca::PROVIDER_ID);
     type Section = AlpacaSection;
     type Settings = AlpacaSettings;
 
@@ -157,6 +173,10 @@ impl DaemonProvider for AlpacaEntry {
     }
 
     fn env_fallback_account(section: &AlpacaSection) -> Option<AccountType> {
+        Some(section.account_type.into())
+    }
+
+    fn environment(section: &AlpacaSection) -> Option<Mode> {
         Some(section.account_type.into())
     }
 
@@ -184,6 +204,7 @@ pub(crate) struct AlpacaCryptoEntry;
 
 impl DaemonProvider for AlpacaCryptoEntry {
     const ID: ProviderId = alpaca_crypto::PROVIDER_ID;
+    const BROKERAGE: Option<ProviderId> = Some(alpaca::PROVIDER_ID);
     type Section = AlpacaCryptoSection;
     type Settings = AlpacaCryptoSettings;
 
@@ -196,6 +217,10 @@ impl DaemonProvider for AlpacaCryptoEntry {
     }
 
     fn env_fallback_account(section: &AlpacaCryptoSection) -> Option<AccountType> {
+        Some(section.account_type.into())
+    }
+
+    fn environment(section: &AlpacaCryptoSection) -> Option<Mode> {
         Some(section.account_type.into())
     }
 
@@ -224,6 +249,14 @@ struct Entry<P>(PhantomData<fn() -> P>);
 impl<P: DaemonProvider> ProviderEntry for Entry<P> {
     fn id(&self) -> ProviderId {
         P::ID
+    }
+
+    fn brokerage(&self) -> Option<ProviderId> {
+        P::BROKERAGE
+    }
+
+    fn environment(&self, p: &ProviderConfig) -> Option<Mode> {
+        P::section(p).and_then(P::environment)
     }
 
     fn enabled(&self, p: &ProviderConfig) -> bool {

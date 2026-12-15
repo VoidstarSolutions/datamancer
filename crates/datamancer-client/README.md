@@ -349,9 +349,10 @@ it rides the daemon's socket and ends with it.
 
 ### Credential and mode methods
 
-`AppHandle` also exposes the credential-broker control ops and the live/paper
-switch directly (no new protocol semantics — they map to `set-credentials`/
-`get-credentials`/`clear-credentials` and `set-mode`, documented in
+`AppHandle` also exposes the credential-broker control ops, the live/paper
+switch and the key checks directly (no new protocol semantics — they map to
+`set-credentials`/`get-credentials`/`clear-credentials`, `set-mode`,
+`check-credentials` and `provider-status`, documented in
 `datamancerd/README.md`):
 
 ```rust,no_run
@@ -395,7 +396,22 @@ handle.clear_credentials(&alpaca).await?;
   into a `Mode` (an `UnknownMode`, also re-exported here, for a mode this
   build does not know); the full contract is `set-mode` in
   `datamancerd/README.md`.
-- All four are **same-host/UDS-only** (they round-trip over the same
+- **`check_credentials`** checks a key against a brokerage (such as
+  `alpaca`) for a `Mode`, and **`check_held_credentials`** the key the
+  brokerage's entries hold (`NothingHeld` when none does); both change
+  nothing. Each answers a `protocol::uds::Check`: an
+  `Outcome` (`Accepted`, `Rejected`, `Unreachable`, `NothingHeld`, or
+  `Unknown` for one this build does not know), a stable code and the
+  provider's bounded reason, and for a check of the held key that key's id
+  (`Check::key_id`); `Check::kind` reads the outcome and code as one
+  `CheckKind` to match. The daemon answers within 10 seconds. The key
+  is `datamancer-provider`'s `ProviderCredentials`, apart from core's
+  same-named type that `set_credentials` takes.
+- **`provider_status`** answers one `protocol::uds::BrokerageStatus` per
+  brokerage: whether its key was accepted (`Keys`) and one `EntryStatus`
+  per entry, with the key it holds (`Held`: key id and environment), its
+  state and its detail. The full contracts are in `datamancerd/README.md`.
+- All six are **same-host/UDS-only** (they round-trip over the same
   control socket as `ping`/`snapshot`/…) and **peer-cred gated** on the
   daemon side — an unprivileged caller's request is rejected with
   `permission_denied` before it ever touches the credential backend. They are
