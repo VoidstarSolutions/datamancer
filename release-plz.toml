@@ -42,3 +42,14 @@ changelog_include = [
   "datamancer-client",
   "datamancerd",
 ]
+
+# `datamancer-provider` joined the workspace after v0.11.1. Under `git_only`
+# release-plz looks for each package's last release at that package's tag
+# name; with the shared `v{{ version }}` name it checks out v0.11.1, which
+# predates the crate, and fails. A package-scoped tag name that no tag uses
+# makes release-plz treat the crate as an initial release instead. Tags and
+# releases stay off for it (the workspace default), so no tag of this form
+# is ever made.
+[[package]]
+name = "datamancer-provider"
+git_tag_name = "{{ package }}-v{{ version }}"
