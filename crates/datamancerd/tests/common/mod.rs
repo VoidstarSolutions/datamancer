@@ -34,6 +34,10 @@ pub fn daemon_command(config_path: &Path) -> Command {
         .env(
             "DATAMANCER_CREDENTIALS_FILE",
             config_path.with_file_name("credentials.json"),
+        )
+        .env(
+            "DATAMANCER_MODE_FILE",
+            config_path.with_file_name("mode.toml"),
         );
     command
 }
@@ -392,6 +396,7 @@ pub struct DaemonGuard {
 impl DaemonGuard {
     /// Take ownership of a spawned daemon and the control endpoint it was
     /// configured with (a UDS path on Unix, a named pipe on Windows).
+    #[cfg_attr(not(unix), allow(dead_code))] // only the unix spawn helpers build one here
     pub fn new(child: Child, control: PathBuf) -> Self {
         Self { child, control }
     }

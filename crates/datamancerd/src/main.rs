@@ -33,6 +33,7 @@ mod config_hub;
 mod control;
 mod credentials;
 mod error;
+mod mode_file;
 mod paths;
 mod provider_entries;
 #[cfg(feature = "scripted-provider")]
@@ -73,7 +74,8 @@ struct Args {
 }
 
 /// Best-effort read of just the `[log]` section, before the lock/scaffold
-/// path runs. Never fails: any problem falls back to defaults, and the real
+/// path runs, read as `Config::load` reads, so it never waits on what is at
+/// the path. Never fails: any problem falls back to defaults, and the real
 /// `Config::load` reports it properly later.
 fn peek_log_config(explicit: Option<&std::path::Path>) -> config::LogConfig {
     // Unlike `Config`, this reads a full config file but only cares about
@@ -91,7 +93,7 @@ fn peek_log_config(explicit: Option<&std::path::Path>) -> config::LogConfig {
             None => return config::LogConfig::default(),
         },
     };
-    std::fs::read_to_string(path)
+    config::read_text(&path)
         .ok()
         .and_then(|s| toml::from_str::<Peek>(&s).ok())
         .map(|p| p.log)
@@ -148,8 +150,9 @@ fn run(explicit_config: Option<std::path::PathBuf>) -> Result<()> {
     // resource (config scaffold, tap-log/cache DBs, iceoryx2 node). Held for
     // the whole process; released by the kernel on exit. A second launch —
     // whatever config it is given — fails here.
-    let _instance = single_instance::InstanceLock::acquire()?;
-    let config_path = paths::resolve_config_path(explicit_config)?;
+    let instance = single_instance::InstanceLock::acquire()?;
+    let mode_file = mode_file::ModeFile::of(&instance);
+    let config_path = paths::resolve_config_path(explicit_config, &instance)?;
     tracing::info!(path = %config_path.display(), "loading config");
     let config = Config::load(&config_path)?;
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
@@ -157,7 +160,7 @@ fn run(explicit_config: Option<std::path::PathBuf>) -> Result<()> {
         .enable_all()
         .build()?;
     let served = runtime.block_on(async {
-        server::Server::bootstrap(config, config_path)
+        server::Server::bootstrap(config, config_path, mode_file)
             .await?
             .run()
             .await
@@ -259,6 +262,23 @@ mod main_tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "this is not [ valid toml").expect("write");
         let log = peek_log_config(Some(&path));
+        assert_eq!(log, config::LogConfig::default());
+    }
+
+    /// What is at the config path is not waited on: a FIFO reads as no
+    /// `[log]` section, at once, and the real load reports it.
+    #[cfg(unix)]
+    #[test]
+    fn peek_log_config_defaults_on_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.expect("mkfifo").success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(peek_log_config(Some(&path))).ok());
+        let log = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the peek waited on the FIFO");
         assert_eq!(log, config::LogConfig::default());
     }
 

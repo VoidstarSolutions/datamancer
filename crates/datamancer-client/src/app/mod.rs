@@ -320,6 +320,28 @@ impl AppHandle {
             .ok_or_else(|| admin_protocol_error("ok health reply missing health payload"))
     }
 
+    /// Set the live/paper mode the whole daemon runs in. `Ok` means the
+    /// daemon persisted the mode sent and now runs in it; the daemon persists
+    /// the choice before it applies it, so a refusal leaves the mode as it
+    /// was. [`health`](Self::health) reports the switch as it stands.
+    ///
+    /// # Arguments
+    ///
+    /// - `mode`: the [`Mode`](crate::Mode) to run in.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] for a refusal, among them
+    /// [`Code::PermissionDenied`] or [`Code::Internal`] (the choice could not
+    /// be persisted); or a transport failure.
+    pub async fn set_mode(
+        &mut self,
+        mode: datamancer_provider::Mode,
+    ) -> Result<(), ClientError<AdminError>> {
+        self.admin_request(&Request::SetMode { mode }).await?;
+        Ok(())
+    }
+
     /// Store (create or rotate) provider credentials in the daemon's broker.
     /// Applies live: a configured provider reconnects with the new
     /// credentials.

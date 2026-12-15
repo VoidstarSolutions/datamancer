@@ -48,13 +48,13 @@ pub use datamancer_core::{
     ErrorOrigin, EventKind, FanoutId, GapSpan, HealthView, HistoricalCache, HistoryRequest,
     Instrument, InstrumentCapabilities, InstrumentCatalog, InstrumentEntry, InstrumentInfo,
     InstrumentMetadata, InvalidProviderId, InvalidSymbol, LatencySummary, LiveHandle, LiveScope,
-    Liveness, MarketDataState, MarketEvent, ParseDecimalError, ParseInstrumentError, Price,
-    Provider, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes, ProviderSnapshot,
+    Liveness, MarketDataState, MarketEvent, ModeFrom, ParseDecimalError, ParseInstrumentError,
+    Price, Provider, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes, ProviderSnapshot,
     ProviderState, ProviderSurfaces, Quantity, Quote, REPLAY_STALL_LIMIT, ReplayRequest,
     ReplaySource, Result, ResumeBufferSnapshot, ScopeMismatch, ScopeName, Seq, StreamConnection,
-    StreamHealth, Subscribed, SubscriptionRef, Surface, SurfaceOutcome, SystemSnapshot, TapLog,
-    Timestamp, Trade, UnknownAdjustment, UnknownAssetClass, UnknownBarInterval, UnknownEventKind,
-    UnknownSurface,
+    StreamHealth, Subscribed, SubscriptionRef, Surface, SurfaceOutcome, Switch, SystemSnapshot,
+    TapLog, Timestamp, Trade, UnknownAdjustment, UnknownAssetClass, UnknownBarInterval,
+    UnknownEventKind, UnknownSurface,
 };
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub use providers::SettingsSource;

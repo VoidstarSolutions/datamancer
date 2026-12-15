@@ -27,5 +27,5 @@ mod secret;
 
 pub use credentials::ProviderCredentials;
 pub use datamancer_core::{InvalidProviderId, ProviderId};
-pub use mode::Mode;
+pub use mode::{Mode, UnknownMode};
 pub use secret::Secret;

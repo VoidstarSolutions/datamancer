@@ -9,7 +9,7 @@
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
@@ -27,6 +27,8 @@ pub struct InstanceLock {
     // Never read: its sole job is to keep the fd — and thus the flock — alive
     // for the lifetime of this value.
     _file: File,
+    /// The directory the lock file is in: the data directory.
+    dir: PathBuf,
 }
 
 impl InstanceLock {
@@ -50,13 +52,17 @@ impl InstanceLock {
         Self::acquire_at(&dir.join(LOCK_FILE_NAME))
     }
 
+    /// The data directory, where the lock is held.
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Testable core of [`acquire`](Self::acquire): the lock path is injected so tests never
     /// touch the real data directory.
     fn acquire_at(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
+        let dir = path.parent().unwrap_or_else(|| Path::new(""));
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
         }
         let mut file = std::fs::OpenOptions::new()
             .read(true)
@@ -84,7 +90,10 @@ impl InstanceLock {
         write!(file, "{}", std::process::id())?;
         file.flush()?;
 
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            dir: dir.to_path_buf(),
+        })
     }
 }
 
@@ -141,6 +150,7 @@ mod tests {
         let path = dir.path().join("nested/datamancerd.lock");
         let lock = InstanceLock::acquire_at(&path).expect("first acquire");
         assert!(path.exists(), "lockfile created under a fresh parent dir");
+        assert_eq!(lock.data_dir(), dir.path().join("nested"));
         // Read the PID back only after releasing: Windows locks are mandatory,
         // so another handle cannot read the locked range while it is held.
         drop(lock);

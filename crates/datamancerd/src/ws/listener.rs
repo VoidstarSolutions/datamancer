@@ -43,7 +43,7 @@ pub async fn serve(
     listener: TcpListener,
     dm: Datamancer,
     cfg: WsConfig,
-    credential_backend: &'static str,
+    stamp: crate::server::Stamp,
     diag_interval: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
     sessions: super::WsSessions,
@@ -99,6 +99,7 @@ pub async fn serve(
                     let auth_token = auth_token.clone();
                     let conn_shutdown = conn_shutdown_tx.subscribe();
                     let sessions = sessions.clone();
+                    let stamp = stamp.clone();
                     conns.spawn(async move {
                         // Held for the connection's lifetime; releases on drop.
                         let _permit = permit;
@@ -108,7 +109,7 @@ pub async fn serve(
                             dm,
                             auth_token,
                             channel_depth,
-                            credential_backend,
+                            stamp,
                             diag_interval,
                             conn_shutdown,
                             sessions,

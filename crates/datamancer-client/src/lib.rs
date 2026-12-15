@@ -42,6 +42,8 @@ pub mod ws;
 
 pub use client::Client;
 pub use datamancer_core::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
+pub use datamancer_core::{ModeFrom, Switch};
+pub use datamancer_provider::{Mode, UnknownMode};
 pub use error::ClientError;
 pub use paths::default_control_socket;
 
@@ -52,3 +54,14 @@ struct ReadmeDoctests;
 
 /// This crate's version — the client side of the daemon's ping version gate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    /// A mode read back from a switch names its parse error through this
+    /// crate, beside the `Mode` it re-exports.
+    #[test]
+    fn a_mode_read_back_names_its_error_here() {
+        let parsed: Result<crate::Mode, crate::UnknownMode> = "sideways".parse();
+        assert!(parsed.is_err());
+    }
+}

@@ -324,8 +324,8 @@ attaches to a local companion process (nothing produces it yet, but the wire
 shape is stable so consumers already parse it). `daemon.version` and
 `daemon.credential_backend` come
 from the `ping` handshake (`{"op":"ping"}` →
-`{"ok":true,"version":"…","credential_backend":"…"}`), not the snapshot
-itself — see `datamancerd/README.md` for the control-protocol side of `ping`.
+`{"ok":true,"version":"…","credential_backend":"…","switch":{…}}`), not the
+snapshot itself — see `datamancerd/README.md` for the control-protocol side of `ping`.
 `credential_backend` is `None` in exactly one case: an older daemon whose
 pong predates the field and omits it. A current daemon always reports a
 backend — it selects one at bootstrap and refuses to boot when none is
@@ -347,11 +347,12 @@ immediately rather than surfacing an error.
 On Unix the stream does not end with the daemon: it goes quiet. On Windows
 it rides the daemon's socket and ends with it.
 
-### Credential methods
+### Credential and mode methods
 
-`AppHandle` also exposes the credential-broker control ops directly (no new
-protocol semantics — they map to `set-credentials`/`get-credentials`/
-`clear-credentials`, documented in `datamancerd/README.md`):
+`AppHandle` also exposes the credential-broker control ops and the live/paper
+switch directly (no new protocol semantics — they map to `set-credentials`/
+`get-credentials`/`clear-credentials` and `set-mode`, documented in
+`datamancerd/README.md`):
 
 ```rust,no_run
 # use datamancer_client::app::AppHandle;
@@ -384,7 +385,17 @@ handle.clear_credentials(&alpaca).await?;
   from a running provider, which parks until `set_credentials` delivers new
   ones. The reply does not wait for the key to be out of use; the full
   contract is `clear-credentials` in `datamancerd/README.md`.
-- All three are **same-host/UDS-only** (they round-trip over the same
+- **`set_mode`** sets the live/paper mode the whole daemon runs in (a
+  `datamancer_client::Mode`, re-exported from `datamancer-provider`); `Ok`
+  means the daemon persisted it and now runs in it. The daemon persists the
+  choice before it applies it, so a refusal (`internal` when it cannot)
+  leaves the mode as it was. `health` reports the daemon's `Switch`
+  (`datamancer_client::Switch` and `ModeFrom`, re-exported from
+  `datamancer-core`), whose mode is a wire name that `str::parse` reads back
+  into a `Mode` (an `UnknownMode`, also re-exported here, for a mode this
+  build does not know); the full contract is `set-mode` in
+  `datamancerd/README.md`.
+- All four are **same-host/UDS-only** (they round-trip over the same
   control socket as `ping`/`snapshot`/…) and **peer-cred gated** on the
   daemon side — an unprivileged caller's request is rejected with
   `permission_denied` before it ever touches the credential backend. They are

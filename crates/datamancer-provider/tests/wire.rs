@@ -391,3 +391,13 @@ fn mode_reads_from_a_toml_string_only() {
     );
     assert!(toml::from_str::<Doc>("mode = { live = {} }").is_err());
 }
+
+#[test]
+fn a_mode_names_itself_as_on_the_wire() {
+    for mode in [Mode::Paper, Mode::Live] {
+        assert_eq!(
+            serde_json::to_string(&mode).unwrap(),
+            format!("\"{}\"", mode.as_str())
+        );
+    }
+}

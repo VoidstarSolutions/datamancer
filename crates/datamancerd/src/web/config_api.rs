@@ -324,6 +324,7 @@ mod tests {
     use crate::config::AccountTypeCfg;
     use crate::config::Config;
     use crate::config::REDACTED_SECRET;
+    use datamancer_provider::Secret;
     use std::path::PathBuf;
 
     /// Save `config` with no revision to check against.
@@ -337,7 +338,8 @@ mod tests {
     const MINIMAL: &str = "[provider.alpaca]\naccount_type = \"paper\"\n";
 
     fn hub_at(path: PathBuf, boot: Config) -> Arc<ConfigHub> {
-        crate::config_hub::ConfigHub::bootstrap(boot, path).0
+        let mode_file = crate::mode_file::ModeFile::beside(&path);
+        crate::config_hub::ConfigHub::bootstrap(boot, path, mode_file).0
     }
 
     /// A config file seeded with `text`, in a directory that lives as long as
@@ -346,14 +348,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         let boot = Config::parse(text).expect("parse");
-        boot.save(&path).expect("seed");
+        boot.seed(&path).expect("seed");
         (dir, path, boot)
     }
 
     fn booted_hub(dir: &std::path::Path) -> (Arc<ConfigHub>, Config) {
         let path = dir.join("config.toml");
         let boot = Config::parse(MINIMAL).expect("parse");
-        boot.save(&path).expect("seed file");
+        boot.seed(&path).expect("seed file");
         (hub_at(path, boot.clone()), boot)
     }
 
@@ -406,7 +408,15 @@ mod tests {
     const WITH_TOKEN: &str = "[provider.alpaca]\naccount_type = \"paper\"\n\n[ws]\nenabled = true\nauth_token = \"super-secret-token\"\n";
 
     fn token_of(config: &Config) -> Option<&str> {
-        config.ws.as_ref().and_then(|w| w.auth_token.as_deref())
+        config
+            .ws
+            .as_ref()
+            .and_then(|w| w.auth_token.as_ref().map(Secret::expose))
+    }
+
+    /// The token as a redacted read echoes it back.
+    fn placeholder() -> Secret {
+        Secret::new(REDACTED_SECRET.to_owned())
     }
 
     /// A hand edit with a typo on the token line, so parsing it fails.
@@ -522,7 +532,7 @@ mod tests {
         let hub = hub_at(path.clone(), boot.clone());
         std::fs::write(&path, TOKEN_UNQUOTED).expect("hand edit");
         let mut echoed = boot;
-        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        echoed.ws.as_mut().unwrap().auth_token = Some(placeholder());
         let resp = put_config(
             State(hub),
             SameOrigin,
@@ -546,11 +556,11 @@ mod tests {
         let boot =
             Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n\n[ws]\nenabled = true\n")
                 .expect("parse");
-        boot.save(&path).expect("seed");
+        boot.seed(&path).expect("seed");
         let before = std::fs::read_to_string(&path).expect("read");
         let hub = hub_at(path.clone(), boot.clone());
         let mut echoed = boot.clone();
-        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        echoed.ws.as_mut().unwrap().auth_token = Some(placeholder());
         let resp = put_config(
             State(hub.clone()),
             SameOrigin,
@@ -579,7 +589,7 @@ mod tests {
 
         // The UI echoes back the redacted view unchanged: token == placeholder.
         let mut echoed = boot.clone();
-        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        echoed.ws.as_mut().unwrap().auth_token = Some(placeholder());
         save(&hub, echoed).await.expect("write");
 
         // The real token is restored on disk, and the round-trip is a no-op.
@@ -597,7 +607,7 @@ mod tests {
         let hub = hub_at(path, boot.clone());
 
         let mut changed = boot.clone();
-        changed.ws.as_mut().unwrap().auth_token = Some("rotated-token".to_string());
+        changed.ws.as_mut().unwrap().auth_token = Some(Secret::new("rotated-token".to_owned()));
         save(&hub, changed).await.expect("write");
         assert_eq!(
             token_of(&hub.read_file().await.expect("read").config),
@@ -613,11 +623,11 @@ mod tests {
         let boot =
             Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n\n[ws]\nenabled = true\n")
                 .expect("parse");
-        boot.save(&path).expect("seed");
+        boot.seed(&path).expect("seed");
         let hub = hub_at(path, boot.clone());
 
         let mut echoed = boot.clone();
-        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        echoed.ws.as_mut().unwrap().auth_token = Some(placeholder());
         // No token to restore -> refused, never the literal placeholder.
         assert!(matches!(
             save(&hub, echoed).await,
@@ -636,7 +646,7 @@ mod tests {
         std::fs::write(&path, "this is not valid toml {{{").expect("corrupt");
 
         let mut echoed = boot.clone();
-        echoed.ws.as_mut().unwrap().auth_token = Some(REDACTED_SECRET.to_string());
+        echoed.ws.as_mut().unwrap().auth_token = Some(placeholder());
         // The write must fail loudly, not silently clear auth on save.
         save(&hub, echoed)
             .await
@@ -653,8 +663,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
-        boot.save(&path).unwrap();
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(boot.clone(), path);
+        boot.seed(&path).unwrap();
+        let hub = hub_at(path.clone(), boot.clone());
 
         let mut edited = boot.clone();
         edited.provider.alpaca = Some(crate::config::AlpacaSection {
@@ -679,7 +689,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
-        boot.save(&path).unwrap();
+        boot.seed(&path).unwrap();
         let hub = hub_at(path, boot.clone());
 
         let mut edited = boot.clone();

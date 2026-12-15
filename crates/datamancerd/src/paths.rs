@@ -8,21 +8,30 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::config_hub::WriteTurn;
 use crate::error::{DaemonError, Result as DaemonResult};
+use crate::single_instance::InstanceLock;
 
-/// Atomically replace `path` with `contents`: write `<path>.tmp` in the same
-/// directory, fsync, then rename over `path`.
+/// Atomically replace `path` with `contents`: write a fresh `<path>.tmp` in the
+/// same directory (whatever an earlier or crashed write left there is removed
+/// first), fsync, rename over `path`, then sync its directory. Two writes at
+/// once would share the temp file, so each takes a [`WriteTurn`], which only
+/// the config hub's lock mints.
 ///
 /// # Errors
 ///
 /// Propagates I/O errors from create/write/sync/rename. On failure the target
 /// file is untouched (the temp file is best-effort removed).
-pub fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
+pub(crate) fn atomic_write(path: &Path, contents: &str, _turn: WriteTurn) -> std::io::Result<()> {
+    replace(path, contents)
+}
+
+/// [`atomic_write`]'s steps, for the one write made before the config hub
+/// exists (the first-run config) and for this module's tests.
+fn replace(path: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_added_extension("tmp");
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = fresh_temp_file(&tmp)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -30,7 +39,84 @@ pub fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result
+    result?;
+    sync_parent(path);
+    Ok(())
+}
+
+/// Best effort: sync `path`'s directory so the rename into it survives a
+/// power loss. A failure is logged, not returned.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(path = %path.display(), kind = %e.kind(), "directory sync after write failed");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The text of the regular file at `path`, of at most `max_len` bytes, or
+/// `None` when nothing is at the path: the reading half of [`atomic_write`],
+/// for a small file the owner keeps. A link whose target has gone is
+/// something at the path, so it is an error, not `None`. The file is opened
+/// without waiting and its own handle is checked, so a FIFO or any other kind
+/// of file is refused rather than waited on.
+///
+/// # Errors
+///
+/// `InvalidInput` when `path` is not a regular file, `FileTooLarge` past
+/// `max_len` bytes, `InvalidData` for text that is not UTF-8, and any I/O
+/// error from opening or reading it.
+pub fn read_small_file(path: &Path, max_len: u64) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_len {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
+/// A temp file at `tmp` that this call creates: whatever an earlier write left
+/// there (a FIFO, a link) is removed first rather than opened.
+fn fresh_temp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
 }
 
 /// The platform-native default config file:
@@ -43,8 +129,9 @@ pub fn default_config_path() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().join("config.toml"))
 }
 
-/// The platform-native default **data** directory for embedded storage
-/// (the cache and tap log): `<data_dir>/datamancer`
+/// The platform-native **data** directory, home of the daemon's instance
+/// lock, its mode file and its embedded storage (the cache and tap log):
+/// `<data_dir>/datamancer`
 /// (macOS: `~/Library/Application Support/datamancer`;
 /// Linux: `~/.local/share/datamancer`, `$XDG_DATA_HOME` respected).
 ///
@@ -164,11 +251,18 @@ port = 8080
 /// - `None`: the platform default path; when the file does not exist, its
 ///   directory is created and a commented default is scaffolded.
 ///
+/// The scaffold is written without a [`WriteTurn`]: `_lock`, the daemon's
+/// instance lock, held before any config hub exists, is what keeps every
+/// other writer away.
+///
 /// # Errors
 ///
 /// [`DaemonError::ConfigInvalid`] when no home directory exists to derive the
 /// default path; I/O errors from scaffolding.
-pub fn resolve_config_path(explicit: Option<PathBuf>) -> DaemonResult<PathBuf> {
+pub fn resolve_config_path(
+    explicit: Option<PathBuf>,
+    _lock: &InstanceLock,
+) -> DaemonResult<PathBuf> {
     if let Some(path) = explicit {
         Ok(path)
     } else {
@@ -199,7 +293,7 @@ fn resolve_in(explicit: Option<PathBuf>, default: PathBuf) -> DaemonResult<PathB
             })?
             .to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        atomic_write(&default, &default_config_toml())?;
+        replace(&default, &default_config_toml())?;
         tracing::info!(path = %default.display(), "no config found; wrote default config");
     }
     Ok(default)
@@ -210,12 +304,78 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// What a crashed write left at the temp path is taken over by the next
+    /// write, not left beside the target.
+    #[test]
+    fn a_write_reclaims_a_crashed_writes_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(dir.path().join("config.toml.tmp"), "half a wri").unwrap();
+        replace(&path, "a = 1\n").unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.toml"], "only the target is left");
+    }
+
+    /// A path that runs through a regular file holds nothing, like a path in
+    /// a directory that does not exist.
+    #[test]
+    fn nothing_is_read_under_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        fs::write(&plain, "x").unwrap();
+        assert_eq!(
+            read_small_file(&plain.join("absent.toml"), 64).unwrap(),
+            None
+        );
+    }
+
+    /// A file past the limit is too large even when the limit falls inside a
+    /// character, not text that is not UTF-8.
+    #[test]
+    fn read_small_file_too_large_when_the_limit_splits_a_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.toml");
+        fs::write(&path, "aaaa\u{e9}b").unwrap();
+        let err = read_small_file(&path, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge, "{err}");
+    }
+
+    /// Nothing at the path is `None`; a link whose target has gone is
+    /// something there, and an error.
+    #[cfg(unix)]
+    #[test]
+    fn read_small_file_is_none_only_when_nothing_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        assert!(read_small_file(&path, 64).unwrap().is_none());
+        std::os::unix::fs::symlink(dir.path().join("gone"), &path).unwrap();
+        assert_eq!(
+            read_small_file(&path, 64).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    /// The largest limit reads the whole file rather than overflowing.
+    #[test]
+    fn read_small_file_takes_the_largest_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.toml");
+        fs::write(&path, "mode = \"live\"\n").unwrap();
+        assert_eq!(
+            read_small_file(&path, u64::MAX).unwrap().unwrap(),
+            "mode = \"live\"\n"
+        );
+    }
+
     #[test]
     fn atomic_write_creates_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("test.toml");
         let content = "test content\n";
-        atomic_write(&path, content).expect("atomic_write");
+        replace(&path, content).expect("atomic_write");
         let read = fs::read_to_string(&path).expect("read");
         assert_eq!(read, content);
     }
@@ -225,7 +385,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("test.toml");
         fs::write(&path, "old content").expect("write old");
-        atomic_write(&path, "new content").expect("atomic_write");
+        replace(&path, "new content").expect("atomic_write");
         let read = fs::read_to_string(&path).expect("read");
         assert_eq!(read, "new content");
     }
@@ -235,7 +395,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("subdir").join("test.toml");
         // Ensure parent doesn't exist to cause write failure.
-        let result = atomic_write(&path, "content");
+        let result = replace(&path, "content");
         assert!(result.is_err(), "write should fail due to missing parent");
         // Verify no .tmp file was left behind (best-effort cleanup).
         let entries: Vec<_> = fs::read_dir(dir.path())
@@ -255,15 +415,9 @@ mod tests {
     fn atomic_write_appends_tmp_extension() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.yml");
-        atomic_write(&path, "a = 1\n").expect("atomic_write");
+        replace(&path, "a = 1\n").expect("atomic_write");
         // Verify the target file exists.
         assert!(path.exists(), "target file should exist");
-        // Verify no .toml.tmp was created (old buggy behavior).
-        let toml_tmp = dir.path().join("config.toml.tmp");
-        assert!(
-            !toml_tmp.exists(),
-            "old-style temp file should not exist: {toml_tmp:?}"
-        );
         // Verify no other .tmp files are left.
         let entries: Vec<_> = fs::read_dir(dir.path())
             .expect("read_dir")
@@ -279,14 +433,42 @@ mod tests {
         }
     }
 
+    /// A FIFO left at a temp path is removed rather than opened, so the
+    /// write never waits on it.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_temp_file_replaces_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("config.toml.tmp");
+        let made = std::process::Command::new("mkfifo").arg(&tmp).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opening = tmp.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(fresh_temp_file(&opening).is_ok());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        if got.is_err() {
+            // A writer is stuck opening the FIFO: open its read end so it ends.
+            let mut reader = fs::File::open(&tmp).unwrap();
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        }
+        assert_eq!(got.ok(), Some(true));
+        assert!(fs::metadata(&tmp).unwrap().is_file());
+    }
+
     #[test]
     fn atomic_write_replaces_contents() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
-        atomic_write(&path, "a = 1\n").expect("first write");
-        atomic_write(&path, "a = 2\n").expect("second write");
+        replace(&path, "a = 1\n").expect("first write");
+        replace(&path, "a = 2\n").expect("second write");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
-        assert!(!path.with_extension("toml.tmp").exists());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.toml"], "only the target is left");
     }
 
     #[test]

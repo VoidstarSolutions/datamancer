@@ -22,6 +22,7 @@ fn a_hosted_start_takes_no_lock_and_writes_no_file() {
         .env("XDG_CACHE_HOME", sub("cache"))
         .env("XDG_RUNTIME_DIR", sub("runtime"))
         .env("DATAMANCER_CREDENTIALS_FILE", sub("credentials.json"))
+        .env("DATAMANCER_MODE_FILE", sub("mode.toml"))
         .output()
         .expect("spawn datamancerd");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -53,6 +54,7 @@ fn a_hosted_start_says_why_on_stderr_even_with_logging_off() {
             "DATAMANCER_CREDENTIALS_FILE",
             dir.path().join("credentials.json"),
         )
+        .env("DATAMANCER_MODE_FILE", dir.path().join("mode.toml"))
         .output()
         .expect("spawn datamancerd");
     assert!(!out.status.success(), "a hosted start succeeded");
@@ -88,6 +90,7 @@ fn a_hosted_start_reads_not_even_its_config() {
             "DATAMANCER_CREDENTIALS_FILE",
             dir.path().join("credentials.json"),
         )
+        .env("DATAMANCER_MODE_FILE", dir.path().join("mode.toml"))
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn datamancerd");

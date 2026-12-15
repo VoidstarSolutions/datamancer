@@ -12,8 +12,9 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   shared, audited `datamancer-winsec` crate — this crate itself no longer
   depends on `windows-sys` and has no `unsafe` of its own. `[lints] workspace
   = true`.
-- **Depends on `datamancer-core` + the transport crates only — never the
-  `datamancer` orchestrator.** The orchestrator re-exports this crate
+- **Depends on `datamancer-core`, `datamancer-provider` (its `Mode`, which
+  `set-mode` takes, re-exported at the root) + the transport crates only —
+  never the `datamancer` orchestrator.** The orchestrator re-exports this crate
   (features `client-ws`/`client-iceoryx2`), not the reverse.
 - **The vocabulary is the operator contract.** JSON shapes and stable code
   strings moved here verbatim from `datamancerd`; changing either is a
@@ -53,7 +54,7 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   an existing control-surface op (`ping`, `open-client`/`connect`,
   `subscribe`, `unsubscribe`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
-  `remove-provider`, `shutdown`, `health`) — it composes, it does not extend,
+  `remove-provider`, `set-mode`, `shutdown`, `health`) — it composes, it does not extend,
   the vocabulary this crate already owns. `watch_health()` is the one
   exception to "one method, one op": it is a read-only health-push
   subscription, not a control-surface op — it never touches the **control**
@@ -78,5 +79,6 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   failure (iceoryx2 on unix; WS on Windows); Windows adds a `#[cfg(windows)]`
   `AdminConnect` for the named-pipe admin-plane connect failure (the two planes
   are independent connections). The `ping` reply
-  (`{"ok":true,"version":"…"}`) is the daemon's control protocol, documented
+  (`{"ok":true,"version":"…","credential_backend":"…","switch":{…}}`) is the
+  daemon's control protocol, documented
   in `datamancerd/README.md` — this crate only consumes it.

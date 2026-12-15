@@ -82,9 +82,9 @@ pub(crate) struct HealthEnvelope {
 }
 
 impl HealthEnvelope {
-    pub(crate) fn from_snapshot(snap: &SystemSnapshot, credential_backend: &str) -> Self {
+    pub(crate) fn from_snapshot(snap: &SystemSnapshot, stamp: &crate::server::Stamp) -> Self {
         use datamancer::ProviderState;
-        let health = crate::server::stamped_health_view(snap, credential_backend);
+        let health = crate::server::stamped_health_view(snap, stamp);
         let enabled: Vec<_> = health
             .providers
             .iter()
@@ -102,7 +102,7 @@ impl HealthEnvelope {
 pub(crate) async fn health(State(state): State<WebState>) -> Json<HealthEnvelope> {
     Json(HealthEnvelope::from_snapshot(
         &state.live_snapshot(),
-        state.credential_backend(),
+        state.stamp(),
     ))
 }
 
@@ -144,6 +144,7 @@ pub(crate) async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Stamp;
     use crate::web::testdata;
     use arc_swap::ArcSwap;
     use datamancer::{ConnectionState, ProviderId, ProviderState, Timestamp};
@@ -188,7 +189,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let env = HealthEnvelope::from_snapshot(&snap, "keychain");
+        let env = HealthEnvelope::from_snapshot(&snap, &Stamp::fixed("keychain"));
         assert!(env.ready); // the disabled provider does not block readiness
         assert_eq!(env.health.schema_version, 4);
         assert_eq!(env.health.providers[0].state, ProviderState::Connected);
@@ -223,7 +224,7 @@ mod tests {
             vec![],
             vec![],
         );
-        assert!(!HealthEnvelope::from_snapshot(&snap, "file").ready);
+        assert!(!HealthEnvelope::from_snapshot(&snap, &Stamp::fixed("file")).ready);
     }
 
     #[test]
@@ -267,7 +268,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let env = HealthEnvelope::from_snapshot(&snap, "keychain");
+        let env = HealthEnvelope::from_snapshot(&snap, &Stamp::fixed("keychain"));
         assert!(!env.ready);
         assert_eq!(env.health.providers[0].state, ProviderState::Connected);
         assert_eq!(env.health.providers[1].state, ProviderState::Disconnected);
@@ -303,10 +304,10 @@ mod tests {
                 vec![],
             )
         };
-        let idle = HealthEnvelope::from_snapshot(&snap(0), "keychain");
+        let idle = HealthEnvelope::from_snapshot(&snap(0), &Stamp::fixed("keychain"));
         assert_eq!(idle.health.providers[0].state, ProviderState::Idle);
         assert!(idle.ready);
-        let connecting = HealthEnvelope::from_snapshot(&snap(1), "keychain");
+        let connecting = HealthEnvelope::from_snapshot(&snap(1), &Stamp::fixed("keychain"));
         assert_eq!(
             connecting.health.providers[0].state,
             ProviderState::Connecting
@@ -340,7 +341,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let env = HealthEnvelope::from_snapshot(&snap, "keychain");
+        let env = HealthEnvelope::from_snapshot(&snap, &Stamp::fixed("keychain"));
         assert_eq!(
             env.health.providers[0].state,
             ProviderState::Unauthenticated
@@ -357,10 +358,15 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n")
             .expect("parse");
-        boot.save(&path).expect("seed config");
+        boot.seed(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        crate::config_hub::ConfigHub::bootstrap(boot, path).0
+        crate::config_hub::ConfigHub::bootstrap(
+            boot,
+            path.clone(),
+            crate::mode_file::ModeFile::beside(&path),
+        )
+        .0
     }
 
     #[tokio::test]
@@ -368,7 +374,7 @@ mod tests {
         let live = Arc::new(ArcSwap::from_pointee(testdata::snapshot()));
         let cache = Arc::new(ArcSwap::from_pointee(testdata::snapshot()));
         let (tx, rx) = watch::channel(0u64);
-        let state = WebState::new(live.clone(), cache, rx, "keychain");
+        let state = WebState::new(live.clone(), cache, rx, Stamp::fixed("keychain"));
         let config = config_hub();
 
         let mut stream = Box::pin(live_json_stream(&state, config));

@@ -21,6 +21,8 @@ use arc_swap::ArcSwap;
 use datamancer::SystemSnapshot;
 use tokio::sync::watch;
 
+use crate::server::Stamp;
+
 /// A lock-free, cheap-`Clone` handle to the latest published snapshots.
 #[derive(Clone)]
 pub struct WebState {
@@ -30,31 +32,29 @@ pub struct WebState {
     cache: Arc<ArcSwap<SystemSnapshot>>,
     /// Bumped by the live-refresh task on every publish; drives SSE wakeups.
     live_version: watch::Receiver<u64>,
-    /// The active credential-store backend name (`"keychain"`,
-    /// `"secret-service"`, `"credential-manager"`, `"file"`), stamped into
-    /// `/api/health`'s
-    /// `HealthView.daemon.credential_backend` — the same bootstrap fact the
-    /// daemon actor stamps onto `ping`/`Health` dispatch, threaded here so the
-    /// web layer is another consumer of one fact, not a second source of it.
-    credential_backend: &'static str,
+    /// What `/api/health` stamps: the credential backend's name and the
+    /// switch — the same stamp the daemon actor puts on `ping`/`Health`,
+    /// threaded here so the web layer is another consumer of one fact, not a
+    /// second source of it.
+    stamp: Stamp,
 }
 
 impl WebState {
     /// Build from the two shared swaps, the live-version receiver, and the
-    /// bootstrap-time credential-backend name. The daemon wires this; tests
-    /// use `WebState::fixed`.
+    /// daemon's health stamp. The daemon wires this; tests use
+    /// `WebState::fixed`.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         live: Arc<ArcSwap<SystemSnapshot>>,
         cache: Arc<ArcSwap<SystemSnapshot>>,
         live_version: watch::Receiver<u64>,
-        credential_backend: &'static str,
+        stamp: Stamp,
     ) -> Self {
         Self {
             live,
             cache,
             live_version,
-            credential_backend,
+            stamp,
         }
     }
 
@@ -72,7 +72,7 @@ impl WebState {
             Arc::new(ArcSwap::from_pointee(live)),
             Arc::new(ArcSwap::from_pointee(cache)),
             rx,
-            "keychain",
+            Stamp::fixed("keychain"),
         )
     }
 
@@ -94,9 +94,9 @@ impl WebState {
         self.live_version.clone()
     }
 
-    /// The active credential-store backend name, stamped into `/api/health`.
+    /// What `/api/health` stamps.
     #[must_use]
-    pub(crate) fn credential_backend(&self) -> &'static str {
-        self.credential_backend
+    pub(crate) fn stamp(&self) -> &Stamp {
+        &self.stamp
     }
 }

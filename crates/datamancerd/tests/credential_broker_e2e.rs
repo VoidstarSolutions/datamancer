@@ -4,6 +4,8 @@
 //! in the TEST's env. Run:
 //! `cargo test -p datamancerd --test credential_broker_e2e -- --ignored --test-threads=1`
 
+mod common;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -67,23 +69,6 @@ async fn reaches_state(handle: &mut AppHandle, provider: &str, state: Connection
     false
 }
 
-/// Kill the daemon we spawned: recover the pid from the single-instance
-/// lockfile (documented as the holder's pid) and TERM it. Same helper as
-/// `app_facade_e2e.rs`.
-fn stop_daemon() {
-    let lock = directories::ProjectDirs::from("", "", "datamancer")
-        .unwrap()
-        .data_dir()
-        .join("datamancerd.lock");
-    if let Ok(pid) = std::fs::read_to_string(&lock) {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() {
-            let _ = std::process::Command::new("kill").arg(&pid).status();
-            std::thread::sleep(Duration::from_millis(1500));
-        }
-    }
-}
-
 #[tokio::test]
 #[ignore = "needs live iceoryx2 runtime, paper credentials, host-global lock"]
 #[allow(clippy::too_many_lines)] // one sequential 7-step e2e narrative; splitting hides the story
@@ -97,17 +82,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
     //    DATAMANCER_CREDENTIALS_FILE pins the broker's store to this
     //    tempdir: the test must never read, write, or clear the developer's
     //    real keychain entries.
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_datamancerd"))
-        .arg("--config")
-        .arg(&config)
-        .env(
-            "DATAMANCER_CREDENTIALS_FILE",
-            dir.path().join("credentials.json"),
-        )
-        .env_remove("ALPACA_PAPER_API_KEY_ID")
-        .env_remove("ALPACA_PAPER_API_SECRET_KEY")
-        .env_remove("ALPACA_LIVE_API_KEY_ID")
-        .env_remove("ALPACA_LIVE_API_SECRET_KEY")
+    let mut child = common::hermetic_command(&config)
         .spawn()
         .expect("spawn datamancerd");
 
@@ -210,9 +185,8 @@ async fn broker_provisions_credentials_and_provider_connects() {
         "provider never reached Unauthenticated within the bounded wait after clear_credentials"
     );
 
-    // 7. close + stop_daemon.
+    // 7. close, and stop the daemon.
     handle.close().await.expect("close");
     let _ = child.kill();
     let _ = child.wait();
-    stop_daemon();
 }
