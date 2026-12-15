@@ -396,6 +396,7 @@ pub struct DaemonGuard {
 impl DaemonGuard {
     /// Take ownership of a spawned daemon and the control endpoint it was
     /// configured with (a UDS path on Unix, a named pipe on Windows).
+    #[cfg_attr(not(unix), allow(dead_code))] // only the unix spawn helpers build one here
     pub fn new(child: Child, control: PathBuf) -> Self {
         Self { child, control }
     }
