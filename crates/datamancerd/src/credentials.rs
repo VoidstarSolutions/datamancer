@@ -130,9 +130,9 @@ impl CredentialHub {
                     None
                 }
             };
-            let (tx, rx) = watch::channel(seed);
+            let (tx, keys) = watch::channel(seed);
             senders.insert(id.clone(), tx);
-            sources.insert(id.clone(), CredentialsSource::Watch(rx));
+            sources.insert(id.clone(), CredentialsSource::watch(keys));
         }
         (
             Self {
@@ -317,7 +317,7 @@ mod tests {
         // Watch seeded None (no stored creds; `with_store` never reads env).
         let src = sources.get(&alpaca::PROVIDER_ID).unwrap().clone();
         let mut rx = match &src {
-            datamancer::CredentialsSource::Watch(rx) => rx.clone(),
+            datamancer::CredentialsSource::Watch { keys, .. } => keys.clone(),
             other => panic!("expected Watch source, got {other:?}"),
         };
         assert!(rx.borrow().is_none());
@@ -392,7 +392,8 @@ mod tests {
     async fn hub_clear_that_fails_to_persist_leaves_the_watch_alone() {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(ClearFails));
         let (hub, sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
-        let datamancer::CredentialsSource::Watch(mut rx) = sources[&alpaca::PROVIDER_ID].clone()
+        let datamancer::CredentialsSource::Watch { keys: mut rx, .. } =
+            sources[&alpaca::PROVIDER_ID].clone()
         else {
             panic!("expected a Watch source");
         };

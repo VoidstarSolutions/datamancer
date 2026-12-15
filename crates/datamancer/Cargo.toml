@@ -22,6 +22,7 @@ async-trait = "0.1"
 datamancer-core = { path = "../datamancer-core", version = "0.11.1" }
 fastrand = { workspace = true }
 futures = { workspace = true }
+sha2 = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

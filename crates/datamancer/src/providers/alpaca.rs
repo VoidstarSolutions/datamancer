@@ -1657,7 +1657,7 @@ pub(super) mod tests {
     async fn a_live_subscription_to_a_symbol_that_is_not_alpaca_shaped_is_refused() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
         let p = AlpacaProvider::new(AlpacaProviderConfig {
-            credentials: CredentialsSource::Watch(rx),
+            credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
         check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID).await;
@@ -1667,7 +1667,7 @@ pub(super) mod tests {
     async fn missing_rest_credentials_are_unauthenticated() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
         let p = AlpacaProvider::new(AlpacaProviderConfig {
-            credentials: CredentialsSource::Watch(rx),
+            credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
         let err = p
@@ -1698,7 +1698,7 @@ pub(super) mod tests {
     async fn a_symbol_that_is_not_alpaca_shaped_makes_no_request() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
         let p = AlpacaProvider::new(AlpacaProviderConfig {
-            credentials: CredentialsSource::Watch(rx),
+            credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
         for symbol in ["../account", "AAPL/../../account", "."] {
@@ -1735,7 +1735,7 @@ pub(super) mod tests {
         let (_creds_tx, creds_rx) = tokio::sync::watch::channel(None);
         let p = AlpacaProvider::new(AlpacaProviderConfig {
             settings: SettingsSource::Watch(settings_rx),
-            credentials: CredentialsSource::Watch(creds_rx),
+            credentials: CredentialsSource::watch(creds_rx),
             ..Default::default()
         });
 
