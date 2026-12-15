@@ -4,6 +4,7 @@ members = [
     "crates/datamancer-client",
     "crates/datamancer-core",
     "crates/datamancer-credentials",
+    "crates/datamancer-provider",
     "crates/datamancer-transport-iceoryx2",
     "crates/datamancer-transport-ws",
     "crates/datamancer-winsec",
@@ -21,8 +22,10 @@ version = "0.11.1"
 [workspace.dependencies]
 fastrand = "2"
 futures = "0.3"
+subtle = "2"
 serde_json = "1"
 thiserror = "2"
+zeroize = "1"
 
 [workspace.dependencies.serde]
 version = "1"

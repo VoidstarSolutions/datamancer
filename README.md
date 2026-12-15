@@ -41,7 +41,7 @@ a delivered stream is contiguous only while nothing was lost.
 
 ## Workspace layout
 
-Cargo workspace (resolver 3, edition 2024), eight crates.
+Cargo workspace (resolver 3, edition 2024), nine crates.
 
 | Crate | What it is |
 | --- | --- |
@@ -51,6 +51,7 @@ Cargo workspace (resolver 3, edition 2024), eight crates.
 | [`datamancer-transport-ws`](crates/datamancer-transport-ws/README.md) | Optional remote WebSocket client transport (one connection = one client; JSON frames, no interning). |
 | [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait, and the `app` facade (`AppHandle::ensure`). |
 | [`datamancer-credentials`](crates/datamancer-credentials/README.md) | Credential storage — OS keychain / secret-service with a locked-down file fallback. Synchronous by design. |
+| [`datamancer-provider`](crates/datamancer-provider/README.md) | The credential wire a launcher and the daemon share: core's `ProviderId`, `Mode`, `Secret` and `ProviderCredentials`. No I/O. |
 | [`datamancer-winsec`](crates/datamancer-winsec) | Shared Windows security primitives: token/handle identity and process integrity level. The workspace's single audited `unsafe` surface for these. |
 | [`datamancerd`](crates/datamancerd/README.md) | The standalone server binary: TOML config, local control surface, credential broker, config service, health plane, optional web UI and WS client surface. |
 
