@@ -65,6 +65,11 @@ struct Args {
     /// directory (scaffolded with a commented default on first run).
     #[arg(long, short)]
     config: Option<std::path::PathBuf>,
+    /// Start as hosted by a launcher, which provides the credentials and
+    /// the live/paper mode. Not available yet: the daemon refuses it and
+    /// exits. Without it the daemon starts standalone, as it always has.
+    #[arg(long)]
+    hosted: bool,
 }
 
 /// Best-effort read of just the `[log]` section, before the lock/scaffold
@@ -105,8 +110,18 @@ fn init_iceoryx2_logging() {
 }
 
 fn main() -> std::process::ExitCode {
-    let args = Args::parse();
-    let log = peek_log_config(args.config.as_deref());
+    let Args { config, hosted } = Args::parse();
+    // Refused first: before logging is set up (so `[log]` and `RUST_LOG`
+    // cannot silence it), before the single-instance lock, and before any
+    // file is read or written, so a refused hosted start never stands in the
+    // way of a standalone daemon.
+    if hosted {
+        eprintln!(
+            "datamancerd: hosted start is not available yet; start without --hosted to run standalone"
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    let log = peek_log_config(config.as_deref());
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log.level.clone()));
     match log.format {
@@ -119,7 +134,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(not(windows))]
     init_iceoryx2_logging();
 
-    match run(args) {
+    match run(config) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "datamancerd failed");
@@ -128,13 +143,13 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<()> {
+fn run(explicit_config: Option<std::path::PathBuf>) -> Result<()> {
     // Acquire the global single-instance lock before touching any shared
     // resource (config scaffold, tap-log/cache DBs, iceoryx2 node). Held for
     // the whole process; released by the kernel on exit. A second launch —
     // whatever config it is given — fails here.
     let _instance = single_instance::InstanceLock::acquire()?;
-    let config_path = paths::resolve_config_path(args.config)?;
+    let config_path = paths::resolve_config_path(explicit_config)?;
     tracing::info!(path = %config_path.display(), "loading config");
     let config = Config::load(&config_path)?;
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
