@@ -13,12 +13,16 @@ transport-iceoryx2 = ["dep:datamancer-transport-iceoryx2"]
 transport-ws = ["dep:datamancer-transport-ws"]
 client-ws = ["dep:datamancer-client", "datamancer-client/ws"]
 client-iceoryx2 = ["dep:datamancer-client", "datamancer-client/iceoryx2"]
+# Lets a test of a watched credential source's owner record a refusal,
+# which only a provider's stream writes otherwise. Never on in a release.
+test-support = []
 
 [dependencies]
 async-trait = "0.1"
 datamancer-core = { path = "../datamancer-core", version = "0.11.1" }
 fastrand = { workspace = true }
 futures = { workspace = true }
+subtle = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = "0.1"
@@ -46,6 +50,10 @@ datamancer-client = { path = "../datamancer-client", version = "0.11.1", optiona
 
 [dev-dependencies]
 jiff = "1.1"
+# Real send and decode errors for the Alpaca key check's classifier tests;
+# both already in the lock through oxidized_alpaca.
+reqwest = { version = "0.13", default-features = false }
+http = "1"
 serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "signal", "io-util"] }
