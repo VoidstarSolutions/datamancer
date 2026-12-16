@@ -7,7 +7,7 @@
 
 use std::sync::Once;
 
-use datamancer_core::ProviderCredentials;
+use datamancer_provider::ProviderCredentials;
 
 use crate::{CredentialBackend, CredentialError};
 

@@ -20,7 +20,7 @@ mod keychain;
 
 use std::path::PathBuf;
 
-use datamancer_core::ProviderCredentials;
+pub use datamancer_provider::{ProviderCredentials, Secret};
 pub use file::FileBackend;
 pub use keychain::KeychainBackend;
 
@@ -181,14 +181,14 @@ pub fn contract_tests(backend: &dyn CredentialBackend) {
     // Set then get round-trips.
     let creds = ProviderCredentials::ApiKeyPair {
         key_id: "AKID".to_string(),
-        secret: "s3cret".to_string(),
+        secret: Secret::new("s3cret".to_string()),
     };
     backend.set(provider, &creds).expect("set");
     assert_eq!(backend.get(provider).expect("get"), Some(creds));
     // Replace overwrites.
     let rotated = ProviderCredentials::ApiKeyPair {
         key_id: "AKID2".to_string(),
-        secret: "n3w".to_string(),
+        secret: Secret::new("n3w".to_string()),
     };
     backend.set(provider, &rotated).expect("replace");
     assert_eq!(backend.get(provider).expect("get"), Some(rotated));
@@ -222,6 +222,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_store_file_written_today_reads_through_the_one_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(
+            &path,
+            r#"{"alpaca":{"type":"api_key_pair","key_id":"AKID","secret":"s3cret"},"ibkr":{"type":"gateway","host":"127.0.0.1","port":4001,"client_id":7}}"#,
+        )
+        .unwrap();
+        let backend = FileBackend::new(path);
+        assert_eq!(
+            backend.get("alpaca").unwrap(),
+            Some(ProviderCredentials::ApiKeyPair {
+                key_id: "AKID".to_string(),
+                secret: Secret::new("s3cret".to_string()),
+            })
+        );
+        assert_eq!(
+            backend.get("ibkr").unwrap(),
+            Some(ProviderCredentials::Gateway {
+                host: "127.0.0.1".to_string(),
+                port: 4001,
+                client_id: 7,
+            })
+        );
+    }
+
+    #[test]
     fn file_backend_satisfies_the_contract() {
         let dir = tempfile::tempdir().unwrap();
         let backend = FileBackend::new(dir.path().join("credentials.json"));
@@ -238,9 +265,9 @@ mod tests {
         backend
             .set(
                 "p",
-                &datamancer_core::ProviderCredentials::ApiKeyPair {
+                &ProviderCredentials::ApiKeyPair {
                     key_id: "k".to_string(),
-                    secret: "s".to_string(),
+                    secret: Secret::new("s".to_string()),
                 },
             )
             .unwrap();
@@ -264,9 +291,9 @@ mod tests {
         backend
             .set(
                 "p",
-                &datamancer_core::ProviderCredentials::ApiKeyPair {
+                &ProviderCredentials::ApiKeyPair {
                     key_id: "k".to_string(),
-                    secret: "s".to_string(),
+                    secret: Secret::new("s".to_string()),
                 },
             )
             .unwrap();
@@ -300,7 +327,7 @@ mod tests {
         assert_eq!(store.backend_name(), "file");
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "k".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         store.set("p", &creds).unwrap();
         assert_eq!(store.get("p").unwrap(), Some(creds));

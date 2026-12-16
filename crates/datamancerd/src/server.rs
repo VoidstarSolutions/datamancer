@@ -601,7 +601,7 @@ enum ActorRequest {
 enum CredentialOp {
     Set {
         provider: ProviderId,
-        credentials: datamancer_core::ProviderCredentials,
+        credentials: datamancer_provider::ProviderCredentials,
     },
     Get {
         provider: ProviderId,
@@ -4470,9 +4470,9 @@ always_on = true
                 "set-credentials",
                 Request::SetCredentials {
                     provider: provider(),
-                    credentials: datamancer_core::ProviderCredentials::ApiKeyPair {
+                    credentials: datamancer_provider::ProviderCredentials::ApiKeyPair {
                         key_id: "TESTKEY".to_string(),
-                        secret: "test-secret".to_string(),
+                        secret: datamancer_provider::Secret::new("test-secret".to_string()),
                     },
                 },
             ),

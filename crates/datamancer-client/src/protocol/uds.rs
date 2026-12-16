@@ -97,7 +97,9 @@ pub enum Request {
     SetCredentials {
         /// The provider; a malformed id fails the request's decode.
         provider: datamancer_core::ProviderId,
-        credentials: datamancer_core::ProviderCredentials,
+        /// The credentials to store; the secret travels in clear on this
+        /// owner-only connection.
+        credentials: datamancer_provider::ProviderCredentials,
     },
     /// Read the stored credentials (the trade app reuses the same keys for
     /// its own trading connections — the daemon is the one copy). With none
@@ -819,7 +821,7 @@ pub struct Reply {
     pub(crate) version: Option<String>,
     /// Stored credentials (on `get-credentials`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) credentials: Option<datamancer_core::ProviderCredentials>,
+    pub(crate) credentials: Option<datamancer_provider::ProviderCredentials>,
     /// The daemon's active credential-store backend (on `ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credential_backend: Option<String>,
@@ -961,7 +963,7 @@ impl Reply {
 
     /// Success carrying stored credentials (on `get-credentials`).
     #[must_use]
-    pub fn from_credentials(creds: datamancer_core::ProviderCredentials) -> Self {
+    pub fn from_credentials(creds: datamancer_provider::ProviderCredentials) -> Self {
         Self {
             credentials: Some(creds),
             ..Self::ok()
@@ -1123,7 +1125,7 @@ impl Reply {
     /// Stored credentials (on `get-credentials`); absent when none are
     /// stored.
     #[must_use]
-    pub fn credentials(&self) -> Option<&datamancer_core::ProviderCredentials> {
+    pub fn credentials(&self) -> Option<&datamancer_provider::ProviderCredentials> {
         self.credentials.as_ref()
     }
 
@@ -1551,7 +1553,7 @@ mod tests {
 
     #[test]
     fn credential_ops_round_trip_documented_wire_shapes() {
-        use datamancer_core::ProviderCredentials;
+        use datamancer_provider::ProviderCredentials;
         let set: Request = serde_json::from_str(
             r#"{"op":"set-credentials","provider":"alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#,
         )
@@ -1597,17 +1599,38 @@ mod tests {
     }
 
     #[test]
-    fn credentials_reply_and_backend_carrying_pong() {
-        use datamancer_core::ProviderCredentials;
-        let reply =
-            serde_json::to_value(Reply::from_credentials(ProviderCredentials::ApiKeyPair {
+    fn set_credentials_reads_fields_in_any_order_and_skips_unknown_ones() {
+        use datamancer_provider::{ProviderCredentials, Secret};
+        let request: Request = serde_json::from_str(
+            r#"{"op":"set-credentials","provider":"alpaca","credentials":{"secret":"s3cret","note":"x","key_id":"AKID","type":"api_key_pair"}}"#,
+        )
+        .unwrap();
+        let Request::SetCredentials { credentials, .. } = &request else {
+            panic!("decoded as another request: {request:?}");
+        };
+        assert_eq!(
+            credentials,
+            &ProviderCredentials::ApiKeyPair {
                 key_id: "AKID".to_string(),
-                secret: "s".to_string(),
-            }))
-            .unwrap();
-        assert_eq!(reply["ok"], serde_json::Value::Bool(true));
-        assert_eq!(reply["credentials"]["type"], "api_key_pair");
-        assert!(reply.get("version").is_none());
+                secret: Secret::new("s3cret".to_string()),
+            }
+        );
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("s3cret"), "the secret shows in {shown}");
+    }
+
+    #[test]
+    fn credentials_reply_and_backend_carrying_pong() {
+        use datamancer_provider::{ProviderCredentials, Secret};
+        let reply = Reply::from_credentials(ProviderCredentials::ApiKeyPair {
+            key_id: "AKID".to_string(),
+            secret: Secret::new("s".to_string()),
+        });
+        // Today's bytes, pinned: the reply did not change with the type.
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"ok":true,"credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#
+        );
 
         let pong = serde_json::to_value(Reply::pong(
             "0.3.0",

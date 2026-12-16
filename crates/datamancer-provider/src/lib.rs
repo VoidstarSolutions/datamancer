@@ -4,11 +4,11 @@
 //! themselves, whose secret is a [`Secret`].
 //!
 //! Both sides read and write these values as JSON, and this crate is the
-//! definition of that wire they share. It does no I/O. Core's own
-//! [`datamancer_core::ProviderCredentials`] writes the same JSON for the
-//! daemon's own store; nothing here converts between the two. The provider
-//! id is core's own [`ProviderId`], re-exported, so an id checked here is the
-//! id the rest of datamancer uses.
+//! definition of that wire they share. It does no I/O. [`ProviderCredentials`]
+//! is datamancer's one credential type: the daemon's store, its
+//! `set-credentials` and `check-credentials`, and the client all use it. The
+//! provider id is core's own [`ProviderId`], re-exported, so an id checked
+//! here is the id the rest of datamancer uses.
 
 #![forbid(unsafe_code)]
 

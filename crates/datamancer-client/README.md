@@ -357,7 +357,8 @@ switch and the key checks directly (no new protocol semantics — they map to
 
 ```rust,no_run
 # use datamancer_client::app::AppHandle;
-use datamancer_core::{ProviderCredentials, ProviderId};
+use datamancer_client::{ProviderCredentials, Secret};
+use datamancer_core::ProviderId;
 
 # async fn run(handle: &mut AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 let alpaca = ProviderId::from_static("alpaca");
@@ -366,7 +367,7 @@ handle
         &alpaca,
         ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s3cr3t".to_string(),
+            secret: Secret::new("s3cr3t".to_string()),
         },
     )
     .await?;
@@ -405,8 +406,8 @@ handle.clear_credentials(&alpaca).await?;
   provider's bounded reason, and for a check of the held key that key's id
   (`Check::key_id`); `Check::kind` reads the outcome and code as one
   `CheckKind` to match. The daemon answers within 10 seconds. The key
-  is `datamancer-provider`'s `ProviderCredentials`, apart from core's
-  same-named type that `set_credentials` takes.
+  is the same `ProviderCredentials` that `set_credentials` takes, so a key
+  checked can be saved as it is.
 - **`provider_status`** answers one `protocol::uds::BrokerageStatus` per
   brokerage: whether its key was accepted (`Keys`) and one `EntryStatus`
   per entry, with the key it holds (`Held`: key id and environment), its

@@ -123,7 +123,8 @@ use datamancer_client::ClientError;
 use datamancer_client::app::{AppHandle, Applied, EnsureConfig};
 use datamancer_client::codes::Code;
 use datamancer_client::spec::SubscriptionSpec;
-use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
+use datamancer_core::{ConnectionState, ProviderId};
+use datamancer_provider::{ProviderCredentials, Secret};
 
 /// The provider these tests drive.
 const ALPACA_CRYPTO: ProviderId = ProviderId::from_static("alpaca-crypto");
@@ -297,7 +298,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
             &ALPACA_CRYPTO,
             ProviderCredentials::ApiKeyPair {
                 key_id: key_id.clone(),
-                secret: secret.clone(),
+                secret: Secret::new(secret.clone()),
             },
         )
         .await
@@ -374,7 +375,10 @@ async fn config_service_enables_and_disables_a_provider_live() {
         .expect("get_credentials must still work after remove-provider");
     assert_eq!(
         creds,
-        Some(ProviderCredentials::ApiKeyPair { key_id, secret }),
+        Some(ProviderCredentials::ApiKeyPair {
+            key_id,
+            secret: Secret::new(secret),
+        }),
         "remove-provider must leave stored credentials untouched"
     );
 

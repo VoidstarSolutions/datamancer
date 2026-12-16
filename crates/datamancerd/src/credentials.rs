@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use datamancer::providers::AccountType;
 use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
-use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
+use datamancer_provider::ProviderCredentials;
 use tokio::sync::watch;
 
 use crate::control::{Code, Reply, refuse};
@@ -82,11 +82,11 @@ pub(crate) struct CredentialHub {
 
 /// The Alpaca shape of a wire credential; `None` for any other shape (both
 /// built-in providers take an `ApiKeyPair`).
-fn to_alpaca(creds: &ProviderCredentials) -> Option<AlpacaCredentials> {
+pub(crate) fn to_alpaca(creds: &ProviderCredentials) -> Option<AlpacaCredentials> {
     match creds {
         ProviderCredentials::ApiKeyPair { key_id, secret } => Some(AlpacaCredentials {
             key_id: key_id.clone(),
-            secret: secret.clone(),
+            secret: secret.expose().to_owned(),
         }),
         // `ProviderCredentials` is `#[non_exhaustive]`; no future shape maps
         // onto the Alpaca pair either.
@@ -429,7 +429,7 @@ fn unknown_provider(provider: &ProviderId) -> Reply {
 mod tests {
     use super::*;
     use datamancer::providers::alpaca;
-    use datamancer_core::ProviderCredentials;
+    use datamancer_provider::{ProviderCredentials, Secret};
 
     // The peer-cred gate is Unix-only (Windows uses the pipe owner DACL).
     #[cfg(unix)]
@@ -464,7 +464,7 @@ mod tests {
 
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         let reply = hub.set(&alpaca::PROVIDER_ID, creds.clone()).await;
         assert!(reply.is_ok(), "set failed: {reply:?}");
@@ -539,7 +539,7 @@ mod tests {
         };
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         assert!(hub.set(&alpaca::PROVIDER_ID, creds).await.is_ok());
         rx.mark_unchanged();
@@ -570,7 +570,7 @@ mod tests {
         };
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s3cret\n".to_string(),
+            secret: Secret::new("s3cret\n".to_string()),
         };
         let reply = hub.set(&alpaca::PROVIDER_ID, creds).await;
         assert_eq!(reply.code(), Some(Code::KeyUnsendable), "{reply:?}");
@@ -595,7 +595,7 @@ mod tests {
             alpaca::PROVIDER_ID.as_str(),
             &ProviderCredentials::ApiKeyPair {
                 key_id: "AKID".to_string(),
-                secret: "s3cret\n".to_string(),
+                secret: Secret::new("s3cret\n".to_string()),
             },
         )
         .unwrap();
@@ -621,7 +621,7 @@ mod tests {
                 alpaca::PROVIDER_ID.as_str(),
                 &ProviderCredentials::ApiKeyPair {
                     key_id: "AKID".to_string(),
-                    secret: "s3cret\n".to_string(),
+                    secret: Secret::new("s3cret\n".to_string()),
                 },
             )
             .unwrap();
@@ -703,7 +703,7 @@ mod tests {
         let (hub, _sources) = file_hub(&dir);
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "k".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         assert_eq!(
             hub.set(&ProviderId::from_static("nope"), creds)
