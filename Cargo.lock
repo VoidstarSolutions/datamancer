@@ -922,6 +922,7 @@ dependencies = [
  "async-trait",
  "datamancer-client",
  "datamancer-core",
+ "datamancer-provider",
  "datamancer-transport-iceoryx2",
  "datamancer-transport-ws",
  "fastrand",

@@ -2385,9 +2385,9 @@ pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredential
         Ok(()) => KeyCheck::Accepted,
         Err(error) if is_refusal(&error) => {
             let secret = credentials.secret.clone();
-            judge_refusal_off_task(move || classify(&error, &secret)).await
+            judge_refusal_off_task(move || classify(&error, secret.expose())).await
         }
-        Err(error) => classify(&error, &credentials.secret),
+        Err(error) => classify(&error, credentials.secret.expose()),
     }
 }
 
@@ -2429,7 +2429,7 @@ pub const MAX_KEY_BYTES: usize = 1024;
 /// - `credentials`: the key to judge.
 #[must_use]
 pub fn unsendable(credentials: &AlpacaCredentials) -> Option<UnsendableCause> {
-    let parts = [&credentials.key_id, &credentials.secret];
+    let parts = [credentials.key_id.as_str(), credentials.secret.expose()];
     if parts.iter().any(|part| part.len() > MAX_KEY_BYTES) {
         Some(UnsendableCause::TooLong)
     } else if parts
@@ -2733,6 +2733,7 @@ fn is_unseen(c: char) -> bool {
 
 #[cfg(test)]
 mod key_check_tests {
+    use datamancer_provider::Secret;
     use oxidized_alpaca::AccountType;
 
     use super::{
@@ -2745,7 +2746,7 @@ mod key_check_tests {
     fn a_key_it_does_not_send_needs_no_runtime() {
         let credentials = AlpacaCredentials {
             key_id: "AK".to_owned(),
-            secret: "bad\n".to_owned(),
+            secret: Secret::new("bad\n".to_owned()),
         };
         let checked = futures::FutureExt::now_or_never(check_key(AccountType::Paper, &credentials));
         assert_eq!(
@@ -3020,12 +3021,15 @@ mod key_check_tests {
             ("a".repeat(MAX_KEY_BYTES + 1), "s".to_owned()),
             ("AK1".to_owned(), "s".repeat(MAX_KEY_BYTES + 1)),
         ] {
-            let key = AlpacaCredentials { key_id, secret };
+            let key = AlpacaCredentials {
+                key_id,
+                secret: Secret::new(secret),
+            };
             assert_eq!(unsendable(&key), Some(UnsendableCause::TooLong));
         }
         let longest = AlpacaCredentials {
             key_id: "a".repeat(MAX_KEY_BYTES),
-            secret: "s".repeat(MAX_KEY_BYTES),
+            secret: Secret::new("s".repeat(MAX_KEY_BYTES)),
         };
         assert_eq!(unsendable(&longest), None);
     }
@@ -3038,7 +3042,7 @@ mod key_check_tests {
         );
         let pasted = AlpacaCredentials {
             key_id: "AK1".to_owned(),
-            secret: "s3cr3t\n".to_owned(),
+            secret: Secret::new("s3cr3t\n".to_owned()),
         };
         assert_eq!(unsendable(&pasted), Some(UnsendableCause::Character));
         for cause in [
@@ -3062,7 +3066,7 @@ mod key_check_tests {
         ] {
             let key = AlpacaCredentials {
                 key_id: key_id.to_owned(),
-                secret: secret.to_owned(),
+                secret: Secret::new(secret.to_owned()),
             };
             let checked = check_key(AccountType::Paper, &key).await;
             assert!(
@@ -3090,7 +3094,7 @@ mod key_check_tests {
         for (key_id, secret) in [("AK1", "\t\t\t\t"), ("AK1", " \t "), ("\t", "secret")] {
             let key = AlpacaCredentials {
                 key_id: key_id.to_owned(),
-                secret: secret.to_owned(),
+                secret: Secret::new(secret.to_owned()),
             };
             assert_eq!(unsendable(&key), Some(UnsendableCause::Blank), "{key_id:?}");
         }
@@ -3108,7 +3112,7 @@ mod key_check_tests {
         ] {
             let key = AlpacaCredentials {
                 key_id: key_id.to_owned(),
-                secret: secret.to_owned(),
+                secret: Secret::new(secret.to_owned()),
             };
             assert_eq!(
                 unsendable(&key),
@@ -3118,7 +3122,7 @@ mod key_check_tests {
         }
         let inner = AlpacaCredentials {
             key_id: "AK1".to_owned(),
-            secret: "sec ret".to_owned(),
+            secret: Secret::new("sec ret".to_owned()),
         };
         assert_eq!(unsendable(&inner), None);
     }
@@ -3142,11 +3146,14 @@ mod key_check_tests {
         );
         let bogus = AlpacaCredentials {
             key_id: "PKBOGUSBOGUSBOGUS000".to_owned(),
-            secret: "bogus-secret-for-the-check".to_owned(),
+            secret: Secret::new("bogus-secret-for-the-check".to_owned()),
         };
         match check_key(AccountType::Paper, &bogus).await {
             KeyCheck::Rejected { reason } => {
-                assert!(!reason.as_str().contains(&bogus.secret), "{reason:?}");
+                assert!(
+                    !reason.as_str().contains(bogus.secret.expose()),
+                    "{reason:?}"
+                );
             }
             other => panic!("expected Rejected, got {other:?}"),
         }

@@ -80,20 +80,6 @@ pub(crate) struct CredentialHub {
     refusals: HashMap<ProviderId, Refusals>,
 }
 
-/// The Alpaca shape of a wire credential; `None` for any other shape (both
-/// built-in providers take an `ApiKeyPair`).
-pub(crate) fn to_alpaca(creds: &ProviderCredentials) -> Option<AlpacaCredentials> {
-    match creds {
-        ProviderCredentials::ApiKeyPair { key_id, secret } => Some(AlpacaCredentials {
-            key_id: key_id.clone(),
-            secret: secret.expose().to_owned(),
-        }),
-        // `ProviderCredentials` is `#[non_exhaustive]`; no future shape maps
-        // onto the Alpaca pair either.
-        _ => None,
-    }
-}
-
 /// A store failure as a stable-coded reply. `CredentialError` messages carry
 /// no secret material (a crate-level contract).
 fn backend_error(e: &CredentialError) -> Reply {
@@ -108,7 +94,10 @@ fn env_credentials(account_type: AccountType) -> Option<AlpacaCredentials> {
         AccountType::Live => ("ALPACA_LIVE_API_KEY_ID", "ALPACA_LIVE_API_SECRET_KEY"),
     };
     match (std::env::var(key_var), std::env::var(secret_var)) {
-        (Ok(key_id), Ok(secret)) => Some(AlpacaCredentials { key_id, secret }),
+        (Ok(key_id), Ok(secret)) => Some(AlpacaCredentials {
+            key_id,
+            secret: datamancer_provider::Secret::new(secret),
+        }),
         _ => None,
     }
 }
@@ -185,7 +174,7 @@ impl CredentialHub {
                     })
                     .as_ref()
                     .and_then(|stored| {
-                        to_alpaca(stored).or_else(|| {
+                        AlpacaCredentials::from_credentials(stored).or_else(|| {
                             tracing::warn!(
                                 provider = %id,
                                 "the store holds credentials of another shape for this \
@@ -329,7 +318,7 @@ impl CredentialHub {
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
-        let Some(alpaca) = to_alpaca(&creds) else {
+        let Some(alpaca) = AlpacaCredentials::from_credentials(&creds) else {
             return refuse(
                 Code::BadRequest,
                 format!(
@@ -632,7 +621,7 @@ mod tests {
             |_| {
                 Some(AlpacaCredentials {
                     key_id: "ENVKEY".to_string(),
-                    secret: "envsecret".to_string(),
+                    secret: Secret::new("envsecret".to_string()),
                 })
             },
         );

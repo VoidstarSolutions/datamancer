@@ -19,7 +19,7 @@ use crate::brokerage::{self, BrokerageId};
 use crate::config::Config;
 use crate::config_hub::ConfigHub;
 use crate::control::{Code, Reply, refuse};
-use crate::credentials::{CredentialHub, HeldKey, to_alpaca};
+use crate::credentials::{CredentialHub, HeldKey};
 use crate::provider_entries;
 
 /// How long a check may take before its outcome is `unreachable`: the
@@ -174,7 +174,7 @@ where
         );
     };
     let (held_id, key) = match credentials {
-        Some(credentials) => match to_alpaca(&credentials) {
+        Some(credentials) => match AlpacaCredentials::from_credentials(&credentials) {
             Some(key) => (None, key),
             None => return refuse(Code::BadRequest, "alpaca takes an api_key_pair"),
         },
@@ -507,7 +507,7 @@ mod tests {
         let (account_type, credentials) = &asked[0];
         assert_eq!(*account_type, AccountType::Live);
         assert_eq!(
-            (credentials.key_id.as_str(), credentials.secret.as_str()),
+            (credentials.key_id.as_str(), credentials.secret.expose()),
             ("AK1", "s3")
         );
         let last = hub
@@ -516,7 +516,7 @@ mod tests {
             .expect("recorded");
         let checked = KeyIdentity::of(&AlpacaCredentials {
             key_id: "AK1".into(),
-            secret: "s3".into(),
+            secret: Secret::new("s3".to_owned()),
         });
         assert_eq!(
             (last.identity, last.mode, last.answer),
@@ -806,7 +806,7 @@ mod tests {
                 LastCheck {
                     identity: KeyIdentity::of(&AlpacaCredentials {
                         key_id: key_id.into(),
-                        secret: secret.into(),
+                        secret: Secret::new(secret.to_owned()),
                     }),
                     mode,
                     answer,
@@ -1033,7 +1033,7 @@ mod tests {
             assert_eq!(keys(), Keys::Accepted, "the held key's check stays");
             let oldest_other = AlpacaCredentials {
                 key_id: "AK2".into(),
-                secret: "s".into(),
+                secret: Secret::new("s".to_owned()),
             };
             assert!(
                 hub.key_checks()
@@ -1091,7 +1091,7 @@ mod tests {
                 .record_for_tests(
                     KeyIdentity::of(&AlpacaCredentials {
                         key_id: key_id.into(),
-                        secret: secret.into(),
+                        secret: Secret::new(secret.to_owned()),
                     }),
                     at,
                 );

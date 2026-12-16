@@ -1538,7 +1538,7 @@ pub(super) mod tests {
     fn test_credentials() -> AlpacaCredentials {
         AlpacaCredentials {
             key_id: "test-key".to_string(),
-            secret: "test-secret".to_string(),
+            secret: datamancer_provider::Secret::new("test-secret".to_string()),
         }
     }
 
