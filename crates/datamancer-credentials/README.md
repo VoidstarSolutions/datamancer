@@ -4,8 +4,8 @@ Credential storage for datamancer providers: an OS keychain backend where
 available, a permissions-locked file elsewhere — one [`CredentialBackend`]
 trait, chosen at runtime, with the choice always visible.
 
-This crate depends on `datamancer-core` only; it never depends on the
-`datamancer` orchestrator. `datamancerd` and in-process embedders both build
+This crate depends on `datamancer-provider` only; it
+never depends on the `datamancer` orchestrator. `datamancerd` and in-process embedders both build
 on it directly (see below).
 
 ## The `CredentialBackend` trait
@@ -20,7 +20,7 @@ pub trait CredentialBackend: Send + Sync {
 ```
 
 Keyed by provider id (`"alpaca-crypto"`, …); values are
-[`ProviderCredentials`] (from `datamancer-core`), tagged per provider shape
+[`ProviderCredentials`] (from `datamancer-provider`), tagged per provider shape
 rather than a universal key/secret pair.
 
 The trait is **synchronous and blocking** — OS keychain APIs are blocking by
@@ -88,4 +88,4 @@ the named provider). `pub` so the keychain backend runs the identical suite
 duplicating assertions.
 
 [`CredentialBackend`]: ./src/lib.rs
-[`ProviderCredentials`]: ../datamancer-core/src/credentials.rs
+[`ProviderCredentials`]: ../datamancer-provider/src/credentials.rs

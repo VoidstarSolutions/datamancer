@@ -6,7 +6,8 @@ with a locked-down file fallback (`FileBackend`).
 ## Invariants / stance
 
 - **`#![forbid(unsafe_code)]`**, `[lints] workspace = true`.
-- **Depends on `datamancer-core` only — never the `datamancer` orchestrator.**
+- **Depends on `datamancer-provider` only — never the
+  `datamancer` orchestrator.**
   This crate is consumed by `datamancerd` (the broker) and by embedders
   in-process; it never depends back on either.
 - **The API is synchronous and blocking, by design.** OS keychain APIs are
@@ -21,7 +22,7 @@ with a locked-down file fallback (`FileBackend`).
 - **No secret material in errors, `Debug`, or logs — anywhere in this
   crate.** `CredentialError::Backend` messages must be pre-scrubbed by the
   caller before construction; this crate never logs a `ProviderCredentials`
-  value itself (its `Debug` impl in `datamancer-core` already redacts
+  value itself (its `Debug` impl in `datamancer-provider` already redacts
   secrets, but don't rely on that as the only guard).
 - **`contract_tests` is the shared behavior gate.** Every backend
   (`FileBackend`, and `KeychainBackend` in its `#[ignore]`d real-keychain

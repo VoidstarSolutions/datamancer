@@ -13,7 +13,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   depends on `windows-sys` and has no `unsafe` of its own. `[lints] workspace
   = true`.
 - **Depends on `datamancer-core`, `datamancer-provider` (its `Mode`, which
-  `set-mode` takes, re-exported at the root) + the transport crates only —
+  `set-mode` takes, and its `ProviderCredentials` and `Secret`, which the
+  credential ops take, re-exported at the root) + the transport crates only —
   never the `datamancer` orchestrator.** The orchestrator re-exports this crate
   (features `client-ws`/`client-iceoryx2`), not the reverse.
 - **The vocabulary is the operator contract.** JSON shapes and stable code
