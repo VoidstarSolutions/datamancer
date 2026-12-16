@@ -918,7 +918,8 @@ cache, `instruments` filtered to that provider, and `capabilities`),
 `unknown_client`, `duplicate_client`, `service_cap_exceeded`, `session_busy`,
 `bad_request`,
 `shutting_down`, `credential_backend_unavailable`,
-`permission_denied`, `unknown_config_field`, `config_changed` (a web UI
+`permission_denied`, `unknown_config_field`, `key_unsendable`
+(`set-credentials` was given a key no check would send), `config_changed` (a web UI
 config save not made from the config as it now stands: it names no current
 revision, or keeps a secret the file no longer holds; see the web UI's
 `PUT /api/config`), `unknown_query` (`cancel-query`
@@ -1104,6 +1105,17 @@ Nothing credential-shaped lives in the config file.
   rebuilds its REST clients on next use. No restart, no resubscribe — the
   session and its `seq` stream carry across the rotation (consumers see the
   usual in-band reconnect controls).
+- **A key no check would send is never stored.** `set-credentials` refuses
+  with `key_unsendable` (verdict `refused`), storing and applying nothing, a
+  key that `check-credentials` would answer `key_unsendable` for (the rule is
+  in that op's outcome table, under Key checks and provider status). The message says which part of the rule
+  it breaks, and names no part of the key. A key that breaks the rule and
+  reaches the daemon at start anyway, from the store (saved before this
+  refusal existed) or from the deprecated `ALPACA_*` pair, is left out with
+  a warning naming where it came from and why: that provider starts
+  unprovisioned, as with no credentials at start, and a stored key left out
+  is still the store's entry, so the deprecated pair does not stand in
+  for it.
 - **A rejected key parks the provider.** Each provider holds one upstream
   stream connection that all its live sessions share. When the provider
   rejects the stored keys, the stream stops retrying until `set-credentials`

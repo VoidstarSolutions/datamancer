@@ -138,6 +138,11 @@ codes! {
     /// on the control socket, so a [`Client`](crate::Client) does not receive
     /// it.
     ConfigChanged => "config_changed",
+    /// `set-credentials` was given a key `check-credentials` would answer
+    /// [`key_unsendable`](crate::protocol::uds::CheckCode::KeyUnsendable) for
+    /// (the rule is stated in the daemon's control protocol). Nothing was
+    /// stored; pasting the key again may fix it.
+    KeyUnsendable => "key_unsendable",
 }
 
 /// What a refusal calls for. The daemon decides it for each operation and
@@ -283,6 +288,7 @@ mod tests {
                 "unauthenticated",
                 "provider_refused",
                 "config_changed",
+                "key_unsendable",
             ]
         );
     }

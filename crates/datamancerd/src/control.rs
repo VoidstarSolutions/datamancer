@@ -353,6 +353,7 @@ mod tests {
             Code::Unauthenticated,
             Code::ProviderRefused,
             Code::ConfigChanged,
+            Code::KeyUnsendable,
             Code::UnsupportedEventKind,
             Code::UnknownProvider,
             Code::ProviderDisabled,

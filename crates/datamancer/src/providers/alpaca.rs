@@ -2380,11 +2380,16 @@ pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredential
 /// issues one near this long.
 pub const MAX_KEY_BYTES: usize = 1024;
 
-/// Why `credentials` is never sent, if it is not, the first cause in
-/// [`UnsendableCause`]'s order that holds. A blank secret could not be
-/// found in a reply quoting it, since [`redact`] leaves tabs out of every
-/// reading of the reply.
-fn unsendable(credentials: &AlpacaCredentials) -> Option<UnsendableCause> {
+/// The first [`UnsendableCause`], in that enum's order, that holds for
+/// `credentials`, or `None` when [`check_key`] would send the key. A caller
+/// that keeps a key checks it here first, so it never keeps one no check
+/// would send.
+///
+/// # Arguments
+///
+/// - `credentials`: the key to judge.
+#[must_use]
+pub fn unsendable(credentials: &AlpacaCredentials) -> Option<UnsendableCause> {
     let parts = [&credentials.key_id, &credentials.secret];
     if parts.iter().any(|part| part.len() > MAX_KEY_BYTES) {
         Some(UnsendableCause::TooLong)
@@ -2392,6 +2397,8 @@ fn unsendable(credentials: &AlpacaCredentials) -> Option<UnsendableCause> {
         .iter()
         .any(|part| part.trim_matches([' ', '\t']).is_empty())
     {
+        // Also why a blank secret is never sent: `redact` leaves tabs out of
+        // every reading of a reply, so it could not find one quoted there.
         Some(UnsendableCause::Blank)
     } else if parts
         .iter()
