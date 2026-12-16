@@ -1004,14 +1004,16 @@ since Alpaca takes one market-data socket per key.
   Alpaca) are `bad_request`. A decode failure names the field, never its
   value.
 - **The reply comes within 10 seconds.** A provider that has not answered
-  by then gives the outcome `unreachable` with code `deadline`. The check
+  by then gives the outcome `unreachable` with code `deadline`. A refusal
+  body longer than 64 KiB is neither cleaned nor shown (its `reason` says it
+  was too long), so the work done after the answer stays small. The check
   runs on the connection, so that connection's next request waits for it;
   other connections are not held.
 
 | `outcome` | `code` | When |
 |---|---|---|
 | `accepted` | — | The provider accepted the key for `mode`. |
-| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words: at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, with any of its characters written as a JSON escape, or split by a control or default-ignorable character. |
+| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, with any of its characters written as a JSON escape, or split by a control or default-ignorable character. |
 | `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
 | `unreachable` | `provider_unreachable` | A network or TLS failure, a 429, a 5xx or another status. |
 | `unreachable` | `deadline` | No answer within 10 seconds. |

@@ -2211,7 +2211,7 @@ pub enum KeyCheck {
     Accepted,
     /// The trading host refused the key (HTTP 401 or 403).
     Rejected {
-        /// The host's response body, made safe to show.
+        /// Why the host refused it, made safe to show (see [`ShownReason`]).
         reason: ShownReason,
     },
     /// The key cannot work and was never sent, for the [`UnsendableCause`]
@@ -2228,11 +2228,14 @@ pub enum KeyCheck {
     },
 }
 
-/// A provider's words about a refused key, made safe to show: its response
-/// body with no control or default-ignorable character and no quote of the
-/// key's secret, which is masked wherever the body held it. Only the check
-/// that sent the key builds one, so the text is redacted whoever reads it.
-/// Not bounded in length.
+/// Why a key was refused, made safe to show: the provider's response body
+/// with no control or default-ignorable character and no quote of the key's
+/// secret, which is masked wherever the body held it; or, for a body longer
+/// than [`MAX_REFUSAL_BODY_BYTES`] or one whose cleaning failed, datamancer's
+/// own sentence saying so, with nothing of the body.
+/// Only the check that sent the key builds one, so the text is safe whoever
+/// reads it. The body it comes from is bounded; the text is not, since
+/// masking can lengthen it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownReason(String);
 
@@ -2355,12 +2358,20 @@ impl std::fmt::Display for UnsendableCause {
 /// A key that cannot be a brokerage's key, for an [`UnsendableCause`], is
 /// [`Unsendable`](KeyCheck::Unsendable) without a request.
 ///
-/// The check sets no deadline of its own; a caller that needs one wraps it.
+/// The check sets no deadline of its own; a caller that needs one wraps it in
+/// a timeout. Dropping the check's future returns at once, and the work it
+/// leaves behind is bounded: it cleans no refusal body longer than
+/// [`MAX_REFUSAL_BODY_BYTES`].
 ///
 /// # Arguments
 ///
 /// - `account_type`: the trading host to ask, paper or live.
 /// - `credentials`: the key to check.
+///
+/// # Panics
+///
+/// When it sends the key outside a Tokio runtime with its IO driver enabled.
+/// A key it does not send, for an [`UnsendableCause`], needs no runtime.
 pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredentials) -> KeyCheck {
     if let Some(cause) = unsendable(credentials) {
         return KeyCheck::Unsendable { cause };
@@ -2372,8 +2383,36 @@ pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredential
     };
     match checked {
         Ok(()) => KeyCheck::Accepted,
+        Err(error) if is_refusal(&error) => {
+            let secret = credentials.secret.clone();
+            judge_refusal_off_task(move || classify(&error, &secret)).await
+        }
         Err(error) => classify(&error, &credentials.secret),
     }
+}
+
+/// Whether the trading host refused the key, the one answer whose body a
+/// check cleans.
+fn is_refusal(error: &oxidized_alpaca::Error) -> bool {
+    matches!(
+        error,
+        oxidized_alpaca::Error::ApiError {
+            status: 401 | 403,
+            ..
+        }
+    )
+}
+
+/// `judge` of a refusal on a blocking task, so a caller's timeout stops
+/// waiting on cleaning an await cannot cut short. The host refused the key
+/// whatever the task does, so a task that fails leaves it refused, its words
+/// unshown.
+async fn judge_refusal_off_task(judge: impl FnOnce() -> KeyCheck + Send + 'static) -> KeyCheck {
+    tokio::task::spawn_blocking(judge)
+        .await
+        .unwrap_or_else(|_| KeyCheck::Rejected {
+            reason: ShownReason("the refusal's words could not be shown".to_owned()),
+        })
 }
 
 /// The longest key id or secret, in bytes, a check sends. No brokerage
@@ -2420,16 +2459,28 @@ fn sendable(text: &str) -> bool {
     text.chars().all(|c| c == '\t' || (' '..='~').contains(&c))
 }
 
+/// The longest refusal body, in bytes, a check cleans and shows. A longer
+/// one is neither cleaned nor shown: the [`Rejected`](KeyCheck::Rejected)
+/// reason says it was too long.
+pub const MAX_REFUSAL_BODY_BYTES: usize = 64 * 1024;
+
 /// What a trading-host request's error says about the key, `secret`
-/// redacted from a refusal's body. A decode error comes only after a
-/// success status, so the key was accepted.
+/// redacted from a refusal's body, and a body past
+/// [`MAX_REFUSAL_BODY_BYTES`] not shown at all. A decode error comes only
+/// after a success status, so the key was accepted.
 fn classify(error: &oxidized_alpaca::Error, secret: &str) -> KeyCheck {
     match error {
         oxidized_alpaca::Error::ApiError {
             status: 401 | 403,
             body,
         } => KeyCheck::Rejected {
-            reason: ShownReason::redacted(body, secret),
+            reason: if body.len() > MAX_REFUSAL_BODY_BYTES {
+                ShownReason(format!(
+                    "the refusal's body was longer than {MAX_REFUSAL_BODY_BYTES} bytes"
+                ))
+            } else {
+                ShownReason::redacted(body, secret)
+            },
         },
         oxidized_alpaca::Error::ApiError { status: 429, .. } => {
             unreachable(UnreachableCause::RateLimited)
@@ -2685,9 +2736,36 @@ mod key_check_tests {
     use oxidized_alpaca::AccountType;
 
     use super::{
-        AlpacaCredentials, KeyCheck, MAX_KEY_BYTES, ShownReason, UnreachableCause, UnsendableCause,
-        check_key, classify, redact, unsendable,
+        AlpacaCredentials, KeyCheck, MAX_KEY_BYTES, MAX_REFUSAL_BODY_BYTES, ShownReason,
+        UnreachableCause, UnsendableCause, check_key, classify, judge_refusal_off_task, redact,
+        unsendable,
     };
+
+    #[test]
+    fn a_key_it_does_not_send_needs_no_runtime() {
+        let credentials = AlpacaCredentials {
+            key_id: "AK".to_owned(),
+            secret: "bad\n".to_owned(),
+        };
+        let checked = futures::FutureExt::now_or_never(check_key(AccountType::Paper, &credentials));
+        assert_eq!(
+            checked,
+            Some(KeyCheck::Unsendable {
+                cause: UnsendableCause::Character
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_cleaning_fails_stays_a_refusal() {
+        let judged = judge_refusal_off_task(|| panic!("cleaning failed")).await;
+        assert_eq!(
+            judged,
+            KeyCheck::Rejected {
+                reason: ShownReason("the refusal's words could not be shown".to_owned())
+            }
+        );
+    }
 
     #[test]
     fn the_reason_cut_to_its_bound_still_quotes_no_secret() {
@@ -2870,6 +2948,19 @@ mod key_check_tests {
             let checked = classify(&api_error(status, r#"{"message":"forbidden."}"#), "s3cr3t");
             assert_eq!(shown(&checked), r#"{"message":"forbidden."}"#, "{status}");
         }
+    }
+
+    /// A refusal body past the bound is neither scanned nor shown, so no
+    /// body, however long, holds a check past its deadline in work a timeout
+    /// cannot cut short; the reason says only that it was too long.
+    #[test]
+    fn a_refusal_body_past_the_bound_is_not_shown() {
+        let body = format!("bad key s3cr3t {}", "x".repeat(MAX_REFUSAL_BODY_BYTES));
+        let checked = classify(&api_error(401, &body), "s3cr3t");
+        assert_eq!(
+            shown(&checked),
+            format!("the refusal's body was longer than {MAX_REFUSAL_BODY_BYTES} bytes")
+        );
     }
 
     #[test]
