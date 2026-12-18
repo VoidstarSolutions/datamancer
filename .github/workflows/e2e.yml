@@ -53,7 +53,9 @@ jobs:
       # Untimed: a cold cache (any lockfile change) must not spend a timed
       # step's budget on compilation.
       - name: build e2e suites
-        run: cargo test -p datamancerd --all-features --test daemon_e2e --test client_transport_e2e --test health_observability_e2e --no-run
+        run: |
+          cargo test -p datamancerd --all-features --test daemon_e2e --test client_transport_e2e --test health_observability_e2e --no-run
+          cargo test -p datamancer --test alpaca_real --no-run
       # `--nocapture` on every suite: a test that wedges during panic unwind
       # (issue #64 — the tokio runtime drop can block joining a still-running
       # spawn_blocking thread) never reaches libtest's final failure report,
@@ -80,6 +82,14 @@ jobs:
         env:
           RUST_LOG: datamancerd=debug,datamancer=debug
         run: cargo test -p datamancerd --all-features --test health_observability_e2e -- --ignored --nocapture --test-threads=1
+      # The provider against real Alpaca: paper keys on the IEX stream, the
+      # shared connection, history and snapshots; one at a time, since they
+      # share the one paper connection.
+      - name: alpaca real
+        timeout-minutes: 10
+        env:
+          RUST_LOG: datamancer=debug
+        run: cargo test -p datamancer --test alpaca_real -- --ignored --test-threads=1
       # On failure, show what iceoryx2 state survived the run: its root
       # (`/tmp/iceoryx2/` is the 0.10 Linux default) and its shared-memory
       # segments. Lingering service or node entries point at a daemon that
