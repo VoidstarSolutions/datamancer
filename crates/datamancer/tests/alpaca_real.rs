@@ -316,7 +316,7 @@ async fn bad_credentials_yield_unauthenticated_disconnect() {
         stream_feed: AlpacaStreamFeed::Test,
         credentials: CredentialsSource::Static(AlpacaCredentials {
             key_id: "definitely-not-a-real-key-id".to_string(),
-            secret: "definitely-not-a-real-secret".to_string(),
+            secret: datamancer::Secret::new("definitely-not-a-real-secret".to_string()),
         }),
         ..Default::default()
     });

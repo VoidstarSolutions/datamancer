@@ -5,6 +5,7 @@
 //! legacy env-var path (`ALPACA_{PAPER,LIVE}_API_*`), which is deprecated
 //! for daemon use but remains the embedder default.
 
+use datamancer_provider::{ProviderCredentials, Secret};
 use oxidized_alpaca::{AccountType, ApiKey};
 
 use super::runtime::{WatchRead, Watched, read_watch};
@@ -20,30 +21,38 @@ pub(crate) fn env_var_names(account_type: AccountType) -> (&'static str, &'stati
 }
 
 /// An Alpaca key-id/secret pair. Two pairs are equal when their ids and
-/// secrets are, the secrets compared in constant time, so `==` never lets
-/// a secret's timing be observed.
-#[derive(Clone)]
+/// secrets are; the secret is a [`Secret`], so `==` compares it in constant
+/// time and `Debug` never shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlpacaCredentials {
     /// The Alpaca API key id (`APCA-API-KEY-ID`).
     pub key_id: String,
-    /// The Alpaca API secret key (`APCA-API-SECRET-KEY`). Redacted from
-    /// `Debug` output.
-    pub secret: String,
+    /// The Alpaca API secret key (`APCA-API-SECRET-KEY`).
+    pub secret: Secret,
 }
-
-impl PartialEq for AlpacaCredentials {
-    fn eq(&self, other: &Self) -> bool {
-        use subtle::ConstantTimeEq as _;
-        self.key_id == other.key_id
-            && bool::from(self.secret.as_bytes().ct_eq(other.secret.as_bytes()))
-    }
-}
-
-impl Eq for AlpacaCredentials {}
 
 impl AlpacaCredentials {
+    /// The Alpaca key `credentials` hold, or `None` for a shape Alpaca
+    /// cannot use (anything but a [`ProviderCredentials::ApiKeyPair`]).
+    ///
+    /// # Arguments
+    ///
+    /// - `credentials`: the credentials to map.
+    #[must_use]
+    pub fn from_credentials(credentials: &ProviderCredentials) -> Option<Self> {
+        match credentials {
+            ProviderCredentials::ApiKeyPair { key_id, secret } => Some(Self {
+                key_id: key_id.clone(),
+                secret: secret.clone(),
+            }),
+            // `ProviderCredentials` is `#[non_exhaustive]`; no other shape
+            // maps onto the Alpaca pair.
+            _ => None,
+        }
+    }
+
     pub(crate) fn to_api_key(&self) -> ApiKey {
-        ApiKey::new(self.key_id.clone(), self.secret.clone())
+        ApiKey::new(self.key_id.clone(), self.secret.expose().to_owned())
     }
 
     /// Read the pair from the environment for `account_type` (see
@@ -72,17 +81,8 @@ impl AlpacaCredentials {
         };
         Ok(Self {
             key_id: read(key_var)?,
-            secret: read(secret_var)?,
+            secret: Secret::new(read(secret_var)?),
         })
-    }
-}
-
-impl std::fmt::Debug for AlpacaCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AlpacaCredentials")
-            .field("key_id", &self.key_id)
-            .field("secret", &"********")
-            .finish()
     }
 }
 
@@ -198,7 +198,7 @@ impl KeyIdentity {
         // between id and secret has this identity.
         digest.update((key.key_id.len() as u64).to_le_bytes());
         digest.update(key.key_id.as_bytes());
-        digest.update(key.secret.as_bytes());
+        digest.update(key.secret.expose().as_bytes());
         Self(digest.finalize().into())
     }
 }
@@ -299,16 +299,38 @@ impl CredentialsSource {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials, Resolved, WatchRead,
-        Watched,
+        AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials, ProviderCredentials,
+        Resolved, Secret, WatchRead, Watched,
     };
+
+    #[test]
+    fn a_key_pair_maps_to_the_alpaca_key_and_a_gateway_to_none() {
+        let pair = ProviderCredentials::ApiKeyPair {
+            key_id: "AKID".to_owned(),
+            secret: Secret::new("s3cret".to_owned()),
+        };
+        let key = AlpacaCredentials::from_credentials(&pair).expect("a key pair maps");
+        assert_eq!(key.key_id, "AKID");
+        assert_eq!(key.secret.expose(), "s3cret");
+        let gateway = ProviderCredentials::Gateway {
+            host: "127.0.0.1".to_owned(),
+            port: 4001,
+            client_id: 7,
+        };
+        assert!(AlpacaCredentials::from_credentials(&gateway).is_none());
+        let shown = format!("{key:?}");
+        assert!(
+            shown.contains("AKID") && !shown.contains("s3cret"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn a_keys_identity_tells_keys_apart_and_shows_nothing() {
         let key = |id: &str, secret: &str| {
             KeyIdentity::of(&AlpacaCredentials {
                 key_id: id.into(),
-                secret: secret.into(),
+                secret: Secret::new(secret.to_owned()),
             })
         };
         assert_eq!(key("AK1", "s1"), key("AK1", "s1"));
@@ -324,7 +346,7 @@ mod tests {
         let refusals = super::Refusals::new();
         let refused = AlpacaCredentials {
             key_id: "AK1".into(),
-            secret: "s1".into(),
+            secret: Secret::new("s1".to_owned()),
         };
         refusals.record(KeyIdentity::of(&refused), datamancer_core::Timestamp(7));
         assert_eq!(
@@ -333,7 +355,7 @@ mod tests {
         );
         let other = AlpacaCredentials {
             key_id: "AK1".into(),
-            secret: "s2".into(),
+            secret: Secret::new("s2".to_owned()),
         };
         assert_eq!(refusals.refused_at(&KeyIdentity::of(&other)), None);
     }
@@ -343,7 +365,7 @@ mod tests {
         let refusals = super::Refusals::new();
         let key = |n: usize| AlpacaCredentials {
             key_id: format!("AK{n}"),
-            secret: "s".into(),
+            secret: Secret::new("s".to_owned()),
         };
         for n in 0..=super::Refusals::KEPT {
             let at = i64::try_from(n).expect("small");
@@ -370,7 +392,7 @@ mod tests {
     fn the_same_key_is_the_same_id_and_secret() {
         let key = |id: &str, secret: &str| AlpacaCredentials {
             key_id: id.into(),
-            secret: secret.into(),
+            secret: Secret::new(secret.to_owned()),
         };
         assert_eq!(key("AK1", "s1"), key("AK1", "s1"));
         assert_ne!(key("AK1", "s1"), key("AK1", "s2"));
@@ -428,7 +450,7 @@ mod tests {
     fn creds(key: &str) -> AlpacaCredentials {
         AlpacaCredentials {
             key_id: key.to_string(),
-            secret: "s3cret".to_string(),
+            secret: Secret::new("s3cret".to_string()),
         }
     }
 

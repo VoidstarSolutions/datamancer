@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use datamancer::providers::AccountType;
 use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
-use datamancer_core::ProviderCredentials;
 use datamancer_credentials::{CredentialError, CredentialStore};
+use datamancer_provider::ProviderCredentials;
 use tokio::sync::watch;
 
 use crate::control::{Code, Reply, refuse};
@@ -80,20 +80,6 @@ pub(crate) struct CredentialHub {
     refusals: HashMap<ProviderId, Refusals>,
 }
 
-/// The Alpaca shape of a wire credential; `None` for any other shape (both
-/// built-in providers take an `ApiKeyPair`).
-fn to_alpaca(creds: &ProviderCredentials) -> Option<AlpacaCredentials> {
-    match creds {
-        ProviderCredentials::ApiKeyPair { key_id, secret } => Some(AlpacaCredentials {
-            key_id: key_id.clone(),
-            secret: secret.clone(),
-        }),
-        // `ProviderCredentials` is `#[non_exhaustive]`; no future shape maps
-        // onto the Alpaca pair either.
-        _ => None,
-    }
-}
-
 /// A store failure as a stable-coded reply. `CredentialError` messages carry
 /// no secret material (a crate-level contract).
 fn backend_error(e: &CredentialError) -> Reply {
@@ -108,7 +94,10 @@ fn env_credentials(account_type: AccountType) -> Option<AlpacaCredentials> {
         AccountType::Live => ("ALPACA_LIVE_API_KEY_ID", "ALPACA_LIVE_API_SECRET_KEY"),
     };
     match (std::env::var(key_var), std::env::var(secret_var)) {
-        (Ok(key_id), Ok(secret)) => Some(AlpacaCredentials { key_id, secret }),
+        (Ok(key_id), Ok(secret)) => Some(AlpacaCredentials {
+            key_id,
+            secret: datamancer_provider::Secret::new(secret),
+        }),
         _ => None,
     }
 }
@@ -185,7 +174,7 @@ impl CredentialHub {
                     })
                     .as_ref()
                     .and_then(|stored| {
-                        to_alpaca(stored).or_else(|| {
+                        AlpacaCredentials::from_credentials(stored).or_else(|| {
                             tracing::warn!(
                                 provider = %id,
                                 "the store holds credentials of another shape for this \
@@ -329,7 +318,7 @@ impl CredentialHub {
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
-        let Some(alpaca) = to_alpaca(&creds) else {
+        let Some(alpaca) = AlpacaCredentials::from_credentials(&creds) else {
             return refuse(
                 Code::BadRequest,
                 format!(
@@ -429,7 +418,7 @@ fn unknown_provider(provider: &ProviderId) -> Reply {
 mod tests {
     use super::*;
     use datamancer::providers::alpaca;
-    use datamancer_core::ProviderCredentials;
+    use datamancer_provider::{ProviderCredentials, Secret};
 
     // The peer-cred gate is Unix-only (Windows uses the pipe owner DACL).
     #[cfg(unix)]
@@ -464,7 +453,7 @@ mod tests {
 
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         let reply = hub.set(&alpaca::PROVIDER_ID, creds.clone()).await;
         assert!(reply.is_ok(), "set failed: {reply:?}");
@@ -539,7 +528,7 @@ mod tests {
         };
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         assert!(hub.set(&alpaca::PROVIDER_ID, creds).await.is_ok());
         rx.mark_unchanged();
@@ -570,7 +559,7 @@ mod tests {
         };
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
-            secret: "s3cret\n".to_string(),
+            secret: Secret::new("s3cret\n".to_string()),
         };
         let reply = hub.set(&alpaca::PROVIDER_ID, creds).await;
         assert_eq!(reply.code(), Some(Code::KeyUnsendable), "{reply:?}");
@@ -595,7 +584,7 @@ mod tests {
             alpaca::PROVIDER_ID.as_str(),
             &ProviderCredentials::ApiKeyPair {
                 key_id: "AKID".to_string(),
-                secret: "s3cret\n".to_string(),
+                secret: Secret::new("s3cret\n".to_string()),
             },
         )
         .unwrap();
@@ -621,7 +610,7 @@ mod tests {
                 alpaca::PROVIDER_ID.as_str(),
                 &ProviderCredentials::ApiKeyPair {
                     key_id: "AKID".to_string(),
-                    secret: "s3cret\n".to_string(),
+                    secret: Secret::new("s3cret\n".to_string()),
                 },
             )
             .unwrap();
@@ -632,7 +621,7 @@ mod tests {
             |_| {
                 Some(AlpacaCredentials {
                     key_id: "ENVKEY".to_string(),
-                    secret: "envsecret".to_string(),
+                    secret: Secret::new("envsecret".to_string()),
                 })
             },
         );
@@ -703,7 +692,7 @@ mod tests {
         let (hub, _sources) = file_hub(&dir);
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "k".to_string(),
-            secret: "s".to_string(),
+            secret: Secret::new("s".to_string()),
         };
         assert_eq!(
             hub.set(&ProviderId::from_static("nope"), creds)

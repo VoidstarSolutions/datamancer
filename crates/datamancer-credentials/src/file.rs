@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use datamancer_core::ProviderCredentials;
+use datamancer_provider::ProviderCredentials;
 
 use crate::{CredentialBackend, CredentialError};
 

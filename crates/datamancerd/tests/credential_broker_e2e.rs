@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use datamancer_client::app::{AppHandle, EnsureConfig};
 use datamancer_client::spec::SubscriptionSpec;
-use datamancer_core::{ConnectionState, ProviderCredentials, ProviderId};
+use datamancer_core::{ConnectionState, ProviderId};
+use datamancer_provider::{ProviderCredentials, Secret};
 
 /// The provider these tests drive.
 const ALPACA_CRYPTO: ProviderId = ProviderId::from_static("alpaca-crypto");
@@ -132,7 +133,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
         .expect("ALPACA_PAPER_API_SECRET_KEY must be set in the test's own environment");
     let creds = ProviderCredentials::ApiKeyPair {
         key_id: key_id.clone(),
-        secret: secret.clone(),
+        secret: Secret::new(secret.clone()),
     };
     handle
         .set_credentials(&ALPACA_CRYPTO, creds.clone())

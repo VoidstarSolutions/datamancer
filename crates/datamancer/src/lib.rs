@@ -56,6 +56,8 @@ pub use datamancer_core::{
     TapLog, Timestamp, Trade, UnknownAdjustment, UnknownAssetClass, UnknownBarInterval,
     UnknownEventKind, UnknownSurface,
 };
+#[cfg(feature = "provider-alpaca")]
+pub use datamancer_provider::{ProviderCredentials, Secret};
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub use providers::SettingsSource;
 #[cfg(feature = "provider-yahoo")]

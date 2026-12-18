@@ -22,6 +22,6 @@ line), so log only the errors of a format that adds none, such as JSON. The
 full reading rules are on `ProviderCredentials` and `Secret` in the type
 documentation.
 
-This crate stands beside `datamancer-core`'s own `ProviderCredentials`, which
-holds its secret as a plain `String` and writes the same JSON; nothing here
-converts between the two.
+`ProviderCredentials` is datamancer's one credential type: the credential
+store, the daemon's `set-credentials` and `check-credentials`, and
+`datamancer-client` all use it.

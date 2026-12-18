@@ -922,6 +922,7 @@ dependencies = [
  "async-trait",
  "datamancer-client",
  "datamancer-core",
+ "datamancer-provider",
  "datamancer-transport-iceoryx2",
  "datamancer-transport-ws",
  "fastrand",
@@ -980,7 +981,7 @@ name = "datamancer-credentials"
 version = "0.11.1"
 dependencies = [
  "apple-native-keyring-store",
- "datamancer-core",
+ "datamancer-provider",
  "directories",
  "keyring",
  "keyring-core",

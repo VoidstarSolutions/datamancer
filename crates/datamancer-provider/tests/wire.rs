@@ -245,26 +245,27 @@ fn a_foreign_field_holding_an_extension_before_type_is_dropped() {
     assert_eq!(read, Ok(pair()));
 }
 
+/// The JSON an earlier build stored and sent, written as a serde derive
+/// writes a tagged struct: `type` first, then the fields in order, each
+/// value as `serde_json` writes it. Stored keys read as before.
 #[test]
-fn core_and_this_crate_write_the_same_json() {
+fn writes_and_reads_the_json_earlier_builds_wrote() {
     let text = "A\"\\\u{0}\u{2028}\u{1f600}z";
+    let q = serde_json::to_string(text).expect("a string writes");
     let pairs = [
         (
-            datamancer_core::ProviderCredentials::ApiKeyPair {
-                key_id: text.to_owned(),
-                secret: text.to_owned(),
-            },
+            format!(r#"{{"type":"api_key_pair","key_id":{q},"secret":{q}}}"#),
             ProviderCredentials::ApiKeyPair {
                 key_id: text.to_owned(),
                 secret: secret(text),
             },
         ),
         (
-            datamancer_core::ProviderCredentials::Gateway {
-                host: text.to_owned(),
-                port: u16::MAX,
-                client_id: u32::MAX,
-            },
+            format!(
+                r#"{{"type":"gateway","host":{q},"port":{},"client_id":{}}}"#,
+                u16::MAX,
+                u32::MAX
+            ),
             ProviderCredentials::Gateway {
                 host: text.to_owned(),
                 port: u16::MAX,
@@ -272,14 +273,12 @@ fn core_and_this_crate_write_the_same_json() {
             },
         ),
     ];
-    for (core, ours) in pairs {
-        let core_json = serde_json::to_string(&core).expect("core writes");
-        let our_json = serde_json::to_string(&ours).expect("this crate writes");
-        assert_eq!(core_json, our_json);
-        assert_eq!(read(&core_json).expect("this crate reads core's"), ours);
-        let back: datamancer_core::ProviderCredentials =
-            serde_json::from_str(&our_json).expect("core reads this crate's");
-        assert_eq!(serde_json::to_string(&back).expect("core writes"), our_json);
+    for (earlier, ours) in pairs {
+        assert_eq!(
+            serde_json::to_string(&ours).expect("this crate writes"),
+            earlier
+        );
+        assert_eq!(read(&earlier).expect("this crate reads it"), ours);
     }
 }
 

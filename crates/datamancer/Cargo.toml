@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["provider-alpaca", "storage-turso"]
-provider-alpaca = ["dep:oxidized_alpaca"]
+provider-alpaca = ["dep:oxidized_alpaca", "dep:datamancer-provider"]
 storage-turso = ["dep:turso", "dep:serde", "dep:serde_json"]
 provider-yahoo = ["dep:serde", "dep:serde_json", "dep:reqwest"]
 transport-iceoryx2 = ["dep:datamancer-transport-iceoryx2"]
@@ -20,6 +20,7 @@ test-support = []
 [dependencies]
 async-trait = "0.1"
 datamancer-core = { path = "../datamancer-core", version = "0.11.1" }
+datamancer-provider = { path = "../datamancer-provider", version = "0.11.1", optional = true }
 fastrand = { workspace = true }
 futures = { workspace = true }
 sha2 = { workspace = true }

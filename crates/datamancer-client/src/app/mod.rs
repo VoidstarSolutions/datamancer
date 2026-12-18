@@ -34,11 +34,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use datamancer_core::{
-    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, ProviderCredentials, ProviderId,
-    Subscribed, SystemSnapshot,
+    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, ProviderId, Subscribed,
+    SystemSnapshot,
 };
 
 use crate::Client as _;
+use crate::ProviderCredentials;
 use crate::codes::Code;
 use crate::error::ClientError;
 #[cfg(not(windows))]
@@ -366,7 +367,7 @@ impl AppHandle {
         &mut self,
         brokerage: &ProviderId,
         mode: datamancer_provider::Mode,
-        credentials: datamancer_provider::ProviderCredentials,
+        credentials: ProviderCredentials,
     ) -> Result<Check, ClientError<AdminError>> {
         self.check(brokerage, mode, Some(credentials)).await
     }
@@ -401,7 +402,7 @@ impl AppHandle {
         &mut self,
         brokerage: &ProviderId,
         mode: datamancer_provider::Mode,
-        credentials: Option<datamancer_provider::ProviderCredentials>,
+        credentials: Option<ProviderCredentials>,
     ) -> Result<Check, ClientError<AdminError>> {
         let reply = self
             .admin_request(&Request::CheckCredentials {
