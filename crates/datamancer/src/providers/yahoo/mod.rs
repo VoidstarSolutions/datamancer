@@ -67,11 +67,12 @@
 //! subscription set, or a slow answer, can make a round take longer than the
 //! interval.
 //!
-//! The provider has one poll task for all its handles, and it waits for room
-//! in a handle's sink whenever it sends there. A handle whose sink is full
-//! and is not being read therefore holds back every other handle's bars,
-//! subscribes and closes until that sink is read or dropped. Datamancer's
-//! own sessions always drain theirs.
+//! The provider has one poll task for all its handles, and it never waits
+//! on a handle's sink, as [`LiveHandle`] requires: a handle whose sink is
+//! full and is not being read holds back no other handle's bars, subscribes
+//! or closes. Its sink is owed a gap over the bars it lost and its latest
+//! controls, its end among them, delivered once it has room, as the crate's
+//! README sets out.
 //!
 //! A live session opened at the default, seeded scope asks Yahoo twice: once
 //! for the session's seed, through [`Provider::latest`], and once for the
@@ -141,10 +142,12 @@
 //!
 //! A failed fetch for one symbol leaves the others polling. When Yahoo
 //! answered other requests of the round, or refused the symbol in its own
-//! words or with a rate limit, the pair's handle is told a
-//! [`ControlKind::subscription_error`](datamancer_core::ControlKind::subscription_error)
-//! once per distinct failure, and the pair [`MarketDataState::Unknown`] until
-//! a fetch succeeds. A round fails when Yahoo answered none of its requests;
+//! words or with a rate limit, the pair's handle is sent
+//! [`ProviderEvent::SubscribeFailed`] once per distinct failure, and the
+//! pair's state [`MarketDataState::Unknown`], until a fetch for it succeeds
+//! and sends the pair
+//! [`ProviderEvent::Subscription { active: true }`](ProviderEvent::Subscription)
+//! again. A round fails when Yahoo answered none of its requests;
 //! a rate limit is an answer, and a round the hold below ended without
 //! asking is not counted either way.
 //!
@@ -170,17 +173,19 @@
 //! History) fails on the first answer.
 //!
 //! After three failed rounds in a row every handle with a subscription is
-//! told
-//! [`ProviderDisconnected`](datamancer_core::ControlKind::ProviderDisconnected)
-//! once, with the last error's text, and the next answer tells them
-//! [`ProviderConnected`](datamancer_core::ControlKind::ProviderConnected).
+//! sent [`ProviderEvent::Disconnected`] once, with the last error's text,
+//! and the next answer sends them [`ProviderEvent::Connected`] and then each
+//! of their pairs
+//! [`ProviderEvent::Subscription { active: true }`](ProviderEvent::Subscription),
+//! so no pair waits for its next bar to be known active; a pair failing
+//! alone waits for a fetch of its own to succeed. The same goes after the
+//! provider is disabled and enabled again.
 //! The backoff and the count are the provider's, not any one handle's.
 //! [`Provider::metrics`] counts Yahoo's rate-limit answers and the bytes
 //! read. The settings are read every round, and a change that leaves the
 //! provider enabled takes effect from the next one: a disabled source stops
-//! the polling at once and tells every handle with a subscription
-//! [`ProviderDisconnected`](datamancer_core::ControlKind::ProviderDisconnected),
-//! and a new value resumes it.
+//! the polling at once and sends every handle with a subscription
+//! [`ProviderEvent::Disconnected`], and a new value resumes it.
 
 mod chart;
 mod client;
@@ -193,9 +198,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, AssetClass, Bar, BarInterval, DataNote, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentMetadata, LiveHandle, MarketDataState, MarketEvent, Provider, ProviderId,
-    ProviderMetrics, Result, Seq, Surface, Timestamp,
+    Adjustment, AssetClass, BarInterval, DataNote, Error, EventKind, HistoryRequest, Instrument,
+    InstrumentMetadata, LiveHandle, MarketDataState, Provider, ProviderBar, ProviderData,
+    ProviderEvent, ProviderId, ProviderMetrics, Result, StartError, SubscribeError, Surface,
+    Timestamp,
 };
 use reqwest::Url;
 use tokio::sync::mpsc;
@@ -401,39 +407,51 @@ impl std::fmt::Debug for YahooProvider {
     }
 }
 
+/// Why Yahoo refused a request, naming no provider and no pair: a live
+/// subscribe answers it as its [`SubscribeError`] namesake, every other
+/// request as its [`Error`] namesake, naming this provider.
+#[derive(Debug)]
+enum Refusal {
+    /// The provider is disabled.
+    Disabled,
+    /// Yahoo, as it is now, refuses the same request again.
+    ForGood(String),
+    /// A fault: the same request may succeed later.
+    Fault(String),
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        let provider = PROVIDER_ID;
+        match refusal {
+            Refusal::Disabled => Self::ProviderDisabled { provider },
+            Refusal::ForGood(message) => Self::ProviderRefused { provider, message },
+            Refusal::Fault(message) => Self::Provider { provider, message },
+        }
+    }
+}
+
+impl From<Refusal> for SubscribeError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Disabled => Self::ProviderDisabled,
+            Refusal::ForGood(message) => Self::ProviderRefused { message },
+            Refusal::Fault(message) => Self::Provider { message },
+        }
+    }
+}
+
 /// The refusal of a disabled provider, if `settings` disable it.
-fn require_enabled(settings: &SettingsSource<YahooSettings>) -> Result<()> {
-    settings.current().map(drop).ok_or_else(disabled)
-}
-
-fn disabled() -> Error {
-    Error::ProviderDisabled {
-        provider: PROVIDER_ID,
-    }
-}
-
-/// A fault: the same request may succeed later.
-fn provider_error(message: String) -> Error {
-    Error::Provider {
-        provider: PROVIDER_ID,
-        message,
-    }
-}
-
-/// A refusal for good: Yahoo, as it is now, refuses the same request again.
-fn refused(message: String) -> Error {
-    Error::ProviderRefused {
-        provider: PROVIDER_ID,
-        message,
-    }
+fn require_enabled(settings: &SettingsSource<YahooSettings>) -> Result<(), Refusal> {
+    settings.current().map(drop).ok_or(Refusal::Disabled)
 }
 
 /// The class Yahoo gives `symbol` in `chart`, or the refusal of a symbol
 /// whose Yahoo instrument type is not one of [`SERVED_CLASSES`], naming that
 /// type.
-fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass> {
+fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass, Refusal> {
     chart.class.ok_or_else(|| {
-        refused(format!(
+        Refusal::ForGood(format!(
             "{symbol}: Yahoo's instrument type {} is not served; only stocks, ETFs and crypto are",
             chart.instrument_type
         ))
@@ -442,7 +460,7 @@ fn served_class(symbol: &str, chart: &Chart) -> Result<AssetClass> {
 
 /// A symbol Yahoo does not know, knows under another spelling, or cannot be
 /// asked for is refused for good; every other failure is a fault.
-impl From<FetchError> for Error {
+impl From<FetchError> for Refusal {
     fn from(err: FetchError) -> Self {
         let permanent = match &err {
             FetchError::Chart(e) => e.is_not_found(),
@@ -454,10 +472,22 @@ impl From<FetchError> for Error {
             | FetchError::TooLarge => false,
         };
         if permanent {
-            refused(err.to_string())
+            Self::ForGood(err.to_string())
         } else {
-            provider_error(err.to_string())
+            Self::Fault(err.to_string())
         }
+    }
+}
+
+impl From<FetchError> for SubscribeError {
+    fn from(err: FetchError) -> Self {
+        Refusal::from(err).into()
+    }
+}
+
+impl From<FetchError> for Error {
+    fn from(err: FetchError) -> Self {
+        Refusal::from(err).into()
     }
 }
 
@@ -502,14 +532,17 @@ impl Provider for YahooProvider {
         Some(self.client.metrics())
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(self.poller.attach(sink)?))
     }
 
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         require_enabled(&self.settings)?;
         if request.kind != DAILY {
@@ -524,7 +557,7 @@ impl Provider for YahooProvider {
             if class == AssetClass::Crypto || request.adjustment == Adjustment::Split {
                 return Ok(());
             }
-            Err(refused(format!(
+            Err(Refusal::ForGood(format!(
                 "{symbol}: daily bars are split-adjusted only; ask with Adjustment::Split"
             )))
         };
@@ -561,7 +594,7 @@ impl Provider for YahooProvider {
             .filter(|bar| request.from <= bar.start && bar.start < end)
         {
             if sink
-                .send(bar_event(&request.instrument, bar, rx_ts))
+                .send(bar_data(&request.instrument, bar, rx_ts))
                 .await
                 .is_err()
             {
@@ -569,10 +602,11 @@ impl Provider for YahooProvider {
             }
         }
         match unsettled {
-            Some(days) => Err(provider_error(format!(
+            Some(days) => Err(Refusal::Fault(format!(
                 "{symbol}: the last day is not yet settled at Yahoo; ask again in about {}s",
                 days.secs_left
-            ))),
+            ))
+            .into()),
             None => Ok(()),
         }
     }
@@ -600,7 +634,7 @@ impl Provider for YahooProvider {
         &self,
         instrument: &Instrument,
         kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         require_enabled(&self.settings)?;
         if kind != DAILY {
             return Ok(None);
@@ -613,18 +647,18 @@ impl Provider for YahooProvider {
         Ok(chart
             .live_bars(self.client.now())
             .last()
-            .map(|bar| bar_event(instrument, bar, wall_clock_ts())))
+            .map(|bar| bar_data(instrument, bar, wall_clock_ts())))
     }
 }
 
-/// One daily bar as a [`MarketEvent`], stamped at the bar's start.
-fn bar_event(instrument: &Instrument, bar: &DailyBar, rx_ts: Timestamp) -> MarketEvent {
-    MarketEvent::Bar(Bar {
+/// One daily bar as the [`ProviderData`] it is sent as, stamped at the bar's
+/// start.
+fn bar_data(instrument: &Instrument, bar: &DailyBar, rx_ts: Timestamp) -> ProviderData {
+    ProviderData::Bar(ProviderBar {
         instrument: instrument.clone(),
         interval: BarInterval::OneDay,
         source_ts: bar.start,
         rx_ts,
-        seq: Seq(0),
         open: bar.open,
         high: bar.high,
         low: bar.low,

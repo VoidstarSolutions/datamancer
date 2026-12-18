@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Bar, BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle,
-    MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result, Scope, Seq, Session,
-    Timestamp,
+    BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
+    ProviderId, Result, Scope, Session, StartError, Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -33,7 +33,7 @@ const PROVIDER: &str = "synthetic";
 
 /// Serves `count` daily bars and tracks how many fetches it has served.
 struct SyntheticProvider {
-    bars: Vec<MarketEvent>,
+    bars: Vec<ProviderBar>,
     fetch_count: Arc<AtomicUsize>,
 }
 
@@ -42,20 +42,19 @@ impl SyntheticProvider {
         const DAY_NS: i64 = 86_400 * 1_000_000_000;
         let bars = (0..count)
             .map(|i| {
-                MarketEvent::Bar(Bar {
+                // No seq: datamancer stamps the session's at receipt.
+                ProviderBar {
                     instrument: instrument(symbol),
                     interval: BarInterval::OneDay,
                     source_ts: Timestamp(i * DAY_NS),
                     // rx_ts collapses to source_ts in pure-historical replay.
                     rx_ts: Timestamp(i * DAY_NS),
-                    // Placeholder: datamancer assigns the real session seq at receipt.
-                    seq: Seq(0),
                     open: Price::from_units(100 + i),
                     high: Price::from_units(101 + i),
                     low: Price::from_units(99 + i),
                     close: Price::from_units(100 + i),
                     volume: datamancer::Quantity::from_units(1_000),
-                })
+                }
             })
             .collect();
         Self { bars, fetch_count }
@@ -74,9 +73,11 @@ impl Provider for SyntheticProvider {
         surface == Surface::History && matches!(kind, EventKind::Bar(BarInterval::OneDay))
     }
 
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
-        Err(datamancer::Error::Provider {
-            provider: ProviderId::from_static(PROVIDER),
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        Err(StartError::Provider {
             message: "synthetic provider is historical-only".to_string(),
         })
     }
@@ -84,14 +85,13 @@ impl Provider for SyntheticProvider {
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.fetch_count.fetch_add(1, Ordering::SeqCst);
-        for ev in &self.bars {
-            if let MarketEvent::Bar(b) = ev
-                && b.source_ts.0 >= request.from.0
+        for b in &self.bars {
+            if b.source_ts.0 >= request.from.0
                 && b.source_ts.0 < request.to.0
-                && sink.send(ev.clone()).await.is_err()
+                && sink.send(ProviderData::Bar(b.clone())).await.is_err()
             {
                 return Ok(());
             }

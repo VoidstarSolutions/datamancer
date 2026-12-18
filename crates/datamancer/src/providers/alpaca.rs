@@ -3,9 +3,9 @@
 //! Wraps [`oxidized_alpaca`]'s streaming stock client for live trades, quotes,
 //! and minute/daily bars, and its REST market-data client for bounded
 //! historical fetches. Decoded events are pushed verbatim into the supplied
-//! [`MarketEvent`] sink with a placeholder [`Seq`]; the session that asked for
-//! them (the pair's authoritative session when live) stamps the final
-//! per-`(instrument, kind)` sequence.
+//! sink as [`ProviderEvent`]s or [`ProviderData`], which carry no sequence
+//! number; the session that asked for them (the pair's authoritative session
+//! when live) stamps the per-`(instrument, kind)` sequence.
 //!
 //! # Stream host
 //!
@@ -23,10 +23,11 @@
 //! Alpaca allows one market-data websocket per key pair; a second connect is
 //! refused with `406 connection limit exceeded`. The session layer calls
 //! [`Provider::start_live`] once per authoritative `(instrument, kind)`
-//! session, so those calls must not each open a socket. This provider lazily
-//! spawns a single hub task on the first `start_live`; every subsequent
-//! `start_live` returns a [`LiveHandle`] that talks to that hub over a
-//! command channel. The hub owns the upstream socket, applies the aggregate
+//! session, so those calls must not each open a socket. Each `start_live`
+//! returns a [`LiveHandle`] that talks to one shared hub task over a command
+//! channel; the hub is spawned lazily, by the first subscribe to a symbol of
+//! the stock feed's shape, so a subscribe the provider refuses opens no
+//! socket. The hub owns the upstream socket, applies the aggregate
 //! subscription set to it, and routes incoming events to the right
 //! per-session sink by `(instrument, kind)`. The session-registry rule (at
 //! most one live session per pair) keeps that routing a function. While a
@@ -40,7 +41,10 @@
 //! exponential backoff per the configured [`ReconnectPolicy`], and
 //! reconnects — re-applying the aggregate subscription set. A
 //! `ProviderDisconnected` / `ProviderConnected` control pair is broadcast to
-//! every active sink so consumers see the gap window in the event stream.
+//! every active sink so consumers see the gap window in the event stream. A
+//! re-apply the venue refuses for any reason but a rejected credential keeps
+//! the link up and is tried again on the same backoff schedule until it
+//! applies.
 //!
 //! # Rejected credentials
 //!
@@ -54,31 +58,34 @@
 //!   from a rejected key, so any connect-time auth refusal counts as
 //!   rejected credentials, and parks from a watched source
 //!   (<https://github.com/VoidstarSolutions/datamancer/issues/183>).
-//! - A subscribe or unsubscribe on a [`LiveHandle`] refused for its
-//!   credentials on a live connection parks nothing; the refusal is returned
-//!   to that call as unauthenticated. Session teardown logs a refused
-//!   unsubscribe or close as a warning.
-//! - While parked, a subscribe that opens a new `(instrument, kind)` pair is
-//!   refused as unauthenticated.
+//! - A subscribe on a [`LiveHandle`], or a close of its subscription,
+//!   refused for its credentials on a live connection parks nothing; the
+//!   refusal is returned to that call as unauthenticated. Session teardown
+//!   logs a refused close as a warning.
+//! - While parked, or backing off after rejected credentials (a static
+//!   source, or a watched one whose sender has gone), a subscribe that opens
+//!   a new `(instrument, kind)` pair is refused as unauthenticated.
 //! - Any other connect or stream failure is transient: back off and
-//!   reconnect. A transient refusal of a subscribe, re-subscribe or
-//!   unsubscribe is reported instead (one on a `LiveHandle` call is returned
-//!   as a provider error, the hub's re-subscribe is broadcast as a
-//!   `ProviderError`) and the stream stays up.
+//!   reconnect, refusing a subscribe meanwhile as a provider error. A
+//!   transient refusal of a subscribe, re-subscribe or unsubscribe is
+//!   reported instead (one on a `LiveHandle` or `LiveSubscription` call is
+//!   returned as a provider error, the hub's re-subscribe as each route's
+//!   failed subscribe) and the stream stays up.
 //!
 //! A parked or backing-off hub still hears a disable, and a session that
 //! closes while the hub is parked or backing off takes its
 //! `(instrument, kind)` pair with it rather than leaving it for the next
 //! connect.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, AssetClass, BarInterval, Control, ControlKind, DataNote, Error, EventKind,
-    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentMetadata, LiveHandle,
-    MarketDataState, MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Result, Seq,
-    Surface, TimeInForce, Timestamp, Trade,
+    Adjustment, AssetClass, BarInterval, DataNote, Error, EventKind, HistoryRequest, Instrument,
+    InstrumentCapabilities, InstrumentMetadata, LiveHandle, MarketDataState, OrderType, Price,
+    Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderQuote, ProviderTrade,
+    Quantity, Result, StartError, Surface, TimeInForce, Timestamp,
 };
-use datamancer_core::{Bar, Quote};
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::{
     AccountType, MarketDataClient, RestFeed, StreamingFeed, TradingClient,
@@ -99,11 +106,11 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_event_ts, instrument_from_text,
-    to_alpaca_ts,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
+    SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts, venue_error,
 };
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
@@ -393,15 +400,15 @@ struct RestState {
 ///
 /// A time Alpaca's client cannot parse fails the whole frame or response
 /// carrying it, and every event in it is lost: a history fetch returns an
-/// error, a subscribe or unsubscribe awaiting its answer is refused, and
+/// error, a subscribe or close awaiting its answer is refused, and
 /// otherwise the live connection fails and
 /// [reconnects](crate::providers::alpaca#reconnect).
 pub struct AlpacaProvider {
     cfg: AlpacaProviderConfig,
     rest: std::sync::Mutex<RestState>,
     /// The one hub task behind every live session (see the module docs);
-    /// spawned lazily on the first `start_live`.
-    hub: HubSlot<StockConnector>,
+    /// spawned lazily by the first well-shaped subscribe.
+    hub: Arc<HubSlot>,
 }
 
 impl AlpacaProvider {
@@ -423,7 +430,7 @@ impl AlpacaProvider {
             settings_rx,
         });
         Self {
-            hub: HubSlot::new(StockConnector::new(&cfg), hub_sources(&cfg)),
+            hub: hub_slot(StockConnector::new(&cfg), hub_sources(&cfg)),
             cfg,
             rest,
         }
@@ -446,24 +453,10 @@ impl AlpacaProvider {
             settings_rx,
         });
         Self {
-            hub: HubSlot::new(StockConnector::new(&cfg), hub_sources(&cfg)),
+            hub: hub_slot(StockConnector::new(&cfg), hub_sources(&cfg)),
             cfg,
             rest,
         }
-    }
-
-    /// How many hub tasks this provider has spawned (test observability).
-    #[cfg(test)]
-    fn hub_spawns(&self) -> usize {
-        self.hub.spawns()
-    }
-
-    /// Take the hub task out of the provider, dropping the provider's own
-    /// command sender: once every handle is gone too, the task exits and the
-    /// returned join handle resolves (test observability).
-    #[cfg(test)]
-    fn take_hub_task(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.hub.take_task()
     }
 
     /// The REST feed a historical fetch queries now: the current settings'
@@ -549,23 +542,30 @@ impl Provider for AlpacaProvider {
         notes
     }
 
-    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
-        if AlpacaSymbol::stock(instrument.symbol()).is_none() {
-            return false;
-        }
+    /// Whether `kind` is served on `surface`, for any instrument: a symbol
+    /// that is not an Alpaca stock symbol is refused by the subscribe or
+    /// fetch that names it, as `ProviderRefused`.
+    fn supports(&self, _instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
         serves(kind, surface)
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         // Every `start_live` goes through the one slot, so the provider never
         // holds more than one upstream socket.
-        Ok(Box::new(self.hub.attach(sink)))
+        Ok(Box::new(ShapedHandle::new(
+            Arc::clone(&self.hub),
+            sink,
+            AlpacaInstrument::stock,
+        )))
     }
 
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
             return Err(Error::ProviderRefused {
@@ -585,7 +585,7 @@ impl Provider for AlpacaProvider {
         &self,
         instrument: &Instrument,
         kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         // Seed from the same feed the live subscription streams, so the first
         // painted value comes from the feed it is seeding — not Alpaca's
         // snapshot default ("sip if unlimited, else iex"), which can diverge from
@@ -674,14 +674,14 @@ impl StockConnector {
     /// The hub's upstream over `stream`, a connection on this connector's
     /// feed, whose data is real-time for every pair on every feed but the
     /// delayed SIP feed, which is delayed.
-    const fn upstream<S: AlpacaStream>(&self, stream: S) -> AlpacaUpstream<S> {
+    fn upstream<S: AlpacaStream>(&self, stream: S) -> AlpacaUpstream<S> {
         let state = match self.stream_feed {
             AlpacaStreamFeed::Iex | AlpacaStreamFeed::Sip | AlpacaStreamFeed::Test => {
                 MarketDataState::Realtime
             }
             AlpacaStreamFeed::DelayedSip => MarketDataState::Delayed,
         };
-        AlpacaUpstream::new(stream, state)
+        AlpacaUpstream::new(stream, state, PROVIDER_ID)
     }
 }
 
@@ -738,8 +738,11 @@ impl AlpacaStream for StreamingStockClient {
 
     async fn next_event(
         &mut self,
-    ) -> std::result::Result<Option<MarketEvent>, oxidized_alpaca::Error> {
-        self.next_message().await.map(translate_stock_message)
+        symbols: &SymbolCache,
+    ) -> std::result::Result<Option<UpstreamEvent>, oxidized_alpaca::Error> {
+        self.next_message()
+            .await
+            .map(|msg| translate_stock_message(msg, symbols))
     }
 
     async fn close(self) {
@@ -759,8 +762,8 @@ impl SubscriptionSet for StockSubscriptionList {
             && self.trades.as_ref().is_none_or(Vec::is_empty)
     }
 
-    fn insert(&mut self, instrument: &Instrument, kind: EventKind) {
-        stock_symbol_lists(self).insert(instrument, kind);
+    fn insert(&mut self, symbol: &AlpacaInstrument, kind: StreamedKind) {
+        stock_symbol_lists(self).insert(symbol.symbol(), kind);
     }
 }
 
@@ -775,56 +778,57 @@ fn stock_symbol_lists(list: &mut StockSubscriptionList) -> SymbolLists<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// Translation: oxidized_alpaca -> MarketEvent
+// Translation: oxidized_alpaca -> ProviderData
 // ---------------------------------------------------------------------------
 
-/// Translate one stock streaming message into at most one `MarketEvent`.
-///
-/// Public-in-crate so the unit tests at `tests/alpaca_translation.rs` can
-/// exercise the boundary directly without spinning up the streaming task.
-pub(crate) fn translate_stock_message(msg: StockStreamMessage) -> Option<MarketEvent> {
+/// Translate one stock streaming message into at most one upstream event:
+/// data naming the instrument `symbols` holds for its symbol, or a venue
+/// error for every route.
+fn translate_stock_message(
+    msg: StockStreamMessage,
+    symbols: &SymbolCache,
+) -> Option<UpstreamEvent> {
     let rx = wall_clock_ts();
-    match msg {
-        StockStreamMessage::Trade(t) => translate_trade(&t, rx).map(MarketEvent::Trade),
-        StockStreamMessage::Quote(q) => translate_quote(&q, rx).map(MarketEvent::Quote),
+    let data = match msg {
+        StockStreamMessage::Trade(t) => translate_trade(&t, symbols, rx).map(ProviderData::Trade),
+        StockStreamMessage::Quote(q) => translate_quote(&q, symbols, rx).map(ProviderData::Quote),
         StockStreamMessage::Bar(b) | StockStreamMessage::UpdatedBar(b) => {
-            translate_bar(&b, BarInterval::OneMinute, rx).map(MarketEvent::Bar)
+            translate_bar(&b, BarInterval::OneMinute, symbols, rx).map(ProviderData::Bar)
         }
         StockStreamMessage::DailyBar(b) => {
-            translate_bar(&b, BarInterval::OneDay, rx).map(MarketEvent::Bar)
+            translate_bar(&b, BarInterval::OneDay, symbols, rx).map(ProviderData::Bar)
         }
-        StockStreamMessage::Error(err) => Some(MarketEvent::Control(Control {
-            source_ts: rx,
-            rx_ts: rx,
-            seq: Seq(0),
-            kind: ControlKind::fanout_error(
-                PROVIDER_ID,
-                format!("{:?}: {}", err.code, err.message),
-            ),
-        })),
+        StockStreamMessage::Error(err) => return Some(venue_error(&err)),
         // Control envelopes, subscription confirmations, and the auxiliary
         // stock variants are not part of the canonical event surface.
         _ => None,
-    }
+    };
+    data.map(UpstreamEvent::Data)
 }
 
-fn translate_trade(t: &StockTradeEvent, rx: Timestamp) -> Option<Trade> {
-    Some(Trade {
-        instrument: instrument_from_text(&PROVIDER_ID, &t.symbol)?,
+fn translate_trade(
+    t: &StockTradeEvent,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderTrade> {
+    Some(ProviderTrade {
+        instrument: symbols.instrument(&t.symbol)?,
         source_ts: alpaca_event_ts(t.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_f64_round(t.size),
     })
 }
 
-fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
-    Some(Quote {
-        instrument: instrument_from_text(&PROVIDER_ID, &q.symbol)?,
+fn translate_quote(
+    q: &StockQuoteEvent,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderQuote> {
+    Some(ProviderQuote {
+        instrument: symbols.instrument(&q.symbol)?,
         source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
         bid_size: Quantity::from_f64_round(q.bid_size),
         ask: Price::from_f64_round(q.ask_price),
@@ -832,18 +836,20 @@ fn translate_quote(q: &StockQuoteEvent, rx: Timestamp) -> Option<Quote> {
     })
 }
 
-/// Map a historical REST quote onto the canonical [`Quote`], mirroring
+/// Map a historical REST quote onto a [`ProviderQuote`], mirroring
 /// [`translate_quote`]'s live mapping field for field so a backfilled quote is
 /// indistinguishable from a streamed one. The REST payload is keyed by the
 /// request path and carries no symbol, so `instrument` is supplied by the
-/// caller. `seq` is a placeholder; the authoritative controller re-stamps on
-/// delivery.
-fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -> Option<Quote> {
-    Some(Quote {
+/// caller.
+fn rest_quote_to_quote(
+    q: &StockQuote,
+    instrument: &Instrument,
+    rx: Timestamp,
+) -> Option<ProviderQuote> {
+    Some(ProviderQuote {
         instrument: instrument.clone(),
         source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
         bid_size: Quantity::from_units(u64::from(q.bid_size)),
         ask: Price::from_f64_round(q.ask_price),
@@ -851,31 +857,33 @@ fn rest_quote_to_quote(q: &StockQuote, instrument: &Instrument, rx: Timestamp) -
     })
 }
 
-/// Map a historical REST trade onto the canonical [`Trade`].
-fn rest_trade_to_trade(t: &StockTrade, instrument: &Instrument, rx: Timestamp) -> Option<Trade> {
-    Some(Trade {
+/// Map a historical REST trade onto a [`ProviderTrade`].
+fn rest_trade_to_trade(
+    t: &StockTrade,
+    instrument: &Instrument,
+    rx: Timestamp,
+) -> Option<ProviderTrade> {
+    Some(ProviderTrade {
         instrument: instrument.clone(),
         source_ts: alpaca_event_ts(t.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_units(u64::from(t.size)),
     })
 }
 
-/// Map a historical REST bar onto the canonical [`Bar`].
+/// Map a historical REST bar onto a [`ProviderBar`].
 fn rest_bar_to_bar(
     b: &RestBar,
     instrument: &Instrument,
     interval: BarInterval,
     rx: Timestamp,
-) -> Option<Bar> {
-    Some(Bar {
+) -> Option<ProviderBar> {
+    Some(ProviderBar {
         instrument: instrument.clone(),
         interval,
         source_ts: alpaca_event_ts(b.time)?,
         rx_ts: rx,
-        seq: Seq(0),
         open: Price::from_f64_round(b.open),
         high: Price::from_f64_round(b.high),
         low: Price::from_f64_round(b.low),
@@ -884,13 +892,17 @@ fn rest_bar_to_bar(
     })
 }
 
-fn translate_bar(b: &StockBar, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
-    Some(Bar {
-        instrument: instrument_from_text(&PROVIDER_ID, &b.symbol)?,
+fn translate_bar(
+    b: &StockBar,
+    interval: BarInterval,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderBar> {
+    Some(ProviderBar {
+        instrument: symbols.instrument(&b.symbol)?,
         interval,
         source_ts: alpaca_event_ts(b.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         open: Price::from_f64_round(b.open),
         high: Price::from_f64_round(b.high),
         low: Price::from_f64_round(b.low),
@@ -931,33 +943,32 @@ fn history_feed(explicit: Option<AlpacaHistoryFeed>, stream_feed: AlpacaStreamFe
     }
 }
 
-/// Map a stock snapshot onto the canonical event for `kind`, or `None` when the
-/// snapshot lacks that datum (or the bar interval has no snapshot field). `seq`
-/// is a placeholder; the authoritative controller re-stamps on delivery.
+/// Map a stock snapshot onto the data for `kind`, or `None` when the snapshot
+/// lacks that datum (or the bar interval has no snapshot field).
 fn snapshot_to_event(
     snap: &oxidized_alpaca::restful::market_data::stock::snapshots::StockSnapshot,
     instrument: &Instrument,
     kind: EventKind,
     rx: Timestamp,
-) -> Option<MarketEvent> {
+) -> Option<ProviderData> {
     match kind {
         EventKind::Trade => snap
             .latest_trade
             .as_ref()
             .and_then(|t| rest_trade_to_trade(t, instrument, rx))
-            .map(MarketEvent::Trade),
+            .map(ProviderData::Trade),
         EventKind::Quote => snap
             .latest_quote
             .as_ref()
             .and_then(|q| rest_quote_to_quote(q, instrument, rx))
-            .map(MarketEvent::Quote),
+            .map(ProviderData::Quote),
         EventKind::Bar(interval) => {
             let bar = match interval {
                 BarInterval::OneMinute => snap.minute_bar.as_ref(),
                 BarInterval::OneDay => snap.daily_bar.as_ref(),
                 _ => None,
             }?;
-            rest_bar_to_bar(bar, instrument, interval, rx).map(MarketEvent::Bar)
+            rest_bar_to_bar(bar, instrument, interval, rx).map(ProviderData::Bar)
         }
     }
 }
@@ -1031,7 +1042,7 @@ async fn fetch_history_via(
     rest: &MarketDataClient,
     symbol: AlpacaSymbol<'_>,
     request: &HistoryRequest,
-    sink: mpsc::Sender<MarketEvent>,
+    sink: mpsc::Sender<ProviderData>,
     feed: RestFeed,
 ) -> Result<()> {
     let from = to_alpaca_ts(request.from);
@@ -1050,7 +1061,7 @@ async fn fetch_history_via(
                 .iter()
                 .filter_map(|t| rest_trade_to_trade(t, &request.instrument, rx))
             {
-                if sink.send(MarketEvent::Trade(trade)).await.is_err() {
+                if sink.send(ProviderData::Trade(trade)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -1067,7 +1078,7 @@ async fn fetch_history_via(
                 .iter()
                 .filter_map(|q| rest_quote_to_quote(q, &request.instrument, rx))
             {
-                if sink.send(MarketEvent::Quote(quote)).await.is_err() {
+                if sink.send(ProviderData::Quote(quote)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -1106,7 +1117,7 @@ async fn fetch_history_via(
                 .iter()
                 .filter_map(|b| rest_bar_to_bar(b, &request.instrument, interval, rx))
             {
-                if sink.send(MarketEvent::Bar(bar)).await.is_err() {
+                if sink.send(ProviderData::Bar(bar)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -1118,14 +1129,69 @@ async fn fetch_history_via(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::providers::alpaca_common::AlpacaSubs;
     use crate::providers::alpaca_common::tests::{
         check_applied_sets_report, check_unshaped_live_symbols_refused,
     };
-    use crate::providers::hub::tests::{fanout_ids, two_routes};
-    use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
-    use datamancer_core::ErrorOrigin;
+    use crate::providers::hub::tests::{error_messages, two_routes};
+    use crate::providers::hub::{
+        Classify, StreamFailure, Upstream, recorded_hub_slot, route_event,
+    };
+    use datamancer_core::SubscribeError;
     use oxidized_alpaca::streaming::StreamErrorCode;
     use std::time::Duration;
+
+    /// `msg` translated on a connection that holds no subscription.
+    fn translate(msg: StockStreamMessage) -> Option<UpstreamEvent> {
+        translate_stock_message(msg, &SymbolCache::new(PROVIDER_ID))
+    }
+
+    /// A stock stream that takes every subscribe and yields `frames`, each
+    /// translated as the client's next message is, then pends.
+    struct FramedStream {
+        frames: std::collections::VecDeque<&'static str>,
+    }
+
+    impl FramedStream {
+        fn new(frames: Vec<&'static str>) -> Self {
+            Self {
+                frames: frames.into(),
+            }
+        }
+    }
+
+    impl AlpacaStream for FramedStream {
+        type List = StockSubscriptionList;
+
+        async fn subscribe(
+            &mut self,
+            _list: &StockSubscriptionList,
+        ) -> std::result::Result<(), oxidized_alpaca::Error> {
+            Ok(())
+        }
+
+        async fn unsubscribe(
+            &mut self,
+            _list: &StockSubscriptionList,
+        ) -> std::result::Result<(), oxidized_alpaca::Error> {
+            Ok(())
+        }
+
+        async fn next_event(
+            &mut self,
+            symbols: &SymbolCache,
+        ) -> std::result::Result<Option<UpstreamEvent>, oxidized_alpaca::Error> {
+            match self.frames.pop_front() {
+                Some(frame) => {
+                    let msg = serde_json::from_str(frame).expect("a stock stream frame");
+                    Ok(translate_stock_message(msg, symbols))
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn close(self) {}
+    }
 
     const ALL_STREAM_FEEDS: [AlpacaStreamFeed; 4] = [
         AlpacaStreamFeed::Iex,
@@ -1213,19 +1279,19 @@ pub(super) mod tests {
 
         assert!(matches!(
             snapshot_to_event(&snap, &inst, EventKind::Trade, rx),
-            Some(MarketEvent::Trade(_))
+            Some(ProviderData::Trade(_))
         ));
         assert!(matches!(
             snapshot_to_event(&snap, &inst, EventKind::Quote, rx),
-            Some(MarketEvent::Quote(_))
+            Some(ProviderData::Quote(_))
         ));
         assert!(matches!(
             snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::OneMinute), rx),
-            Some(MarketEvent::Bar(_))
+            Some(ProviderData::Bar(_))
         ));
         assert!(matches!(
             snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::OneDay), rx),
-            Some(MarketEvent::Bar(_))
+            Some(ProviderData::Bar(_))
         ));
         // Unsupported interval -> None.
         assert!(
@@ -1237,8 +1303,8 @@ pub(super) mod tests {
     fn translates_trade_message() {
         let json = r#"{"T":"t","S":"AAPL","i":12345,"x":"V","p":150.10,"s":100,"c":["@"],"t":"2024-01-02T15:30:00.123456789Z","z":"C"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_stock_message(msg).expect("one event") {
-            MarketEvent::Trade(t) => {
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Trade(t)) => {
                 assert_eq!(t.instrument.symbol(), "AAPL");
                 assert_eq!(t.size, Quantity::from_units(100));
                 assert_eq!(t.price, Price::from_f64_round(150.10));
@@ -1248,12 +1314,52 @@ pub(super) mod tests {
         }
     }
 
+    /// A stream of 1000 trades for one subscribed symbol builds one
+    /// instrument, the subscription's own: every trade names it, and none
+    /// builds a copy of its own.
+    #[tokio::test]
+    async fn a_stream_of_trades_for_one_symbol_builds_one_instrument() {
+        let aapl = provider_instrument("AAPL");
+        let frame = r#"{"T":"t","S":"AAPL","i":1,"x":"V","p":150.10,"s":100,"c":["@"],"t":"2024-01-02T15:30:00Z","z":"C"}"#;
+        let mut upstream = StockConnector {
+            stream_feed: AlpacaStreamFeed::Iex,
+        }
+        .upstream(FramedStream::new(vec![frame; 1000]));
+        let mut subs = AlpacaSubs::<StockSubscriptionList>::empty();
+        subs.insert(
+            &AlpacaInstrument::stock(&aapl).expect("a stock symbol"),
+            StreamedKind::Trades,
+        );
+        upstream.add(&subs).await.expect("the set is applied");
+        let reports = upstream.next_events().await.expect("the state report");
+        assert!(
+            matches!(reports.as_slice(), [UpstreamEvent::State { .. }]),
+            "{reports:?}"
+        );
+
+        let mut allocations = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            match upstream.next_events().await.expect("a trade").as_slice() {
+                [UpstreamEvent::Data(ProviderData::Trade(t))] => {
+                    assert_eq!(t.instrument, aapl);
+                    allocations.insert(t.instrument.symbol().as_ptr());
+                }
+                other => panic!("expected one trade, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            allocations,
+            std::collections::HashSet::from([aapl.symbol().as_ptr()]),
+            "every trade shares the subscription's instrument"
+        );
+    }
+
     #[test]
     fn translates_quote_message() {
         let json = r#"{"T":"q","S":"MSFT","ax":"V","ap":420.10,"as":3,"bx":"V","bp":420.05,"bs":2,"c":["R"],"t":"2024-01-02T15:30:00Z","z":"C"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_stock_message(msg).expect("one event") {
-            MarketEvent::Quote(q) => {
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Quote(q)) => {
                 assert_eq!(q.instrument.symbol(), "MSFT");
                 assert_eq!(q.bid, Price::from_f64_round(420.05));
                 assert_eq!(q.ask, Price::from_f64_round(420.10));
@@ -1282,8 +1388,6 @@ pub(super) mod tests {
         assert_eq!(q.bid_size, Quantity::from_units(2));
         assert_eq!(q.ask_size, Quantity::from_units(3));
         assert_eq!(q.rx_ts, rx);
-        // Placeholder; the authoritative controller re-stamps on delivery.
-        assert_eq!(q.seq, Seq(0));
     }
 
     /// The historical and live paths must agree on the mapped result, so a
@@ -1302,7 +1406,9 @@ pub(super) mod tests {
 
         let from_rest = rest_quote_to_quote(&rest, &provider_instrument("MSFT"), rx)
             .expect("an in-range quote time");
-        let from_live = translate_quote(&live, rx);
+        let mut symbols = SymbolCache::new(PROVIDER_ID);
+        symbols.hold([&provider_instrument("MSFT")]);
+        let from_live = translate_quote(&live, &symbols, rx);
 
         assert_eq!(Some(from_rest), from_live);
     }
@@ -1322,7 +1428,7 @@ pub(super) mod tests {
         ];
         for json in stream {
             let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-            assert!(translate_stock_message(msg).is_none(), "{json}");
+            assert!(translate(msg).is_none(), "{json}");
         }
 
         let trade = r#"{"t":"2300-01-02T15:30:00Z","x":"V","p":150.0,"s":10,"c":[],"z":"C"}"#;
@@ -1358,8 +1464,8 @@ pub(super) mod tests {
     fn translates_minute_bar() {
         let json = r#"{"T":"b","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"vw":150.25,"n":42,"t":"2024-01-02T15:30:00Z"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_stock_message(msg).expect("one event") {
-            MarketEvent::Bar(b) => {
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Bar(b)) => {
                 assert_eq!(b.instrument.symbol(), "AAPL");
                 assert_eq!(b.interval, BarInterval::OneMinute);
                 assert_eq!(b.volume, Quantity::from_units(12345));
@@ -1372,31 +1478,23 @@ pub(super) mod tests {
     fn translates_daily_bar() {
         let json = r#"{"T":"d","S":"AAPL","o":150.0,"h":151.0,"l":149.5,"c":150.5,"v":12345,"t":"2024-01-02T00:00:00Z"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_stock_message(msg).expect("one event") {
-            MarketEvent::Bar(b) => assert_eq!(b.interval, BarInterval::OneDay),
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Bar(b)) => {
+                assert_eq!(b.interval, BarInterval::OneDay);
+            }
             other => panic!("expected Bar, got {other:?}"),
         }
     }
 
     #[test]
-    fn translates_error_to_provider_error_control() {
+    fn translates_an_error_frame_to_an_error_for_every_route() {
         let json = r#"{"T":"error","code":400,"msg":"invalid"}"#;
         let msg: StockStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_stock_message(msg).expect("one event") {
-            MarketEvent::Control(Control {
-                kind:
-                    ControlKind::ProviderError {
-                        provider,
-                        message,
-                        origin: ErrorOrigin::Fanout(_),
-                        ..
-                    },
-                ..
-            }) => {
-                assert_eq!(provider, PROVIDER_ID);
+        match translate(msg).expect("one event") {
+            UpstreamEvent::VenueError { message } => {
                 assert!(message.contains("invalid"), "msg={message:?}");
             }
-            other => panic!("expected ProviderError control, got {other:?}"),
+            other => panic!("expected an Error for every route, got {other:?}"),
         }
     }
 
@@ -1405,10 +1503,10 @@ pub(super) mod tests {
     #[test]
     fn subscription_list_insert() {
         let mut list = StockSubscriptionList::new();
-        let aapl = provider_instrument("AAPL");
-        SubscriptionSet::insert(&mut list, &aapl, EventKind::Trade);
-        SubscriptionSet::insert(&mut list, &aapl, EventKind::Trade);
-        SubscriptionSet::insert(&mut list, &aapl, EventKind::Bar(BarInterval::OneMinute));
+        let aapl = AlpacaInstrument::stock(&provider_instrument("AAPL")).expect("a stock symbol");
+        SubscriptionSet::insert(&mut list, &aapl, StreamedKind::Trades);
+        SubscriptionSet::insert(&mut list, &aapl, StreamedKind::Trades);
+        SubscriptionSet::insert(&mut list, &aapl, StreamedKind::Bars);
         assert_eq!(list.trades.as_deref(), Some(&["AAPL".to_string()][..]));
         assert_eq!(list.bars.as_deref(), Some(&["AAPL".to_string()][..]));
         assert!(list.quotes.is_none());
@@ -1418,7 +1516,8 @@ pub(super) mod tests {
     fn stock_set_is_empty_until_a_pair_is_inserted() {
         let mut set = <StockSubscriptionList as SubscriptionSet>::empty();
         assert!(SubscriptionSet::is_empty(&set));
-        set.insert(&provider_instrument("AAPL"), EventKind::Trade);
+        let aapl = AlpacaInstrument::stock(&provider_instrument("AAPL")).expect("a stock symbol");
+        set.insert(&aapl, StreamedKind::Trades);
         assert!(!SubscriptionSet::is_empty(&set));
     }
 
@@ -1641,15 +1740,12 @@ pub(super) mod tests {
             .subscribe(provider_instrument("AAPL"), EventKind::Trade)
             .await
             .expect_err("disabled provider must fail subscribes fast");
-        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
+        assert!(matches!(err, SubscribeError::ProviderDisabled), "{err:?}");
         let err = p
             .list_instruments()
             .await
             .expect_err("a disabled provider has no REST client");
         assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
-        // `start_live` already returns `Box<dyn LiveHandle>`; `close` takes
-        // `self: Box<Self>`, so call it directly on the box.
-        handle.close().await.expect("close while parked");
     }
 
     /// See [`check_unshaped_live_symbols_refused`].
@@ -1660,7 +1756,7 @@ pub(super) mod tests {
             credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
-        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID).await;
+        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID, "BTC/USD").await;
     }
 
     #[tokio::test]
@@ -1890,7 +1986,7 @@ pub(super) mod tests {
             r#"{"T":"b","S":"MSFT ","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1,"t":"2024-01-02T15:30:00Z","n":1,"vw":1.0}"#,
         ] {
             let msg: StockStreamMessage = serde_json::from_str(json).expect(json);
-            assert!(translate_stock_message(msg).is_none(), "{json}");
+            assert!(translate(msg).is_none(), "{json}");
         }
     }
 
@@ -2014,9 +2110,10 @@ pub(super) mod tests {
     }
 
     /// Two live sessions on one provider share one hub (and so one socket):
-    /// the second `start_live` spawns nothing, both handles are served by the
-    /// same task, and the task exits once the provider's sender and every
-    /// handle are gone. Parked (disabled) so no socket is opened.
+    /// `start_live` spawns nothing, the first subscribe spawns the hub, the
+    /// second session's subscribe is served by the same task, and the task
+    /// exits once the provider's sender and every handle are gone. Parked
+    /// (disabled) so no socket is opened.
     #[tokio::test]
     async fn two_start_live_calls_share_one_hub() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
@@ -2024,23 +2121,25 @@ pub(super) mod tests {
             settings: SettingsSource::Watch(rx),
             ..Default::default()
         });
+        let (hub, spawned) = recorded_hub_slot(StockConnector::new(&p.cfg), hub_sources(&p.cfg));
+        let p = AlpacaProvider { hub, ..p };
         let (sink_a, _events_a) = mpsc::channel(8);
         let (sink_b, _events_b) = mpsc::channel(8);
         let a = p.start_live(sink_a).await.expect("start_live a");
         let b = p.start_live(sink_b).await.expect("start_live b");
-        assert_eq!(p.hub_spawns(), 1, "one hub for two sessions");
+        assert_eq!(spawned.count(), 0, "no hub before a subscribe");
 
-        for (handle, symbol) in [(&a, "AAPL"), (&b, "SPY")] {
+        for (handle, symbol) in [(a, "AAPL"), (b, "SPY")] {
             let err = handle
                 .subscribe(provider_instrument(symbol), EventKind::Trade)
                 .await
                 .expect_err("parked hub fails subscribes fast");
-            assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
+            assert!(matches!(err, SubscribeError::ProviderDisabled), "{err:?}");
         }
+        assert_eq!(spawned.count(), 1, "one hub for two sessions");
 
-        let task = p.take_hub_task().expect("the hub was spawned");
-        a.close().await.expect("close a");
-        b.close().await.expect("close b");
+        let task = spawned.take_last().expect("the hub was spawned");
+        drop(p);
         // Provider sender and both handles gone: the command channel closes
         // and the parked hub exits.
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -2050,19 +2149,18 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn every_copy_of_a_stream_error_shares_one_distinct_id() {
-        let (routes, mut a_rx, mut b_rx) = two_routes();
+    async fn a_stream_error_reaches_every_route() {
+        let (mut routes, mut a_rx, mut b_rx) = two_routes();
         for _ in 0..2 {
             let msg: StockStreamMessage =
                 serde_json::from_str(r#"{"T":"error","code":400,"msg":"invalid"}"#).unwrap();
-            if let Some(ev) = translate_stock_message(msg) {
-                dispatch_event(&routes, ev).await;
+            if let Some(ev) = translate(msg) {
+                route_event(&mut routes, ev);
             }
         }
-        let a = fanout_ids(&mut a_rx);
-        assert_eq!(a, fanout_ids(&mut b_rx));
-        assert_eq!(a.len(), 2);
-        assert_ne!(a[0], a[1]);
+        let expected = ["InvalidSyntax: invalid", "InvalidSyntax: invalid"];
+        assert_eq!(error_messages(&mut a_rx), expected);
+        assert_eq!(error_messages(&mut b_rx), expected);
     }
 
     /// A server error envelope carrying `code`, wrapped the way the library
@@ -2167,20 +2265,14 @@ pub(super) mod tests {
         }
     }
 
-    /// `supports` promises history only for a symbol `fetch_history` serves:
-    /// a symbol that is not an Alpaca stock symbol, a crypto pair among
-    /// them, is refused on both surfaces.
+    /// A history fetch of a symbol that is not an Alpaca stock symbol, a
+    /// crypto pair among them, is refused as `ProviderRefused`, before any
+    /// request: `supports` answers for the kind and surface only.
     #[tokio::test]
-    async fn history_support_matches_fetch_history_for_a_symbol_that_is_not_a_stock_symbol() {
+    async fn a_history_fetch_of_a_symbol_that_is_not_a_stock_symbol_is_refused() {
         let p = AlpacaProvider::new(AlpacaProviderConfig::default());
         for symbol in ["../account", "A B", "BTC/USD"] {
             let instrument = provider_instrument(symbol);
-            for surface in [Surface::Live, Surface::History] {
-                assert!(
-                    !p.supports(&instrument, EventKind::Trade, surface),
-                    "{symbol}: {surface} promised"
-                );
-            }
             let (sink, _events) = tokio::sync::mpsc::channel(8);
             let served = p
                 .fetch_history(

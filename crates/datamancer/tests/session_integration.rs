@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Bar, BarInterval, Control, ControlKind, Datamancer, EventKind, Instrument, LiveHandle,
-    LiveScope, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest, Result,
-    Scope, Seq, Subscribed, TapLog, Timestamp, Trade,
+    BarInterval, CloseError, Control, ControlKind, Datamancer, ErrorOrigin, EventKind, FanoutId,
+    Instrument, LiveHandle, LiveScope, LiveSubscription, MarketEvent, PersistenceOptions, Price,
+    Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderQuote, ProviderTrade,
+    ReplayRequest, Result, Scope, Seq, StartError, SubscribeError, Subscribed, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -25,14 +26,14 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct FakeProviderState {
-    sink: Option<mpsc::Sender<MarketEvent>>,
-    history: Vec<MarketEvent>,
+    sink: Option<mpsc::Sender<ProviderEvent>>,
+    history: Vec<ProviderData>,
     /// When set, `fetch_history` returns this as a `Provider` error after
     /// sending whatever `history` is queued — models a provider that fails the
     /// fetch (missing credentials, auth rejection, mid-stream transport fault).
     history_error: Option<String>,
     /// Value returned by `latest`; `None` models a provider with no snapshot.
-    latest: Option<MarketEvent>,
+    latest: Option<ProviderData>,
     /// Count of `latest` calls, so tests can assert it is never called under backfill.
     latest_calls: usize,
     /// When set, `latest` awaits this before returning — lets a test force a
@@ -70,14 +71,18 @@ struct FakeController {
 }
 
 impl FakeController {
-    async fn push_live(&self, ev: MarketEvent) {
+    async fn push_live(&self, ev: ProviderEvent) {
         let guard = self.state.lock().await;
         if let Some(sink) = guard.sink.as_ref() {
             let _ = sink.send(ev).await;
         }
     }
 
-    async fn set_history(&self, events: Vec<MarketEvent>) {
+    async fn push_data(&self, data: ProviderData) {
+        self.push_live(ProviderEvent::Data(data)).await;
+    }
+
+    async fn set_history(&self, events: Vec<ProviderData>) {
         self.state.lock().await.history = events;
     }
 
@@ -85,7 +90,7 @@ impl FakeController {
         self.state.lock().await.history_error = Some(message.to_string());
     }
 
-    async fn set_latest(&self, ev: MarketEvent) {
+    async fn set_latest(&self, ev: ProviderData) {
         self.state.lock().await.latest = Some(ev);
     }
 
@@ -106,7 +111,10 @@ impl Provider for FakeProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         let mut guard = self.state.lock().await;
         guard.sink = Some(sink);
         Ok(Box::new(FakeLiveHandle {
@@ -117,7 +125,7 @@ impl Provider for FakeProvider {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         let (history, history_error) = {
             let guard = self.state.lock().await;
@@ -140,7 +148,7 @@ impl Provider for FakeProvider {
         &self,
         _instrument: &Instrument,
         _kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         let (ev, gate) = {
             let mut guard = self.state.lock().await;
             guard.latest_calls += 1;
@@ -160,13 +168,18 @@ struct FakeLiveHandle {
 
 #[async_trait]
 impl LiveHandle for FakeLiveHandle {
-    async fn subscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for FakeLiveHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         self.closed.store(true, Ordering::SeqCst);
         let mut guard = self.state.lock().await;
         guard.sink = None;
@@ -185,24 +198,16 @@ fn inst(symbol: &str) -> Instrument {
     Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
-fn trade(symbol: &str, ts: i64, price: f64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
-        instrument: inst(symbol),
-        source_ts: Timestamp(ts),
-        rx_ts: Timestamp(ts),
-        seq: Seq(0),
-        price: Price::from_f64_round(price),
-        size: datamancer::Quantity::from_units(1),
-    })
+fn trade(symbol: &str, ts: i64, price: f64) -> ProviderData {
+    trade_rx(symbol, ts, ts, price)
 }
 
-fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
-    MarketEvent::Bar(Bar {
+fn bar(symbol: &str, ts: i64, close: f64) -> ProviderData {
+    ProviderData::Bar(ProviderBar {
         instrument: inst(symbol),
         interval: BarInterval::OneMinute,
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
-        seq: Seq(0),
         open: Price::from_f64_round(close),
         high: Price::from_f64_round(close),
         low: Price::from_f64_round(close),
@@ -250,9 +255,9 @@ async fn live_session_assigns_monotonic_seq_and_passes_events_through() {
         .unwrap();
     let mut events = session.take_events().await.unwrap();
 
-    ctrl.push_live(trade("AAPL", 100, 1.0)).await;
-    ctrl.push_live(trade("AAPL", 200, 2.0)).await;
-    ctrl.push_live(trade("AAPL", 300, 3.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 1.0)).await;
+    ctrl.push_data(trade("AAPL", 200, 2.0)).await;
+    ctrl.push_data(trade("AAPL", 300, 3.0)).await;
 
     let mut got = Vec::new();
     for _ in 0..3 {
@@ -270,6 +275,70 @@ async fn live_session_assigns_monotonic_seq_and_passes_events_through() {
         })
         .collect();
     assert_eq!(seqs, vec![0, 1, 2]);
+    let _ = session.close().await;
+}
+
+/// Data a provider sends on a live sink that is not the subscription's own,
+/// another instrument's trade or the instrument's quote on a trade
+/// subscription, is dropped at intake: it neither reaches the stream nor
+/// takes a `seq` slot, and the subscription's own data still flows.
+#[tokio::test]
+async fn a_live_session_drops_data_that_is_not_its_subscriptions() {
+    let (provider, ctrl) = FakeProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut events = session.take_events().await.unwrap();
+
+    ctrl.push_data(trade("AAPL", 100, 1.0)).await;
+    ctrl.push_data(trade("MSFT", 150, 9.0)).await;
+    ctrl.push_data(ProviderData::Quote(ProviderQuote {
+        instrument: inst("AAPL"),
+        source_ts: Timestamp(175),
+        rx_ts: Timestamp(175),
+        bid: Price::from_f64_round(1.0),
+        bid_size: datamancer::Quantity::from_units(1),
+        ask: Price::from_f64_round(1.1),
+        ask_size: datamancer::Quantity::from_units(1),
+    }))
+    .await;
+    ctrl.push_data(trade("AAPL", 200, 2.0)).await;
+
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        got.push(ev);
+    }
+    let trades: Vec<(String, i64, u64)> = got
+        .iter()
+        .map(|e| match e {
+            MarketEvent::Trade(t) => (t.instrument.symbol().to_string(), t.source_ts.0, t.seq.0),
+            other => panic!("expected only the subscription's trades, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        trades,
+        vec![("AAPL".to_string(), 100, 0), ("AAPL".to_string(), 200, 1)]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.next())
+            .await
+            .is_err(),
+        "nothing else reaches the stream"
+    );
     let _ = session.close().await;
 }
 
@@ -424,8 +493,8 @@ async fn second_live_open_shares_authoritative_session() {
     let mut sa = first.take_events().await.unwrap();
     let mut sb = second.take_events().await.unwrap();
 
-    ctrl.push_live(trade("AAPL", 100, 1.0)).await;
-    ctrl.push_live(trade("AAPL", 200, 2.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 1.0)).await;
+    ctrl.push_data(trade("AAPL", 200, 2.0)).await;
 
     for stream in [&mut sa, &mut sb] {
         let mut got = Vec::new();
@@ -616,8 +685,8 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
 
     // First take: receive two events (guarantees the controller processed them).
     let mut first = session.take_events().await.unwrap();
-    ctrl.push_live(trade("AAPL", 100, 1.0)).await;
-    ctrl.push_live(trade("AAPL", 200, 2.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 1.0)).await;
+    ctrl.push_data(trade("AAPL", 200, 2.0)).await;
     let mut seqs = Vec::new();
     for _ in 0..2 {
         let ev = tokio::time::timeout(Duration::from_secs(2), first.next())
@@ -632,8 +701,8 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
 
     // Events arriving while detached are buffered (or delivered on re-attach
     // if the take command wins the race — either way order and seq hold).
-    ctrl.push_live(trade("AAPL", 300, 3.0)).await;
-    ctrl.push_live(trade("AAPL", 400, 4.0)).await;
+    ctrl.push_data(trade("AAPL", 300, 3.0)).await;
+    ctrl.push_data(trade("AAPL", 400, 4.0)).await;
 
     let mut second = session.take_events().await.unwrap();
     for _ in 0..2 {
@@ -730,15 +799,8 @@ async fn drain_n(stream: &mut datamancer::EventStream, n: usize) -> usize {
     data
 }
 
-fn live_trade(symbol: &str, source_ts: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
-        instrument: inst(symbol),
-        source_ts: Timestamp(source_ts),
-        rx_ts: Timestamp(source_ts),
-        seq: Seq(0),
-        price: Price::from_f64_round(10.0),
-        size: datamancer::Quantity::from_units(1),
-    })
+fn live_trade(symbol: &str, source_ts: i64) -> ProviderData {
+    trade(symbol, source_ts, 10.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -766,8 +828,8 @@ async fn live_session_tees_data_events_to_tap_log() {
         .unwrap();
     let mut stream = session.take_events().await.expect("take events");
 
-    ctrl.push_live(live_trade("AAPL", 100)).await;
-    ctrl.push_live(live_trade("AAPL", 200)).await;
+    ctrl.push_data(live_trade("AAPL", 100)).await;
+    ctrl.push_data(live_trade("AAPL", 200)).await;
     // Consuming from the stream implies forward() ran; forward() appends to the
     // tap log before sending downstream, so a flush now captures both.
     assert_eq!(drain_n(&mut stream, 2).await, 2);
@@ -812,7 +874,7 @@ async fn tap_log_disabled_captures_nothing() {
         .await
         .unwrap();
     let mut stream = session.take_events().await.expect("take events");
-    ctrl.push_live(live_trade("AAPL", 100)).await;
+    ctrl.push_data(live_trade("AAPL", 100)).await;
     assert_eq!(drain_n(&mut stream, 1).await, 1);
     log.flush().await.unwrap();
 
@@ -875,7 +937,7 @@ async fn dropping_the_session_ends_a_held_stream() {
         .await
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
-    ctrl.push_live(trade("AAPL", 100, 1.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 1.0)).await;
     let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .unwrap()
@@ -960,7 +1022,7 @@ async fn seed_wins_when_no_live_data_yet() {
     assert_eq!(first.seq(), Some(Seq(0)));
 
     // Live ticks follow, stamped after the seed.
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let second = stream.next().await.expect("live event");
     assert_eq!(trade_price(&second), 10.0);
     assert_eq!(second.seq(), Some(Seq(1)));
@@ -998,15 +1060,7 @@ async fn connect_control_does_not_cancel_seed() {
 
     // A connectivity control arrives first and is forwarded (seq 0). It is not a
     // data event, so it must not trip the seed's discard gate.
-    ctrl.push_live(MarketEvent::Control(Control {
-        source_ts: Timestamp(50),
-        rx_ts: Timestamp(50),
-        seq: Seq(0),
-        kind: ControlKind::ProviderConnected {
-            provider: ProviderId::from_static("fake"),
-        },
-    }))
-    .await;
+    ctrl.push_live(ProviderEvent::Connected).await;
     let first = stream.next().await.expect("connect control");
     assert!(
         matches!(
@@ -1027,7 +1081,7 @@ async fn connect_control_does_not_cancel_seed() {
     assert_eq!(second.seq(), Some(Seq(1)));
 
     // A following live tick lands after the seed.
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let third = stream.next().await.expect("live event");
     assert_eq!(trade_price(&third), 10.0);
     assert_eq!(third.seq(), Some(Seq(2)));
@@ -1060,7 +1114,7 @@ async fn seed_discarded_when_live_data_wins() {
     let mut stream = session.take_events().await.expect("take events");
 
     // A live trade arrives and is delivered while latest() is still gated.
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let first = stream.next().await.expect("live event");
     assert_eq!(trade_price(&first), 10.0);
     assert_eq!(first.seq(), Some(Seq(0)));
@@ -1068,7 +1122,7 @@ async fn seed_discarded_when_live_data_wins() {
     // Release the seed: data was already delivered, so it must be discarded
     // (consuming no seq). A following live trade proves the seed never appears.
     gate.notify_one();
-    ctrl.push_live(trade("AAPL", 200, 11.0)).await;
+    ctrl.push_data(trade("AAPL", 200, 11.0)).await;
     let second = stream.next().await.expect("live event");
     assert_eq!(trade_price(&second), 11.0);
     assert_eq!(second.seq(), Some(Seq(1)));
@@ -1098,7 +1152,7 @@ async fn no_seed_when_latest_returns_none() {
         .unwrap();
     let mut stream = session.take_events().await.expect("take events");
 
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let first = stream.next().await.expect("live event");
     assert_eq!(trade_price(&first), 10.0);
     assert_eq!(first.seq(), Some(Seq(0))); // no seed consumed seq 0
@@ -1141,7 +1195,7 @@ async fn unseeded_session_delivers_nothing_before_the_first_live_print() {
     assert_eq!(session.scope(), Scope::Live(UNSEEDED));
     let mut stream = session.take_events().await.expect("take events");
 
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let first = stream.next().await.expect("live event");
     assert_eq!(trade_price(&first), 10.0);
     assert_eq!(first.seq(), Some(Seq(0)));
@@ -1185,7 +1239,7 @@ async fn a_seeding_joiner_takes_an_unseeded_session_as_it_is() {
     assert_eq!(outcome, Subscribed::joined(UNSEEDED));
 
     let mut stream = joiner.take_events().await.expect("take events");
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let first = next_data(&mut stream).await;
     assert_eq!(trade_price(&first), 10.0, "no seed precedes the live print");
     assert_eq!(first.seq(), Some(Seq(0)));
@@ -1234,7 +1288,7 @@ async fn a_late_unseeded_joiner_on_a_seeding_session_starts_at_the_next_print() 
     assert_eq!(outcome, Subscribed::joined(LiveScope::default()));
 
     let mut stream = joiner.take_events().await.expect("take events");
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let first = next_data(&mut stream).await;
     assert_eq!(trade_price(&first), 10.0);
     assert_eq!(first.seq(), Some(Seq(1)));
@@ -1242,15 +1296,8 @@ async fn a_late_unseeded_joiner_on_a_seeding_session_starts_at_the_next_print() 
     let _ = joiner.close().await;
 }
 
-fn connected() -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(50),
-        rx_ts: Timestamp(50),
-        seq: Seq(0),
-        kind: ControlKind::ProviderConnected {
-            provider: ProviderId::from_static("fake"),
-        },
-    })
+fn connected() -> ProviderEvent {
+    ProviderEvent::Connected
 }
 
 /// A seeding session whose `latest` is held by `gate`, opened by a seeded
@@ -1327,8 +1374,8 @@ async fn a_seed_false_joiner_gets_no_seed_and_no_hole() {
     assert_eq!((trade_price(&seed), seed.seq()), (999.0, Some(Seq(1))));
 
     ctrl.push_live(connected()).await;
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
-    ctrl.push_live(trade("AAPL", 101, 11.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 101, 11.0)).await;
     // The connection state it waited through, then not the repeat at seq 2:
     // the client has already delivered it.
     let control = stream.next().await.expect("control");
@@ -1402,17 +1449,8 @@ async fn a_seed_false_joiner_gets_the_next_control_when_the_seed_resolves_empty(
     let _ = joiner.close().await;
 }
 
-fn subscription_ack() -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(60),
-        rx_ts: Timestamp(60),
-        seq: Seq(0),
-        kind: ControlKind::SubscriptionChanged {
-            instrument: inst("AAPL"),
-            kind: EventKind::Trade,
-            active: true,
-        },
-    })
+fn subscription_ack() -> ProviderEvent {
+    ProviderEvent::Subscription { active: true }
 }
 
 /// A `seed: false` joiner that got the cached ack when it joined is not passed
@@ -1451,7 +1489,7 @@ async fn a_seed_false_joiner_after_the_ack_gets_it_once() {
     let mut stream = joiner.take_events().await.expect("take events");
     gate.notify_one();
     assert_eq!(opener_stream.next().await.unwrap().seq(), Some(Seq(1)));
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
 
     let ack = stream.next().await.expect("cached ack");
     assert_eq!(ack.seq(), Some(Seq(0)), "{ack:?}");
@@ -1513,7 +1551,7 @@ async fn a_seed_true_joiner_still_gets_the_seed() {
     gate.notify_one();
     let seed = stream.next().await.expect("seed");
     assert_eq!((trade_price(&seed), seed.seq()), (999.0, Some(Seq(1))));
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
     let print = stream.next().await.expect("print");
     assert_eq!((trade_price(&print), print.seq()), (10.0, Some(Seq(2))));
     let _ = opener.close().await;
@@ -1532,8 +1570,8 @@ async fn a_seed_false_joiner_starts_at_the_first_print_when_latest_never_resolve
     let (opener, mut opener_stream, joiner, mut stream) =
         join_while_the_seed_is_pending(&ctrl, &dm, UNSEEDED).await;
     assert_eq!(opener_stream.next().await.unwrap().seq(), Some(Seq(0)));
-    ctrl.push_live(trade("AAPL", 100, 10.0)).await;
-    ctrl.push_live(trade("AAPL", 101, 11.0)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
+    ctrl.push_data(trade("AAPL", 101, 11.0)).await;
     let control = tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("the first print settles the seed for a joiner awaiting one that never comes")
@@ -1628,12 +1666,11 @@ async fn seed_is_teed_to_tap_log() {
 }
 
 /// A trade whose `rx_ts` differs from its `source_ts`, so latency is visible.
-fn trade_rx(symbol: &str, source_ts: i64, rx_ts: i64, price: f64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+fn trade_rx(symbol: &str, source_ts: i64, rx_ts: i64, price: f64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
         instrument: inst(symbol),
         source_ts: Timestamp(source_ts),
         rx_ts: Timestamp(rx_ts),
-        seq: Seq(0),
         price: Price::from_f64_round(price),
         size: datamancer::Quantity::from_units(1),
     })
@@ -1746,7 +1783,7 @@ async fn first_live_event_after_seed_sets_live_stats() {
     let seed = stream.next().await.expect("seed event");
     assert_eq!(trade_price(&seed), 999.0);
 
-    ctrl.push_live(trade_rx("AAPL", 2_000_000, 2_000_007, 10.0))
+    ctrl.push_data(trade_rx("AAPL", 2_000_000, 2_000_007, 10.0))
         .await;
     let live = stream.next().await.expect("live event");
     assert_eq!(trade_price(&live), 10.0);
@@ -1759,4 +1796,199 @@ async fn first_live_event_after_seed_sets_live_stats() {
     assert_eq!(a.last_rx_ts, Some(Timestamp(2_000_007)));
     assert_eq!(a.latency_ns, Some(7));
     assert_eq!(provider_messages(&snap, "fake"), 1, "only the live trade");
+}
+
+// ---------------------------------------------------------------------------
+// A provider error: the session mints its fan-out id
+// ---------------------------------------------------------------------------
+
+/// A provider whose every live handle sends one `ProviderEvent::Error` on its
+/// own sink when it subscribes.
+struct ErrorOnSubscribe;
+
+struct ErrorOnSubscribeHandle {
+    sink: mpsc::Sender<ProviderEvent>,
+}
+
+#[async_trait]
+impl Provider for ErrorOnSubscribe {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("fake")
+    }
+    fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
+        true
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        Ok(Box::new(ErrorOnSubscribeHandle { sink }))
+    }
+    async fn fetch_history(
+        &self,
+        _request: HistoryRequest,
+        _sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl LiveHandle for ErrorOnSubscribeHandle {
+    async fn subscribe(
+        self: Box<Self>,
+        _instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        let _ = self
+            .sink
+            .send(ProviderEvent::Error {
+                message: "venue down".to_string(),
+            })
+            .await;
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl LiveSubscription for ErrorOnSubscribeHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+        Ok(())
+    }
+}
+
+/// The fan-out id of the first `ProviderError` on `stream`.
+async fn first_error_id(stream: &mut datamancer::EventStream) -> FanoutId {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("an error within 2 s")
+            .expect("the stream stays open");
+        if let MarketEvent::Control(Control {
+            kind:
+                ControlKind::ProviderError {
+                    provider,
+                    message,
+                    origin,
+                    ..
+                },
+            ..
+        }) = ev
+        {
+            assert_eq!(provider, ProviderId::from_static("fake"));
+            assert_eq!(message, "venue down");
+            let ErrorOrigin::Fanout(id) = origin else {
+                panic!("a provider's error is a fan-out error, got {origin:?}");
+            };
+            return id;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_provider_error_reaches_each_subscription_with_an_id_the_session_minted() {
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(ErrorOnSubscribe))
+        .build()
+        .unwrap();
+    let mut ids = Vec::new();
+    let mut sessions = Vec::new();
+    for symbol in ["AAPL", "MSFT"] {
+        let session = dm
+            .session(
+                inst(symbol),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+        let mut events = session.take_events().await.unwrap();
+        ids.push(first_error_id(&mut events).await);
+        sessions.push((session, events));
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "each subscription's session minted its own id for its handle's error"
+    );
+    for (session, _events) in sessions {
+        let _ = session.close().await;
+    }
+}
+
+/// A seed the provider answers for another pair is not the session's data:
+/// it is dropped like live data of another pair, so nothing of another
+/// pair is numbered into this pair's `seq`.
+#[tokio::test]
+async fn a_seed_of_another_pair_is_not_numbered_into_the_pair() {
+    let (provider, ctrl) = FakeProvider::new("fake");
+    ctrl.set_latest(trade("MSFT", 5, 999.0)).await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.expect("take events");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("an event")
+        .expect("the stream is open");
+    let MarketEvent::Trade(t) = &first else {
+        panic!("expected a trade, got {first:?}");
+    };
+    assert_eq!(
+        t.instrument,
+        inst("AAPL"),
+        "another pair's seed was delivered as this pair's {:?}",
+        first.seq()
+    );
+}
+
+/// History the provider answers with a trade of another pair is not the
+/// session's data: it is dropped like live data of another pair, so the
+/// session's own trades are numbered from the start of its `seq`.
+#[tokio::test]
+async fn a_history_trade_of_another_pair_is_not_numbered_into_the_pair() {
+    let (provider, ctrl) = FakeProvider::new("fake");
+    ctrl.set_history(vec![trade("MSFT", 50, 999.0), trade("AAPL", 100, 10.0)])
+        .await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1000),
+            },
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.expect("take events");
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("an event")
+        .expect("the stream is open");
+    let MarketEvent::Trade(t) = &first else {
+        panic!("expected a trade, got {first:?}");
+    };
+    assert_eq!(
+        (t.instrument.clone(), t.seq),
+        (inst("AAPL"), Seq(0)),
+        "another pair's history trade was numbered into this pair"
+    );
 }

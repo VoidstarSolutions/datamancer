@@ -1,26 +1,32 @@
 //! What the two Alpaca providers share on the streaming side: the one
 //! classifier of `oxidized_alpaca` failures the hub parks or backs off on,
-//! the symbol lists of an Alpaca subscription list the hub fills, and the
+//! the symbol lists of an Alpaca subscription list the hub fills, the
 //! upstream that wraps either streaming client and reports each applied
-//! pair's data state.
+//! pair's data state, the instruments a connection's messages name, and the
+//! live handle that refuses a symbol not of its feed's shape.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use datamancer_core::{
-    BarInterval, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, ProviderId,
-    Timestamp,
+    BarInterval, CloseError, EventKind, Instrument, LiveHandle, LiveSubscription, MarketDataState,
+    ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
 };
 use oxidized_alpaca::jiff;
-use oxidized_alpaca::streaming::StreamErrorCode;
+use oxidized_alpaca::streaming::{StreamError, StreamErrorCode};
+use tokio::sync::mpsc;
 
-use super::hub::{Classify, StreamFailure, SubscriptionSet, Upstream};
-use super::runtime::control_event;
+use super::hub::{
+    Classify, HubSlot, HubSubscription, StreamFailure, SubscriptionSet, Upstream, UpstreamEvent,
+};
 
 /// The instrument `symbol` names under `provider`, read from an Alpaca stream
 /// message, or `None`, with a warning naming the provider and the text, when
 /// it is not a symbol [`Instrument::new`] accepts. The caller skips that
 /// message, so one malformed symbol never spoils a whole stream.
-pub(super) fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Option<Instrument> {
+fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Option<Instrument> {
     match Instrument::new(provider.clone(), symbol) {
         Ok(instrument) => Some(instrument),
         Err(e) => {
@@ -28,6 +34,144 @@ pub(super) fn instrument_from_text(provider: &ProviderId, symbol: &str) -> Optio
                 "skipping a message whose symbol is refused");
             None
         }
+    }
+}
+
+/// The instruments of one connection's applied subscription set, by symbol,
+/// so a stream message names the very instrument its route holds rather
+/// than building one per message. Each applied set replaces what it held,
+/// so it never grows past the set last applied; a removal does not shrink
+/// it, and a removed pair's instruments stay until the next set is
+/// applied. An upstream has its own, so a reconnect starts it empty.
+#[derive(Debug)]
+pub(super) struct SymbolCache {
+    provider: ProviderId,
+    by_symbol: HashMap<Box<str>, Instrument>,
+}
+
+impl SymbolCache {
+    /// An empty cache of `provider`'s instruments.
+    pub(super) fn new(provider: ProviderId) -> Self {
+        Self {
+            provider,
+            by_symbol: HashMap::new(),
+        }
+    }
+
+    /// Hold `instruments`, the applied set's, in place of what was held.
+    pub(super) fn hold<'a>(&mut self, instruments: impl IntoIterator<Item = &'a Instrument>) {
+        self.by_symbol.clear();
+        for instrument in instruments {
+            self.by_symbol
+                .entry(instrument.symbol().into())
+                .or_insert_with(|| instrument.clone());
+        }
+    }
+
+    /// The instrument a message's `symbol` names: the held one, or for a
+    /// symbol the set does not hold (a message still in flight for a pair
+    /// just removed) one built for that message and kept nowhere, or `None`
+    /// with a warning when [`Instrument::new`] refuses the text.
+    pub(super) fn instrument(&self, symbol: &str) -> Option<Instrument> {
+        self.by_symbol
+            .get(symbol)
+            .cloned()
+            .or_else(|| instrument_from_text(&self.provider, symbol))
+    }
+}
+
+/// A live handle onto an Alpaca provider's hub that refuses, as
+/// [`SubscribeError::ProviderRefused`], a subscribe to a symbol that is not
+/// of its feed's shape, before the hub hears of it: such a symbol would
+/// subscribe nothing, or everything (`*`), and Alpaca has no instrument of
+/// that name.
+/// It parses the symbol once, here, and the hub takes the parsed
+/// [`AlpacaInstrument`], so nothing the hub subscribes upstream is unchecked.
+/// It refuses a kind the stream does not carry ([`StreamedKind::of`],
+/// which both providers' `supports` answer the live surface from) as
+/// [`SubscribeError::UnsupportedEventKind`], the same way, and the hub takes
+/// the [`StreamedKind`], so no list is asked to hold any other kind.
+///
+/// The handle attaches to the hub only at a subscribe it accepts, so a
+/// handle that was refused has spawned no hub and opened no connection.
+pub(super) struct ShapedHandle {
+    hub: Arc<HubSlot>,
+    sink: mpsc::Sender<ProviderEvent>,
+    parse: fn(&Instrument) -> Option<AlpacaInstrument>,
+}
+
+impl ShapedHandle {
+    /// A handle onto `hub` whose events go to `sink`, refusing every
+    /// instrument `parse` refuses.
+    pub(super) fn new(
+        hub: Arc<HubSlot>,
+        sink: mpsc::Sender<ProviderEvent>,
+        parse: fn(&Instrument) -> Option<AlpacaInstrument>,
+    ) -> Self {
+        Self { hub, sink, parse }
+    }
+}
+
+#[async_trait]
+impl LiveHandle for ShapedHandle {
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        let Some(symbol) = (self.parse)(&instrument) else {
+            return Err(SubscribeError::ProviderRefused {
+                message: format!("{:?} is not an Alpaca symbol", instrument.symbol()),
+            });
+        };
+        let Some(streamed) = StreamedKind::of(kind) else {
+            return Err(SubscribeError::UnsupportedEventKind);
+        };
+        // An accepted subscribe attaches to the hub, which spawns it if none
+        // runs.
+        let subscription = self
+            .hub
+            .attach(self.sink)
+            .subscribe(symbol, streamed)
+            .await?;
+        Ok(Box::new(subscription))
+    }
+}
+
+#[async_trait]
+impl LiveSubscription for HubSubscription {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+        HubSubscription::close(*self).await
+    }
+}
+
+/// An instrument whose symbol parsed as an [`AlpacaSymbol`] of its feed's
+/// shape: what the hub of an Alpaca provider routes and subscribes, so an
+/// Alpaca subscription list holds only parsed symbols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AlpacaInstrument(Instrument);
+
+impl AlpacaInstrument {
+    /// `instrument` with its symbol parsed as a stock symbol, or `None` when
+    /// it is not one.
+    pub(super) fn stock(instrument: &Instrument) -> Option<Self> {
+        AlpacaSymbol::stock(instrument.symbol()).map(|_| Self(instrument.clone()))
+    }
+
+    /// `instrument` with its symbol parsed as a crypto pair, or `None` when
+    /// it is not one.
+    pub(super) fn pair(instrument: &Instrument) -> Option<Self> {
+        AlpacaSymbol::pair(instrument.symbol()).map(|_| Self(instrument.clone()))
+    }
+
+    /// The parsed symbol.
+    pub(super) fn symbol(&self) -> AlpacaSymbol<'_> {
+        AlpacaSymbol(self.0.symbol())
+    }
+
+    /// The instrument the symbol was parsed from.
+    pub(super) fn instrument(&self) -> &Instrument {
+        &self.0
     }
 }
 
@@ -92,6 +236,13 @@ pub(super) fn alpaca_event_ts(t: jiff::Timestamp) -> Option<Timestamp> {
     Some(Timestamp(nanos))
 }
 
+/// A streaming error envelope as the venue error it is, for every route.
+pub(super) fn venue_error(err: &StreamError) -> UpstreamEvent {
+    UpstreamEvent::VenueError {
+        message: format!("{:?}: {}", err.code, err.message),
+    }
+}
+
 /// A [`Timestamp`] as the time an Alpaca request takes.
 pub(super) fn to_alpaca_ts(ts: Timestamp) -> jiff::Timestamp {
     jiff::Timestamp::from_nanosecond(i128::from(ts.0))
@@ -113,11 +264,12 @@ pub(super) trait AlpacaStream: Send {
         &mut self,
         list: &Self::List,
     ) -> impl Future<Output = std::result::Result<(), oxidized_alpaca::Error>> + Send;
-    /// The next message, translated into at most one event; dropping it
-    /// mid-await must not lose a message.
+    /// The next message, translated into at most one event, its instrument
+    /// taken from `symbols`; dropping it mid-await must not lose a message.
     fn next_event(
         &mut self,
-    ) -> impl Future<Output = std::result::Result<Option<MarketEvent>, oxidized_alpaca::Error>> + Send;
+        symbols: &SymbolCache,
+    ) -> impl Future<Output = std::result::Result<Option<UpstreamEvent>, oxidized_alpaca::Error>> + Send;
     /// Close the connection.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
@@ -143,54 +295,55 @@ impl<L: SubscriptionSet> SubscriptionSet for AlpacaSubs<L> {
         self.list.is_empty()
     }
 
-    /// Add the pair to the list, and to the pairs when the stream carries
-    /// its kind, once.
-    fn insert(&mut self, instrument: &Instrument, kind: EventKind) {
-        self.list.insert(instrument, kind);
-        if SymbolLists::carries(kind)
-            && !self
-                .pairs
-                .iter()
-                .any(|(held, held_kind)| held == instrument && *held_kind == kind)
-        {
-            self.pairs.push((instrument.clone(), kind));
+    /// Add the pair to the list and to the pairs, once.
+    fn insert(&mut self, symbol: &AlpacaInstrument, kind: StreamedKind) {
+        self.list.insert(symbol, kind);
+        let pair = (symbol.instrument().clone(), kind.event_kind());
+        if !self.pairs.contains(&pair) {
+            self.pairs.push(pair);
         }
     }
 }
 
 /// One connected Alpaca stream as the hub's [`Upstream`]. It knows its data
 /// state when it connects, the same for every pair, and once the server has
-/// applied a set it queues one state report per pair of that set. [`Upstream::next_events`] returns
-/// the queued reports before reading any more data. The queue lives here,
-/// not in a future, and is filled only after the server's answer and
-/// emptied without an await, so a dropped `add` or `next_events` future
-/// neither loses a report nor duplicates one.
+/// applied a set it queues one state report per pair of that set.
+/// [`Upstream::next_events`] returns the queued reports before reading any
+/// more data. The queue lives here, not in a future, and is filled only
+/// after the server's answer and emptied without an await, so a dropped
+/// `add` or `next_events` future neither loses a report nor duplicates one.
+/// The applied set's instruments are held in its [`SymbolCache`] at the same
+/// moment, so every message read after the server's answer names them.
 pub(super) struct AlpacaUpstream<S> {
     stream: S,
     state: MarketDataState,
-    reports: Vec<MarketEvent>,
+    reports: Vec<UpstreamEvent>,
+    symbols: SymbolCache,
 }
 
 impl<S: AlpacaStream> AlpacaUpstream<S> {
-    /// An upstream over `stream`, whose data is `state` for every pair.
-    pub(super) const fn new(stream: S, state: MarketDataState) -> Self {
+    /// An upstream over `stream`, a connection of `provider`'s, whose data
+    /// is `state` for every pair.
+    pub(super) fn new(stream: S, state: MarketDataState, provider: ProviderId) -> Self {
         Self {
             stream,
             state,
             reports: Vec::new(),
+            symbols: SymbolCache::new(provider),
         }
     }
 
-    /// Queue one state report for each pair of `applied`, pairs already
-    /// held included, as [`Upstream::add`] requires.
+    /// Hold the instruments of `applied`, and queue one state report for
+    /// each of its pairs, pairs already held included, as [`Upstream::add`]
+    /// requires.
     fn report_applied(&mut self, applied: &AlpacaSubs<S::List>) {
+        self.symbols
+            .hold(applied.pairs.iter().map(|(instrument, _)| instrument));
         for (instrument, kind) in &applied.pairs {
-            self.reports
-                .push(control_event(ControlKind::MarketDataState {
-                    instrument: instrument.clone(),
-                    kind: *kind,
-                    state: self.state,
-                }));
+            self.reports.push(UpstreamEvent::State {
+                pair: (instrument.clone(), *kind),
+                state: self.state,
+            });
         }
     }
 }
@@ -217,12 +370,12 @@ impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
 
     async fn next_events(
         &mut self,
-    ) -> std::result::Result<Vec<MarketEvent>, oxidized_alpaca::Error> {
+    ) -> std::result::Result<Vec<UpstreamEvent>, oxidized_alpaca::Error> {
         if !self.reports.is_empty() {
             return Ok(std::mem::take(&mut self.reports));
         }
         self.stream
-            .next_event()
+            .next_event(&self.symbols)
             .await
             .map(|event| event.into_iter().collect())
     }
@@ -275,27 +428,39 @@ pub(super) struct SymbolLists<'a> {
     pub(super) daily_bars: &'a mut Option<Vec<String>>,
 }
 
-/// The list of a [`SymbolLists`] a streamed [`EventKind`] lands in: the one
-/// classification of the kinds the stream carries, behind both `supports`
-/// and the inserts, so a kind the providers promise is one the lists hold.
-#[derive(Debug, Clone, Copy)]
-enum Slot {
+/// An [`EventKind`] the stream carries, as the list of a [`SymbolLists`]
+/// it lands in: the one classification of the kinds the stream carries,
+/// behind `supports`, the live handle's refusal and the inserts, so a kind
+/// the providers promise is one the lists hold. The hub carries a pair's
+/// kind as this from the live handle on, so a list takes no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamedKind {
     Trades,
     Quotes,
     Bars,
     DailyBars,
 }
 
-impl Slot {
-    /// The slot for `kind`; `None` for a bar interval the stream does not
-    /// carry.
-    const fn of(kind: EventKind) -> Option<Self> {
+impl StreamedKind {
+    /// `kind` as one the stream carries; `None` for a bar interval it does
+    /// not carry.
+    pub(super) const fn of(kind: EventKind) -> Option<Self> {
         match kind {
             EventKind::Trade => Some(Self::Trades),
             EventKind::Quote => Some(Self::Quotes),
             EventKind::Bar(BarInterval::OneMinute) => Some(Self::Bars),
             EventKind::Bar(BarInterval::OneDay) => Some(Self::DailyBars),
             EventKind::Bar(_) => None,
+        }
+    }
+
+    /// The [`EventKind`] this is; [`Self::of`] takes it back.
+    pub(super) const fn event_kind(self) -> EventKind {
+        match self {
+            Self::Trades => EventKind::Trade,
+            Self::Quotes => EventKind::Quote,
+            Self::Bars => EventKind::Bar(BarInterval::OneMinute),
+            Self::DailyBars => EventKind::Bar(BarInterval::OneDay),
         }
     }
 }
@@ -305,27 +470,25 @@ impl<'a> SymbolLists<'a> {
     /// daily bars. Both providers answer `supports` for the live surface
     /// from this.
     pub(super) const fn carries(kind: EventKind) -> bool {
-        Slot::of(kind).is_some()
+        StreamedKind::of(kind).is_some()
     }
 
-    /// Add `instrument` to the list for `kind`, once.
-    pub(super) fn insert(self, instrument: &Instrument, kind: EventKind) {
-        if let Some(field) = self.list(kind) {
-            let list = field.get_or_insert_with(Vec::new);
-            if !list.iter().any(|s| s == instrument.symbol()) {
-                list.push(instrument.symbol().to_string());
-            }
+    /// Add `symbol` to the list for `kind`, once.
+    pub(super) fn insert(self, symbol: AlpacaSymbol<'_>, kind: StreamedKind) {
+        let list = self.list(kind).get_or_insert_with(Vec::new);
+        if !list.iter().any(|s| s == symbol.as_str()) {
+            list.push(symbol.as_str().to_string());
         }
     }
 
     /// The list `kind` lands in.
-    fn list(self, kind: EventKind) -> Option<&'a mut Option<Vec<String>>> {
-        Some(match Slot::of(kind)? {
-            Slot::Trades => self.trades,
-            Slot::Quotes => self.quotes,
-            Slot::Bars => self.bars,
-            Slot::DailyBars => self.daily_bars,
-        })
+    fn list(self, kind: StreamedKind) -> &'a mut Option<Vec<String>> {
+        match kind {
+            StreamedKind::Trades => self.trades,
+            StreamedKind::Quotes => self.quotes,
+            StreamedKind::Bars => self.bars,
+            StreamedKind::DailyBars => self.daily_bars,
+        }
     }
 }
 
@@ -335,27 +498,30 @@ pub(super) mod tests {
     use std::marker::PhantomData;
 
     use datamancer_core::{
-        Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Price, Quantity,
-        Seq, Timestamp, Trade,
+        EventKind, Instrument, MarketDataState, Price, ProviderData, ProviderTrade, Quantity,
+        Timestamp,
     };
     use oxidized_alpaca::Error;
     use oxidized_alpaca::streaming::StreamError;
 
-    use super::{AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, alpaca_event_ts};
-    use crate::providers::hub::{SubscriptionSet, Upstream};
+    use super::{
+        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, StreamedKind,
+        SymbolCache, alpaca_event_ts,
+    };
+    use crate::providers::hub::{SubscriptionSet, Upstream, UpstreamEvent};
 
     /// A scripted streaming client: it takes every subscribe unless
     /// `refuse` is set, then refuses it as over the symbol limit, and its
     /// `next_event` yields `events` in order, then pends.
     pub(in crate::providers) struct ScriptedStream<L> {
-        events: VecDeque<MarketEvent>,
+        events: VecDeque<UpstreamEvent>,
         refuse: bool,
         list: PhantomData<fn() -> L>,
     }
 
     impl<L> ScriptedStream<L> {
         /// A client that yields `events` in order, then pends.
-        fn yielding(events: Vec<MarketEvent>) -> Self {
+        fn yielding(events: Vec<UpstreamEvent>) -> Self {
             Self {
                 events: events.into(),
                 refuse: false,
@@ -379,7 +545,10 @@ pub(super) mod tests {
             Ok(())
         }
 
-        async fn next_event(&mut self) -> std::result::Result<Option<MarketEvent>, Error> {
+        async fn next_event(
+            &mut self,
+            _symbols: &SymbolCache,
+        ) -> std::result::Result<Option<UpstreamEvent>, Error> {
             match self.events.pop_front() {
                 Some(event) => Ok(Some(event)),
                 None => std::future::pending().await,
@@ -390,41 +559,51 @@ pub(super) mod tests {
     }
 
     /// A trade of `instrument`.
-    fn trade(instrument: &Instrument) -> MarketEvent {
-        MarketEvent::Trade(Trade {
+    fn trade(instrument: &Instrument) -> UpstreamEvent {
+        UpstreamEvent::Data(ProviderData::Trade(ProviderTrade {
             instrument: instrument.clone(),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(1),
-            seq: Seq(0),
             price: Price::from_f64_round(1.0),
             size: Quantity::from_units(1),
-        })
+        }))
+    }
+
+    /// Each streamed kind is the event kind it reads back from.
+    #[test]
+    fn a_streamed_kind_round_trips_through_its_event_kind() {
+        for streamed in [
+            StreamedKind::Trades,
+            StreamedKind::Quotes,
+            StreamedKind::Bars,
+            StreamedKind::DailyBars,
+        ] {
+            assert_eq!(StreamedKind::of(streamed.event_kind()), Some(streamed));
+        }
     }
 
     /// The set of `pairs`.
     fn set_of<L: SubscriptionSet>(pairs: &[(Instrument, EventKind)]) -> AlpacaSubs<L> {
         let mut subs = AlpacaSubs::<L>::empty();
         for (instrument, kind) in pairs {
-            subs.insert(instrument, *kind);
+            let symbol = AlpacaInstrument::stock(instrument)
+                .or_else(|| AlpacaInstrument::pair(instrument))
+                .expect("an Alpaca symbol");
+            let kind = StreamedKind::of(*kind).expect("a kind the stream carries");
+            subs.insert(&symbol, kind);
         }
         subs
     }
 
     /// Each event as the state report it is, `None` for any other event.
-    fn reports(events: &[MarketEvent]) -> Vec<Option<(Instrument, EventKind, MarketDataState)>> {
+    fn reports(events: &[UpstreamEvent]) -> Vec<Option<(Instrument, EventKind, MarketDataState)>> {
         events
             .iter()
             .map(|ev| match ev {
-                MarketEvent::Control(Control {
-                    kind:
-                        ControlKind::MarketDataState {
-                            instrument,
-                            kind,
-                            state,
-                        },
-                    seq: Seq(0),
-                    ..
-                }) => Some((instrument.clone(), *kind, *state)),
+                UpstreamEvent::State {
+                    pair: (instrument, kind),
+                    state,
+                } => Some((instrument.clone(), *kind, *state)),
                 _ => None,
             })
             .collect()
@@ -432,24 +611,30 @@ pub(super) mod tests {
 
     /// The reports `upstream` returns at once, without waiting; `None` when
     /// it has nothing ready and its `next_events` future was dropped.
-    fn ready_events<S: AlpacaStream>(upstream: &mut AlpacaUpstream<S>) -> Option<Vec<MarketEvent>> {
+    fn ready_events<S: AlpacaStream>(
+        upstream: &mut AlpacaUpstream<S>,
+    ) -> Option<Vec<UpstreamEvent>> {
         futures::FutureExt::now_or_never(upstream.next_events())
             .map(|events| events.expect("next_events succeeds"))
     }
 
-    /// Alpaca's streaming wildcard `*`, or any symbol that is not
-    /// Alpaca-shaped, is refused at routing as not served live, before
-    /// `provider` (built with no credentials) connects: a subscribe that
-    /// reached the hub would answer `Unauthenticated` instead.
+    /// Alpaca's streaming wildcard `*`, any symbol that is not
+    /// Alpaca-shaped, and `other_shape`, a symbol of the other Alpaca feed's
+    /// shape, are refused by the provider at subscribe, as
+    /// `ProviderRefused`, before `provider` (built with no credentials)
+    /// connects: a subscribe that reached the hub would answer
+    /// `Unauthenticated` instead. The kind is served live, so routing has
+    /// no reason to refuse it.
     pub(in crate::providers) async fn check_unshaped_live_symbols_refused(
         provider: std::sync::Arc<dyn crate::Provider>,
         provider_id: datamancer_core::ProviderId,
+        other_shape: &'static str,
     ) {
         let dm = crate::Datamancer::builder()
             .provider_arc(provider)
             .build()
             .expect("build");
-        for symbol in ["*", "../v2", "A B", "aapl", "btc/usd"] {
+        for symbol in ["*", "../v2", "A B", "aapl", "btc/usd", other_shape] {
             let err = dm
                 .client_session()
                 .subscribe(
@@ -462,11 +647,8 @@ pub(super) mod tests {
                 .expect_err("refused");
             assert!(
                 matches!(
-                    err,
-                    crate::Error::UnsupportedEventKind {
-                        surface: datamancer_core::Surface::Live,
-                        ..
-                    }
+                    &err,
+                    crate::Error::ProviderRefused { provider, .. } if *provider == provider_id
                 ),
                 "{symbol}: {err:?}"
             );
@@ -497,7 +679,10 @@ pub(super) mod tests {
         assert_eq!(reports(&first), want, "one report per pair, first");
         let second = upstream.next_events().await.expect("next events");
         assert!(
-            matches!(second.as_slice(), [MarketEvent::Trade(_)]),
+            matches!(
+                second.as_slice(),
+                [UpstreamEvent::Data(ProviderData::Trade(_))]
+            ),
             "{second:?}"
         );
 
@@ -528,6 +713,27 @@ pub(super) mod tests {
     fn envelope(code: u16) -> StreamError {
         serde_json::from_value(serde_json::json!({ "code": code, "msg": "refused" }))
             .expect("a streaming error envelope")
+    }
+
+    /// The cache holds the set last applied, never more: a symbol of an
+    /// earlier set is built anew for its message and kept nowhere, and a
+    /// symbol `Instrument::new` refuses names nothing.
+    #[test]
+    fn a_symbol_cache_holds_only_the_set_last_applied() {
+        let provider = datamancer_core::ProviderId::from_static("alpaca");
+        let aapl = Instrument::from_static(provider.clone(), "AAPL");
+        let spy = Instrument::from_static(provider.clone(), "SPY");
+        let mut symbols = SymbolCache::new(provider);
+        symbols.hold([&aapl]);
+        let held = symbols.instrument("AAPL").expect("held");
+        assert_eq!(held.symbol().as_ptr(), aapl.symbol().as_ptr());
+
+        symbols.hold([&spy]);
+        let rebuilt = symbols.instrument("AAPL").expect("built for the message");
+        assert_eq!(rebuilt, aapl);
+        assert_ne!(rebuilt.symbol().as_ptr(), aapl.symbol().as_ptr());
+        assert_eq!(symbols.by_symbol.len(), 1, "a miss is kept nowhere");
+        assert_eq!(symbols.instrument(""), None);
     }
 
     /// Alpaca names every symbol in capitals and its stream answers in

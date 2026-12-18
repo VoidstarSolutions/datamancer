@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Adjustment, CacheKey, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache, Instrument,
-    LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, ReplayRequest,
-    Result, Scope, Seq, TapLog, Timestamp, Trade,
+    Adjustment, CacheKey, CloseError, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache,
+    Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider,
+    ProviderData, ProviderEvent, ProviderId, ProviderTrade, ReplayRequest, Result, Scope, Seq,
+    StartError, SubscribeError, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -23,8 +24,8 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 #[derive(Default)]
 struct FakeState {
-    sink: Option<mpsc::Sender<MarketEvent>>,
-    history: Vec<MarketEvent>,
+    sink: Option<mpsc::Sender<ProviderEvent>>,
+    history: Vec<ProviderData>,
 }
 
 /// Live + historical fake. Records the `[from, to)` ranges `fetch_history`
@@ -95,14 +96,14 @@ impl FakeProvider {
 }
 
 impl FakeHandles {
-    async fn push_live(&self, ev: MarketEvent) {
+    async fn push_live(&self, data: ProviderData) {
         let guard = self.state.lock().await;
         if let Some(sink) = guard.sink.as_ref() {
-            let _ = sink.send(ev).await;
+            let _ = sink.send(ProviderEvent::Data(data)).await;
         }
     }
 
-    async fn set_history(&self, events: Vec<MarketEvent>) {
+    async fn set_history(&self, events: Vec<ProviderData>) {
         self.state.lock().await.history = events;
     }
 
@@ -124,7 +125,10 @@ impl Provider for FakeProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         self.state.lock().await.sink = Some(sink);
         Ok(Box::new(FakeLiveHandle {
             state: self.state.clone(),
@@ -135,7 +139,7 @@ impl Provider for FakeProvider {
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.fetched
             .lock()
@@ -146,8 +150,7 @@ impl Provider for FakeProvider {
         }
         let history = self.state.lock().await.history.clone();
         for ev in history {
-            let MarketEvent::Trade(t) = &ev else { continue };
-            let ts = t.source_ts.0;
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -175,15 +178,20 @@ struct FakeLiveHandle {
 
 #[async_trait]
 impl LiveHandle for FakeLiveHandle {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
         tokio::time::sleep(self.connect_delay).await;
         *self.acked_at.lock().unwrap() = Some(wall_now());
-        Ok(())
+        Ok(self)
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for FakeLiveHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         self.state.lock().await.sink = None;
         Ok(())
     }
@@ -207,7 +215,19 @@ fn wall_now() -> i64 {
     .expect("fits")
 }
 
-fn trade(ts: i64) -> MarketEvent {
+/// A trade the provider sends.
+fn trade(ts: i64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
+        instrument: inst("AAPL"),
+        source_ts: Timestamp(ts),
+        rx_ts: Timestamp(ts),
+        price: Price::from_f64_round(1.0),
+        size: datamancer::Quantity::from_units(1),
+    })
+}
+
+/// A trade as the cache stores it.
+fn cached_trade(ts: i64) -> MarketEvent {
     MarketEvent::Trade(Trade {
         instrument: inst("AAPL"),
         source_ts: Timestamp(ts),
@@ -378,7 +398,7 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
     // gated fetch is held open, proving the pending-live buffering.
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     cache
-        .store(&key(0, 500), &[trade(100), trade(300)])
+        .store(&key(0, 500), &[cached_trade(100), cached_trade(300)])
         .await
         .unwrap();
 

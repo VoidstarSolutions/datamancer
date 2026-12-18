@@ -12,10 +12,11 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Bar, BarInterval, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
-    HealthView, Instrument, LiveHandle, LiveScope, Liveness, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderId, ProviderSnapshot, ProviderState, Result, Scope, Seq,
-    StreamConnection, SurfaceOutcome, Timestamp, Trade,
+    BarInterval, CloseError, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
+    HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
+    ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
+    SubscribeError, SurfaceOutcome, Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -29,13 +30,12 @@ fn inst(symbol: &str) -> Instrument {
     Instrument::new(ProviderId::from_static("fake"), symbol).unwrap()
 }
 
-fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
-    MarketEvent::Bar(Bar {
+fn bar(symbol: &str, ts: i64, close: f64) -> ProviderData {
+    ProviderData::Bar(ProviderBar {
         instrument: inst(symbol),
         interval: BarInterval::OneMinute,
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
-        seq: Seq(0),
         open: Price::from_f64_round(close),
         high: Price::from_f64_round(close),
         low: Price::from_f64_round(close),
@@ -44,12 +44,11 @@ fn bar(symbol: &str, ts: i64, close: f64) -> MarketEvent {
     })
 }
 
-fn trade(symbol: &str, source_ts: i64, rx_ts: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+fn trade(symbol: &str, source_ts: i64, rx_ts: i64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
         instrument: inst(symbol),
         source_ts: Timestamp(source_ts),
         rx_ts: Timestamp(rx_ts),
-        seq: Seq(0),
         price: Price::from_f64_round(1.0),
         size: datamancer::Quantity::from_units(1),
     })
@@ -81,7 +80,7 @@ fn auth_snap(snap: &datamancer_core::SystemSnapshot, symbol: &str) -> Authoritat
 
 struct ServingProvider {
     id: ProviderId,
-    data: Vec<MarketEvent>,
+    data: Vec<ProviderData>,
 }
 
 #[async_trait]
@@ -92,19 +91,19 @@ impl Provider for ServingProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         for ev in &self.data {
-            let ts = match ev {
-                MarketEvent::Bar(b) => b.source_ts.0,
-                _ => continue,
-            };
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -136,13 +135,18 @@ async fn drain_historical(session: &datamancer::Session) {
 struct NoopLive;
 #[async_trait]
 impl LiveHandle for NoopLive {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for NoopLive {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         Ok(())
     }
 }
@@ -185,7 +189,7 @@ async fn provider_accounting_counts_fetches() {
 
 struct GatedProvider {
     id: ProviderId,
-    data: Vec<MarketEvent>,
+    data: Vec<ProviderData>,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
 }
@@ -198,13 +202,16 @@ impl Provider for GatedProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.started.notify_one();
         let mut rx = self.release.clone();
@@ -212,10 +219,7 @@ impl Provider for GatedProvider {
             rx.changed().await.ok();
         }
         for ev in &self.data {
-            let ts = match ev {
-                MarketEvent::Bar(b) => b.source_ts.0,
-                _ => continue,
-            };
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -300,7 +304,7 @@ async fn provider_accounting_counts_coalesced_fetches() {
 
 #[derive(Default)]
 struct Shared {
-    sinks: HashMap<String, mpsc::Sender<MarketEvent>>,
+    sinks: HashMap<String, mpsc::Sender<ProviderEvent>>,
 }
 
 struct LiveProvider {
@@ -324,11 +328,15 @@ struct FetchGate {
 }
 
 impl LiveCtrl {
-    async fn push(&self, symbol: &str, ev: MarketEvent) {
+    async fn push(&self, symbol: &str, ev: ProviderEvent) {
         let sink = self.shared.lock().await.sinks.get(symbol).cloned();
         if let Some(sink) = sink {
             sink.send(ev).await.expect("live sink closed");
         }
+    }
+
+    async fn push_data(&self, symbol: &str, data: ProviderData) {
+        self.push(symbol, ProviderEvent::Data(data)).await;
     }
 
     /// Whether `symbol` is still subscribed upstream (removed by `unsubscribe`
@@ -381,18 +389,12 @@ impl Provider for LiveProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         self.live_starts.fetch_add(1, Ordering::SeqCst);
-        let _ = sink
-            .send(MarketEvent::Control(Control {
-                source_ts: Timestamp(0),
-                rx_ts: Timestamp(0),
-                seq: Seq(0),
-                kind: ControlKind::ProviderConnected {
-                    provider: self.id.clone(),
-                },
-            }))
-            .await;
+        let _ = sink.send(ProviderEvent::Connected).await;
         Ok(Box::new(LiveHandleImpl {
             shared: self.shared.clone(),
             sink,
@@ -401,7 +403,7 @@ impl Provider for LiveProvider {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         if let Some(gate) = &self.fetch_gate {
             self.fetch_started.notify_one();
@@ -416,71 +418,62 @@ impl Provider for LiveProvider {
 
 struct LiveHandleImpl {
     shared: Arc<Mutex<Shared>>,
-    sink: mpsc::Sender<MarketEvent>,
+    sink: mpsc::Sender<ProviderEvent>,
 }
 
 #[async_trait]
 impl LiveHandle for LiveHandleImpl {
-    async fn subscribe(&self, instrument: Instrument, _kind: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        let symbol = instrument.symbol().to_string();
         self.shared
             .lock()
             .await
             .sinks
-            .insert(instrument.symbol().to_string(), self.sink.clone());
-        Ok(())
-    }
-    async fn unsubscribe(&self, instrument: Instrument, _kind: EventKind) -> Result<()> {
-        self.shared.lock().await.sinks.remove(instrument.symbol());
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
-        Ok(())
+            .insert(symbol.clone(), self.sink.clone());
+        Ok(Box::new(LiveSubscriptionImpl {
+            shared: self.shared,
+            symbol,
+        }))
     }
 }
 
-fn connected(id: &str) -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(0),
-        rx_ts: Timestamp(0),
-        seq: Seq(0),
-        kind: ControlKind::ProviderConnected {
-            provider: id.parse().expect("a provider id"),
-        },
-    })
+/// The pair a [`LiveHandleImpl`] subscribed.
+struct LiveSubscriptionImpl {
+    shared: Arc<Mutex<Shared>>,
+    symbol: String,
 }
 
-fn disconnected(id: &str) -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(0),
-        rx_ts: Timestamp(0),
-        seq: Seq(0),
-        kind: ControlKind::ProviderDisconnected {
-            provider: id.parse().expect("a provider id"),
-            reason: "drop".to_string(),
-            cause: DisconnectCause::Error,
-        },
-    })
+#[async_trait]
+impl LiveSubscription for LiveSubscriptionImpl {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+        self.shared.lock().await.sinks.remove(&self.symbol);
+        Ok(())
+    }
 }
 
-fn provider_error(message: &str) -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(0),
-        rx_ts: Timestamp(0),
-        seq: Seq(0),
-        kind: ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, message),
-    })
+fn connected() -> ProviderEvent {
+    ProviderEvent::Connected
 }
 
-fn gap(symbol: &str) -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(5),
-        rx_ts: Timestamp(5),
-        seq: Seq(0),
-        kind: ControlKind::Gap {
-            instrument: inst(symbol),
-            span: GapSpan::new(Timestamp(1), Timestamp(4)),
-        },
-    })
+fn disconnected() -> ProviderEvent {
+    disconnected_with(DisconnectCause::Error, "drop")
+}
+
+/// The provider's failure of the subscription it arrives on.
+fn provider_error(message: &str) -> ProviderEvent {
+    ProviderEvent::SubscribeFailed {
+        message: message.to_string(),
+    }
+}
+
+fn gap() -> ProviderEvent {
+    ProviderEvent::Gap {
+        span: GapSpan::new(Timestamp(1), Timestamp(4)),
+    }
 }
 
 async fn next_ev(stream: &mut datamancer::EventStream) -> MarketEvent {
@@ -522,9 +515,10 @@ async fn snapshot_live_stats_reflects_events() {
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
 
-    ctrl.push("AAPL", trade("AAPL", 100, 105)).await;
-    ctrl.push("AAPL", gap("AAPL")).await;
-    ctrl.push("AAPL", trade("AAPL", 200, 207)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 100, 105)).await;
+    let before_gap = wall_now();
+    ctrl.push("AAPL", gap()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 200, 207)).await;
     drain_until_marker(&mut stream, 200).await;
 
     let snap = dm.snapshot().await.unwrap();
@@ -538,7 +532,11 @@ async fn snapshot_live_stats_reflects_events() {
     assert_eq!(a.recent_gaps.len(), 1);
     assert_eq!(a.recent_gaps[0].from_source_ts, Timestamp(1));
     assert_eq!(a.recent_gaps[0].to_source_ts, Timestamp(4));
-    assert_eq!(a.last_gap_rx_ts, Some(Timestamp(5)));
+    // The gap's receipt is the session's clock when it took the gap.
+    assert!(
+        a.last_gap_rx_ts
+            .is_some_and(|at| at >= before_gap && at <= wall_now())
+    );
     assert!(!a.backfilling);
 
     // Provider accounting saw two live data messages and one gap.
@@ -571,10 +569,10 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
     let mut stream = session.take_events().await.unwrap();
 
     // start_live already emitted one ProviderConnected (the initial connect).
-    ctrl.push("AAPL", disconnected("fake")).await;
-    ctrl.push("AAPL", connected("fake")).await; // the reconnect
+    ctrl.push("AAPL", disconnected()).await;
+    ctrl.push("AAPL", connected()).await; // the reconnect
     ctrl.push("AAPL", provider_error("boom")).await;
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
 
     let snap = dm.snapshot().await.unwrap();
@@ -605,7 +603,7 @@ async fn tearing_down_a_connected_session_releases_its_connection() {
         .await
         .unwrap();
     let mut aapl_stream = aapl.take_events().await.unwrap();
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut aapl_stream, 1).await;
     drop(aapl_stream);
     aapl.close().await.unwrap();
@@ -630,8 +628,8 @@ async fn tearing_down_a_connected_session_releases_its_connection() {
         .await
         .unwrap();
     let mut msft_stream = msft.take_events().await.unwrap();
-    ctrl.push("MSFT", disconnected("fake")).await;
-    ctrl.push("MSFT", trade("MSFT", 2, 2)).await;
+    ctrl.push("MSFT", disconnected()).await;
+    ctrl.push_data("MSFT", trade("MSFT", 2, 2)).await;
     drain_until_marker(&mut msft_stream, 2).await;
 
     let snap = dm.snapshot().await.unwrap();
@@ -675,6 +673,7 @@ async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
         .provider_arc(provider)
         .build()
         .unwrap();
+    let opened = wall_now();
     let session = dm
         .session(
             inst("AAPL"),
@@ -693,12 +692,7 @@ async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
     .await;
     let a = auth_snap(&snap, "AAPL");
     assert!(a.backfilling, "the observation must be mid-backfill");
-    assert_eq!(
-        a.connection,
-        StreamConnection::Up {
-            since: Timestamp(0)
-        }
-    );
+    assert!(up_since(a.connection) >= opened, "up since its receipt");
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.active_subscriptions, 1);
     assert_eq!(p.connection_state, datamancer::ConnectionState::Connected);
@@ -720,6 +714,7 @@ async fn connection_phase_survives_backfill_ring_eviction() {
         .resume_buffer_events(2)
         .build()
         .unwrap();
+    let opened = wall_now();
     let session = dm
         .session(
             inst("AAPL"),
@@ -732,7 +727,7 @@ async fn connection_phase_survives_backfill_ring_eviction() {
     let mut stream = session.take_events().await.unwrap();
     gate.started.notified().await;
     for n in 1..=3 {
-        ctrl.push("AAPL", trade("AAPL", n, n)).await;
+        ctrl.push_data("AAPL", trade("AAPL", n, n)).await;
     }
     gate.release.send(true).unwrap();
 
@@ -751,12 +746,7 @@ async fn connection_phase_survives_backfill_ring_eviction() {
     assert!(evicted, "the ring must have evicted (a Gap at the seam)");
 
     let snap = dm.snapshot().await.unwrap();
-    assert_eq!(
-        auth_snap(&snap, "AAPL").connection,
-        StreamConnection::Up {
-            since: Timestamp(0)
-        }
-    );
+    assert!(up_since(auth_snap(&snap, "AAPL").connection) >= opened);
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.connection_state, datamancer::ConnectionState::Connected);
     assert_eq!(p.reconnects, 0);
@@ -781,50 +771,40 @@ async fn duplicate_connect_is_not_a_transition() {
         .await
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
+    ctrl.push_data("AAPL", trade("AAPL", 0, 0)).await;
+    drain_until_marker(&mut stream, 0).await;
+    let first = up_since(auth_snap(&dm.snapshot().await.unwrap(), "AAPL").connection);
 
-    // A second ProviderConnected while already Up (start_live's was at rx 0):
+    // A second ProviderConnected while already Up (after start_live's):
     // no phase change, `since` keeps the original connect, no reconnect.
-    ctrl.push("AAPL", received_at(connected("fake"), 50)).await;
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
     let snap = dm.snapshot().await.unwrap();
     assert_eq!(
         auth_snap(&snap, "AAPL").connection,
-        StreamConnection::Up {
-            since: Timestamp(0)
-        }
+        StreamConnection::Up { since: first }
     );
     assert_eq!(provider_snap(&snap, "fake").reconnects, 0);
 
     // A real drop and reconnect is one transition each.
-    ctrl.push("AAPL", received_at(disconnected("fake"), 60))
-        .await;
-    ctrl.push("AAPL", received_at(connected("fake"), 70)).await;
-    ctrl.push("AAPL", trade("AAPL", 2, 2)).await;
+    ctrl.push("AAPL", disconnected()).await;
+    let before_reconnect = wall_now();
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 2, 2)).await;
     drain_until_marker(&mut stream, 2).await;
     let snap = dm.snapshot().await.unwrap();
-    assert_eq!(
-        auth_snap(&snap, "AAPL").connection,
-        StreamConnection::Up {
-            since: Timestamp(70)
-        }
-    );
+    assert!(up_since(auth_snap(&snap, "AAPL").connection) >= before_reconnect);
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.reconnects, 1);
     assert_eq!(p.connection_state, datamancer::ConnectionState::Connected);
 }
 
-fn disconnected_with(id: &str, cause: DisconnectCause, reason: &str) -> MarketEvent {
-    MarketEvent::Control(Control {
-        source_ts: Timestamp(0),
-        rx_ts: Timestamp(0),
-        seq: Seq(0),
-        kind: ControlKind::ProviderDisconnected {
-            provider: id.parse().expect("a provider id"),
-            reason: reason.to_string(),
-            cause,
-        },
-    })
+fn disconnected_with(cause: DisconnectCause, reason: &str) -> ProviderEvent {
+    ProviderEvent::Disconnected {
+        reason: reason.to_string(),
+        cause,
+    }
 }
 
 #[tokio::test]
@@ -848,10 +828,10 @@ async fn rejected_credentials_outlive_the_last_subscription() {
     let mut stream = session.take_events().await.unwrap();
     ctrl.push(
         "AAPL",
-        disconnected_with("fake", DisconnectCause::Unauthenticated, "auth rejected"),
+        disconnected_with(DisconnectCause::Unauthenticated, "auth rejected"),
     )
     .await;
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
     let snap = dm.snapshot().await.unwrap();
     let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
@@ -895,26 +875,22 @@ async fn disabled_drop_leaves_the_stream_quiet_not_stale() {
         .await
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
+    let before_drop = wall_now();
     ctrl.push(
         "AAPL",
-        received_at(
-            disconnected_with("fake", DisconnectCause::Disabled, "provider disabled"),
-            50,
-        ),
+        disconnected_with(DisconnectCause::Disabled, "provider disabled"),
     )
     .await;
-    ctrl.push("AAPL", trade("AAPL", 2, 2)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 2, 2)).await;
     drain_until_marker(&mut stream, 2).await;
 
     let snap = dm.snapshot().await.unwrap();
-    assert_eq!(
+    let dropped = down_since(
         auth_snap(&snap, "AAPL").connection,
-        StreamConnection::Down {
-            since: Timestamp(50),
-            cause: DisconnectCause::Disabled,
-        }
+        DisconnectCause::Disabled,
     );
+    assert!(dropped >= before_drop);
     let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
     assert_eq!(
         view.streams[0].liveness,
@@ -923,30 +899,25 @@ async fn disabled_drop_leaves_the_stream_quiet_not_stale() {
         }
     );
     // The same drop with cause Error is the fault it looks like.
-    ctrl.push("AAPL", received_at(connected("fake"), 60)).await;
-    ctrl.push("AAPL", received_at(disconnected("fake"), 70))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 3, 3)).await;
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push("AAPL", disconnected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();
+    let faulted = down_since(auth_snap(&snap, "AAPL").connection, DisconnectCause::Error);
     let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-    assert_eq!(
-        view.streams[0].liveness,
-        Liveness::Stale {
-            since: Timestamp(70)
-        }
-    );
+    assert_eq!(view.streams[0].liveness, Liveness::Stale { since: faulted });
 }
 
 /// A provider whose live handle refuses every subscribe with `error()`, the
 /// shape of a streaming task parked for want of credentials (or disabled):
 /// the open fails before any controller exists.
 struct RefusingProvider {
-    error: fn() -> datamancer::Error,
+    error: fn() -> SubscribeError,
 }
 
 struct RefusingLive {
-    error: fn() -> datamancer::Error,
+    error: fn() -> SubscribeError,
 }
 
 #[async_trait]
@@ -957,13 +928,16 @@ impl Provider for RefusingProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(RefusingLive { error: self.error }))
     }
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -971,18 +945,23 @@ impl Provider for RefusingProvider {
 
 #[async_trait]
 impl LiveHandle for RefusingLive {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
         Err((self.error)())
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for RefusingLive {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         Ok(())
     }
 }
 
-async fn open_fails(error: fn() -> datamancer::Error) -> datamancer_core::SystemSnapshot {
+async fn open_fails(error: fn() -> SubscribeError) -> datamancer_core::SystemSnapshot {
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(RefusingProvider { error }))
         .build()
@@ -997,7 +976,12 @@ async fn open_fails(error: fn() -> datamancer::Error) -> datamancer_core::System
         .await;
     match opened {
         Ok(_) => panic!("the open must fail"),
-        Err(err) => assert_eq!(err.to_string(), error().to_string()),
+        Err(err) => assert_eq!(
+            err.to_string(),
+            error()
+                .into_error(&inst("AAPL"), EventKind::Trade)
+                .to_string()
+        ),
     }
     dm.snapshot().await.unwrap()
 }
@@ -1005,8 +989,7 @@ async fn open_fails(error: fn() -> datamancer::Error) -> datamancer_core::System
 #[tokio::test]
 async fn open_refused_for_want_of_credentials_reads_unauthenticated() {
     // No controller, no substream: the failed open itself is the evidence.
-    let snap = open_fails(|| datamancer::Error::Unauthenticated {
-        provider: ProviderId::from_static("fake"),
+    let snap = open_fails(|| SubscribeError::Unauthenticated {
         message: "waiting for credentials".to_string(),
     })
     .await;
@@ -1039,8 +1022,7 @@ async fn open_refused_for_want_of_credentials_reads_unauthenticated() {
 async fn open_refused_for_another_reason_reads_idle_with_detail() {
     // A non-credential refusal (a disabled park, a transport fault) is kept
     // as detail; with nothing requested the provider reads Idle.
-    let snap = open_fails(|| datamancer::Error::Provider {
-        provider: ProviderId::from_static("fake"),
+    let snap = open_fails(|| SubscribeError::Provider {
         message: "provider disabled".to_string(),
     })
     .await;
@@ -1059,54 +1041,63 @@ async fn open_refused_for_another_reason_reads_idle_with_detail() {
 }
 
 /// A provider whose live handle accepts every subscribe and refuses every
-/// unsubscribe with `error()`; `closed` is notified once the handle is
-/// closed, which teardown does after the unsubscribe.
+/// close with `error()`; `closed` is notified as the subscription is
+/// closed, before the refusal.
 #[derive(Clone)]
-struct RefusesUnsubscribe {
-    error: fn() -> datamancer::Error,
+struct RefusesClose {
+    error: fn() -> CloseError,
     closed: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl Provider for RefusesUnsubscribe {
+impl Provider for RefusesClose {
     fn id(&self) -> ProviderId {
         ProviderId::from_static("fake")
     }
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(self.clone()))
     }
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
 }
 
 #[async_trait]
-impl LiveHandle for RefusesUnsubscribe {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Err((self.error)())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
-        self.closed.notify_one();
-        Ok(())
+impl LiveHandle for RefusesClose {
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
 }
 
-/// Open a live AAPL trade session on a provider refusing its unsubscribe with
-/// `error()`, close it, and snapshot once its teardown has closed the handle.
-async fn teardown_refused(error: fn() -> datamancer::Error) -> datamancer_core::SystemSnapshot {
+#[async_trait]
+impl LiveSubscription for RefusesClose {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+        self.closed.notify_one();
+        Err((self.error)())
+    }
+}
+
+/// Open a live AAPL trade session on a provider refusing its close with
+/// `error()`, close it, and snapshot once its teardown has closed the
+/// subscription.
+async fn teardown_refused(error: fn() -> CloseError) -> datamancer_core::SystemSnapshot {
     let closed = Arc::new(tokio::sync::Notify::new());
     let dm = Datamancer::builder()
-        .provider_arc(Arc::new(RefusesUnsubscribe {
+        .provider_arc(Arc::new(RefusesClose {
             error,
             closed: closed.clone(),
         }))
@@ -1130,8 +1121,7 @@ async fn teardown_refused(error: fn() -> datamancer::Error) -> datamancer_core::
 
 #[tokio::test]
 async fn a_teardown_unsubscribe_the_provider_refuses_records_no_error() {
-    let snap = teardown_refused(|| datamancer::Error::Provider {
-        provider: ProviderId::from_static("fake"),
+    let snap = teardown_refused(|| CloseError::Refused {
         message: "venue said no".to_string(),
     })
     .await;
@@ -1142,20 +1132,40 @@ async fn a_teardown_unsubscribe_the_provider_refuses_records_no_error() {
 
 #[tokio::test]
 async fn a_teardown_unsubscribe_refused_as_session_closed_records_nothing() {
-    let snap = teardown_refused(|| datamancer::Error::SessionClosed).await;
+    let snap = teardown_refused(|| CloseError::SessionClosed).await;
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.unsubscribes, 1);
     assert_eq!(p.last_error, None);
 }
 
 /// Stamp a control with a wall-clock receipt time.
-fn received_at(ev: MarketEvent, rx: i64) -> MarketEvent {
-    match ev {
-        MarketEvent::Control(mut c) => {
-            c.rx_ts = Timestamp(rx);
-            MarketEvent::Control(c)
-        }
-        other => other,
+/// The wall clock, which the session stamps a provider's event with at
+/// receipt.
+fn wall_now() -> Timestamp {
+    Timestamp(
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap(),
+    )
+}
+
+/// The `since` of a stream that is `Up`.
+fn up_since(connection: StreamConnection) -> Timestamp {
+    match connection {
+        StreamConnection::Up { since } => since,
+        other => panic!("expected Up, got {other:?}"),
+    }
+}
+
+/// The `since` of a stream that is `Down` for `cause`.
+fn down_since(connection: StreamConnection, cause: DisconnectCause) -> Timestamp {
+    match connection {
+        StreamConnection::Down { since, cause: c } if c == cause => since,
+        other => panic!("expected Down for {cause:?}, got {other:?}"),
     }
 }
 
@@ -1175,7 +1185,8 @@ async fn snapshot_carries_stream_connection_evidence_and_active_subscriptions() 
     assert_eq!(provider_snap(&snap, "fake").active_subscriptions, 0);
     assert_eq!(health(&snap).providers[0].state, ProviderState::Idle);
 
-    // One live substream, connected by start_live (its control has rx_ts 0).
+    // One live substream, connected by start_live.
+    let opened = wall_now();
     let session = dm
         .session(
             inst("AAPL"),
@@ -1186,30 +1197,25 @@ async fn snapshot_carries_stream_connection_evidence_and_active_subscriptions() 
         .await
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
     let snap = dm.snapshot().await.unwrap();
     assert_eq!(provider_snap(&snap, "fake").active_subscriptions, 1);
     let a = auth_snap(&snap, "AAPL");
-    assert_eq!(
-        a.connection,
-        StreamConnection::Up {
-            since: Timestamp(0)
-        }
-    );
+    let connected_at = up_since(a.connection);
+    assert!(connected_at >= opened);
 
     // A provider error is connection-scoped (a shared connection fans it out
     // to every stream): it lands on the provider as detail and leaves the
     // stream's own evidence alone, so the stream is judged on its data.
-    ctrl.push("AAPL", received_at(provider_error("boom"), 40))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 2, 2)).await;
+    ctrl.push("AAPL", provider_error("boom")).await;
+    ctrl.push_data("AAPL", trade("AAPL", 2, 2)).await;
     drain_until_marker(&mut stream, 2).await;
     let snap = dm.snapshot().await.unwrap();
     assert_eq!(
         auth_snap(&snap, "AAPL").connection,
         StreamConnection::Up {
-            since: Timestamp(0)
+            since: connected_at
         }
     );
     let view = health(&snap);
@@ -1223,26 +1229,16 @@ async fn snapshot_carries_stream_connection_evidence_and_active_subscriptions() 
     );
 
     // The substream's own connection drops: Stale since the drop.
-    ctrl.push("AAPL", received_at(disconnected("fake"), 50))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 3, 3)).await;
+    let before_drop = wall_now();
+    ctrl.push("AAPL", disconnected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();
-    assert_eq!(
-        auth_snap(&snap, "AAPL").connection,
-        StreamConnection::Down {
-            since: Timestamp(50),
-            cause: DisconnectCause::Error,
-        }
-    );
+    let dropped = down_since(auth_snap(&snap, "AAPL").connection, DisconnectCause::Error);
+    assert!(dropped >= before_drop);
     let view = health(&snap);
     assert_eq!(view.providers[0].state, ProviderState::Disconnected);
-    assert_eq!(
-        view.streams[0].liveness,
-        Liveness::Stale {
-            since: Timestamp(50)
-        }
-    );
+    assert_eq!(view.streams[0].liveness, Liveness::Stale { since: dropped });
 
     // Last subscriber leaves: nothing requested again, so Idle (not the
     // Disconnected the aggregate still reports).
@@ -1334,7 +1330,7 @@ async fn snapshot_does_not_block_under_load() {
     // Push events continuously in the background.
     let pump = tokio::spawn(async move {
         for ts in 0..500 {
-            ctrl.push("AAPL", trade("AAPL", ts, ts)).await;
+            ctrl.push_data("AAPL", trade("AAPL", ts, ts)).await;
         }
     });
 
@@ -1367,13 +1363,16 @@ impl Provider for DisabledProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -1425,13 +1424,16 @@ impl Provider for GatedBackfillProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.started.notify_one();
         let mut rx = self.release.clone();
@@ -1529,13 +1531,16 @@ impl Provider for FlakyHistoryProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(datamancer::Error::Provider {
@@ -1665,9 +1670,8 @@ async fn live_surface_follows_the_connect_evidence() {
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
 
-    // The accepted subscribe: live Ok, history Unknown. The fake's own connect
-    // (rx 0) is older than that and leaves it alone.
-    ctrl.push("AAPL", trade("AAPL", 1, 1)).await;
+    // The accepted subscribe: live Ok, history Unknown.
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
     drain_until_marker(&mut stream, 1).await;
     let s = surfaces_of(&dm.snapshot().await.unwrap());
     assert!(
@@ -1676,26 +1680,21 @@ async fn live_surface_follows_the_connect_evidence() {
     );
     assert_eq!(s.history, SurfaceOutcome::Unknown);
     // Controls received from here on are newer than the subscribe.
-    let base = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    )
-    .unwrap();
+    let base = wall_now();
 
     // A fault disconnect: Failing with the reason, stamped at receipt.
-    ctrl.push("AAPL", received_at(disconnected("fake"), base + 50))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 2, 2)).await;
+    ctrl.push("AAPL", disconnected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 2, 2)).await;
     drain_until_marker(&mut stream, 2).await;
-    let dropped = SurfaceOutcome::failing(Timestamp(base + 50), "drop");
-    assert_eq!(surfaces_of(&dm.snapshot().await.unwrap()).live, dropped);
+    let dropped = surfaces_of(&dm.snapshot().await.unwrap()).live;
+    assert!(
+        matches!(&dropped, SurfaceOutcome::Failing { at, error, .. } if *at >= base && error == "drop"),
+        "{dropped:?}"
+    );
 
     // A provider error frame is detail, not live-surface evidence.
-    ctrl.push("AAPL", received_at(provider_error("boom"), base + 60))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 3, 3)).await;
+    ctrl.push("AAPL", provider_error("boom")).await;
+    ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();
     assert_eq!(surfaces_of(&snap).live, dropped);
@@ -1705,12 +1704,15 @@ async fn live_surface_follows_the_connect_evidence() {
     );
 
     // The reconnect clears it.
-    ctrl.push("AAPL", received_at(connected("fake"), base + 70))
-        .await;
-    ctrl.push("AAPL", trade("AAPL", 4, 4)).await;
+    let before_reconnect = wall_now();
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 4, 4)).await;
     drain_until_marker(&mut stream, 4).await;
     let s = surfaces_of(&dm.snapshot().await.unwrap());
-    assert_eq!(s.live, SurfaceOutcome::ok(Timestamp(base + 70)));
+    assert!(
+        matches!(s.live, SurfaceOutcome::Ok { at, .. } if at >= before_reconnect),
+        "{s:?}"
+    );
     assert_eq!(s.history, SurfaceOutcome::Unknown);
 }
 
@@ -1721,19 +1723,23 @@ struct PickyLive;
 
 #[async_trait]
 impl LiveHandle for PickyLive {
-    async fn subscribe(&self, instrument: Instrument, _kind: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
         if instrument.symbol() == "BAD" {
-            return Err(datamancer::Error::Provider {
-                provider: ProviderId::from_static("fake"),
+            return Err(SubscribeError::Provider {
                 message: "symbol rejected".to_string(),
             });
         }
-        Ok(())
+        Ok(self)
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for PickyLive {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         Ok(())
     }
 }
@@ -1746,13 +1752,16 @@ impl Provider for PickyLiveProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(PickyLive))
     }
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }

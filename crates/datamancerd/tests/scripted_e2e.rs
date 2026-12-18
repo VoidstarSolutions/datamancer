@@ -224,8 +224,8 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
         );
         assert_eq!(*seq, i as u64, "history seq: {trades:?}");
     }
-    // Then the live prints, in arrival order, seq continuing after the one
-    // slot the provider's `ProviderConnected` takes.
+    // Then the live prints, in arrival order, seq continuing after the two
+    // slots the provider's `ProviderConnected` and its acknowledgement take.
     let live = &trades[5..];
     assert!(
         live[0].0 >= 100.0,
@@ -241,8 +241,8 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
             "live {i} ts before subscribe: {trades:?}"
         );
         // Slot 5 is the provider's `ProviderConnected`, which the data plane
-        // does not carry.
-        assert_eq!(*seq, 6 + i as u64, "live seq: {trades:?}");
+        // does not carry; slot 6 its `SubscriptionChanged` acknowledgement.
+        assert_eq!(*seq, 7 + i as u64, "live seq: {trades:?}");
     }
     assert!(
         live[0].1 < history_seen_at,
@@ -332,7 +332,8 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
         "the live edge is fixed before the reply: edge {edge}, reply {replied_at}"
     );
     // Every live print is at or after the edge, in order; slot 3 is the
-    // provider's `ProviderConnected`, which the data plane does not carry.
+    // provider's `ProviderConnected`, which the data plane does not carry,
+    // and slot 4 its `SubscriptionChanged` acknowledgement.
     let live = &trades[3..];
     for (i, (price, ts, seq)) in live.iter().enumerate() {
         assert!(
@@ -343,7 +344,7 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
             *ts >= edge,
             "live {i} ts before the edge {edge}: {trades:?}"
         );
-        assert_eq!(*seq, 4 + i as u64, "live seq: {trades:?}");
+        assert_eq!(*seq, 5 + i as u64, "live seq: {trades:?}");
     }
     drop((subscriber, conn, node));
 }
@@ -1132,8 +1133,9 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         Subscribed::joined(backfill).with_backfill_in_flight()
     );
 
-    // Slot 3 is the provider's `ProviderConnected`, which WS does not carry.
-    for (seq, price) in [(0, 1.0), (1, 2.0), (2, 3.0), (4, 100.0)] {
+    // Slot 3 is the provider's `ProviderConnected`, which WS does not carry;
+    // slot 4 its `SubscriptionChanged` acknowledgement, which is no trade.
+    for (seq, price) in [(0, 1.0), (1, 2.0), (2, 3.0), (5, 100.0)] {
         let trade = next_trade(&mut events).await;
         assert!((trade.price.to_f64() - price).abs() < 1e-9, "{trade:?}");
         assert_eq!(trade.seq.0, seq, "{trade:?}");

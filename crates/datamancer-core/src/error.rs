@@ -30,10 +30,7 @@ pub enum Error {
     #[error("this configuration requires persistence but none is configured")]
     PersistenceRequired,
 
-    /// The session has already been closed, or, from
-    /// [`LiveHandle::unsubscribe`](crate::LiveHandle::unsubscribe) or
-    /// [`LiveHandle::close`](crate::LiveHandle::close), the handle or its
-    /// provider has.
+    /// The session has already been closed.
     #[error("session closed")]
     SessionClosed,
 
@@ -54,16 +51,6 @@ pub enum Error {
         kind: crate::EventKind,
         /// What the held subscription opened.
         held: crate::Subscribed,
-    },
-    /// A [`LiveHandle`](crate::LiveHandle) carries one pair, and this one
-    /// already carries `(instrument, kind)`; the subscribe asked it for
-    /// another. The handle is unchanged.
-    #[error("live handle already carries {kind} on {instrument}")]
-    HandleInUse {
-        /// The instrument of the pair the handle carries.
-        instrument: crate::Instrument,
-        /// The kind of the pair the handle carries.
-        kind: crate::EventKind,
     },
     /// A client session holds `(instrument, kind)` with a scope or
     /// persistence other than the one asked for. The held subscription is
@@ -207,10 +194,194 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+/// Why [`Provider::start_live`](crate::Provider::start_live) started no live
+/// session. Each variant says what its caller may do, so which one a provider
+/// returns matters. Each is one of [`SubscribeError`]'s, and a caller widens
+/// it as a [`SubscribeError`]: its `From` impl maps each to its namesake there,
+/// and [`SubscribeError::into_error`] to its namesake in [`Error`](enum@Error).
+///
+/// It names no provider: its caller reached the provider that returned it,
+/// and names that provider when it widens it into an [`Error`](enum@Error).
+#[non_exhaustive]
+#[derive(Debug, Clone, Error)]
+pub enum StartError {
+    /// The provider refuses to start for good: as it is now it will refuse
+    /// again.
+    #[error("refused: {message}")]
+    ProviderRefused {
+        /// Provider-defined detail.
+        message: String,
+    },
+    /// A fault a retry may clear.
+    #[error("{message}")]
+    Provider {
+        /// Provider-defined detail.
+        message: String,
+    },
+    /// The provider has no usable credentials.
+    #[error("unauthenticated: {message}")]
+    Unauthenticated {
+        /// Provider-defined detail: which credentials are missing or why
+        /// they were rejected.
+        message: String,
+    },
+    /// The provider is disabled.
+    #[error("disabled")]
+    ProviderDisabled,
+}
+
+impl From<StartError> for SubscribeError {
+    fn from(error: StartError) -> Self {
+        match error {
+            StartError::ProviderRefused { message } => Self::ProviderRefused { message },
+            StartError::Provider { message } => Self::Provider { message },
+            StartError::Unauthenticated { message } => Self::Unauthenticated { message },
+            StartError::ProviderDisabled => Self::ProviderDisabled,
+        }
+    }
+}
+
+/// Why [`LiveHandle::subscribe`](crate::LiveHandle::subscribe) refused a
+/// pair. Each variant says what its caller may do, so which one a provider
+/// returns matters; [`into_error`](Self::into_error) maps each to its
+/// namesake in [`Error`](enum@Error).
+///
+/// It names no provider and no pair: its caller asked the provider that
+/// returned it for the pair, and names both when it widens it into an
+/// [`Error`](enum@Error).
+#[non_exhaustive]
+#[derive(Debug, Clone, Error)]
+pub enum SubscribeError {
+    /// The provider refuses the pair for good, such as a symbol it does not
+    /// list.
+    #[error("refused: {message}")]
+    ProviderRefused {
+        /// Provider-defined detail.
+        message: String,
+    },
+    /// A fault a retry may clear, the provider behind the handle having
+    /// already gone among them.
+    #[error("{message}")]
+    Provider {
+        /// Provider-defined detail.
+        message: String,
+    },
+    /// The provider has no usable credentials.
+    #[error("unauthenticated: {message}")]
+    Unauthenticated {
+        /// Provider-defined detail: which credentials are missing or why
+        /// they were rejected.
+        message: String,
+    },
+    /// The provider is disabled.
+    #[error("disabled")]
+    ProviderDisabled,
+    /// The provider does not serve the pair's kind live: the answer to a
+    /// kind its [`Provider::supports`](crate::Provider::supports) answered
+    /// `false` for [`Surface::Live`](crate::Surface::Live). A caller that asks
+    /// `supports` first never gets one from a provider that keeps its promise.
+    /// Its [`Error`](enum@Error) namesake names the pair and the live surface.
+    #[error("not served on the live surface for this event kind")]
+    UnsupportedEventKind,
+}
+
+impl SubscribeError {
+    /// The [`Error`](enum@Error) namesake of this refusal of the subscribe of
+    /// `(instrument, kind)`, naming the provider `instrument` names, which
+    /// returned it.
+    #[must_use]
+    pub fn into_error(self, instrument: &crate::Instrument, kind: crate::EventKind) -> Error {
+        let provider = instrument.provider().clone();
+        match self {
+            Self::ProviderRefused { message } => Error::ProviderRefused { provider, message },
+            Self::Provider { message } => Error::Provider { provider, message },
+            Self::Unauthenticated { message } => Error::Unauthenticated { provider, message },
+            Self::ProviderDisabled => Error::ProviderDisabled { provider },
+            Self::UnsupportedEventKind => Error::UnsupportedEventKind {
+                kind,
+                instrument: instrument.clone(),
+                surface: crate::Surface::Live,
+            },
+        }
+    }
+}
+
+/// Why [`LiveSubscription::close`](crate::LiveSubscription::close) did not
+/// end a pair.
+///
+/// A close is a release: either way the caller owes nothing more, so this
+/// error is informational and has no [`Error`](enum@Error) namesake. It names
+/// no provider: its caller reached the provider that returned it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Error)]
+pub enum CloseError {
+    /// The subscription or its provider has already closed and holds
+    /// nothing to release.
+    #[error("session closed")]
+    SessionClosed,
+    /// The provider refused to end the pair, for a fault or for want of
+    /// usable credentials alike. The pair may still be active upstream, but
+    /// its release stays with the provider, which lets it go once nobody
+    /// reads the subscription's sink: the caller owes nothing more, and
+    /// cannot retry, since the close consumed the subscription.
+    #[error("close refused: {message}")]
+    Refused {
+        /// Provider-defined detail.
+        message: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Error;
+    use super::{Error, StartError, SubscribeError};
     use crate::{BarInterval, EventKind, Instrument, ProviderId, Surface};
+
+    /// A live subscribe's unsupported kind is the live surface's, as its
+    /// text says.
+    #[test]
+    fn a_subscribes_unsupported_kind_is_the_live_surfaces() {
+        let refused = SubscribeError::UnsupportedEventKind;
+        assert_eq!(
+            refused.to_string(),
+            "not served on the live surface for this event kind"
+        );
+        let error = refused.into_error(&aapl(), EventKind::Trade);
+        assert!(
+            matches!(
+                &error,
+                Error::UnsupportedEventKind { kind: EventKind::Trade, instrument, surface: Surface::Live }
+                    if *instrument == aapl()
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A live refusal names no provider; widened, it names the one the
+    /// subscribed instrument names. A start's refusal widens as a
+    /// subscribe's.
+    #[test]
+    fn a_widened_refusal_names_the_instruments_provider() {
+        let refused = StartError::ProviderRefused {
+            message: "not listed".to_string(),
+        };
+        assert_eq!(refused.to_string(), "refused: not listed");
+        let spy = Instrument::new(ProviderId::from_static("yahoo"), "SPY").unwrap();
+        let error = SubscribeError::from(refused).into_error(&spy, EventKind::Trade);
+        assert_eq!(error.to_string(), "provider yahoo refused: not listed");
+        assert!(
+            matches!(
+                &error,
+                Error::ProviderRefused { provider, message }
+                    if provider.as_str() == "yahoo" && message == "not listed"
+            ),
+            "{error:?}"
+        );
+        let disabled = SubscribeError::ProviderDisabled.into_error(&spy, EventKind::Trade);
+        assert!(
+            matches!(&disabled, Error::ProviderDisabled { provider } if provider.as_str() == "yahoo"),
+            "{disabled:?}"
+        );
+    }
 
     fn aapl() -> Instrument {
         Instrument::new(ProviderId::from_static("alpaca"), "AAPL").unwrap()
@@ -230,10 +401,6 @@ mod tests {
                 kind,
                 held: crate::Subscribed::created(crate::LiveScope::live()),
             },
-            Error::HandleInUse {
-                instrument: aapl(),
-                kind,
-            },
             Error::NotSubscribed {
                 instrument: aapl(),
                 kind,
@@ -245,7 +412,6 @@ mod tests {
             [
                 "alpaca:AAPL is not served on the live surface for event kind bar1m",
                 "client already subscribed to bar1m on alpaca:AAPL",
-                "live handle already carries bar1m on alpaca:AAPL",
                 "client is not subscribed to bar1m on alpaca:AAPL",
             ]
         );
@@ -268,10 +434,6 @@ mod tests {
                 instrument: aapl(),
                 kind,
                 held: crate::Subscribed::created(crate::LiveScope::live()),
-            },
-            Error::HandleInUse {
-                instrument: aapl(),
-                kind,
             },
             Error::NotSubscribed {
                 instrument: aapl(),

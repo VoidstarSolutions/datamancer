@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use datamancer_core::{
     ClientSessionId, Control, ControlKind, Error, ErrorOrigin, EventKind, FanoutId, GapSpan,
-    Instrument, LiveScope, MarketEvent, ProviderId, Result, Seq, StreamConnection, Subscribed,
-    SubscriptionRef, Timestamp,
+    Instrument, LiveScope, MarketEvent, ProviderEvent, ProviderId, Result, Seq, StreamConnection,
+    SubscribeError, Subscribed, SubscriptionRef, Timestamp,
 };
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
@@ -93,6 +93,10 @@ pub(crate) struct AuthoritativeSession {
     pub(crate) stats: Arc<LiveStats>,
     registry: LiveSessionRegistry,
     key: (Instrument, EventKind),
+    /// Why the session's open failed, its live start or its subscribe, set
+    /// before its command channel closes, so a joiner that finds it closed
+    /// answers with the provider's error.
+    open_failure: std::sync::OnceLock<SubscribeError>,
 }
 
 impl AuthoritativeSession {
@@ -122,7 +126,36 @@ impl AuthoritativeSession {
             stats,
             registry,
             key,
+            open_failure: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Record that the session's open failed with `failure`, before its
+    /// command channel closes, and take the session out of its pair's slot if
+    /// it still holds it. Only the first record holds. Subscribers queued to
+    /// join it already hold the session and are told `failure`; a later opener
+    /// finds the slot empty and opens afresh.
+    pub(crate) fn record_open_failure(&self, failure: &SubscribeError) {
+        let _ = self.open_failure.set(failure.clone());
+        let mut map = self
+            .registry
+            .lock()
+            .expect("live-session registry mutex poisoned");
+        if map
+            .get(&self.key)
+            .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            map.remove(&self.key);
+        }
+    }
+
+    /// The error the session's open failed with, for a joiner that found it
+    /// closed; `None` if it opened, or has not failed yet.
+    pub(crate) fn open_failure(&self) -> Option<Error> {
+        self.open_failure
+            .get()
+            .cloned()
+            .map(|failure| failure.into_error(&self.instrument, self.kind))
     }
 
     /// Allocate a fresh subscriber id. Used to pre-seed the opener into the
@@ -511,7 +544,7 @@ impl LiveStats {
         self.backfilling.store(active, Ordering::Relaxed);
     }
 
-    /// Record a provider connect/disconnect control **at receipt** and report
+    /// Record a provider connect/disconnect **at receipt** (`at`) and report
     /// the phase transition it caused. This is the one record of the
     /// substream's connection; the provider's state is derived from it at
     /// snapshot time, so there is no parallel counter to drift.
@@ -521,35 +554,30 @@ impl LiveStats {
     /// already `Up` is a duplicate and changes nothing. A disconnect while
     /// already `Down` keeps `since` (the outage start) and adopts the newer
     /// `cause`, so a connect failure reclassified as an auth rejection shows
-    /// as one without restarting the clock. Other controls are not connection
+    /// as one without restarting the clock. Other events are not connection
     /// evidence and return [`ConnectionChange::None`].
-    pub(crate) fn record_connection(&self, c: &Control) -> ConnectionChange {
+    pub(crate) fn record_connection(&self, ev: &ProviderEvent, at: Timestamp) -> ConnectionChange {
         let Ok(mut slot) = self.connection.lock() else {
             return ConnectionChange::None;
         };
-        match (&c.kind, *slot) {
-            (ControlKind::ProviderConnected { .. }, StreamConnection::Up { .. }) => {
-                ConnectionChange::None
-            }
-            (ControlKind::ProviderConnected { .. }, previous) => {
-                *slot = StreamConnection::Up { since: c.rx_ts };
+        match (ev, *slot) {
+            (ProviderEvent::Connected, StreamConnection::Up { .. }) => ConnectionChange::None,
+            (ProviderEvent::Connected, previous) => {
+                *slot = StreamConnection::Up { since: at };
                 ConnectionChange::Connected {
                     reconnect: matches!(previous, StreamConnection::Down { .. }),
                 }
             }
-            (
-                ControlKind::ProviderDisconnected { cause, .. },
-                StreamConnection::Down { since, .. },
-            ) => {
+            (ProviderEvent::Disconnected { cause, .. }, StreamConnection::Down { since, .. }) => {
                 *slot = StreamConnection::Down {
                     since,
                     cause: *cause,
                 };
                 ConnectionChange::None
             }
-            (ControlKind::ProviderDisconnected { cause, .. }, _) => {
+            (ProviderEvent::Disconnected { cause, .. }, _) => {
                 *slot = StreamConnection::Down {
-                    since: c.rx_ts,
+                    since: at,
                     cause: *cause,
                 };
                 ConnectionChange::Disconnected
@@ -992,14 +1020,18 @@ pub(crate) struct FanOut {
     pacers_changed: Arc<Notify>,
     /// Some referrer had room when the replay's current wait began.
     room_at_wait: bool,
-    /// Last per-symbol `SubscriptionChanged { active: true }` (a real,
-    /// source-stamped event), replayed to each new subscriber so a late join
-    /// sees the subscription state without a fresh provider ack.
-    last_subscription_changed: Option<MarketEvent>,
-    /// How many times [`Self::last_subscription_changed`] has been set.
+    /// The subscription's latest state (a real, source-stamped event),
+    /// replayed to each new subscriber so a late join sees the subscription
+    /// state without a fresh provider ack: the last `SubscriptionChanged` or
+    /// subscription error the provider sent, so an ack a later end or
+    /// failure overtook is not replayed. A failed history fetch's error,
+    /// fanned out by [`Self::fanout_passing`], is not the subscription's
+    /// state and never held here.
+    last_subscription_state: Option<MarketEvent>,
+    /// How many times [`Self::last_subscription_state`] has been set.
     subscription_changes: u64,
     /// Last `MarketDataState` (a real, source-stamped event), replayed to
-    /// each new subscriber with [`Self::last_subscription_changed`], in
+    /// each new subscriber with [`Self::last_subscription_state`], in
     /// `seq` order, so a late join sees the pair's data state too.
     last_data_state: Option<MarketEvent>,
     /// How many times [`Self::last_data_state`] has been set.
@@ -1022,7 +1054,7 @@ impl FanOut {
             subscribers: HashMap::new(),
             pacers_changed: Arc::new(Notify::new()),
             room_at_wait: false,
-            last_subscription_changed: None,
+            last_subscription_state: None,
             subscription_changes: 0,
             last_data_state: None,
             data_state_changes: 0,
@@ -1048,7 +1080,7 @@ impl FanOut {
             &sender,
             [
                 self.last_data_state.as_ref(),
-                self.last_subscription_changed.as_ref(),
+                self.last_subscription_state.as_ref(),
             ],
         );
         self.subscribers.insert(
@@ -1079,7 +1111,7 @@ impl FanOut {
                     self.last_data_state
                         .as_ref()
                         .filter(|_| referrer.data_state_changes != self.data_state_changes),
-                    self.last_subscription_changed
+                    self.last_subscription_state
                         .as_ref()
                         .filter(|_| referrer.subscription_changes != self.subscription_changes),
                     self.last_connection
@@ -1241,14 +1273,19 @@ impl FanOut {
         self.subscribers.len()
     }
 
-    /// Deliver one fully-stamped event to every referrer. Caches a
-    /// `SubscriptionChanged { active: true }` and a `MarketDataState` for
-    /// late-join replay. Removes any referrer whose channel has closed.
+    /// Deliver one fully-stamped event to every referrer. Caches the
+    /// subscription's state (see [`Self::last_subscription_state`]), a
+    /// `MarketDataState` and a connection control for late-join replay.
+    /// Removes any referrer whose channel has closed.
     pub(crate) fn fanout(&mut self, ev: &MarketEvent) {
         if let MarketEvent::Control(Control { kind, .. }) = ev {
             let cache = match kind {
-                ControlKind::SubscriptionChanged { active: true, .. } => Some((
-                    &mut self.last_subscription_changed,
+                ControlKind::SubscriptionChanged { .. }
+                | ControlKind::ProviderError {
+                    origin: ErrorOrigin::Subscription,
+                    ..
+                } => Some((
+                    &mut self.last_subscription_state,
                     &mut self.subscription_changes,
                 )),
                 ControlKind::MarketDataState { .. } => {
@@ -1265,6 +1302,14 @@ impl FanOut {
                 *changes += 1;
             }
         }
+        self.fanout_passing(ev);
+    }
+
+    /// Deliver one fully-stamped event to every referrer, like
+    /// [`Self::fanout`], without caching it for late-join replay: for an
+    /// event that is no state of the subscription, such as a failed history
+    /// fetch's error.
+    pub(crate) fn fanout_passing(&mut self, ev: &MarketEvent) {
         let mut dead: Vec<SubscriberId> = Vec::new();
         for (id, r) in &mut self.subscribers {
             if r.awaits_seed {
@@ -2327,6 +2372,15 @@ impl ClientSession {
     ///   succeed later.
     /// - [`Error::ProviderRefused`] — the provider refused the subscribe for
     ///   good.
+    ///
+    ///   A subscribe that joins a session whose own open then fails is told
+    ///   that open's error. A provider's subscribe refusal arrives as it is,
+    ///   any [`SubscribeError`] variant, so a joiner not checked for
+    ///   [`Error::UnsupportedEventKind`] may still be told it by the
+    ///   provider. A failed live start arrives as
+    ///   [`Error::Unauthenticated`], [`Error::ProviderDisabled`],
+    ///   [`Error::ProviderRefused`] or [`Error::Provider`] as it is, and any
+    ///   other as [`Error::Provider`] with its text.
     /// - [`Error::TeardownPending`] — the pair's previous session was still
     ///   tearing down after [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT); a
     ///   retry is safe.

@@ -217,7 +217,12 @@ impl YahooClient {
         );
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(TIMEOUT)
+            .timeout(TIMEOUT);
+        // Tests ask only local servers, and reading the system's proxy
+        // settings costs seconds the first time a process does it on macOS.
+        #[cfg(test)]
+        let http = http.no_proxy();
+        let http = http
             .build()
             .expect("the HTTP client builds with a static configuration");
         Self {

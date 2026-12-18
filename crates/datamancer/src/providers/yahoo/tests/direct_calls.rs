@@ -174,7 +174,7 @@ async fn capabilities_report_a_refusal_other_than_not_found_in_yahoos_words() {
 async fn latest_is_the_last_bar_stamped_at_its_start() {
     let script = serve_script(vec![(200, AAPL.into())]).await;
     let provider = provider_at(&script.base, 10);
-    let Some(MarketEvent::Bar(bar)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(bar)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
         panic!("a bar");
     };
     let chart = decoded(AAPL);
@@ -197,7 +197,7 @@ async fn latest_is_the_most_recent_bar_whatever_order_yahoos_rows_come_in() {
 
     let script = serve_script(vec![(200, newest_first)]).await;
     let provider = provider_at(&script.base, 10);
-    let Some(MarketEvent::Bar(bar)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(bar)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
         panic!("a bar");
     };
     assert_eq!(bar.source_ts, most_recent.start);
@@ -529,7 +529,7 @@ async fn a_disabled_provider_refuses_its_calls() {
     let handle = provider.start_live(sink).await.unwrap();
     assert!(matches!(
         handle.subscribe(aapl(), DAILY).await,
-        Err(Error::ProviderDisabled { .. })
+        Err(SubscribeError::ProviderDisabled)
     ));
 }
 
@@ -549,7 +549,7 @@ async fn crypto_bars_come_through_with_no_volume() {
     );
     let btc = btc();
 
-    let Some(MarketEvent::Bar(latest)) = provider.latest(&btc, DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(latest)) = provider.latest(&btc, DAILY).await.unwrap() else {
         panic!("a bar");
     };
     assert_eq!(latest.volume, Quantity::ZERO);
@@ -660,7 +660,7 @@ async fn a_symbol_in_yahoos_own_spelling_is_served() {
     for instrument in [aapl(), btc()] {
         let latest = provider.latest(&instrument, DAILY).await;
         assert!(
-            matches!(&latest, Ok(Some(MarketEvent::Bar(bar))) if bar.instrument == instrument),
+            matches!(&latest, Ok(Some(ProviderData::Bar(bar))) if bar.instrument == instrument),
             "{instrument}: {latest:?}"
         );
         next_turn().await;

@@ -10,12 +10,13 @@
 //!
 //! Alpaca's crypto websocket allows only one concurrent connection per
 //! key pair. Calling [`Provider::start_live`] multiple times on the
-//! same provider therefore must not open multiple sockets. This provider
-//! lazily spawns a single hub task on first `start_live`; every subsequent
-//! `start_live` returns a [`LiveHandle`] that talks to that hub via a
-//! command channel. The hub maintains the upstream socket, applies the
-//! aggregate subscription set to it, and routes incoming events to the
-//! correct per-session sink based on `(instrument, kind)`.
+//! same provider therefore must not open multiple sockets. Each
+//! `start_live` returns a [`LiveHandle`] that talks to one shared hub task
+//! via a command channel; the hub is spawned lazily, by the first subscribe
+//! to a crypto pair, so a subscribe the provider refuses opens no socket.
+//! The hub maintains the upstream socket, applies the aggregate
+//! subscription set to it, and routes incoming events to the correct
+//! per-session sink based on `(instrument, kind)`.
 //!
 //! The session-registry rule (at most one live session per pair) makes the
 //! routing unambiguous: each `(instrument, kind)` key maps to exactly one
@@ -33,12 +34,14 @@
 //! credentials and which are transient is the `Classify` impl's to say, in
 //! `alpaca_common`.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use datamancer_core::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Error, EventKind, HistoryRequest,
-    Instrument, InstrumentCapabilities, InstrumentMetadata, LiveHandle, MarketDataState,
-    MarketEvent, OrderType, Price, Provider, ProviderId, Quantity, Quote, Result, Seq, Surface,
-    TimeInForce, Timestamp, Trade,
+    AssetClass, BarInterval, Error, EventKind, HistoryRequest, Instrument, InstrumentCapabilities,
+    InstrumentMetadata, LiveHandle, MarketDataState, OrderType, Price, Provider, ProviderBar,
+    ProviderData, ProviderEvent, ProviderId, ProviderQuote, ProviderTrade, Quantity, Result,
+    StartError, Surface, TimeInForce, Timestamp,
 };
 use oxidized_alpaca::{
     AccountType, CryptoFeed, MarketDataClient, TradingClient,
@@ -54,10 +57,11 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaStream, AlpacaSymbol, AlpacaUpstream, SymbolLists, alpaca_event_ts, instrument_from_text,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
+    SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
 use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
-use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet};
+use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
@@ -283,8 +287,8 @@ impl RestState {
 pub struct AlpacaCryptoProvider {
     cfg: AlpacaCryptoProviderConfig,
     /// The one hub task behind every live session (see the module docs);
-    /// spawned lazily on the first `start_live`.
-    hub: HubSlot<CryptoConnector>,
+    /// spawned lazily by the first well-shaped subscribe.
+    hub: Arc<HubSlot>,
     rest: std::sync::Mutex<RestState>,
 }
 
@@ -308,7 +312,7 @@ impl AlpacaCryptoProvider {
         state.rebuild(&cfg);
         let rest = std::sync::Mutex::new(state);
         Self {
-            hub: HubSlot::new(
+            hub: hub_slot(
                 CryptoConnector,
                 HubSources {
                     settings: cfg.settings.clone(),
@@ -347,11 +351,12 @@ impl Provider for AlpacaCryptoProvider {
         self.cfg.settings.current().is_some()
     }
 
-    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
+    /// Whether `kind` is served on `surface`, for any instrument: a symbol
+    /// that is not an Alpaca crypto pair is refused by the subscribe that
+    /// names it, as `ProviderRefused`.
+    fn supports(&self, _instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
         match surface {
-            Surface::Live => {
-                AlpacaSymbol::pair(instrument.symbol()).is_some() && SymbolLists::carries(kind)
-            }
+            Surface::Live => SymbolLists::carries(kind),
             // No historical surface is wired yet: `oxidized_alpaca` exposes only
             // `crypto_latest_*`, not the historical crypto trade/quote
             // endpoints, and `fetch_history` below errors unconditionally.
@@ -362,14 +367,21 @@ impl Provider for AlpacaCryptoProvider {
         }
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
-        Ok(Box::new(self.hub.attach(sink)))
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        Ok(Box::new(ShapedHandle::new(
+            Arc::clone(&self.hub),
+            sink,
+            AlpacaInstrument::pair,
+        )))
     }
 
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Err(Error::ProviderRefused {
             provider: PROVIDER_ID,
@@ -381,7 +393,7 @@ impl Provider for AlpacaCryptoProvider {
         &self,
         instrument: &Instrument,
         kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         let Some(symbol) = AlpacaSymbol::pair(instrument.symbol()) else {
             return Ok(None);
         };
@@ -450,8 +462,8 @@ struct CryptoConnector;
 impl CryptoConnector {
     /// The hub's upstream over `stream`, a connection on any venue, whose
     /// data is real-time for every pair.
-    const fn upstream<S: AlpacaStream>(stream: S) -> AlpacaUpstream<S> {
-        AlpacaUpstream::new(stream, MarketDataState::Realtime)
+    fn upstream<S: AlpacaStream>(stream: S) -> AlpacaUpstream<S> {
+        AlpacaUpstream::new(stream, MarketDataState::Realtime, PROVIDER_ID)
     }
 }
 
@@ -511,8 +523,11 @@ impl AlpacaStream for StreamingCryptoClient {
 
     async fn next_event(
         &mut self,
-    ) -> std::result::Result<Option<MarketEvent>, oxidized_alpaca::Error> {
-        self.next_message().await.map(translate_crypto_message)
+        symbols: &SymbolCache,
+    ) -> std::result::Result<Option<UpstreamEvent>, oxidized_alpaca::Error> {
+        self.next_message()
+            .await
+            .map(|msg| translate_crypto_message(msg, symbols))
     }
 
     async fn close(self) {
@@ -534,8 +549,8 @@ impl SubscriptionSet for CryptoSubscriptionList {
             && self.orderbooks.as_ref().is_none_or(Vec::is_empty)
     }
 
-    fn insert(&mut self, instrument: &Instrument, kind: EventKind) {
-        crypto_symbol_lists(self).insert(instrument, kind);
+    fn insert(&mut self, symbol: &AlpacaInstrument, kind: StreamedKind) {
+        crypto_symbol_lists(self).insert(symbol.symbol(), kind);
     }
 }
 
@@ -551,52 +566,57 @@ fn crypto_symbol_lists(list: &mut CryptoSubscriptionList) -> SymbolLists<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// Translation: oxidized_alpaca crypto -> MarketEvent
+// Translation: oxidized_alpaca crypto -> ProviderData
 // ---------------------------------------------------------------------------
 
-pub(crate) fn translate_crypto_message(msg: CryptoStreamMessage) -> Option<MarketEvent> {
+/// Translate one crypto streaming message into at most one upstream event:
+/// data naming the instrument `symbols` holds for its symbol, or a venue
+/// error for every route.
+fn translate_crypto_message(
+    msg: CryptoStreamMessage,
+    symbols: &SymbolCache,
+) -> Option<UpstreamEvent> {
     let rx = wall_clock_ts();
-    match msg {
-        CryptoStreamMessage::Trade(t) => translate_trade(&t, rx).map(MarketEvent::Trade),
-        CryptoStreamMessage::Quote(q) => translate_quote(&q, rx).map(MarketEvent::Quote),
+    let data = match msg {
+        CryptoStreamMessage::Trade(t) => translate_trade(&t, symbols, rx).map(ProviderData::Trade),
+        CryptoStreamMessage::Quote(q) => translate_quote(&q, symbols, rx).map(ProviderData::Quote),
         CryptoStreamMessage::Bar(b) | CryptoStreamMessage::UpdatedBar(b) => {
-            translate_bar(&b, BarInterval::OneMinute, rx).map(MarketEvent::Bar)
+            translate_bar(&b, BarInterval::OneMinute, symbols, rx).map(ProviderData::Bar)
         }
         CryptoStreamMessage::DailyBar(b) => {
-            translate_bar(&b, BarInterval::OneDay, rx).map(MarketEvent::Bar)
+            translate_bar(&b, BarInterval::OneDay, symbols, rx).map(ProviderData::Bar)
         }
-        CryptoStreamMessage::Error(err) => Some(MarketEvent::Control(Control {
-            source_ts: rx,
-            rx_ts: rx,
-            seq: Seq(0),
-            kind: ControlKind::fanout_error(
-                PROVIDER_ID,
-                format!("{:?}: {}", err.code, err.message),
-            ),
-        })),
+        CryptoStreamMessage::Error(err) => return Some(venue_error(&err)),
         // Subscription confirmations and orderbook updates aren't part of the
-        // canonical MarketEvent surface yet; drop them here.
+        // canonical event surface yet; drop them here.
         _ => None,
-    }
+    };
+    data.map(UpstreamEvent::Data)
 }
 
-fn translate_trade(t: &CryptoTradeEvent, rx: Timestamp) -> Option<Trade> {
-    Some(Trade {
-        instrument: instrument_from_text(&PROVIDER_ID, &t.symbol)?,
+fn translate_trade(
+    t: &CryptoTradeEvent,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderTrade> {
+    Some(ProviderTrade {
+        instrument: symbols.instrument(&t.symbol)?,
         source_ts: alpaca_event_ts(t.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_f64_round(t.size),
     })
 }
 
-fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Option<Quote> {
-    Some(Quote {
-        instrument: instrument_from_text(&PROVIDER_ID, &q.symbol)?,
+fn translate_quote(
+    q: &CryptoQuoteEvent,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderQuote> {
+    Some(ProviderQuote {
+        instrument: symbols.instrument(&q.symbol)?,
         source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
         bid_size: Quantity::from_f64_round(q.bid_size),
         ask: Price::from_f64_round(q.ask_price),
@@ -604,13 +624,17 @@ fn translate_quote(q: &CryptoQuoteEvent, rx: Timestamp) -> Option<Quote> {
     })
 }
 
-fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Option<Bar> {
-    Some(Bar {
-        instrument: instrument_from_text(&PROVIDER_ID, &b.symbol)?,
+fn translate_bar(
+    b: &CryptoBarEvent,
+    interval: BarInterval,
+    symbols: &SymbolCache,
+    rx: Timestamp,
+) -> Option<ProviderBar> {
+    Some(ProviderBar {
+        instrument: symbols.instrument(&b.symbol)?,
         interval,
         source_ts: alpaca_event_ts(b.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         open: Price::from_f64_round(b.open),
         high: Price::from_f64_round(b.high),
         low: Price::from_f64_round(b.low),
@@ -619,55 +643,61 @@ fn translate_bar(b: &CryptoBarEvent, interval: BarInterval, rx: Timestamp) -> Op
     })
 }
 
-/// Map a crypto snapshot onto the canonical event for `kind`, or `None` when the
-/// snapshot lacks that datum. `seq` is a placeholder; the controller re-stamps.
+/// Map a crypto snapshot onto the data for `kind`, or `None` when the
+/// snapshot lacks that datum.
 fn crypto_snapshot_to_event(
     snap: &CryptoSnapshot,
     instrument: &Instrument,
     kind: EventKind,
     rx: Timestamp,
-) -> Option<MarketEvent> {
+) -> Option<ProviderData> {
     match kind {
         EventKind::Trade => snap
             .latest_trade
             .as_ref()
             .and_then(|t| rest_trade_to_trade(t, instrument, rx))
-            .map(MarketEvent::Trade),
+            .map(ProviderData::Trade),
         EventKind::Quote => snap
             .latest_quote
             .as_ref()
             .and_then(|q| rest_quote_to_quote(q, instrument, rx))
-            .map(MarketEvent::Quote),
+            .map(ProviderData::Quote),
         EventKind::Bar(interval) => {
             let bar = match interval {
                 BarInterval::OneMinute => snap.minute_bar.as_ref(),
                 BarInterval::OneDay => snap.daily_bar.as_ref(),
                 _ => None,
             }?;
-            rest_bar_to_bar(bar, instrument, interval, rx).map(MarketEvent::Bar)
+            rest_bar_to_bar(bar, instrument, interval, rx).map(ProviderData::Bar)
         }
     }
 }
 
-/// Map a REST crypto trade onto the canonical [`Trade`].
-fn rest_trade_to_trade(t: &CryptoTrade, instrument: &Instrument, rx: Timestamp) -> Option<Trade> {
-    Some(Trade {
+/// Map a REST crypto trade onto a [`ProviderTrade`].
+fn rest_trade_to_trade(
+    t: &CryptoTrade,
+    instrument: &Instrument,
+    rx: Timestamp,
+) -> Option<ProviderTrade> {
+    Some(ProviderTrade {
         instrument: instrument.clone(),
         source_ts: alpaca_event_ts(t.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         price: Price::from_f64_round(t.price),
         size: Quantity::from_f64_round(t.size),
     })
 }
 
-/// Map a REST crypto quote onto the canonical [`Quote`].
-fn rest_quote_to_quote(q: &CryptoQuote, instrument: &Instrument, rx: Timestamp) -> Option<Quote> {
-    Some(Quote {
+/// Map a REST crypto quote onto a [`ProviderQuote`].
+fn rest_quote_to_quote(
+    q: &CryptoQuote,
+    instrument: &Instrument,
+    rx: Timestamp,
+) -> Option<ProviderQuote> {
+    Some(ProviderQuote {
         instrument: instrument.clone(),
         source_ts: alpaca_event_ts(q.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         bid: Price::from_f64_round(q.bid_price),
         bid_size: Quantity::from_f64_round(q.bid_size),
         ask: Price::from_f64_round(q.ask_price),
@@ -675,19 +705,18 @@ fn rest_quote_to_quote(q: &CryptoQuote, instrument: &Instrument, rx: Timestamp) 
     })
 }
 
-/// Map a REST crypto bar onto the canonical [`Bar`].
+/// Map a REST crypto bar onto a [`ProviderBar`].
 fn rest_bar_to_bar(
     b: &CryptoBar,
     instrument: &Instrument,
     interval: BarInterval,
     rx: Timestamp,
-) -> Option<Bar> {
-    Some(Bar {
+) -> Option<ProviderBar> {
+    Some(ProviderBar {
         instrument: instrument.clone(),
         interval,
         source_ts: alpaca_event_ts(b.timestamp)?,
         rx_ts: rx,
-        seq: Seq(0),
         open: Price::from_f64_round(b.open),
         high: Price::from_f64_round(b.high),
         low: Price::from_f64_round(b.low),
@@ -703,9 +732,15 @@ mod tests {
     use crate::providers::alpaca_common::tests::{
         check_applied_sets_report, check_unshaped_live_symbols_refused,
     };
-    use crate::providers::hub::tests::{fanout_ids, two_routes};
-    use crate::providers::hub::{Classify, StreamFailure, dispatch_event};
+    use crate::providers::hub::tests::{error_messages, two_routes};
+    use crate::providers::hub::{Classify, StreamFailure, route_event};
+    use datamancer_core::SubscribeError;
     use oxidized_alpaca::streaming::StreamErrorCode;
+
+    /// `msg` translated on a connection that holds no subscription.
+    fn translate(msg: CryptoStreamMessage) -> Option<UpstreamEvent> {
+        translate_crypto_message(msg, &SymbolCache::new(PROVIDER_ID))
+    }
 
     #[test]
     fn translates_crypto_trade() {
@@ -714,8 +749,8 @@ mod tests {
         // boundary it collapsed to `size: 0`; it must now survive exactly.
         let json = r#"{"T":"t","S":"BTC/USD","i":12345,"p":50050.0,"s":0.004,"tks":"B","t":"2024-01-02T15:30:00Z"}"#;
         let msg: CryptoStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_crypto_message(msg).expect("one event") {
-            MarketEvent::Trade(t) => {
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Trade(t)) => {
                 assert_eq!(t.instrument.symbol(), "BTC/USD");
                 assert_eq!(t.price, Price::from_f64_round(50050.0));
                 assert_eq!(t.size, Quantity::from_raw(4_000_000));
@@ -729,8 +764,8 @@ mod tests {
     fn translates_crypto_quote() {
         let json = r#"{"T":"q","S":"BTC/USD","bp":50000.0,"bs":1.0,"ap":50100.0,"as":2.0,"t":"2024-01-02T15:30:00Z"}"#;
         let msg: CryptoStreamMessage = serde_json::from_str(json).unwrap();
-        match translate_crypto_message(msg).expect("one event") {
-            MarketEvent::Quote(q) => {
+        match translate(msg).expect("one event") {
+            UpstreamEvent::Data(ProviderData::Quote(q)) => {
                 assert_eq!(q.instrument.symbol(), "BTC/USD");
                 assert_eq!(q.bid, Price::from_f64_round(50000.0));
                 assert_eq!(q.ask, Price::from_f64_round(50100.0));
@@ -751,24 +786,23 @@ mod tests {
             r#"{"T":"u","S":"BTC/USD","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":0.5,"vw":1.0,"n":3,"t":"2300-01-02T15:30:00Z"}"#,
         ] {
             let msg: CryptoStreamMessage = serde_json::from_str(json).unwrap();
-            assert!(translate_crypto_message(msg).is_none(), "{json}");
+            assert!(translate(msg).is_none(), "{json}");
         }
     }
 
     #[tokio::test]
-    async fn every_copy_of_a_stream_error_shares_one_distinct_id() {
-        let (routes, mut a_rx, mut b_rx) = two_routes();
+    async fn a_stream_error_reaches_every_route() {
+        let (mut routes, mut a_rx, mut b_rx) = two_routes();
         for _ in 0..2 {
             let msg: CryptoStreamMessage =
                 serde_json::from_str(r#"{"T":"error","code":400,"msg":"invalid"}"#).unwrap();
-            if let Some(ev) = translate_crypto_message(msg) {
-                dispatch_event(&routes, ev).await;
+            if let Some(ev) = translate(msg) {
+                route_event(&mut routes, ev);
             }
         }
-        let a = fanout_ids(&mut a_rx);
-        assert_eq!(a, fanout_ids(&mut b_rx));
-        assert_eq!(a.len(), 2);
-        assert_ne!(a[0], a[1]);
+        let expected = ["InvalidSyntax: invalid", "InvalidSyntax: invalid"];
+        assert_eq!(error_messages(&mut a_rx), expected);
+        assert_eq!(error_messages(&mut b_rx), expected);
     }
 
     #[test]
@@ -802,15 +836,21 @@ mod tests {
         }
     }
 
-    /// The crypto feed serves pairs only: a stock symbol is not one of its
-    /// instruments, so no kind is promised for it.
+    /// Support depends on kind and surface, never on the symbol: a stock
+    /// symbol is promised what a pair is, and refused by the subscribe that
+    /// names it (see [`check_unshaped_live_symbols_refused`]).
     #[test]
-    fn a_stock_symbol_is_not_supported() {
+    fn support_depends_on_kind_and_surface_never_on_the_symbol() {
         let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig::default());
+        let pair = provider_instrument("BTC/USD");
         let stock = provider_instrument("AAPL");
         for kind in EventKind::enumerate() {
             for surface in [Surface::Live, Surface::History] {
-                assert!(!p.supports(&stock, kind, surface), "{kind:?} on {surface}");
+                assert_eq!(
+                    p.supports(&stock, kind, surface),
+                    p.supports(&pair, kind, surface),
+                    "{kind:?} on {surface}"
+                );
             }
         }
     }
@@ -823,7 +863,7 @@ mod tests {
             credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
-        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID).await;
+        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID, "AAPL").await;
     }
 
     #[tokio::test]
@@ -925,15 +965,12 @@ mod tests {
             .subscribe(provider_instrument("BTC/USD"), EventKind::Trade)
             .await
             .expect_err("disabled provider must fail subscribes fast");
-        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
+        assert!(matches!(err, SubscribeError::ProviderDisabled), "{err:?}");
         let err = p
             .list_instruments()
             .await
             .expect_err("a disabled provider has no REST client");
         assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
-        // `start_live` already returns `Box<dyn LiveHandle>`; `close` takes
-        // `self: Box<Self>`, so call it directly on the box.
-        handle.close().await.expect("close while parked");
     }
 
     #[tokio::test]
@@ -986,7 +1023,7 @@ mod tests {
             r#"{"T":"b","S":"BTC/USD ","o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1.0,"t":"2024-01-02T15:30:00Z","n":1,"vw":1.0}"#,
         ] {
             let msg: CryptoStreamMessage = serde_json::from_str(json).expect(json);
-            assert!(translate_crypto_message(msg).is_none(), "{json}");
+            assert!(translate(msg).is_none(), "{json}");
         }
     }
 
@@ -1161,19 +1198,19 @@ mod tests {
 
         assert!(matches!(
             crypto_snapshot_to_event(&snap, &inst, EventKind::Trade, rx),
-            Some(MarketEvent::Trade(_))
+            Some(ProviderData::Trade(_))
         ));
         assert!(matches!(
             crypto_snapshot_to_event(&snap, &inst, EventKind::Quote, rx),
-            Some(MarketEvent::Quote(_))
+            Some(ProviderData::Quote(_))
         ));
         assert!(matches!(
             crypto_snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::OneMinute), rx),
-            Some(MarketEvent::Bar(_))
+            Some(ProviderData::Bar(_))
         ));
         assert!(matches!(
             crypto_snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::OneDay), rx),
-            Some(MarketEvent::Bar(_))
+            Some(ProviderData::Bar(_))
         ));
         assert!(
             crypto_snapshot_to_event(&snap, &inst, EventKind::Bar(BarInterval::FiveMinute), rx)

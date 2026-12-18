@@ -6,7 +6,7 @@ use std::time::Duration;
 use datamancer_core::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::chart::NANOS_PER_SECOND;
@@ -106,6 +106,9 @@ pub(crate) struct Script {
     pub base: String,
     /// One entry per request answered, sent once the answer is written.
     pub served: mpsc::UnboundedReceiver<Served>,
+    /// When the request the server holds was asked, from the moment its
+    /// head is read until its answer is written; `None` between requests.
+    pub in_flight: watch::Receiver<Option<tokio::time::Instant>>,
     /// Dropped with the script, which ends the blocking task that holds
     /// a paused clock's auto-advance off.
     _hold: std::sync::mpsc::Sender<()>,
@@ -134,6 +137,7 @@ pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) ->
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, served) = mpsc::unbounded_channel();
+    let (flight, in_flight) = watch::channel(None);
     let hold = hold_the_clock();
     tokio::spawn(async move {
         for n in 0.. {
@@ -143,6 +147,7 @@ pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) ->
             let (delay, status, body) = &answers[n.min(answers.len() - 1)];
             let head = read_head(&mut stream).await;
             let asked = tokio::time::Instant::now();
+            flight.send_replace(Some(asked));
             if !delay.is_zero() {
                 tokio::time::sleep(*delay).await;
             }
@@ -151,6 +156,7 @@ pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) ->
             // as served.
             let _ = try_answer(&mut stream, *status, body).await;
             let at = tokio::time::Instant::now();
+            flight.send_replace(None);
             if tx.send(Served { asked, at, head }).is_err() {
                 return;
             }
@@ -159,6 +165,7 @@ pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) ->
     Script {
         base: format!("http://127.0.0.1:{port}"),
         served,
+        in_flight,
         _hold: hold,
     }
 }

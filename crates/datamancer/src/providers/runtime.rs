@@ -8,19 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "provider-alpaca")]
 use datamancer_core::Error;
-use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
+use datamancer_core::Timestamp;
 use tokio::sync::watch;
-
-/// A control event stamped with the current wall clock.
-pub(crate) fn control_event(kind: ControlKind) -> MarketEvent {
-    let now = wall_clock_ts();
-    MarketEvent::Control(Control {
-        source_ts: now,
-        rx_ts: now,
-        seq: Seq(0),
-        kind,
-    })
-}
+#[cfg(test)]
+use tokio::task::JoinHandle;
 
 /// The wall clock as a [`Timestamp`]: nanoseconds since the Unix epoch,
 /// 0 for a clock set before it. The clock a [`Refusals`](super::Refusals)
@@ -210,9 +201,234 @@ impl<T: Clone> SettingsSource<T> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task slot
+// ---------------------------------------------------------------------------
+
+/// A provider's background task as its slot reaches it: none until the
+/// first live session, then one that takes commands. The slot holds no
+/// handle to the task itself: the task ends when its command channel
+/// closes, so how the slot holds the channel's sender, its [`Hold`] `H`,
+/// decides how long the task lives. A task that has ended (a defensive
+/// exit, a panic) is replaced by the next session that attaches.
+///
+/// The lock guards the slot's own state, so a provider holds its slot
+/// plainly and every session's `start_live` shares it.
+pub(crate) struct TaskSlot<Cmd, H: Hold<Cmd>> {
+    spawn: Box<dyn Fn(H::Rx) + Send + Sync>,
+    held: std::sync::Mutex<Option<H::Held>>,
+}
+
+/// How a [`TaskSlot`] holds its task's command sender, and so how long the
+/// task lives, with the channel that hold commands it over.
+pub(crate) trait Hold<Cmd> {
+    /// The sender a session commands the task with.
+    type Tx;
+    /// The receiver the task takes its commands from.
+    type Rx;
+    /// What the slot keeps of the sender.
+    type Held;
+
+    /// A fresh channel, and what the slot keeps of its sender.
+    fn channel() -> (Self::Tx, Self::Rx, Self::Held);
+
+    /// The sender of a task still running, from what the slot keeps of it.
+    fn live(held: &Self::Held) -> Option<Self::Tx>;
+}
+
+/// The slot holds the sender, so the task lives as long as the provider
+/// does, past its last session: the Alpaca hub, which keeps its venue
+/// connection up with no pair routed, so the next subscribe finds it
+/// connected rather than connecting and authenticating again. Its channel
+/// is bounded at 64 commands.
+#[cfg(feature = "provider-alpaca")]
+pub(crate) enum Strong {}
+
+#[cfg(feature = "provider-alpaca")]
+impl<Cmd> Hold<Cmd> for Strong {
+    type Tx = tokio::sync::mpsc::Sender<Cmd>;
+    type Rx = tokio::sync::mpsc::Receiver<Cmd>;
+    type Held = tokio::sync::mpsc::Sender<Cmd>;
+
+    fn channel() -> (Self::Tx, Self::Rx, Self::Held) {
+        /// The channel's command capacity.
+        const COMMANDS: usize = 64;
+        let (tx, rx) = tokio::sync::mpsc::channel(COMMANDS);
+        (tx.clone(), rx, tx)
+    }
+
+    fn live(held: &Self::Held) -> Option<Self::Tx> {
+        (!held.is_closed()).then(|| held.clone())
+    }
+}
+
+/// The slot holds the sender weakly, so the task lives while a session's
+/// handle or subscription holds a sender, and ends with the last: the Yahoo
+/// poller, which keeps no connection, only the routes it polls, and has
+/// nothing to fetch without a subscriber. Its channel is unbounded, as a
+/// handle's drop sends its detach without waiting.
+#[cfg(feature = "provider-yahoo")]
+pub(crate) enum Weak {}
+
+#[cfg(feature = "provider-yahoo")]
+impl<Cmd> Hold<Cmd> for Weak {
+    type Tx = tokio::sync::mpsc::UnboundedSender<Cmd>;
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<Cmd>;
+    type Held = tokio::sync::mpsc::WeakUnboundedSender<Cmd>;
+
+    fn channel() -> (Self::Tx, Self::Rx, Self::Held) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let held = tx.downgrade();
+        (tx, rx, held)
+    }
+
+    fn live(held: &Self::Held) -> Option<Self::Tx> {
+        held.upgrade().filter(|tx| !tx.is_closed())
+    }
+}
+
+impl<Cmd, H: Hold<Cmd>> TaskSlot<Cmd, H> {
+    /// A slot with no task running; `spawn` starts one on a fresh channel's
+    /// receiver.
+    pub(crate) fn new(spawn: impl Fn(H::Rx) + Send + Sync + 'static) -> Self {
+        Self {
+            spawn: Box::new(spawn),
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The task's command sender, spawning the task if none runs or the
+    /// last one has ended. A task that has ended has dropped its receiver,
+    /// so [`Hold::live`] finds no sender and it is replaced like an idle
+    /// slot, rather than handed out to answer every later command with
+    /// `SessionClosed`.
+    ///
+    /// The lock is never held across an await, and the slot is written only
+    /// after `spawn` has returned, so a lock poisoned by a spawn that
+    /// panicked still guards a consistent slot, which is taken as it is.
+    pub(crate) fn ensure(&self) -> H::Tx {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = held.as_ref().and_then(H::live) {
+            return tx;
+        }
+        let (tx, rx, keep) = H::channel();
+        (self.spawn)(rx);
+        *held = Some(keep);
+        tx
+    }
+}
+
+/// The tasks a test's spawn closure started, in order, so a test counts the
+/// spawns and awaits a task's end through the closure it passes a slot.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Spawned(std::sync::Arc<std::sync::Mutex<Vec<Option<JoinHandle<()>>>>>);
+
+#[cfg(test)]
+impl Spawned {
+    /// Keep `task`, the next one started.
+    pub(crate) fn record(&self, task: JoinHandle<()>) {
+        self.0.lock().unwrap().push(Some(task));
+    }
+
+    /// A spawn hook for a slot's constructor that keeps each task it is
+    /// handed.
+    pub(crate) fn recorder(&self) -> impl Fn(JoinHandle<()>) + Send + Sync + 'static {
+        let spawned = self.clone();
+        move |task| spawned.record(task)
+    }
+
+    /// How many tasks were started.
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// The last task started, if it was not already taken.
+    pub(crate) fn take_last(&self) -> Option<JoinHandle<()>> {
+        self.0.lock().unwrap().last_mut().and_then(Option::take)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SettingsSource, WatchRead, Watched};
+    #[cfg(feature = "provider-alpaca")]
+    use super::Strong;
+    #[cfg(feature = "provider-yahoo")]
+    use super::Weak;
+    use super::{SettingsSource, Spawned, TaskSlot, WatchRead, Watched};
+
+    /// A slot whose task has ended (a bounded channel, held strongly, as the
+    /// hub's is) is respawned by the next `ensure`; a live task is reused.
+    #[cfg(feature = "provider-alpaca")]
+    #[tokio::test]
+    async fn an_ended_bounded_task_is_respawned_by_the_next_ensure() {
+        let spawned = Spawned::default();
+        let slot = TaskSlot::<(), Strong>::new({
+            let spawned = spawned.clone();
+            move |mut rx| {
+                spawned.record(tokio::spawn(async move {
+                    // Ends on the first command.
+                    rx.recv().await;
+                }));
+            }
+        });
+        let first = slot.ensure();
+        assert!(first.same_channel(&slot.ensure()), "a live task is reused");
+        assert_eq!(spawned.count(), 1);
+        first.send(()).await.unwrap();
+        first.closed().await;
+        let second = slot.ensure();
+        assert!(
+            !second.same_channel(&first),
+            "a fresh task, not the dead one"
+        );
+        assert!(!second.is_closed());
+        assert_eq!(spawned.count(), 2);
+    }
+
+    /// The same for an unbounded channel held weakly, as the poller's is;
+    /// and a weakly held task lives only while a sender does: with the slot
+    /// still there, dropping the last handed-out sender ends it.
+    #[cfg(feature = "provider-yahoo")]
+    #[tokio::test]
+    async fn an_ended_unbounded_task_is_respawned_by_the_next_ensure() {
+        let spawned = Spawned::default();
+        let slot = TaskSlot::<(), Weak>::new({
+            let spawned = spawned.clone();
+            move |mut rx| {
+                spawned.record(tokio::spawn(async move {
+                    // Ends on the first command, or once no sender is left.
+                    rx.recv().await;
+                }));
+            }
+        });
+        let first = slot.ensure();
+        assert!(first.same_channel(&slot.ensure()), "a live task is reused");
+        let first_task = spawned.take_last().expect("the first task");
+        first.send(()).unwrap();
+        first.closed().await;
+        first_task
+            .await
+            .expect("the first task ended on its command");
+        let second = slot.ensure();
+        assert!(
+            !second.same_channel(&first),
+            "a fresh task, not the dead one"
+        );
+        assert_eq!(spawned.count(), 2);
+
+        let second_task = spawned.take_last().expect("the second task");
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_task)
+            .await
+            .expect("the task ends once no sender is left, the slot's included")
+            .expect("without a panic");
+        assert_eq!(spawned.count(), 2, "the slot is still there");
+        drop(slot);
+    }
 
     /// A read of a watched source carries the receiver with its value, and
     /// that receiver reports only a change after the read; a disabled source

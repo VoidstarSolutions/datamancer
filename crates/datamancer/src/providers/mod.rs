@@ -10,7 +10,11 @@ mod alpaca_common;
 #[cfg(feature = "provider-alpaca")]
 pub mod alpaca_crypto;
 #[cfg(feature = "provider-alpaca")]
+mod answer;
+#[cfg(feature = "provider-alpaca")]
 pub mod credentials;
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
+mod delivery;
 #[cfg(feature = "provider-alpaca")]
 mod hub;
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]

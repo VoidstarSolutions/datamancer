@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer::{
-    Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price,
-    Provider, ProviderId, ReplaySource, Result, Scope, Seq, Surface, TapLog, Timestamp, Trade,
+    CloseError, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
+    ReplaySource, Result, Scope, StartError, SubscribeError, Surface, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -19,15 +20,14 @@ fn inst() -> Instrument {
     Instrument::from_static(ProviderId::from_static("hub"), "AAPL")
 }
 
-fn trade(ts: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+fn trade(ts: i64) -> ProviderEvent {
+    ProviderEvent::Data(ProviderData::Trade(ProviderTrade {
         instrument: inst(),
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
-        seq: Seq(0),
         price: Price::from_f64_round(1.0),
         size: datamancer::Quantity::from_units(1),
-    })
+    }))
 }
 
 /// A provider whose hub floods the one route with trades and reads its
@@ -44,7 +44,10 @@ impl Provider for FloodingHub {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
         tokio::spawn(async move {
             let mut ts = 0;
@@ -76,7 +79,7 @@ impl Provider for FloodingHub {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -89,17 +92,22 @@ struct HubHandle {
 
 #[async_trait]
 impl LiveHandle for HubHandle {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for HubHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         let (ack, acked) = oneshot::channel();
         if self.cmd_tx.send(ack).await.is_ok() {
             let _ = acked.await;
         }
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
         self.closed.notify_one();
         Ok(())
     }
@@ -161,4 +169,163 @@ async fn a_session_tears_down_while_its_hub_is_blocked_on_its_full_channel() {
     tokio::time::timeout(Duration::from_secs(5), closed.notified())
         .await
         .expect("the teardown never got past the hub's unsubscribe");
+}
+
+/// What a provider saw, in order: each subscribe as it arrives, each close,
+/// and each release of a granted subscription dropped without close.
+type CallLog = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+/// A provider that grants each subscribe on its own task, apart from any
+/// other, so nothing at the provider orders one pair's release against its
+/// next subscribe. Its first subscribe is answered only once `gate` opens.
+struct GatedGrants {
+    calls: CallLog,
+    asked: Arc<Notify>,
+    gate: Arc<Notify>,
+    gated: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Provider for GatedGrants {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("hub")
+    }
+    fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
+        true
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        Ok(Box::new(GatedHandle {
+            sink,
+            calls: Arc::clone(&self.calls),
+            asked: Arc::clone(&self.asked),
+            gate: Arc::clone(&self.gate),
+            gated: Arc::clone(&self.gated),
+        }))
+    }
+    async fn fetch_history(
+        &self,
+        _request: HistoryRequest,
+        _sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct GatedHandle {
+    sink: mpsc::Sender<ProviderEvent>,
+    calls: CallLog,
+    asked: Arc<Notify>,
+    gate: Arc<Notify>,
+    gated: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LiveHandle for GatedHandle {
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        let (reply, granted) = oneshot::channel::<Box<dyn LiveSubscription>>();
+        let calls = Arc::clone(&self.calls);
+        tokio::spawn(async move {
+            calls.lock().unwrap().push("subscribe");
+            self.asked.notify_one();
+            if self.gated.swap(false, Ordering::SeqCst) {
+                self.gate.notified().await;
+            }
+            // A grant nobody takes is dropped, which releases it.
+            let _ = reply.send(Box::new(GrantedPair {
+                _sink: self.sink,
+                calls,
+                closed: false,
+            }));
+        });
+        granted.await.map_err(|_| SubscribeError::ProviderDisabled)
+    }
+}
+
+struct GrantedPair {
+    _sink: mpsc::Sender<ProviderEvent>,
+    calls: CallLog,
+    closed: bool,
+}
+
+#[async_trait]
+impl LiveSubscription for GrantedPair {
+    async fn close(mut self: Box<Self>) -> Result<(), CloseError> {
+        self.closed = true;
+        self.calls.lock().unwrap().push("close");
+        Ok(())
+    }
+}
+
+impl Drop for GrantedPair {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.calls.lock().unwrap().push("release");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_open_is_released_before_its_pair_subscribes_again() {
+    let calls = CallLog::default();
+    let asked = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(GatedGrants {
+            calls: Arc::clone(&calls),
+            asked: Arc::clone(&asked),
+            gate: Arc::clone(&gate),
+            gated: Arc::new(AtomicBool::new(true)),
+        }))
+        .build()
+        .expect("build");
+    let open = |dm: Datamancer| async move {
+        dm.session(
+            inst(),
+            EventKind::Trade,
+            Scope::live(),
+            PersistenceOptions::none(),
+        )
+        .await
+    };
+
+    // The first open is cancelled once the provider has its subscribe and
+    // before it answers.
+    let first = tokio::spawn(open(dm.clone()));
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .expect("the first subscribe never reached the provider");
+    first.abort();
+    let _ = first.await;
+
+    let second = tokio::spawn(open(dm.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.notify_one();
+    let _session = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the second open never finished")
+        .expect("the second open's task")
+        .expect("the second open");
+    // The release is a drop on the provider's side; give it a moment.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let seen = calls.lock().unwrap().clone();
+    let second_subscribe = seen
+        .iter()
+        .rposition(|c| *c == "subscribe")
+        .expect("a second subscribe");
+    let released = seen
+        .iter()
+        .position(|c| *c == "close" || *c == "release")
+        .expect("the first subscription released");
+    assert!(
+        released < second_subscribe,
+        "the pair subscribed again before its cancelled open was released: {seen:?}"
+    );
 }

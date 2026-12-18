@@ -62,10 +62,14 @@ use crate::{Instrument, Price, ProviderId, Quantity, SubscriptionRef};
 ///     the client was detached is the exception, and its evicted states are
 ///     gone with it;
 ///   - a joiner's stream opens with the session's last
-///     [`ControlKind::MarketDataState`] and its last active
-///     [`ControlKind::SubscriptionChanged`], each replayed with its
-///     original `seq` and in `seq` order, and goes on from the session's
-///     current `seq`;
+///     [`ControlKind::MarketDataState`] and its subscription's latest state,
+///     each replayed with its original `seq` and in `seq` order, and goes on
+///     from the session's current `seq`. The subscription's state is the
+///     last [`ControlKind::SubscriptionChanged`] or subscription error the
+///     provider sent, so an acknowledgement a later end or failure overtook
+///     is not replayed; a failed history fetch's error is not the
+///     subscription's state and is never replayed; before the provider says
+///     anything of the subscription there is none;
 ///   - a `seed: false` joiner that joins while the latest-value seed is
 ///     pending starts after the seed's slot. Of what the session delivers
 ///     before the seed settles, it is passed only the last data state, the
@@ -637,14 +641,17 @@ impl ControlKind {
         }
     }
 
-    /// Builds a [`ControlKind::ProviderError`] a provider sends to every
-    /// subscription, with a fresh [`FanoutId`].
+    /// Builds a [`ControlKind::ProviderError`] for an error about a
+    /// provider's connection that names no subscription, with a fresh
+    /// [`FanoutId`].
     ///
-    /// Build it once and send a clone to each route: the clones share the id,
-    /// which is what lets a client session deliver the error once and not
-    /// once per route ([`ErrorOrigin::Fanout`] states the rule and its
-    /// limits).
-    /// A second call makes a different fan-out, whatever its text.
+    /// Clones share the id, which is what lets a client session deliver
+    /// them once and not once per subscription ([`ErrorOrigin::Fanout`]
+    /// states the rule and its limits). A second call makes a different
+    /// fan-out, whatever its text. The session builds one for each
+    /// subscription a venue error reaches, so a client holding several
+    /// subscriptions on one provider is told such an error once per
+    /// subscription.
     ///
     /// # Arguments
     ///
@@ -723,12 +730,13 @@ impl ControlKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "OriginTag", into = "OriginTag")]
 pub enum ErrorOrigin {
-    /// One error a provider sent to every subscription, built by
-    /// [`ControlKind::fanout_error`]. Its copies share the [`FanoutId`], and
-    /// of them a client session normally delivers exactly one. It can
-    /// deliver none: a control is not data, and a buffer a copy waits in
-    /// may drop it with no `Gap` ([`Seq`] describes when a control is
-    /// dropped). It can deliver more than one once it has forgotten the id.
+    /// An error about a provider's connection that names no subscription,
+    /// built by [`ControlKind::fanout_error`]. Its copies share the
+    /// [`FanoutId`], and of them a client session normally delivers exactly
+    /// one. It can deliver none: a control is not data, and a buffer a copy
+    /// waits in may drop it with no `Gap` ([`Seq`] describes when a control
+    /// is dropped). It can deliver more than one once it has forgotten the
+    /// id.
     /// Two of these are equal only as copies of one fan-out.
     Fanout(FanoutId),
     /// An error about this one subscription, built by

@@ -9,8 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
-    ControlKind, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderId, Result, Seq, Subscribed, Timestamp, Trade,
+    CloseError, ControlKind, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope,
+    LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider, ProviderData,
+    ProviderEvent, ProviderId, ProviderTrade, Result, StartError, SubscribeError, Subscribed,
+    Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::{Stream, StreamExt};
@@ -18,11 +20,12 @@ use tokio::sync::{Mutex, Notify, mpsc};
 
 /// A provider whose one live stream the test can end.
 struct EndableProvider {
-    sink: Arc<Mutex<Option<mpsc::Sender<MarketEvent>>>>,
-    /// How many times the provider was asked to release (unsubscribe).
+    sink: Arc<Mutex<Option<mpsc::Sender<ProviderEvent>>>>,
+    /// How many times the provider was asked to release (close).
     releases: Arc<AtomicUsize>,
+    /// How many of those releases have finished.
     closes: Arc<AtomicUsize>,
-    /// When set, the handle's unsubscribe waits for this before returning.
+    /// When set, the subscription's close waits for this before it finishes.
     gate: Option<Arc<Notify>>,
 }
 
@@ -40,7 +43,10 @@ impl Provider for EndableProvider {
     fn supports(&self, _i: &Instrument, _k: EventKind, _s: Surface) -> bool {
         true
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         *self.sink.lock().await = Some(sink);
         Ok(Box::new(EndableHandle {
             releases: self.releases.clone(),
@@ -51,7 +57,7 @@ impl Provider for EndableProvider {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -59,17 +65,22 @@ impl Provider for EndableProvider {
 
 #[async_trait]
 impl LiveHandle for EndableHandle {
-    async fn subscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for EndableHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         self.releases.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
         self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -79,15 +90,14 @@ fn aapl() -> Instrument {
     Instrument::new(ProviderId::from_static("fake"), "AAPL").unwrap()
 }
 
-fn trade(ts: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+fn trade(ts: i64) -> ProviderEvent {
+    ProviderEvent::Data(ProviderData::Trade(ProviderTrade {
         instrument: aapl(),
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
-        seq: Seq(0),
         price: Price::from_f64_round(1.0),
         size: datamancer::Quantity::from_units(1),
-    })
+    }))
 }
 
 async fn wait_for(counter: &AtomicUsize, what: &str) {

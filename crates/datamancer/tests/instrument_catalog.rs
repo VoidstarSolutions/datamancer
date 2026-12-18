@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
     AssetClass, BarInterval, DataNote, Datamancer, Error, EventKind, Instrument, InstrumentEntry,
-    InstrumentInfo, InstrumentMetadata, LiveHandle, MarketEvent, Provider, ProviderId,
+    InstrumentInfo, InstrumentMetadata, LiveHandle, Provider, ProviderData, ProviderEvent,
+    ProviderId, StartError,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -49,10 +50,9 @@ impl Provider for VaryingFake {
 
     async fn start_live(
         &self,
-        _sink: mpsc::Sender<MarketEvent>,
-    ) -> datamancer::Result<Box<dyn LiveHandle>> {
-        Err(Error::Provider {
-            provider: ProviderId::from_static(self.id),
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> datamancer::Result<Box<dyn LiveHandle>, StartError> {
+        Err(StartError::Provider {
             message: "not live-capable".to_string(),
         })
     }
@@ -60,7 +60,7 @@ impl Provider for VaryingFake {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> datamancer::Result<()> {
         Ok(())
     }
@@ -314,10 +314,9 @@ impl Provider for GatedFake {
 
     async fn start_live(
         &self,
-        _sink: mpsc::Sender<MarketEvent>,
-    ) -> datamancer::Result<Box<dyn LiveHandle>> {
-        Err(Error::Provider {
-            provider: ProviderId::from_static(self.id),
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> datamancer::Result<Box<dyn LiveHandle>, StartError> {
+        Err(StartError::Provider {
             message: "not live-capable".to_string(),
         })
     }
@@ -325,7 +324,7 @@ impl Provider for GatedFake {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> datamancer::Result<()> {
         Ok(())
     }
@@ -675,10 +674,9 @@ impl Provider for ListsSymbols {
 
     async fn start_live(
         &self,
-        _sink: mpsc::Sender<MarketEvent>,
-    ) -> datamancer::Result<Box<dyn LiveHandle>> {
-        Err(Error::Provider {
-            provider: self.id(),
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> datamancer::Result<Box<dyn LiveHandle>, StartError> {
+        Err(StartError::Provider {
             message: "not live-capable".to_string(),
         })
     }
@@ -686,7 +684,7 @@ impl Provider for ListsSymbols {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> datamancer::Result<()> {
         Ok(())
     }

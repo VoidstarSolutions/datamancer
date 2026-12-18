@@ -23,8 +23,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datamancer_core::{
-    ConnectionState, Control, ControlKind, DisconnectCause, Error, MarketEvent, ProviderSurfaces,
-    StreamConnection, SurfaceOutcome, Timestamp,
+    ConnectionState, Control, ControlKind, DisconnectCause, Error, MarketEvent, ProviderEvent,
+    ProviderSurfaces, StreamConnection, SurfaceOutcome, Timestamp,
 };
 
 use crate::client_session::ConnectionChange;
@@ -127,18 +127,18 @@ impl ProviderAccounting {
         }
     }
 
-    /// Fold one control **received from the provider** (before any buffering
+    /// Fold one event **received from the provider** (before any buffering
     /// or delivery), together with the phase transition the owning substream
-    /// recorded for it, stamped with the control's receipt (`rx_ts`).
+    /// recorded for it, stamped with its receipt `at`.
     /// Connect/disconnect counters move only on a real transition — a
     /// duplicate connect is `ConnectionChange::None` and counts nothing —
     /// while the auth classification and the error text are taken from every
-    /// control that carries them. The live surface moves on every connect and
-    /// on every disconnect but a deliberate `Disabled` drop; a `ProviderError`
-    /// frame leaves it alone.
+    /// event that carries them. The live surface moves on every connect and
+    /// on every disconnect but a deliberate `Disabled` drop; an error leaves
+    /// it alone.
     pub(crate) fn record_provider_control(
         &self,
-        kind: &ControlKind,
+        ev: &ProviderEvent,
         change: ConnectionChange,
         at: Timestamp,
     ) {
@@ -149,11 +149,11 @@ impl ProviderAccounting {
                 self.reconnects.fetch_add(1, Ordering::Relaxed);
             }
         }
-        match kind {
-            ControlKind::ProviderConnected { .. } => {
+        match ev {
+            ProviderEvent::Connected => {
                 self.record_live_outcome(SurfaceOutcome::ok(at));
             }
-            ControlKind::ProviderDisconnected { reason, cause, .. } => {
+            ProviderEvent::Disconnected { reason, cause } => {
                 if *cause == DisconnectCause::Unauthenticated {
                     self.auth_failed.store(true, Ordering::Relaxed);
                     self.record_error(reason);
@@ -162,8 +162,13 @@ impl ProviderAccounting {
                     self.record_live_outcome(SurfaceOutcome::failing(at, reason.clone()));
                 }
             }
-            ControlKind::ProviderError { message, .. } => self.record_error(message),
-            _ => {}
+            ProviderEvent::Error { message } | ProviderEvent::SubscribeFailed { message } => {
+                self.record_error(message);
+            }
+            ProviderEvent::Data(_)
+            | ProviderEvent::Subscription { .. }
+            | ProviderEvent::DataState { .. }
+            | ProviderEvent::Gap { .. } => {}
         }
     }
 
@@ -305,11 +310,10 @@ impl ProviderAccounting {
 #[cfg(test)]
 mod tests {
     use super::{ConnectionChange, ProviderAccounting};
-    use datamancer_core::EventKind;
     use datamancer_core::{
         ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument, MarketEvent,
-        Price, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome, Timestamp,
-        Trade,
+        Price, ProviderEvent, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome,
+        Timestamp, Trade,
     };
 
     fn trade() -> MarketEvent {
@@ -369,15 +373,12 @@ mod tests {
         }
     }
 
-    fn connected() -> ControlKind {
-        ControlKind::ProviderConnected {
-            provider: ProviderId::from_static("p"),
-        }
+    fn connected() -> ProviderEvent {
+        ProviderEvent::Connected
     }
 
-    fn disconnected(reason: &str, cause: DisconnectCause) -> ControlKind {
-        ControlKind::ProviderDisconnected {
-            provider: ProviderId::from_static("p"),
+    fn disconnected(reason: &str, cause: DisconnectCause) -> ProviderEvent {
+        ProviderEvent::Disconnected {
             reason: reason.to_string(),
             cause,
         }
@@ -557,11 +558,9 @@ mod tests {
         assert_eq!(a.surfaces().live, failing(8, "ws closed"));
         // A provider error frame is not an outcome on either surface.
         a.record_provider_control(
-            &ControlKind::subscription_error(
-                Instrument::from_static(ProviderId::from_static("p"), "X"),
-                EventKind::Trade,
-                "boom",
-            ),
+            &ProviderEvent::SubscribeFailed {
+                message: "boom".to_string(),
+            },
             ConnectionChange::None,
             Timestamp(9),
         );
@@ -593,11 +592,9 @@ mod tests {
         assert_eq!(a.gaps_emitted(), 1);
         assert_eq!(a.last_error(), None);
         a.record_provider_control(
-            &ControlKind::subscription_error(
-                Instrument::from_static(ProviderId::from_static("p"), "X"),
-                EventKind::Trade,
-                "boom",
-            ),
+            &ProviderEvent::SubscribeFailed {
+                message: "boom".to_string(),
+            },
             ConnectionChange::None,
             Timestamp(1),
         );
