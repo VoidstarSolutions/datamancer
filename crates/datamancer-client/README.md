@@ -105,7 +105,7 @@ The codes, by subject:
 | Subscription | `duplicate_subscription`, `subscription_differs`, `not_subscribed`, `pair_closed`, `teardown_pending`, `unsupported_event_kind`, `backfill_too_old`, `backfill_not_in_past`, `persistence_required` |
 | Session / client | `session_closed`, `session_busy`, `unknown_client`, `duplicate_client`, `events_already_taken`, `service_cap_exceeded` |
 | Queries | `unknown_query`, `unsupported_transport`, `unsupported_on_windows` |
-| Credentials / config | `credential_backend_unavailable`, `unknown_config_field`, `config_changed` (the daemon web UI's config save only) |
+| Credentials / config | `credential_backend_unavailable`, `key_unsendable` (`set-credentials` was given a key no check would send), `unknown_config_field`, `config_changed` (the daemon web UI's config save only) |
 | Access control | `permission_denied`, `integrity_rejected` |
 | Generic | `unknown_provider`, `provider_disabled`, `unauthenticated`, `provider_refused`, `bad_request`, `storage`, `config`, `provider`, `shutting_down`, `internal` |
 
@@ -306,7 +306,7 @@ re-exported via the orchestrator too): a versioned, per-`(instrument, kind)`
 reduction of the daemon's snapshot for app rendering. Stream health is per
 pair — there is no aggregate of it across pairs, though each provider's state
 summarizes that provider's pairs — and its latency/liveness fields are
-wall-clock observability, never engine-decision inputs. Schema 3 judges
+wall-clock observability, never engine-decision inputs. It judges
 health on evidence, not silence: a provider enabled with nothing requested is
 `Idle` (not an error), except that a known fault — `Unauthenticated` — wins
 over it, because the next request would hit it too; `Connecting` means a

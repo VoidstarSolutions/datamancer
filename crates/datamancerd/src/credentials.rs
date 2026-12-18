@@ -2,7 +2,7 @@
 //! configured provider, stable-coded replies. Ops run off-actor (blocking
 //! store I/O behind `spawn_blocking`) and are peer-cred gated same-uid.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datamancer::providers::AccountType;
@@ -113,6 +113,29 @@ fn env_credentials(account_type: AccountType) -> Option<AlpacaCredentials> {
     }
 }
 
+/// `creds` if a check would send them, else `None` with a warning naming
+/// `provider`, where the key came `from` and why (never the key): a key no
+/// check would send starts its entry keyless rather than reaching a
+/// provider. Boot's own copy of the rule `set-credentials` refuses by.
+fn sendable_at_boot(
+    provider: &ProviderId,
+    from: &str,
+    creds: AlpacaCredentials,
+) -> Option<AlpacaCredentials> {
+    match datamancer::providers::alpaca::unsendable(&creds) {
+        None => Some(creds),
+        Some(cause) => {
+            tracing::warn!(
+                provider = %provider,
+                from,
+                %cause,
+                "a key no check would send was left out at start; provider starts unprovisioned"
+            );
+            None
+        }
+    }
+}
+
 /// A key an entry holds, without its secret: its public id and its
 /// identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,16 +145,33 @@ pub(crate) struct HeldKey {
 }
 
 impl CredentialHub {
-    /// The env-free constructor: one watch channel per provider id, seeded
-    /// from the store (`Some` when stored, else `None`). Returns the hub plus
-    /// the per-provider [`CredentialsSource`] map for `build_runtime`.
-    ///
-    /// Store reads here are blocking; this runs at boot (and in tests),
-    /// before the async control surface exists.
+    /// [`Self::from_store`] without the ids the store held, for tests.
+    #[cfg(test)]
     pub(crate) fn with_store(
         store: CredentialStore,
         provider_ids: &[ProviderId],
     ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
+        let (hub, sources, _in_store) = Self::from_store(store, provider_ids);
+        (hub, sources)
+    }
+
+    /// The env-free constructor: one watch channel per provider id, seeded
+    /// from the store (`Some` when stored, else `None`). Returns the hub, the
+    /// per-provider [`CredentialsSource`] map for `build_runtime`, and the ids
+    /// the store held an entry for, whether or not that entry seeded its
+    /// watch.
+    ///
+    /// Store reads here are blocking; this runs at boot (and in tests),
+    /// before the async control surface exists.
+    fn from_store(
+        store: CredentialStore,
+        provider_ids: &[ProviderId],
+    ) -> (
+        Self,
+        HashMap<ProviderId, CredentialsSource>,
+        HashSet<ProviderId>,
+    ) {
+        let mut in_store = HashSet::new();
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
@@ -139,7 +179,22 @@ impl CredentialHub {
         for id in provider_ids {
             locks.insert(id.clone(), tokio::sync::Mutex::new(()));
             let seed = match store.get(id.as_str()) {
-                Ok(stored) => stored.as_ref().and_then(to_alpaca),
+                Ok(stored) => stored
+                    .inspect(|_| {
+                        in_store.insert(id.clone());
+                    })
+                    .as_ref()
+                    .and_then(|stored| {
+                        to_alpaca(stored).or_else(|| {
+                            tracing::warn!(
+                                provider = %id,
+                                "the store holds credentials of another shape for this \
+                                 provider; provider starts unprovisioned"
+                            );
+                            None
+                        })
+                    })
+                    .and_then(|creds| sendable_at_boot(id, "the store", creds)),
                 Err(e) => {
                     tracing::warn!(provider = %id, error = %e, "credential store read failed at bootstrap; provider starts unprovisioned");
                     None
@@ -166,6 +221,7 @@ impl CredentialHub {
                 refusals,
             },
             sources,
+            in_store,
         )
     }
 
@@ -173,8 +229,9 @@ impl CredentialHub {
     /// **compiled-in** provider (`all_ids`) — so `set-credentials` works
     /// before a provider is enabled — then apply the deprecated env-var
     /// fallback only to providers with a config section (`env_fallback`):
-    /// stored credentials win; else the provider's env-var pair (deprecated —
-    /// warns); else `None` (the provider parks until `set-credentials`).
+    /// stored credentials win, even a key no check would send, which is left
+    /// out; else the provider's env-var pair (deprecated — warns); else `None`
+    /// (the provider parks until `set-credentials`).
     ///
     /// # Errors
     ///
@@ -185,16 +242,33 @@ impl CredentialHub {
     ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
         let store = CredentialStore::open_default().map_err(DaemonError::CredentialStore)?;
         tracing::info!(backend = store.backend_name(), "credential store opened");
-        let (hub, sources) = Self::with_store(store, all_ids);
+        let (hub, sources, in_store) = Self::from_store(store, all_ids);
+        hub.fall_back_to_env(&in_store, env_fallback, env_credentials);
+        Ok((Arc::new(hub), sources))
+    }
+
+    /// The deprecated env-var fallback, for each provider in `env_fallback`
+    /// whose entry the store did not hold (`in_store`): the pair `env` reads
+    /// for its account type, if a check would send it.
+    fn fall_back_to_env(
+        &self,
+        in_store: &HashSet<ProviderId>,
+        env_fallback: &[(ProviderId, AccountType)],
+        env: impl Fn(AccountType) -> Option<AlpacaCredentials>,
+    ) {
         for (id, account_type) in env_fallback {
-            let Some(sender) = hub.senders.get(id) else {
+            let Some(sender) = self.senders.get(id) else {
                 continue;
             };
-            if sender.borrow().is_some() {
-                tracing::info!(provider = %id, "credentials loaded from the store");
+            if in_store.contains(id) {
+                if sender.borrow().is_some() {
+                    tracing::info!(provider = %id, "credentials loaded from the store");
+                }
                 continue;
             }
-            if let Some(env) = env_credentials(*account_type) {
+            if let Some(env) = env(*account_type)
+                .and_then(|creds| sendable_at_boot(id, "environment variables", creds))
+            {
                 tracing::warn!(
                     provider = %id,
                     "credentials loaded from environment variables (deprecated); provision via \
@@ -204,12 +278,11 @@ impl CredentialHub {
             } else {
                 tracing::warn!(
                     provider = %id,
-                    "no credentials at start (store empty, env unset); provider parks until \
-                     set-credentials — subscribes will fail until then"
+                    "no credentials at start (store empty, env unset or left out); provider parks \
+                     until set-credentials — subscribes will fail until then"
                 );
             }
         }
-        Ok((Arc::new(hub), sources))
     }
 
     /// The id and identity of the key `provider`'s watch was last given,
@@ -265,6 +338,9 @@ impl CredentialHub {
                 ),
             );
         };
+        if let Some(cause) = datamancer::providers::alpaca::unsendable(&alpaca) {
+            return refuse(Code::KeyUnsendable, cause.to_string());
+        }
         self.persist_then_apply(
             provider,
             sender,
@@ -364,13 +440,20 @@ mod tests {
         assert!(!Peer::of_uid(None, 501).is_owner()); // unreadable peer = denied
     }
 
-    #[tokio::test]
-    async fn hub_set_hot_applies_and_get_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A hub for alpaca alone over a file store in `dir`.
+    fn file_hub(
+        dir: &tempfile::TempDir,
+    ) -> (CredentialHub, HashMap<ProviderId, CredentialsSource>) {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
         ));
-        let (hub, sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
+        CredentialHub::with_store(store, &[alpaca::PROVIDER_ID])
+    }
+
+    #[tokio::test]
+    async fn hub_set_hot_applies_and_get_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sources) = file_hub(&dir);
         // Watch seeded None (no stored creds; `with_store` never reads env).
         let src = sources.get(&alpaca::PROVIDER_ID).unwrap().clone();
         let mut rx = match &src {
@@ -473,13 +556,151 @@ mod tests {
         );
     }
 
+    /// A key the check would never send (here a secret holding a pasted line
+    /// break) is refused as `key_unsendable`, and neither the store nor the
+    /// running provider sees it.
     #[tokio::test]
-    async fn hub_rejects_unknown_provider_and_wrong_shape() {
+    async fn hub_set_refuses_a_key_no_check_would_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sources) = file_hub(&dir);
+        let datamancer::CredentialsSource::Watch { keys: rx, .. } =
+            sources[&alpaca::PROVIDER_ID].clone()
+        else {
+            panic!("expected a Watch source");
+        };
+        let creds = ProviderCredentials::ApiKeyPair {
+            key_id: "AKID".to_string(),
+            secret: "s3cret\n".to_string(),
+        };
+        let reply = hub.set(&alpaca::PROVIDER_ID, creds).await;
+        assert_eq!(reply.code(), Some(Code::KeyUnsendable), "{reply:?}");
+        assert!(
+            !format!("{reply:?}").contains("s3cret"),
+            "the refusal quotes no part of the key: {reply:?}"
+        );
+        assert!(rx.borrow().is_none(), "the running provider never saw it");
+        let stored = hub.get(&alpaca::PROVIDER_ID).await;
+        assert_eq!(stored.credentials(), None, "nothing was stored");
+    }
+
+    /// A stored key no check would send (from before `set-credentials`
+    /// refused one) starts its entry keyless rather than reaching a provider.
+    #[test]
+    fn a_stored_key_no_check_would_send_seeds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        datamancer_credentials::CredentialStore::with_backend(Box::new(
+            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
+        ))
+        .set(
+            alpaca::PROVIDER_ID.as_str(),
+            &ProviderCredentials::ApiKeyPair {
+                key_id: "AKID".to_string(),
+                secret: "s3cret\n".to_string(),
+            },
+        )
+        .unwrap();
+        let (_hub, sources) = file_hub(&dir);
+        let datamancer::CredentialsSource::Watch { keys: rx, .. } =
+            sources[&alpaca::PROVIDER_ID].clone()
+        else {
+            panic!("expected a Watch source");
+        };
+        assert!(rx.borrow().is_none(), "no provider is given the key");
+    }
+
+    /// A stored key no check would send is the store's entry all the same:
+    /// the deprecated env pair does not stand in for it.
+    #[test]
+    fn a_stored_key_no_check_would_send_lets_no_env_pair_in() {
         let dir = tempfile::tempdir().unwrap();
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
         ));
-        let (hub, _sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
+        store
+            .set(
+                alpaca::PROVIDER_ID.as_str(),
+                &ProviderCredentials::ApiKeyPair {
+                    key_id: "AKID".to_string(),
+                    secret: "s3cret\n".to_string(),
+                },
+            )
+            .unwrap();
+        let (hub, _sources, in_store) = CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
+        hub.fall_back_to_env(
+            &in_store,
+            &[(alpaca::PROVIDER_ID, AccountType::Paper)],
+            |_| {
+                Some(AlpacaCredentials {
+                    key_id: "ENVKEY".to_string(),
+                    secret: "envsecret".to_string(),
+                })
+            },
+        );
+        assert_eq!(
+            hub.held(&alpaca::PROVIDER_ID).map(|key| key.key_id),
+            None,
+            "the entry starts unprovisioned"
+        );
+    }
+
+    /// ADVERSARIAL: a stored entry of a shape alpaca cannot use (Gateway)
+    /// leaves the provider unprovisioned; the README promises "The bootstrap
+    /// log states clearly which providers started unprovisioned".
+    #[test]
+    fn a_stored_entry_of_another_shape_is_logged_as_unprovisioned() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        let dir = tempfile::tempdir().unwrap();
+        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
+            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
+        ));
+        store
+            .set(
+                alpaca::PROVIDER_ID.as_str(),
+                &ProviderCredentials::Gateway {
+                    host: "127.0.0.1".to_string(),
+                    port: 4002,
+                    client_id: 1,
+                },
+            )
+            .unwrap();
+        let hub = tracing::subscriber::with_default(subscriber, || {
+            let (hub, _sources, in_store) =
+                CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
+            hub.fall_back_to_env(
+                &in_store,
+                &[(alpaca::PROVIDER_ID, AccountType::Paper)],
+                |_| None,
+            );
+            hub
+        });
+        assert!(hub.held(&alpaca::PROVIDER_ID).is_none());
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("unprovisioned") || logs.contains("no credentials at start"),
+            "boot left alpaca unprovisioned without saying so; log was: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_rejects_unknown_provider_and_wrong_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _sources) = file_hub(&dir);
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "k".to_string(),
             secret: "s".to_string(),

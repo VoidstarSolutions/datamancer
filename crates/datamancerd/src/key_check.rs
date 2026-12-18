@@ -28,7 +28,7 @@ const DEADLINE: Duration = datamancer_client::protocol::uds::CHECK_DEADLINE;
 
 /// A brokerage's last decisive check: the key it checked, by its identity
 /// (so a check of another secret under the same id is told apart, and no
-/// secret is kept), in which mode, the provider's [`Verdict`] on it, and
+/// secret is kept), in which mode, the provider's [`Answer`] on it, and
 /// when it was sent (wall clock, as health stamps a surface's attempts): the
 /// provider judged the key no earlier, so a refusal after that is newer
 /// news, however late the check's answer came back.
@@ -36,15 +36,15 @@ const DEADLINE: Duration = datamancer_client::protocol::uds::CHECK_DEADLINE;
 pub(crate) struct LastCheck {
     pub(crate) identity: KeyIdentity,
     pub(crate) mode: Mode,
-    pub(crate) verdict: Verdict,
+    pub(crate) answer: Answer,
     pub(crate) at: Timestamp,
 }
 
 /// What the provider said of a key it was sent: the only checks the book
 /// keeps. A key never sent, a provider not reached and nothing held say
-/// nothing about the key, so none of them is a verdict.
+/// nothing about the key, so none of them is an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub(crate) enum Answer {
     Accepted,
     Refused,
 }
@@ -57,7 +57,7 @@ const KEPT_CHECKS: usize = 16;
 /// first: every check of a key an entry holds, and of others the last
 /// checked, up to [`KEPT_CHECKS`] in all. A check of a key the entries do
 /// not hold (one a launcher tries before setting it) never pushes out a held
-/// key's. Only a check with a [`Verdict`] is kept.
+/// key's. Only a check with an [`Answer`] is kept.
 #[derive(Debug, Default)]
 pub(crate) struct KeyChecks {
     last: Mutex<HashMap<ProviderId, Book>>,
@@ -189,12 +189,12 @@ where
     };
     let identity = KeyIdentity::of(&key);
     let sent = wall_clock_ts();
-    let (result, verdict) = match tokio::time::timeout(DEADLINE, check(account_type, key)).await {
+    let (result, answer) = match tokio::time::timeout(DEADLINE, check(account_type, key)).await {
         Err(_elapsed) => (Check::past_deadline(), None),
-        Ok(KeyCheck::Accepted) => (Check::accepted(), Some(Verdict::Accepted)),
+        Ok(KeyCheck::Accepted) => (Check::accepted(), Some(Answer::Accepted)),
         Ok(KeyCheck::Rejected { reason }) => (
             Check::rejected(Reason::new(reason.cut(Reason::MAX_CHARS))),
-            Some(Verdict::Refused),
+            Some(Answer::Refused),
         ),
         Ok(KeyCheck::Unsendable { cause }) => {
             (Check::unsendable(Reason::new(&cause.to_string())), None)
@@ -204,14 +204,14 @@ where
             (Check::provider_unreachable(), None)
         }
     };
-    if let Some(verdict) = verdict {
+    if let Some(answer) = answer {
         let held = held_keys(hub, &brokerage);
         hub.key_checks().record(
             &brokerage,
             LastCheck {
                 identity,
                 mode,
-                verdict,
+                answer,
                 at: sent,
             },
             &held,
@@ -307,8 +307,8 @@ fn status_rows(
                 })
                 .collect();
             match judged {
-                Some((key, verdict)) => {
-                    BrokerageStatus::judged(brokerage.id().clone(), key.key_id, verdict, entries)
+                Some((key, answer)) => {
+                    BrokerageStatus::judged(brokerage.id().clone(), key.key_id, answer, entries)
                 }
                 None => BrokerageStatus::no_key(brokerage.id().clone(), entries),
             }
@@ -365,9 +365,9 @@ fn keys(
     {
         return Judged::Rejected;
     }
-    match checked.map(|last| last.verdict) {
-        Some(Verdict::Accepted) => Judged::Accepted,
-        Some(Verdict::Refused) => Judged::Rejected,
+    match checked.map(|last| last.answer) {
+        Some(Answer::Accepted) => Judged::Accepted,
+        Some(Answer::Refused) => Judged::Rejected,
         None => Judged::Unchecked,
     }
 }
@@ -399,7 +399,7 @@ mod tests {
     use datamancer_core::ProviderId;
     use datamancer_provider::{Mode, ProviderCredentials, Secret};
 
-    use super::{Verdict, check_with};
+    use super::{Answer, check_with};
     use crate::brokerage::BrokerageId;
     use crate::credentials::CredentialHub;
 
@@ -531,8 +531,8 @@ mod tests {
             secret: "s3".into(),
         });
         assert_eq!(
-            (last.identity, last.mode, last.verdict),
-            (checked, Mode::Live, Verdict::Accepted)
+            (last.identity, last.mode, last.answer),
+            (checked, Mode::Live, Answer::Accepted)
         );
         assert!(last.at.0 > 0, "{:?}", last.at);
     }
@@ -656,8 +656,8 @@ mod tests {
         assert_eq!(
             hub.key_checks()
                 .last(&alpaca_brokerage())
-                .map(|last| last.verdict),
-            Some(Verdict::Refused)
+                .map(|last| last.answer),
+            Some(Answer::Refused)
         );
     }
 
@@ -735,8 +735,8 @@ mod tests {
         assert_eq!(
             hub.key_checks()
                 .last(&alpaca_brokerage())
-                .map(|last| last.verdict),
-            Some(Verdict::Accepted)
+                .map(|last| last.answer),
+            Some(Answer::Accepted)
         );
     }
 
@@ -771,7 +771,7 @@ mod tests {
 
         use datamancer::providers::alpaca::{KeyCheck, ShownReason, UnsendableCause};
 
-        use super::super::{LastCheck, Verdict, check_with, held_keys, status_rows, wall_clock_ts};
+        use super::super::{Answer, LastCheck, check_with, held_keys, status_rows, wall_clock_ts};
         use super::{alpaca_brokerage, answering, hub, pair};
         use crate::config::Config;
         use crate::credentials::CredentialHub;
@@ -800,8 +800,8 @@ mod tests {
             Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n").expect("parse")
         }
 
-        fn record(hub: &CredentialHub, key_id: &str, secret: &str, mode: Mode, verdict: Verdict) {
-            record_at(hub, key_id, secret, mode, verdict, Timestamp(0));
+        fn record(hub: &CredentialHub, key_id: &str, secret: &str, mode: Mode, answer: Answer) {
+            record_at(hub, key_id, secret, mode, answer, Timestamp(0));
         }
 
         fn record_at(
@@ -809,7 +809,7 @@ mod tests {
             key_id: &str,
             secret: &str,
             mode: Mode,
-            verdict: Verdict,
+            answer: Answer,
             at: Timestamp,
         ) {
             let held = held_keys(hub, &alpaca_brokerage());
@@ -821,7 +821,7 @@ mod tests {
                         secret: secret.into(),
                     }),
                     mode,
-                    verdict,
+                    answer,
                     at,
                 },
                 &held,
@@ -854,7 +854,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_row_names_the_key_its_verdict_judged() {
+        async fn the_row_names_the_key_its_answer_is_about() {
             let dir = tempfile::tempdir().unwrap();
             let hub = hub(&dir);
             assert_eq!(status_rows(&hub, &paper_alpaca(), &[])[0].key_id(), None);
@@ -941,14 +941,14 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(1),
             );
             assert_eq!(
                 status_rows(&hub, &crypto_paper, &idle)[0].keys(),
                 Keys::Accepted
             );
-            record_at(&hub, "AK1", "s", Mode::Live, Verdict::Refused, Timestamp(2));
+            record_at(&hub, "AK1", "s", Mode::Live, Answer::Refused, Timestamp(2));
             assert_eq!(
                 status_rows(&hub, &crypto_paper, &idle)[0].keys(),
                 Keys::Accepted,
@@ -1007,7 +1007,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(2),
             );
             for n in 0..16 {
@@ -1016,7 +1016,7 @@ mod tests {
                     &format!("TRY{n}"),
                     "x",
                     Mode::Paper,
-                    Verdict::Refused,
+                    Answer::Refused,
                     Timestamp(3 + n),
                 );
             }
@@ -1033,15 +1033,15 @@ mod tests {
             let hub = hub(&dir);
             hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
             let keys = || status_rows(&hub, &paper_alpaca(), &[])[0].keys();
-            record(&hub, "AK1", "s", Mode::Paper, Verdict::Accepted);
-            record(&hub, "AK1", "s", Mode::Live, Verdict::Refused);
+            record(&hub, "AK1", "s", Mode::Paper, Answer::Accepted);
+            record(&hub, "AK1", "s", Mode::Live, Answer::Refused);
             for other in 2..=8 {
                 for mode in [Mode::Paper, Mode::Live] {
-                    record(&hub, &format!("AK{other}"), "s", mode, Verdict::Refused);
+                    record(&hub, &format!("AK{other}"), "s", mode, Answer::Refused);
                 }
             }
             assert_eq!(keys(), Keys::Accepted, "sixteen checks are kept");
-            record(&hub, "AK9", "s", Mode::Paper, Verdict::Refused);
+            record(&hub, "AK9", "s", Mode::Paper, Answer::Refused);
             assert_eq!(keys(), Keys::Accepted, "the held key's check stays");
             let oldest_other = AlpacaCredentials {
                 key_id: "AK2".into(),
@@ -1071,17 +1071,17 @@ mod tests {
             hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
             assert_eq!(keys(&idle), Keys::Unchecked);
 
-            record(&hub, "AK1", "s", Mode::Paper, Verdict::Accepted);
+            record(&hub, "AK1", "s", Mode::Paper, Answer::Accepted);
             assert_eq!(keys(&idle), Keys::Accepted);
-            record(&hub, "AK1", "s", Mode::Paper, Verdict::Refused);
+            record(&hub, "AK1", "s", Mode::Paper, Answer::Refused);
             assert_eq!(keys(&idle), Keys::Rejected);
 
             // A check of another key says nothing about the key held, and
             // leaves its own check standing; one of the held key in
             // another mode says nothing of this mode and leaves it too.
-            record(&hub, "AK2", "s", Mode::Paper, Verdict::Accepted);
+            record(&hub, "AK2", "s", Mode::Paper, Answer::Accepted);
             assert_eq!(keys(&idle), Keys::Rejected);
-            record(&hub, "AK1", "s", Mode::Live, Verdict::Accepted);
+            record(&hub, "AK1", "s", Mode::Live, Answer::Accepted);
             assert_eq!(keys(&idle), Keys::Rejected);
 
             assert_eq!(
@@ -1189,14 +1189,14 @@ mod tests {
             hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
             let no_section = Config::parse("").expect("parse");
             // A live check sent at 2 is answered first: rejected.
-            record_at(&hub, "AK1", "s", Mode::Live, Verdict::Refused, Timestamp(2));
+            record_at(&hub, "AK1", "s", Mode::Live, Answer::Refused, Timestamp(2));
             // A paper check sent earlier, at 1, is answered after it: accepted.
             record_at(
                 &hub,
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(1),
             );
             assert_eq!(
@@ -1239,7 +1239,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Refused,
+                Answer::Refused,
                 Timestamp(10),
             );
             // Sixteen checks of other keys push it out.
@@ -1249,7 +1249,7 @@ mod tests {
                     &format!("TRY{n}"),
                     "x",
                     Mode::Paper,
-                    Verdict::Refused,
+                    Answer::Refused,
                     Timestamp(11 + n),
                 );
             }
@@ -1259,7 +1259,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(5),
             );
             hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
@@ -1280,7 +1280,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Refused,
+                Answer::Refused,
                 Timestamp(10),
             );
             for n in 0..16 {
@@ -1289,7 +1289,7 @@ mod tests {
                     &format!("TRY{n}"),
                     "x",
                     Mode::Paper,
-                    Verdict::Refused,
+                    Answer::Refused,
                     Timestamp(11 + n),
                 );
             }
@@ -1300,7 +1300,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(5),
             );
             assert_ne!(
@@ -1330,11 +1330,11 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(1),
             );
             let _ = unsendable(&hub).await;
-            assert_eq!(keys(), Keys::Accepted, "the provider's last verdict stands");
+            assert_eq!(keys(), Keys::Accepted, "the provider's last answer stands");
         }
 
         #[tokio::test]
@@ -1349,7 +1349,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(1_000),
             );
             refuse(&hub, "AK1", "s", Timestamp(2_000));
@@ -1378,7 +1378,7 @@ mod tests {
                 "AK1",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(2_000),
             );
             assert_eq!(keys(), Keys::Accepted, "a check after the refusal");
@@ -1423,7 +1423,7 @@ mod tests {
                 "AK2",
                 "s",
                 Mode::Paper,
-                Verdict::Accepted,
+                Answer::Accepted,
                 Timestamp(2_000),
             );
             let idle_crypto = health(&[("alpaca-crypto", "idle", None)]).remove(0);
@@ -1440,12 +1440,12 @@ mod tests {
             let hub = hub(&dir);
             hold(&hub, &alpaca::PROVIDER_ID, "AK1").await;
             let idle = health(&[("alpaca", "idle", None), ("alpaca-crypto", "idle", None)]);
-            record(&hub, "AK1", "mistyped", Mode::Paper, Verdict::Refused);
+            record(&hub, "AK1", "mistyped", Mode::Paper, Answer::Refused);
             assert_eq!(
                 status_rows(&hub, &paper_alpaca(), &idle)[0].keys(),
                 Keys::Unchecked
             );
-            record(&hub, "AK1", "mistyped", Mode::Paper, Verdict::Accepted);
+            record(&hub, "AK1", "mistyped", Mode::Paper, Answer::Accepted);
             assert_eq!(
                 status_rows(&hub, &paper_alpaca(), &idle)[0].keys(),
                 Keys::Unchecked

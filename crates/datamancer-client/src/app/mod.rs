@@ -429,12 +429,14 @@ impl AppHandle {
 
     /// Store (create or rotate) provider credentials in the daemon's broker.
     /// Applies live: a configured provider reconnects with the new
-    /// credentials.
+    /// credentials. A key [`check_credentials`](Self::check_credentials)
+    /// would answer unsendable for is refused and nothing is stored.
     ///
     /// # Errors
     ///
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
-    /// [`Code::BadRequest`], [`Code::CredentialBackendUnavailable`] or
+    /// [`Code::BadRequest`], [`Code::KeyUnsendable`] (a key no check would
+    /// send), [`Code::CredentialBackendUnavailable`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
     pub async fn set_credentials(
         &mut self,
