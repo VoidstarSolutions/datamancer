@@ -833,9 +833,7 @@ mod tests {
         changed.session.resume_buffer_events = 42; // a field that takes a restart
         let mut save = Box::pin(hub.replace(changed.clone().into(), Precondition::Any));
         assert!(
-            tokio::time::timeout(std::time::Duration::ZERO, &mut save)
-                .await
-                .is_err(),
+            futures::FutureExt::now_or_never(&mut save).is_none(),
             "the save is still in flight after one poll"
         );
         drop(save);

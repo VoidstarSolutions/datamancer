@@ -333,7 +333,6 @@ impl<'a> SymbolLists<'a> {
 pub(super) mod tests {
     use std::collections::VecDeque;
     use std::marker::PhantomData;
-    use std::time::Duration;
 
     use datamancer_core::{
         Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent, Price, Quantity,
@@ -433,12 +432,8 @@ pub(super) mod tests {
 
     /// The reports `upstream` returns at once, without waiting; `None` when
     /// it has nothing ready and its `next_events` future was dropped.
-    async fn ready_events<S: AlpacaStream>(
-        upstream: &mut AlpacaUpstream<S>,
-    ) -> Option<Vec<MarketEvent>> {
-        tokio::time::timeout(Duration::ZERO, upstream.next_events())
-            .await
-            .ok()
+    fn ready_events<S: AlpacaStream>(upstream: &mut AlpacaUpstream<S>) -> Option<Vec<MarketEvent>> {
+        futures::FutureExt::now_or_never(upstream.next_events())
             .map(|events| events.expect("next_events succeeds"))
     }
 
@@ -508,18 +503,15 @@ pub(super) mod tests {
 
         let mut upstream = build(ScriptedStream::yielding(Vec::new()));
         assert!(
-            ready_events(&mut upstream).await.is_none(),
+            ready_events(&mut upstream).is_none(),
             "nothing yet: the future is dropped mid-await"
         );
         upstream.add(&subs).await.expect("the set is applied");
-        let ready = ready_events(&mut upstream).await.expect("the reports");
+        let ready = ready_events(&mut upstream).expect("the reports");
         assert_eq!(reports(&ready), want, "the dropped future lost none");
-        assert!(
-            ready_events(&mut upstream).await.is_none(),
-            "and repeats none"
-        );
+        assert!(ready_events(&mut upstream).is_none(), "and repeats none");
         upstream.add(&subs).await.expect("the set is applied again");
-        let ready = ready_events(&mut upstream).await.expect("the reports");
+        let ready = ready_events(&mut upstream).expect("the reports");
         assert_eq!(reports(&ready), want, "a set applied again reports again");
 
         let mut refused = build(ScriptedStream {
@@ -528,7 +520,7 @@ pub(super) mod tests {
         });
         assert!(refused.add(&subs).await.is_err());
         assert!(
-            ready_events(&mut refused).await.is_none(),
+            ready_events(&mut refused).is_none(),
             "a refused set reports nothing"
         );
     }
