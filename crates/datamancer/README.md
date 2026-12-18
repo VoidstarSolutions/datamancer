@@ -115,13 +115,49 @@ The choice of explicit `close` over reference-counted lifetime keeps subscriptio
 `Provider` is the extension point; adding a source is purely additive at the consumer
 layer. Dynamic dispatch lives at the **cold** boundary (start, subscribe, history fetch) —
 a provider's per-message decode loop stays monomorphic behind its own concrete
-`mpsc::Sender<MarketEvent>`.
+`mpsc::Sender<ProviderEvent>`.
+
+A provider never builds a `MarketEvent`. Live, it sends core's `ProviderEvent`
+(`Data`, `Connected`, `Disconnected`, `Subscription`, `SubscribeFailed`, `DataState`, `Gap`,
+`Error`); history and `latest` carry `ProviderData`. The session stamps `seq` and builds every
+event a consumer sees.
+
+After every connect, a provider acknowledges (`Subscription { active: true }`), fails
+(`SubscribeFailed`) or ends (`Subscription { active: false }`) each live subscription it
+carries, so a quiet instrument is told from a dead subscription. After a `SubscribeFailed`
+the provider keeps trying, with no new subscribe, and acknowledges the subscription once the
+venue accepts it. A subscribe after a
+rejected key is `SubscribeError::Unauthenticated`. A caller holds at most one live subscription of a pair
+from a provider at once: a pair's next subscribe waits until the last one has closed, as
+datamancer's session controller does; a provider owes a caller that breaks this only that it
+does not panic.
+
+A live handle is given its one pair once: `Provider::start_live` returns the handle,
+`LiveHandle::subscribe` consumes it and returns the `LiveSubscription` that carries the pair, and
+`LiveSubscription::close` ends it. A refused subscribe consumes the handle too; a caller that tries
+again starts another. Each returns its own closed error type, `StartError`, `SubscribeError` and
+`CloseError`, whose variants are the whole list of what it may answer and carry only what a caller
+tells apart. None names the provider or the pair: its caller reached that provider for that pair.
+A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
+`SubscribeError::into_error` takes the pair, whose instrument names the provider, and gives its
+namesake in `Error`. A close is a release, so
+`CloseError` is informational and has no `Error` namesake: a refused close leaves the pair's
+release with the provider, which lets the pair go once nobody reads the subscription's sink; its
+caller owes nothing more.
+
+One subscriber that stops reading holds up no other subscription's events, as `LiveHandle`'s
+rustdoc states; data a provider drops for want of room is told with a `Gap` over it, and a
+subscription's end still comes after its last data. Alpaca's and Yahoo's providers deliver without
+waiting on any subscriber: a full subscriber is owed, for its subscription, one pending `Gap` over
+what it lost (widened by each dropped data event) and the latest of each control, delivered once it
+has room, its end last once it ends. An end still owed when the provider goes is delivered after
+it, for up to 30 s.
 
 | Method | Role |
 | --- | --- |
 | `id()` | stable provider id, used in config, control events, and storage keys |
 | `supports(instrument, kind, surface)` | capability predicate, answered **per `Surface`** |
-| `start_live(sink)` | open a streaming subscription, returning a `LiveHandle` |
+| `start_live(sink)` | open a live session, returning a `LiveHandle` to subscribe once |
 | `fetch_history(request, sink)` | serve a bounded range in source-timestamp order |
 | `list_instruments()` | bulk catalog for the instrument picker: the provider's symbols with their metadata, which datamancer names under the provider's id (default: empty) |
 | `capabilities(instrument)` | on-demand per-contract lookup (default: `None`) |
@@ -172,12 +208,16 @@ stops pacing the replay). Three rules pace the replay:
 
 A subscriber that stops pacing gets a `Gap`. A client with no attached stream buffers the replay in
 its resume buffer. `subscribe` returns a `Subscribed`: the pair's authoritative session is created
-with its first subscriber's scope and later subscribers join it as is. `Subscribed::history_from`
-gives the start of the history this subscriber created, and the type's docs say what a joiner
-receives. A start at or past the live edge is `Error::BackfillFromNotInPast`. The builder can
-limit how far back a client backfill may start (`max_client_backfill`, past it
-`Error::BackfillTooOld`) and how many client backfills fetch at once
-(`max_concurrent_client_backfills`). Bounded ranges are a `Session` concern (`Scope::Historical`).
+with its first subscriber's scope and later subscribers join it as is. A subscriber queued to join a
+session whose open the provider then fails gets the provider's error as it is, as its creator
+does: a `Provider::start_live` `StartError` or a subscribe's `SubscribeError`, as the `Error` naming
+the pair's provider. A subscriber that arrives after the open failed is not told that error: it
+opens the pair afresh.
+`Subscribed::history_from` gives the start of the history this subscriber created, and the
+type's docs say what a joiner receives. A start at or past the live edge is
+`Error::BackfillFromNotInPast`. The builder can limit how far back a client backfill may start
+(`max_client_backfill`, past it `Error::BackfillTooOld`) and how many client backfills fetch at
+once (`max_concurrent_client_backfills`). Bounded ranges are a `Session` concern (`Scope::Historical`).
 
 Subscriptions accumulate; the client session's multiplexed stream **interleaves** everything that has been requested — deterministic per `(instrument, kind)` pair (`(instrument, kind, seq)`, source-stamped within each pair), arrival-order across pairs, never globally merge-sorted. Each `(instrument, kind)` pair is backed by a refcounted shared **authoritative session**, so two consumers of the same pair observe identical `(seq, source_ts)`. Adding the same instrument with a new event kind extends the subscription set rather than duplicating it.
 
@@ -342,9 +382,9 @@ no data is lost. The live arrivals buffered during a backfill are bounded by the
 same setting and overflow the same way: a `Gap` names the evicted span, and the
 evicted prints' `seq` slots stay empty ahead of the survivors, so a seam overflow
 is the same real hole a resume-buffer overflow is. The provider's controls stay
-in that buffer, outside the setting (up to 64; past that, the oldest goes), so an
-overflow never takes the subscription state from the stream or from a later
-joiner's replay.
+in that buffer, outside the setting (up to 64; past that, the oldest goes, never
+a pair's latest subscription or data state), so an overflow never takes the
+subscription state from the stream or from a later joiner's replay.
 
 `Scope::live_backfill(t)` stitches history ahead of the live tail: the window
 `[t, live-edge)` is served through the historical read-through path (cache +
