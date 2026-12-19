@@ -1435,10 +1435,11 @@ impl Session {
     /// [`DatamancerBuilder::resume_buffer_events`]); on re-attach a single
     /// [`ControlKind::Gap`] reports anything the buffer had to evict, then
     /// the buffered events flow, then live continues. Events still sitting
-    /// undelivered in a dropped stream's channel are lost without a gap
-    /// (bounded by the channel buffer), so the next stream goes on past their
-    /// `seq` slots. Drain before dropping if you need every event, or record
-    /// via the tap log.
+    /// undelivered in a dropped stream's channel are lost (bounded by the
+    /// channel buffer), so the next stream opens with a [`ControlKind::Gap`]
+    /// of unknown span when the dropped one had been sent anything, and goes
+    /// on past their `seq` slots. Drain before dropping if you need every
+    /// event, or record via the tap log.
     ///
     /// **Historical scope — single-shot.** The first call returns the
     /// stream; subsequent calls error.
@@ -1796,8 +1797,7 @@ impl Controller {
                 return false;
             }
             if let Some((span, lost)) = io.pending.as_deref_mut().and_then(EventRing::take_loss) {
-                self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
-                    .await;
+                self.emit_gap_of(span).await;
                 self.skip_slots(u64::try_from(lost).unwrap_or(u64::MAX));
             } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop)
                 && !self.already_told(&ev)
@@ -1893,8 +1893,9 @@ impl Controller {
         // The fetch task owns the only `provider_tx`; the loop broke because
         // that sender dropped — which also happens when the fetch returns
         // `Err` before sending anything (e.g. missing credentials). Join it so
-        // a fetch failure surfaces as an in-band `ProviderError` instead of an
-        // empty, success-looking result.
+        // a fetch failure surfaces as a `Gap` over what it did not confirm and
+        // an in-band `ProviderError`, instead of an empty, success-looking
+        // result.
         let error_ts = max_data_ts.unwrap_or(from);
         let mut io = ReplayIo {
             cmd_rx: &mut cmd_rx,
@@ -1906,6 +1907,8 @@ impl Controller {
             return;
         };
         if let FetchConclusion::Failed(message) = conclusion {
+            self.emit_gap_of(Some(unconfirmed(max_data_ts, from, to)))
+                .await;
             self.emit_provider_error(error_ts, message).await;
         }
 
@@ -1965,6 +1968,27 @@ impl Controller {
             },
         ))
         .await;
+    }
+
+    /// Forward an in-band `Gap` of `span`, raised at its start, or at the
+    /// wall clock when the span is not known.
+    async fn emit_gap_of(&mut self, span: Option<GapSpan>) {
+        match span {
+            Some(span) => {
+                self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
+                    .await;
+            }
+            None => {
+                self.forward(Unnumbered::control(
+                    wall_clock_ts(),
+                    ControlKind::Gap {
+                        subscription: self.subscription(),
+                        span: None,
+                    },
+                ))
+                .await;
+            }
+        }
     }
 
     /// Forward an in-band `ProviderError` control surfacing a failed provider
@@ -2306,9 +2330,8 @@ impl Controller {
                             return SegmentOutcome::Closed;
                         }
                         let gap_to = edge.unwrap_or(t);
-                        if confirmed_to < gap_to {
-                            self.emit_gap(confirmed_to, confirmed_to, gap_to).await;
-                        }
+                        self.emit_gap_of(Some(unconfirmed(max_data_ts, f, gap_to)))
+                            .await;
                         // The gap above only records coverage; surface the
                         // underlying cause so the consumer can tell a failed
                         // fetch from a legitimately empty range. Stamp it at the
@@ -2758,7 +2781,7 @@ impl Controller {
         let ev = match &self.sink {
             Sink::Attached(s) if !s.tx.is_closed() => match s.publish(ev).await {
                 PublishOutcome::Delivered => return,
-                PublishOutcome::Rejected(ev) => ev,
+                PublishOutcome::Rejected(ev) | PublishOutcome::Failed { event: ev, .. } => ev,
             },
             _ => ev,
         };
@@ -3163,6 +3186,20 @@ fn confirmed_prefix_end(max_data_ts: Option<Timestamp>, f: Timestamp, t: Timesta
     max_data_ts.map_or(f, |m| Timestamp(m.0.saturating_add(1).clamp(f.0, t.0)))
 }
 
+/// What a failed fetch of `[f, to)` did not confirm: from the end of its
+/// confirmed prefix to `to`. When that prefix reached `to`, the last instant
+/// before it, which the failure may have cut short: a failed fetch always
+/// leaves something unconfirmed.
+fn unconfirmed(max_data_ts: Option<Timestamp>, f: Timestamp, to: Timestamp) -> GapSpan {
+    let confirmed = confirmed_prefix_end(max_data_ts, f, to);
+    let from = if confirmed < to {
+        confirmed
+    } else {
+        Timestamp(to.0.saturating_sub(1)).max(f)
+    };
+    GapSpan::new(from, to)
+}
+
 /// Partition `[from, to)` into ordered, disjoint segments. `gaps` are the
 /// uncovered subranges (ordered, disjoint, within `[from, to)`) as reported by
 /// [`HistoricalCache::gaps`]; everything between them is covered. Zero-width
@@ -3199,8 +3236,9 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// Pushing beyond capacity evicts the oldest event and extends `dropped` to
 /// cover the evicted event's `source_ts` (an evicted [`ControlKind::Gap`]
 /// contributes its embedded span instead, so eviction never erases loss
-/// accounting); the span is surfaced as one in-band [`ControlKind::Gap`] when
-/// a consumer (re)attaches.
+/// accounting, and one of unknown span leaves the whole span unknown); the
+/// loss is surfaced as one in-band [`ControlKind::Gap`] when a consumer
+/// (re)attaches.
 ///
 /// On the resume path events are stamped at push (`emit` → `deliver` → push),
 /// so eviction is both a reported gap **and** a real `seq` hole. `note_drop`
@@ -3228,7 +3266,8 @@ struct EventRing<E> {
     /// States evicted ahead of data, or with no data held after them (the
     /// pending ring), boxed so a ring that owes none stays small.
     owed: Box<OwedStates>,
-    dropped: Option<GapSpan>,
+    /// The pending loss, once an eviction lost data or a `Gap`.
+    dropped: Option<Loss>,
     /// `seq` of the first data event this ring evicted (the hole start), set
     /// once on the first such eviction. Read only on the resume path, whose
     /// events are stamped at push.
@@ -3240,6 +3279,12 @@ struct EventRing<E> {
     /// Evicted events `dropped` covers, data and `Gap`s, since the seam
     /// flush began; `None` before it does.
     lost_in_flush: Option<usize>,
+}
+
+/// A loss an [`EventRing`] owes its consumer: one `Gap`.
+struct Loss {
+    /// The span lost, `None` once any of the loss was of unknown span.
+    span: Option<GapSpan>,
 }
 
 /// What an [`EventRing`] reads of an event it holds: numbered on the resume
@@ -3438,9 +3483,10 @@ impl<E: Buffered> EventRing<E> {
         self.lost_in_flush.is_some_and(|lost| lost >= self.capacity)
     }
 
-    /// Take the loss so far: the span and how many data events it covers.
-    fn take_loss(&mut self) -> Option<(GapSpan, usize)> {
-        let span = self.dropped.take()?;
+    /// Take the loss so far: its span, `None` when not known, and how many
+    /// data events it covers.
+    fn take_loss(&mut self) -> Option<(Option<GapSpan>, usize)> {
+        let Loss { span } = self.dropped.take()?;
         Some((span, std::mem::take(&mut self.lost)))
     }
 
@@ -3462,46 +3508,57 @@ impl<E: Buffered> EventRing<E> {
         self.buf.is_empty() && self.owed.is_empty() && self.dropped.is_none()
     }
 
-    /// Extend the dropped span over an evicted event. Data events count via
+    /// Extend the pending loss over an evicted event. Data events count via
     /// their `source_ts`; an evicted `Control::Gap` contributes its embedded
-    /// span (it carries real loss accounting — eviction must not erase it).
-    /// Other controls are skipped: their wall-clock `source_ts` would skew
-    /// the market-data span.
+    /// span (it carries real loss accounting — eviction must not erase it),
+    /// and one of unknown span makes the whole pending span unknown. Other
+    /// controls are skipped: their wall-clock `source_ts` would skew the
+    /// market-data span.
     fn note_drop(&mut self, ev: &E) {
         // Capture the hole start on the first eviction of numbered data (a
         // control takes no `seq`). FIFO eviction makes this the lowest `seq`.
         if self.dropped_first_seq.is_none() {
             self.dropped_first_seq = ev.numbered_seq();
         }
-        let (from, to) = if let Some(ControlKind::Gap {
-            span: Some(span), ..
-        }) = ev.control()
-        {
-            (span.from_source_ts, span.to_source_ts)
+        let span = if let Some(ControlKind::Gap { span, .. }) = ev.control() {
+            span.clone()
         } else {
             let Some(ts) = ev.data_source_ts() else {
                 return;
             };
             self.lost += 1;
-            (ts, Timestamp(ts.0.saturating_add(1)))
+            Some(GapSpan::new(ts, Timestamp(ts.0.saturating_add(1))))
         };
         if let Some(lost) = &mut self.lost_in_flush {
             *lost += 1;
         }
-        match &mut self.dropped {
-            Some(span) => {
-                span.from_source_ts = span.from_source_ts.min(from);
-                span.to_source_ts = span.to_source_ts.max(to);
+        let span = match self.dropped.take() {
+            None => span,
+            Some(Loss { span: mut held }) => {
+                widen(&mut held, span);
+                held
             }
-            None => {
-                self.dropped = Some(GapSpan::new(from, to));
-            }
-        }
+        };
+        self.dropped = Some(Loss { span });
     }
 
     #[cfg(test)]
-    fn into_parts(self) -> (Option<GapSpan>, Option<Seq>, std::collections::VecDeque<E>) {
-        (self.dropped, self.dropped_first_seq, self.buf)
+    #[allow(
+        clippy::option_option,
+        reason = "the outer `Option` is whether a loss is pending, the inner whether its span is known"
+    )]
+    fn into_parts(
+        self,
+    ) -> (
+        Option<Option<GapSpan>>,
+        Option<Seq>,
+        std::collections::VecDeque<E>,
+    ) {
+        (
+            self.dropped.map(|loss| loss.span),
+            self.dropped_first_seq,
+            self.buf,
+        )
     }
 }
 
@@ -3888,7 +3945,20 @@ fn check_persistence(
     Ok(())
 }
 
-fn wall_clock_ts() -> Timestamp {
+/// Widen `span` over `more`. A loss of unknown span makes the whole span
+/// unknown.
+pub(crate) fn widen(span: &mut Option<GapSpan>, more: Option<GapSpan>) {
+    *span = match (span.take(), more) {
+        (Some(mut span), Some(more)) => {
+            span.from_source_ts = span.from_source_ts.min(more.from_source_ts);
+            span.to_source_ts = span.to_source_ts.max(more.to_source_ts);
+            Some(span)
+        }
+        _ => None,
+    };
+}
+
+pub(crate) fn wall_clock_ts() -> Timestamp {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
         #[allow(
@@ -4062,7 +4132,7 @@ mod event_ring_tests {
         assert_eq!(ring.lost(), 2, "every evicted print is counted");
         let (dropped, _first, events) = ring.into_parts();
         // 100 and 200 evicted; half-open span keeps 200 inside.
-        let span = dropped.expect("overflow must record a span");
+        let span = dropped.flatten().expect("overflow must record a span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![300, 400]);
@@ -4076,7 +4146,7 @@ mod event_ring_tests {
             ring.push(trade(ts));
         }
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100); // min of evicted {300, 100, 200}
         assert_eq!(span.to_source_ts.0, 301); // max of evicted + 1
         assert_eq!(tss(&events), vec![50]);
@@ -4089,7 +4159,7 @@ mod event_ring_tests {
         ring.push(trade(100)); // evicts the control
         ring.push(trade(200)); // evicts trade 100
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 101);
         assert_eq!(tss(&events), vec![200]);
@@ -4104,7 +4174,9 @@ mod event_ring_tests {
         ring.push(gap_control(999, 100, 201));
         ring.push(trade(500)); // evicts the gap control
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("evicted gap control must preserve its span");
+        let span = dropped
+            .flatten()
+            .expect("evicted gap control must preserve its span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![500]);
@@ -4117,11 +4189,49 @@ mod event_ring_tests {
         ring.push(trade(300)); // evicts the gap control
         ring.push(trade(400)); // evicts trade 300
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         // Union of the gap control's [100, 201) and evicted trade's [300, 301).
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 301);
         assert_eq!(tss(&events), vec![400]);
+    }
+
+    fn unknown_gap_control(ts: i64) -> MarketEvent {
+        MarketEvent::Control(Control {
+            at: Timestamp(ts),
+            kind: ControlKind::Gap {
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                span: None,
+            },
+        })
+    }
+
+    /// An evicted `Gap` whose span is not known is still a loss: the ring
+    /// owes a `Gap` for it, of unknown span.
+    #[test]
+    fn an_evicted_gap_of_unknown_span_is_owed() {
+        let mut ring = EventRing::seam(1);
+        ring.push(unknown_gap_control(2));
+        ring.push(trade(300)); // evicts the gap
+        let (dropped, _first, events) = ring.into_parts();
+        assert_eq!(dropped, Some(None), "the loss is owed, its span unknown");
+        assert_eq!(tss(&events), vec![300]);
+    }
+
+    /// A loss of unknown span makes the ring's whole pending loss unknown,
+    /// whichever came first.
+    #[test]
+    fn a_loss_of_unknown_span_leaves_the_pending_span_unknown() {
+        let mut ring = EventRing::seam(1);
+        ring.push(trade(100));
+        ring.push(unknown_gap_control(2)); // evicts print 100
+        ring.push(trade(300)); // evicts the gap
+        ring.push(trade(400)); // evicts print 300
+        let (dropped, _first, _events) = ring.into_parts();
+        assert_eq!(dropped, Some(None));
     }
 
     /// A seam ring evicts what it holds oldest first, the provider's controls
@@ -4136,7 +4246,7 @@ mod event_ring_tests {
         ring.push(gap_control(2, 400, 401));
         assert_eq!(ring.lost(), 2, "prints 100 and 200 went");
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!((span.from_source_ts.0, span.to_source_ts.0), (100, 201));
         assert_eq!(tss(&events), vec![300, 2]);
     }
@@ -4412,7 +4522,7 @@ mod event_ring_tests {
         }
         let (dropped, first, events) = ring.into_parts();
         assert_eq!(first, Some(Seq(0)), "hole starts at the first-evicted seq");
-        let span = dropped.expect("overflow must record a span");
+        let span = dropped.flatten().expect("overflow must record a span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![300, 400]);
@@ -4459,9 +4569,7 @@ mod sink_tests {
         // Delivered while the receiver is live; the same event arrives.
         match sink.publish(trade(100)).await {
             PublishOutcome::Delivered => {}
-            rejected @ PublishOutcome::Rejected(_) => {
-                panic!("expected Delivered, got {rejected:?}")
-            }
+            other => panic!("expected Delivered, got {other:?}"),
         }
         match rx.recv().await {
             Some(MarketEvent::Trade(t)) => assert_eq!(t.source_ts.0, 100),

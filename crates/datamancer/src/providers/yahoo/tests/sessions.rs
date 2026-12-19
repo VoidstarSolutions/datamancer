@@ -90,7 +90,8 @@ async fn aapl_history(datamancer: &Datamancer) -> Vec<MarketEvent> {
 
 /// The adjustment is the instance's, set by its builder, and a session's
 /// history request carries it: at the default the consumer of a stock's
-/// history gets the provider's refusal in its stream and no bar.
+/// history gets a `Gap` over the range and the provider's refusal in its
+/// stream, and no bar.
 #[tokio::test]
 async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_no_bar() {
     let mut script = serve_script(vec![(200, AAPL.to_vec())]).await;
@@ -106,7 +107,14 @@ async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_n
             "AAPL: daily bars are split-adjusted only; ask with Adjustment::Split".to_string()
         )]
     );
-    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        matches!(
+            control(&events[0]),
+            Some(ControlKind::Gap { span: Some(_), .. })
+        ),
+        "{events:?}"
+    );
+    assert_eq!(events.len(), 2, "{events:?}");
     // The starter list knows AAPL is a stock, so Yahoo is not asked.
     assert!(script.served.try_recv().is_err());
 }

@@ -44,10 +44,21 @@ impl EventSink for WsDataSink {
             if matches!(ev, MarketEvent::Control(_)) {
                 return PublishOutcome::Delivered;
             }
-            return PublishOutcome::Rejected(ev);
+            return PublishOutcome::Failed {
+                event: ev,
+                error: datamancer_core::Error::Io(std::io::Error::other(
+                    "event variant not encodable by this transport build",
+                )),
+            };
         };
-        let Ok(json) = serde_json::to_string(&frame) else {
-            return PublishOutcome::Rejected(ev);
+        let json = match serde_json::to_string(&frame) {
+            Ok(json) => json,
+            Err(e) => {
+                return PublishOutcome::Failed {
+                    event: ev,
+                    error: datamancer_core::Error::Io(std::io::Error::other(e)),
+                };
+            }
         };
         match self.tx.send_timeout(json, PUBLISH_WAIT).await {
             Ok(()) => PublishOutcome::Delivered,

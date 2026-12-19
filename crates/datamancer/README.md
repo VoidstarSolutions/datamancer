@@ -341,7 +341,11 @@ year and later requesting ten years only ever fetches the missing nine.
 
 Coverage is recorded honestly: a range is "covered" only once its fetch
 completes. If a provider fetch fails partway, only the confirmed prefix is
-stored and an in-band `Control::Gap` marks the rest of that span. The read
+stored and an in-band `Control::Gap` marks the rest of that span; a fetch
+whose data reached the end of its span before it failed still gets a `Gap`,
+over the last instant, which the failure may have cut short. Every failed or
+skipped fetch has a `Gap`, with no cache as well, and its error is recorded
+on the provider's history surface (`surfaces.history`). The read
 goes on through its range: cached spans are still served, and each later
 uncached span gets its own `Gap` with no further fetch, so the whole range is
 delivered or gapped. A later request re-fetches what is still missing. An
@@ -389,7 +393,10 @@ state arriving with no data and no state
 held is sent before what follows it, and an overflow
 never evicts a state (one ahead of evicted data is sent after the `Gap`), so it
 never takes the subscription state from the stream or from a later joiner. A
-state equal to the one already sent is not sent again.
+state equal to the one already sent is not sent again. Events still unread in
+a dropped stream's channel are lost, and how many is not known: the next
+stream opens with a `Gap` of unknown span (`span: None`) for each subscription
+the dropped stream had been sent anything for, ahead of what the buffer holds.
 
 `Scope::live_backfill(t)` stitches history ahead of the live tail: the window
 `[t, live-edge)` is served through the historical read-through path (cache +

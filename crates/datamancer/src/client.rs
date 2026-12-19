@@ -51,7 +51,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::session::{
     Caller, ClientSessionRegistry, Datamancer, EventStream, LiveSessionRegistry,
-    PersistenceOptions, SessionCommand, default_buffer,
+    PersistenceOptions, SessionCommand, default_buffer, wall_clock_ts, widen,
 };
 
 // ---------------------------------------------------------------------------
@@ -1026,19 +1026,6 @@ fn gap_event(subscription: SubscriptionRef, span: Option<GapSpan>) -> MarketEven
     })
 }
 
-/// Widen `span` over `more`. A loss of unknown span makes the whole span
-/// unknown.
-fn widen(span: &mut Option<GapSpan>, more: Option<GapSpan>) {
-    *span = match (span.take(), more) {
-        (Some(mut span), Some(more)) => {
-            span.from_source_ts = span.from_source_ts.min(more.from_source_ts);
-            span.to_source_ts = span.to_source_ts.max(more.to_source_ts);
-            Some(span)
-        }
-        _ => None,
-    };
-}
-
 /// Extract `(subscription, span)` for an event that can be represented as a
 /// subscription's `Gap`. Data events span `[ts, ts+1)`; an already-`Gap`
 /// control contributes its embedded span. Other controls return `None`.
@@ -1605,6 +1592,15 @@ impl ClientRing {
         (drained, forgotten)
     }
 
+    /// Owe each of `subscriptions` a `Gap` of unknown span: a dropped stream
+    /// may have left any of its events unread. Not counted as missed, since
+    /// how many were is not known.
+    fn owe_unread(&mut self, subscriptions: Vec<SubscriptionRef>) {
+        for subscription in subscriptions {
+            self.note_drop(&gap_event(subscription, None));
+        }
+    }
+
     /// `(gaps, events)`. Gaps are `(subscription, span)` in the order their
     /// subscriptions were first owed; events are the survivors in arrival
     /// order.
@@ -1620,14 +1616,12 @@ impl ClientRing {
     }
 }
 
-/// The subscription an evicted event is owed to: a state's, a `Gap`'s or a
-/// data event's. `None` for another control, which is not owed.
+/// The subscription `ev` is about, which it is owed to when evicted: a
+/// state's, a `Gap`'s or a data event's. `None` for another control, which
+/// is not owed.
 fn owed_to(ev: &MarketEvent) -> Option<SubscriptionRef> {
     match ev {
-        MarketEvent::Control(Control {
-            kind: ControlKind::Stream { subscription, .. } | ControlKind::Gap { subscription, .. },
-            ..
-        }) => Some(subscription.clone()),
+        MarketEvent::Control(control) => control.kind.subscription().cloned(),
         _ => data_subscription(ev),
     }
 }
@@ -1764,6 +1758,48 @@ struct ClientController {
     delivered_fanouts: HashMap<ProviderId, DeliveredFanouts>,
     /// Per-client introspection state read by the diagnostics snapshot.
     stats: Arc<ClientStats>,
+    /// The subscriptions the taken stream has been sent anything for, in the
+    /// order of their first. Dropped, the stream may have left any of their
+    /// events unread, so the next stream opens with a `Gap` of unknown span
+    /// for each.
+    sent: Sent,
+}
+
+/// The subscriptions a stream has been sent anything for, each once, in
+/// the order of their first.
+#[derive(Default)]
+struct Sent {
+    seen: HashSet<SubscriptionRef>,
+    order: Vec<SubscriptionRef>,
+}
+
+impl Sent {
+    /// The subscription `ev` names, if the stream has not been sent anything
+    /// for it yet: what [`Self::note`] takes once `ev` is sent.
+    fn first_of(&self, ev: &MarketEvent) -> Option<SubscriptionRef> {
+        let subscription = match ev {
+            MarketEvent::Control(control) => control.kind.subscription().cloned(),
+            _ => data_subscription(ev),
+        }?;
+        (!self.seen.contains(&subscription)).then_some(subscription)
+    }
+
+    /// Note that the stream was sent something for `first`, from
+    /// [`Self::first_of`].
+    fn note(&mut self, first: Option<SubscriptionRef>) {
+        if let Some(subscription) = first
+            && self.seen.insert(subscription.clone())
+        {
+            self.order.push(subscription);
+        }
+    }
+
+    /// The subscriptions sent anything, in the order of their first,
+    /// forgetting them.
+    fn take(&mut self) -> Vec<SubscriptionRef> {
+        self.seen.clear();
+        std::mem::take(&mut self.order)
+    }
 }
 
 fn substream(rx: mpsc::Receiver<MarketEvent>) -> SubStream {
@@ -1863,6 +1899,18 @@ impl ClientController {
                 match self.prepare_attach() {
                     Ok((rx, prior)) => {
                         let _ = reply.send(Ok(rx));
+                        // The dropped stream may have left anything it was
+                        // sent unread: each of its subscriptions is owed a
+                        // `Gap` of unknown span, ahead of what the ring holds.
+                        let unread = self.sent.take();
+                        let prior = if unread.is_empty() {
+                            prior
+                        } else {
+                            let mut ring =
+                                prior.unwrap_or_else(|| ClientRing::new(self.ring_capacity));
+                            ring.owe_unread(unread);
+                            Some(ring)
+                        };
                         if let Some(ring) = prior {
                             self.flush_ring(ring);
                         }
@@ -2023,10 +2071,16 @@ impl ClientController {
     /// consumer the sink flips to a detached per-client ring.
     async fn deliver(&mut self, ev: MarketEvent) {
         let ev = match &self.sink {
-            ClientSink::Attached(tx) if !tx.is_closed() => match tx.send(ev).await {
-                Ok(()) => return,
-                Err(mpsc::error::SendError(ev)) => ev,
-            },
+            ClientSink::Attached(tx) if !tx.is_closed() => {
+                let first = self.sent.first_of(&ev);
+                match tx.send(ev).await {
+                    Ok(()) => {
+                        self.sent.note(first);
+                        return;
+                    }
+                    Err(mpsc::error::SendError(ev)) => ev,
+                }
+            }
             _ => ev,
         };
         if matches!(self.sink, ClientSink::Attached(_)) {
@@ -2105,8 +2159,9 @@ impl ClientController {
         while let Some(ev) = self.backlog.pop_front() {
             match &self.sink {
                 ClientSink::Attached(tx) if !tx.is_closed() => {
+                    let first = self.sent.first_of(&ev);
                     match tokio::time::timeout_at(deadline, tx.send(ev)).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => self.sent.note(first),
                         Ok(Err(mpsc::error::SendError(ev))) => self.deliver(ev).await,
                         Err(_) => return,
                     }
@@ -2130,19 +2185,6 @@ fn stream_ended(instrument: &Instrument, kind: EventKind) -> MarketEvent {
             state: SubscriptionState::Ended,
         },
     })
-}
-
-fn wall_clock_ts() -> Timestamp {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "i64 nanos since epoch representable until year 2262"
-        )]
-        let n = d.as_nanos() as i64;
-        n
-    });
-    Timestamp(nanos)
 }
 
 // ---------------------------------------------------------------------------
@@ -2345,6 +2387,7 @@ pub(crate) fn spawn_client(
         ended: HashSet::new(),
         delivered_fanouts: HashMap::new(),
         stats,
+        sent: Sent::default(),
     };
     tokio::spawn(controller.run());
     ClientHandle { cmd_tx, id }
@@ -2521,9 +2564,11 @@ impl ClientSession {
     /// for anything the buffer evicted and each subscription's last evicted
     /// state ([`ControlKind::Stream`]), in `seq` order (the ordering and its
     /// exceptions are on [`MarketEvent`]). Events still unread in a dropped
-    /// stream's channel are lost with no `Gap`, and the next stream goes on
-    /// past their `seq` slots: drain before dropping to keep them. A lost
-    /// state is not told again until it changes.
+    /// stream's channel are lost, and how many is not known: the next stream
+    /// opens with a `Gap` of unknown span for each subscription the dropped
+    /// one had been sent anything for, and goes on past their `seq` slots.
+    /// Drain before dropping to keep them. A lost state is not told again
+    /// until it changes.
     ///
     /// # Errors
     ///
@@ -2829,6 +2874,49 @@ mod client_ring_tests {
                 EventKind::Bar(datamancer_core::BarInterval::OneMinute)
             ]
         );
+    }
+
+    /// An instrument's trades and quotes overflowing one ring are two
+    /// subscriptions, each owed a `Gap` of its own span, in the order they
+    /// first lost data.
+    #[test]
+    fn trades_and_quotes_of_one_instrument_have_a_gap_each() {
+        let quote = |ts: i64, seq: u64| {
+            MarketEvent::Quote(datamancer_core::Quote {
+                instrument: inst("AAPL"),
+                source_ts: Timestamp(ts),
+                rx_ts: Timestamp(ts),
+                seq: Seq(seq),
+                bid: Price::from_f64_round(1.0),
+                bid_size: datamancer_core::Quantity::from_units(1),
+                ask: Price::from_f64_round(1.0),
+                ask_size: datamancer_core::Quantity::from_units(1),
+            })
+        };
+        let mut ring = ClientRing::new(2);
+        ring.push(trade("AAPL", 100, 0)); // evicted
+        ring.push(quote(150, 0)); // evicted
+        ring.push(trade("AAPL", 200, 1)); // evicted
+        ring.push(quote(250, 1));
+        ring.push(trade("AAPL", 300, 2));
+        let (gaps, events) = ring.into_parts();
+        assert_eq!(
+            gaps,
+            [
+                (
+                    trades("AAPL"),
+                    Some(GapSpan::new(Timestamp(100), Timestamp(201)))
+                ),
+                (
+                    SubscriptionRef {
+                        instrument: inst("AAPL"),
+                        kind: EventKind::Quote,
+                    },
+                    Some(GapSpan::new(Timestamp(150), Timestamp(151)))
+                ),
+            ]
+        );
+        assert_eq!(events.len(), 2);
     }
 
     /// A state of the subscription of `symbol` and `kind`, raised at `at`,

@@ -21,8 +21,9 @@ pub trait EventSink: Send + Sync {
     /// Publish one fully-formed, `seq`-stamped event in delivery order.
     ///
     /// Returns [`PublishOutcome::Rejected`] (handing the event back) when the
-    /// transport cannot accept it — e.g. the in-process consumer dropped its
-    /// stream — so the caller can divert it to the resume buffer.
+    /// transport cannot accept it for now — e.g. the in-process consumer
+    /// dropped its stream — so the caller can divert it to the resume buffer,
+    /// and [`PublishOutcome::Failed`] when the transport itself has failed.
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome;
 
     /// Publish one fully-formed, `seq`-stamped event from a borrow.
@@ -50,6 +51,16 @@ pub trait EventSink: Send + Sync {
 pub enum PublishOutcome {
     /// The transport accepted the event.
     Delivered,
-    /// The transport refused the event; ownership is returned for buffering.
+    /// The transport refused the event, and may take it later: no consumer
+    /// is attached, or none has room. Ownership is returned for buffering, or
+    /// to be published again.
     Rejected(MarketEvent),
+    /// The transport failed: publishing again will not help. The caller
+    /// stops publishing to this sink. Ownership of the event is returned.
+    Failed {
+        /// The event that was not published.
+        event: MarketEvent,
+        /// What failed.
+        error: crate::error::Error,
+    },
 }

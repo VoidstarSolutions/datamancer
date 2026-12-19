@@ -361,6 +361,11 @@ fn spawn_pump(
                     cancel.notify_one();
                     break;
                 }
+                PublishOutcome::Failed { error, .. } => {
+                    tracing::warn!(%error, "ws sink failed; stopping pump");
+                    cancel.notify_one();
+                    break;
+                }
             }
         }
         let _ = sink.flush().await;

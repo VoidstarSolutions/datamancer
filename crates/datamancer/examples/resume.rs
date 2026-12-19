@@ -4,8 +4,9 @@
 //! subscribed, emits a live trade every 50 ms. We open one stitched live session
 //! (`backfill_from`), watch the backfill splice into the live tail, then
 //! drop the stream, let events accumulate in the session's bounded resume
-//! buffer, and re-take — the stream picks up with contiguous `seq` and no
-//! gap.
+//! buffer, and re-take — the stream opens with a `Gap` of unknown span (the
+//! dropped stream may have left events unread) and picks up with contiguous
+//! `seq`.
 //!
 //! Run with:
 //!
@@ -214,7 +215,8 @@ async fn main() -> Result<()> {
     println!("\nstream dropped; capturing continues detached\u{2026}");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Phase 3: re-take. Buffered events flow with contiguous seq and no Gap.
+    // Phase 3: re-take. A `Gap` of unknown span says the dropped stream may
+    // have left events unread; buffered events then flow with contiguous seq.
     let mut stream = session.take_events().await?;
     println!("re-taken — buffered events resume:");
     let mut trades = 0;
@@ -226,13 +228,17 @@ async fn main() -> Result<()> {
             assert_eq!(seq, last_seq + 1, "seq contiguous across the re-take");
             last_seq = seq;
         }
-        if let MarketEvent::Trade(t) = &event {
-            println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
-            trades += 1;
+        match &event {
+            MarketEvent::Trade(t) => {
+                println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
+                trades += 1;
+            }
+            MarketEvent::Control(c) => println!("  {}", control_name(&c.kind)),
+            _ => {}
         }
     }
 
     session.close().await?;
-    println!("\n\u{2713} re-take resumed with contiguous seq and no gap.");
+    println!("\n\u{2713} re-take resumed with contiguous seq.");
     Ok(())
 }
