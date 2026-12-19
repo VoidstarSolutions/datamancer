@@ -242,7 +242,9 @@ async fn drain(session: &datamancer::Session) -> (Vec<(i64, u64)>, Vec<(i64, i64
         match ev {
             MarketEvent::Bar(b) => bars.push((b.source_ts.0, b.seq.0)),
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::Gap { span, .. } => {
+                ControlKind::Gap {
+                    span: Some(span), ..
+                } => {
                     gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                 }
                 ControlKind::SessionClosing => break,
@@ -461,11 +463,24 @@ async fn failed_gap_fetch_claims_only_prefix_emits_gap_and_re_request_resumes() 
     assert_eq!(*fetched2.lock().unwrap(), vec![(201, 1000)]);
 }
 
+/// The fake provider `id`'s notices, as their texts.
+async fn notices(dm: &Datamancer, id: &str) -> Vec<String> {
+    dm.snapshot()
+        .await
+        .unwrap()
+        .providers
+        .into_iter()
+        .filter(|p| p.provider.as_str() == id)
+        .flat_map(|p| p.notices.into_iter().map(|n| n.text))
+        .collect()
+}
+
 #[tokio::test]
-async fn failed_gap_fetch_emits_provider_error_control() {
-    // The Gap control records *coverage*; a failed fetch must additionally
-    // surface its *cause* as a ProviderError so a consumer can tell a failed
-    // fetch from a legitimately empty range. (The Gap-only assertions live in
+async fn failed_gap_fetch_is_a_notice_of_its_provider() {
+    // The Gap control records *coverage*; a failed fetch's *cause* is the
+    // provider's notice, so its health tells a failed fetch from a
+    // legitimately empty range, and the stream carries no error. (The
+    // Gap-only assertions live in
     // `failed_gap_fetch_claims_only_prefix_emits_gap_and_re_request_resumes`.)
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     let data = vec![bar(100, 1.0), bar(200, 2.0), bar(300, 3.0)];
@@ -491,20 +506,17 @@ async fn failed_gap_fetch_emits_provider_error_control() {
         .unwrap();
 
     let mut stream = session.take_events().await.unwrap();
-    let mut provider_errors = Vec::new();
     while let Some(ev) = stream.next().await {
-        if let MarketEvent::Control(c) = ev {
-            match c.kind {
-                ControlKind::ProviderError { message, .. } => provider_errors.push(message),
-                ControlKind::SessionClosing => break,
-                _ => {}
-            }
+        if let MarketEvent::Control(c) = ev
+            && matches!(c.kind, ControlKind::SessionClosing)
+        {
+            break;
         }
     }
     assert_eq!(
-        provider_errors,
-        vec!["synthetic mid-fetch failure".to_string()],
-        "a failed gap fetch must emit exactly one ProviderError control"
+        notices(&dm, "rec").await,
+        ["synthetic mid-fetch failure"],
+        "a failed gap fetch is exactly one notice"
     );
 }
 
@@ -565,17 +577,14 @@ async fn disabled_provider_reports_an_uncached_range_as_a_failed_fetch() {
         .expect("the open is not refused");
 
     let mut stream = session.take_events().await.unwrap();
-    let mut provider_errors = Vec::new();
     while let Some(ev) = stream.next().await {
-        if let MarketEvent::Control(c) = ev {
-            match c.kind {
-                ControlKind::ProviderError { message, .. } => provider_errors.push(message),
-                ControlKind::SessionClosing => break,
-                _ => {}
-            }
+        if let MarketEvent::Control(c) = ev
+            && matches!(c.kind, ControlKind::SessionClosing)
+        {
+            break;
         }
     }
-    assert_eq!(provider_errors, vec!["provider disabled".to_string()]);
+    assert_eq!(notices(&dm, "rec").await, ["provider disabled"]);
     assert!(fetched.lock().unwrap().is_empty());
 }
 
@@ -677,16 +686,16 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
 
     let mut stream = session.take_events().await.unwrap();
     let mut seen = Vec::new();
-    let mut provider_errors = 0;
     while let Some(ev) = stream.next().await {
         match ev {
             MarketEvent::Bar(b) => seen.push(format!("bar {}", b.source_ts.0)),
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::Gap { span, .. } => seen.push(format!(
+                ControlKind::Gap {
+                    span: Some(span), ..
+                } => seen.push(format!(
                     "gap {}..{}",
                     span.from_source_ts.0, span.to_source_ts.0
                 )),
-                ControlKind::ProviderError { .. } => provider_errors += 1,
                 ControlKind::SessionClosing => break,
                 _ => {}
             },
@@ -694,7 +703,7 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
         }
     }
     assert_eq!(seen, vec!["gap 0..200", "bar 300", "gap 400..1000"]);
-    assert_eq!(provider_errors, 1);
+    assert_eq!(notices(&dm, "rec").await.len(), 1, "the failure's notice");
     assert_eq!(*fetched.lock().unwrap(), vec![(0, 200)]);
     let unclaimed = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
@@ -777,15 +786,15 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
     let parked = open().await.expect("a cached open is not refused");
     let mut stream = parked.take_events().await.unwrap();
     let mut gaps = Vec::new();
-    let mut provider_errors = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(ev) = stream.next().await {
             if let MarketEvent::Control(c) = ev {
                 match c.kind {
-                    ControlKind::Gap { span, .. } => {
+                    ControlKind::Gap {
+                        span: Some(span), ..
+                    } => {
                         gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                     }
-                    ControlKind::ProviderError { message, .. } => provider_errors.push(message),
                     ControlKind::SessionClosing => break,
                     _ => {}
                 }
@@ -796,7 +805,11 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
     .expect("the parked session takes no fetch slot");
 
     assert_eq!(gaps, vec![(0, 1000)]);
-    assert_eq!(provider_errors, vec!["provider disabled".to_string()]);
+    assert!(
+        notices(&dm, "rec")
+            .await
+            .contains(&"provider disabled".to_string())
+    );
     assert_eq!(
         *fetched.lock().unwrap(),
         vec![(0, 1000)],

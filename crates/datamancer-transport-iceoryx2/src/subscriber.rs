@@ -222,10 +222,10 @@ mod runtime {
 #[cfg(test)]
 mod tests {
     use super::HoldBuffer;
-    use crate::payload::{ControlTag, PayloadKind, to_pod};
+    use crate::payload::{PayloadKind, to_pod};
     use crate::symbol_table::SymbolTable;
     use datamancer_core::{
-        Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
+        ControlTag, Instrument, MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp, Trade,
     };
 
     fn trade(symbol: &str, seq: u64) -> MarketEvent {
@@ -249,7 +249,7 @@ mod tests {
         let mut buffer = HoldBuffer::new();
         let mut unknown = to_pod(&trade("BTC/USD", 1), &mut table).unwrap();
         unknown.kind = PayloadKind::Control as u8;
-        unknown.control_tag = ControlTag::MarketDataState as u8 + 1;
+        unknown.control_tag = ControlTag::SessionClosing.to_wire() + 1;
         let announcement = table.announcement(unknown.symbol).unwrap();
         assert!(buffer.apply_announcement(&announcement).unwrap().is_empty());
 

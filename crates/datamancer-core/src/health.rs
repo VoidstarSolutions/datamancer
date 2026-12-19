@@ -30,11 +30,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    event::{DisconnectCause, EventKind, GapSpan, Timestamp},
+    event::{DisconnectCause, EventKind, GapSpan, SubscriptionState, Timestamp},
     instrument::{Instrument, ProviderId},
     snapshot::{
-        AuthoritativeSessionSnapshot, ConnectionState, ProviderSnapshot, ProviderSurfaces,
-        StreamConnection, SystemSnapshot,
+        AuthoritativeSessionSnapshot, ConnectionState, ProviderNotice, ProviderSnapshot,
+        ProviderSurfaces, StreamConnection, SystemSnapshot,
     },
 };
 
@@ -174,7 +174,8 @@ pub enum ModeFrom {
 pub struct ProviderHealth {
     pub provider: ProviderId,
     pub state: ProviderState,
-    /// Human-renderable detail (e.g. the provider's last error). Free text,
+    /// Human-renderable detail: the provider's last error, until a newer
+    /// success on the surface it came from clears it. Free text,
     /// non-contractual.
     pub detail: Option<String>,
     /// The provider's surfaces judged apart. `state` answers "is data
@@ -183,6 +184,10 @@ pub struct ProviderHealth {
     /// predates the field reads [`crate::SurfaceOutcome::Unknown`] on both.
     #[serde(default)]
     pub surfaces: ProviderSurfaces,
+    /// The provider's recent errors, oldest first, at most
+    /// [`ProviderNotice::KEPT`]. A provider's error is reported here and on
+    /// `detail`, never on a subscription's stream.
+    pub notices: Vec<ProviderNotice>,
 }
 
 /// Provider connection state, app-facing.
@@ -223,11 +228,14 @@ pub enum ProviderState {
 pub struct StreamHealth {
     pub instrument: Instrument,
     pub kind: EventKind,
+    /// The subscription's state as its session holds it: the same state its
+    /// `Stream` controls carry, read here without a stream.
+    pub state: SubscriptionState,
     pub liveness: Liveness,
     /// Provider-reported market time of the last live data event (a
     /// latest-value seed is not one).
     pub last_event_source_ts: Option<Timestamp>,
-    /// Cumulative per-pair `Control::Gap` count.
+    /// Cumulative per-pair `ControlKind::Gap` count.
     pub gap_count: u64,
     /// `rx_ts`-derived; observability only, never engine logic.
     pub latency: Option<LatencySummary>,
@@ -241,7 +249,7 @@ pub struct StreamHealth {
 /// fault is `Stale`; otherwise no `last_rx_ts` is `AwaitingData`; otherwise
 /// data older than the threshold is `Quiet` (the boundary is **strict**:
 /// exact-threshold age is *not* quiet — a cycle-1 triage residual, locked in);
-/// otherwise a `Control::Gap` received within the threshold window is
+/// otherwise a `ControlKind::Gap` received within the threshold window is
 /// `Gapped`; otherwise `Live`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,13 +265,13 @@ pub enum Liveness {
     /// Soft error, needs diagnosing: the substream is disconnected on a fault
     /// (a reconnect is scheduled or in flight). Judged on the stream's own
     /// connection only — provider errors are connection-scoped and surface on
-    /// the provider's `detail`, and a failed backfill fetch is reported
-    /// in-band as a `Gap` — so one stream never reads `Stale` for another's
-    /// trouble. A drop because the provider was deliberately disabled
+    /// the provider's `detail` and `notices`, and a failed backfill fetch is
+    /// reported in-band as a `Gap` — so one stream never reads `Stale` for
+    /// another's trouble. A drop because the provider was deliberately disabled
     /// (`DisconnectCause::Disabled`) is not a fault: the provider reads
     /// `Disabled` and the stream is judged on its data alone.
     Stale {
-        /// Wall-clock receipt (`rx_ts`) of the `ProviderDisconnected` that
+        /// Wall-clock receipt (`rx_ts`) of the provider's disconnect that
         /// started the outage the stream is still in — not the last data
         /// receipt.
         since: Timestamp,
@@ -275,7 +283,7 @@ pub enum Liveness {
         /// long the stream has been silent.
         since: Timestamp,
     },
-    /// A `Control::Gap` was received within the threshold window; data is
+    /// A `ControlKind::Gap` was received within the threshold window; data is
     /// otherwise flowing.
     Gapped {
         /// The stream's most recent gap spans, oldest first (bounded detail
@@ -298,9 +306,9 @@ pub struct LatencySummary {
 
 impl HealthView {
     /// Shape version of the current reduction.
-    pub const SCHEMA_VERSION: u32 = 4;
+    pub const SCHEMA_VERSION: u32 = 5;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
-    /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
+    /// (and a `ControlKind::Gap` older than this no longer reads `Gapped`). It
     /// does not affect `Stale`, which is judged on fault evidence alone.
     pub const DEFAULT_QUIET_AFTER_NS: i64 = 5_000_000_000;
 
@@ -317,6 +325,7 @@ impl HealthView {
                 state: provider_state(p),
                 detail: p.last_error.clone(),
                 surfaces: p.surfaces.clone(),
+                notices: p.notices.clone(),
             })
             .collect();
         let streams = snapshot
@@ -325,6 +334,7 @@ impl HealthView {
             .map(|s| StreamHealth {
                 instrument: s.instrument.clone(),
                 kind: s.kind,
+                state: s.state,
                 liveness: liveness(s, snapshot.captured_at, quiet_after_ns),
                 last_event_source_ts: s.last_source_ts,
                 gap_count: s.gap_count,
@@ -393,13 +403,13 @@ fn liveness(
 
 /// When this substream's fault evidence was received, if it has any: the
 /// disconnect it is currently down on. Only the stream's **own** connection
-/// counts. A `ProviderError` sent to every stream is connection-scoped —
-/// Alpaca's error frames name no symbol, and the crypto hub fans every one
-/// out to all of its streams — so it surfaces on the provider (`detail`),
-/// never as one stream's
-/// `Stale`; a stream's own failed backfill fetch is already reported in-band
-/// as a `Gap`. A drop whose cause is `Disabled` is deliberate, not a fault:
-/// the provider reads `Disabled`, and the stream is judged on its data alone.
+/// counts. A provider's error is connection-scoped — Alpaca's error frames
+/// name no symbol, and the crypto hub fans every one out to all of its
+/// streams — so it surfaces on the provider (`detail`, `notices`), never as
+/// one stream's `Stale`; a stream's own failed backfill fetch is already
+/// reported in-band as a `Gap`. A drop whose cause is `Disabled` is
+/// deliberate, not a fault: the provider reads `Disabled`, and the stream is
+/// judged on its data alone.
 fn fault_since(s: &AuthoritativeSessionSnapshot) -> Option<Timestamp> {
     match s.connection {
         StreamConnection::Down {
@@ -484,7 +494,7 @@ mod tests {
 
         #[test]
         fn a_health_view_without_switch_reads_none() {
-            let json = r#"{"schema_version":4,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
+            let json = r#"{"schema_version":5,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
             let view: HealthView = serde_json::from_str(json).expect("view");
             assert_eq!(view.daemon.switch, None);
             let written = serde_json::to_value(&view).unwrap();
@@ -493,8 +503,8 @@ mod tests {
     }
     use crate::{
         AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, EventKind,
-        GapSpan, Instrument, ProviderId, ProviderSnapshot, ProviderSurfaces, StreamConnection,
-        SurfaceOutcome, SystemSnapshot, Timestamp,
+        GapSpan, Instrument, ProviderId, ProviderNotice, ProviderSnapshot, ProviderSurfaces,
+        StreamConnection, SurfaceOutcome, SystemSnapshot, Timestamp,
     };
 
     fn provider_snapshot(state: ConnectionState, last_error: Option<&str>) -> ProviderSnapshot {
@@ -698,10 +708,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_4() {
+    fn schema_version_is_5() {
         let snap = snapshot(vec![], vec![], 0);
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        assert_eq!(view.schema_version, 4);
+        assert_eq!(view.schema_version, 5);
     }
 
     #[test]
@@ -761,6 +771,34 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         let back: HealthView = serde_json::from_str(&json).unwrap();
         assert_eq!(view, back);
+    }
+
+    /// A stream's health carries its subscription's state as its session
+    /// holds it, and a view's JSON spells it in snake case.
+    #[test]
+    fn a_stream_carries_its_subscription_state() {
+        use crate::{DownCause, SubscriptionState};
+
+        let down = SubscriptionState::Down {
+            cause: DownCause::Provider(DisconnectCause::Unauthenticated),
+        };
+        let snap = snapshot(
+            vec![provider_snapshot(ConnectionState::Connected, None)],
+            vec![
+                stream_snapshot(Some(50)),
+                stream_snapshot(Some(50)).with_state(down),
+            ],
+            1_000,
+        );
+        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+        let states: Vec<_> = view.streams.iter().map(|s| s.state).collect();
+        assert_eq!(states, [SubscriptionState::Pending, down]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["streams"][0]["state"], serde_json::json!("pending"));
+        assert_eq!(
+            json["streams"][1]["state"],
+            serde_json::json!({ "down": { "cause": { "provider": "unauthenticated" } } })
+        );
     }
 
     const NOW: i64 = 100_000_000_000; // 100s in ns
@@ -882,8 +920,34 @@ mod tests {
     }
 
     #[test]
+    fn a_providers_notices_reach_its_health() {
+        let notices = vec![
+            ProviderNotice::new(Timestamp(NOW - 2 * SEC), "HTTP 403"),
+            ProviderNotice::new(Timestamp(NOW - SEC), "subscribe refused"),
+        ];
+        let snap = snapshot(
+            vec![
+                provider_snapshot(ConnectionState::Connected, Some("subscribe refused"))
+                    .with_notices(notices.clone()),
+            ],
+            vec![],
+            NOW,
+        );
+        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+        assert_eq!(view.providers[0].notices, notices);
+        let json = serde_json::to_value(&view.providers[0]).unwrap();
+        assert_eq!(
+            json["notices"],
+            serde_json::json!([
+                {"at": NOW - 2 * SEC, "text": "HTTP 403"},
+                {"at": NOW - SEC, "text": "subscribe refused"},
+            ])
+        );
+    }
+
+    #[test]
     fn provider_error_surfaces_on_the_provider_not_as_stale() {
-        // A ProviderError is connection-scoped (it names no stream, and a
+        // A provider's error is connection-scoped (it names no stream, and a
         // shared connection fans it out to every stream), so it is the
         // provider's detail; a stream reads Stale only on its own disconnect.
         let up = StreamConnection::Up {
@@ -901,6 +965,7 @@ mod tests {
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
         assert_eq!(view.providers[0].state, ProviderState::Connected);
         assert_eq!(view.providers[0].detail.as_deref(), Some("boom"));
+        assert!(view.providers[0].notices.is_empty());
         let liveness: Vec<_> = view.streams.into_iter().map(|s| s.liveness).collect();
         assert_eq!(
             liveness,

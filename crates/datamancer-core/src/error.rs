@@ -126,9 +126,9 @@ pub enum Error {
     /// refusal from a fault reports the refusal as
     /// [`ProviderRefused`](Self::ProviderRefused); one that cannot reports
     /// both as this, so a retry should be bounded. The embedded message is
-    /// provider-defined; structured provider errors should
-    /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
-    /// entries instead.
+    /// provider-defined; an error a live provider reports on its own is a
+    /// [`ProviderNotice`](crate::ProviderNotice) of the provider's health
+    /// instead.
     #[error("provider {provider}: {message}")]
     Provider {
         /// The provider id.
@@ -286,11 +286,11 @@ pub enum SubscribeError {
 }
 
 impl SubscribeError {
-    /// The [`Error`](enum@Error) namesake of this refusal of the subscribe of
-    /// `(instrument, kind)`, naming the provider `instrument` names, which
-    /// returned it.
+    /// The [`Error`](enum@Error) namesake of this refusal of `subscription`,
+    /// naming the provider its instrument names, which returned it.
     #[must_use]
-    pub fn into_error(self, instrument: &crate::Instrument, kind: crate::EventKind) -> Error {
+    pub fn into_error(self, subscription: &crate::SubscriptionRef) -> Error {
+        let crate::SubscriptionRef { instrument, kind } = subscription;
         let provider = instrument.provider().clone();
         match self {
             Self::ProviderRefused { message } => Error::ProviderRefused { provider, message },
@@ -298,7 +298,7 @@ impl SubscribeError {
             Self::Unauthenticated { message } => Error::Unauthenticated { provider, message },
             Self::ProviderDisabled => Error::ProviderDisabled { provider },
             Self::UnsupportedEventKind => Error::UnsupportedEventKind {
-                kind,
+                kind: *kind,
                 instrument: instrument.clone(),
                 surface: crate::Surface::Live,
             },
@@ -334,7 +334,7 @@ pub enum CloseError {
 #[cfg(test)]
 mod tests {
     use super::{Error, StartError, SubscribeError};
-    use crate::{BarInterval, EventKind, Instrument, ProviderId, Surface};
+    use crate::{BarInterval, EventKind, Instrument, ProviderId, SubscriptionRef, Surface};
 
     /// A live subscribe's unsupported kind is the live surface's, as its
     /// text says.
@@ -345,7 +345,7 @@ mod tests {
             refused.to_string(),
             "not served on the live surface for this event kind"
         );
-        let error = refused.into_error(&aapl(), EventKind::Trade);
+        let error = refused.into_error(&trades_of(aapl()));
         assert!(
             matches!(
                 &error,
@@ -366,7 +366,7 @@ mod tests {
         };
         assert_eq!(refused.to_string(), "refused: not listed");
         let spy = Instrument::new(ProviderId::from_static("yahoo"), "SPY").unwrap();
-        let error = SubscribeError::from(refused).into_error(&spy, EventKind::Trade);
+        let error = SubscribeError::from(refused).into_error(&trades_of(spy.clone()));
         assert_eq!(error.to_string(), "provider yahoo refused: not listed");
         assert!(
             matches!(
@@ -376,11 +376,18 @@ mod tests {
             ),
             "{error:?}"
         );
-        let disabled = SubscribeError::ProviderDisabled.into_error(&spy, EventKind::Trade);
+        let disabled = SubscribeError::ProviderDisabled.into_error(&trades_of(spy));
         assert!(
             matches!(&disabled, Error::ProviderDisabled { provider } if provider.as_str() == "yahoo"),
             "{disabled:?}"
         );
+    }
+
+    fn trades_of(instrument: Instrument) -> SubscriptionRef {
+        SubscriptionRef {
+            instrument,
+            kind: EventKind::Trade,
+        }
     }
 
     fn aapl() -> Instrument {

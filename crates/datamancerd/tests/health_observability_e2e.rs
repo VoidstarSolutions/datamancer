@@ -112,12 +112,12 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         .await
         .expect("ensure must find the already-running daemon");
 
-    // 2. health(): schema_version == 4, daemon.version == daemon crate
+    // 2. health(): schema_version == 5, daemon.version == daemon crate
     // version, credential_backend set, every provider Disabled.
     let health = handle.health().await.expect("health");
     assert_eq!(
-        health.schema_version, 4,
-        "schema_version must be pinned to 4"
+        health.schema_version, 5,
+        "schema_version must be pinned to 5"
     );
     // This test binary IS the datamancerd crate, so its CARGO_PKG_VERSION
     // is the daemon crate version — assert against the constant directly
@@ -211,7 +211,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         "no pushed health view showed alpaca-crypto off Disabled within 3s \
          (publish cadence 200ms) — push plane stale or hot-apply not reflected",
     );
-    assert_eq!(pushed.schema_version, 4, "pushed view must carry schema 4");
+    assert_eq!(pushed.schema_version, 5, "pushed view must carry schema 5");
     assert_eq!(pushed.schema_version, health_after_configure.schema_version);
     let pushed_alpaca_state = pushed
         .providers
@@ -362,7 +362,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     // 1. Nothing used yet: both surfaces Unknown; the provider itself is Idle
     // (enabled, nothing requested).
     let health = handle.health().await.expect("health");
-    assert_eq!(health.schema_version, 4);
+    assert_eq!(health.schema_version, 5);
     let s = scripted_surfaces(&health);
     assert_eq!(s.history, SurfaceOutcome::Unknown);
     assert_eq!(s.live, SurfaceOutcome::Unknown);
@@ -419,7 +419,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     })
     .await
     .expect("no pushed view showed the history surface Ok within 3s");
-    assert_eq!(pushed.schema_version, 4);
+    assert_eq!(pushed.schema_version, 5);
     assert_eq!(
         scripted_surfaces(&pushed),
         s,

@@ -36,7 +36,7 @@ Every data event carries three distinct timestamp/identity fields:
 | `seq: u64` | per-`(instrument, kind)` ordering, stamped **once at the source**; the sole ordering field, identical across consumers |
 | `rx_ts` | wall-clock at byte receipt — **observability only**, never feeds engine logic |
 
-Loss is never silent: an evicted or missed span is surfaced in-band as `Control::Gap`, so
+Loss is never silent: an evicted or missed span is surfaced in-band as `ControlKind::Gap`, so
 a delivered stream is contiguous only while nothing was lost.
 
 ## Workspace layout

@@ -16,7 +16,7 @@ use datamancer::{
     HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
     ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
-    SubscribeError, SurfaceOutcome, Timestamp,
+    SubscribeError, SubscriptionRef, SurfaceOutcome, Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -568,7 +568,8 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
 
-    // start_live already emitted one ProviderConnected (the initial connect).
+    // start_live already sent one `ProviderEvent::Connected` (the initial
+    // connect).
     ctrl.push("AAPL", disconnected()).await;
     ctrl.push("AAPL", connected()).await; // the reconnect
     ctrl.push("AAPL", provider_error("boom")).await;
@@ -582,6 +583,48 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
     assert_eq!(p.last_error.as_deref(), Some("boom"));
 }
 
+/// A session's snapshot, and the health view reduced from it, carry the
+/// subscription's state as the session holds it.
+#[tokio::test]
+async fn a_sessions_subscription_state_is_in_its_snapshot_and_health() {
+    use datamancer::{DownCause, MarketDataState, SubscriptionState};
+
+    let (provider, ctrl) = LiveProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+
+    ctrl.push("AAPL", disconnected()).await;
+    let down = SubscriptionState::Down {
+        cause: DownCause::Provider(DisconnectCause::Error),
+    };
+    let snap = snapshot_until(&dm, "AAPL down", |s| auth_snap(s, "AAPL").state == down).await;
+    assert_eq!(auth_snap(&snap, "AAPL").state, down);
+
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
+    drain_until_marker(&mut stream, 1).await;
+    let up = SubscriptionState::Up {
+        data: MarketDataState::Unknown,
+    };
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(auth_snap(&snap, "AAPL").state, up);
+    let health = dm.health();
+    assert_eq!(health.streams.len(), 1);
+    assert_eq!(health.streams[0].state, up);
+}
+
 #[tokio::test]
 async fn tearing_down_a_connected_session_releases_its_connection() {
     let (provider, ctrl) = LiveProvider::new("fake");
@@ -590,7 +633,7 @@ async fn tearing_down_a_connected_session_releases_its_connection() {
         .build()
         .unwrap();
 
-    // AAPL connects (start_live emits ProviderConnected), then closes while
+    // AAPL connects (start_live sends `ProviderEvent::Connected`), then closes while
     // still connected: its teardown must release its share of the provider's
     // connection count.
     let aapl = dm
@@ -665,9 +708,10 @@ fn backfilled() -> Scope {
 
 #[tokio::test]
 async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
-    // The ProviderConnected from start_live arrives while the creation-time
-    // backfill is parked, so it sits in the backfill ring until the seam. The
-    // phase must still be recorded at receipt: the socket IS up.
+    // The `ProviderEvent::Connected` from start_live arrives while the
+    // creation-time backfill is parked, so nothing of it reaches the stream
+    // before the seam. The phase must still be recorded at receipt: the
+    // socket IS up.
     let (provider, _ctrl, gate) = LiveProvider::gated("fake");
     let dm = Datamancer::builder()
         .provider_arc(provider)
@@ -704,10 +748,11 @@ async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
 
 #[tokio::test]
 async fn connection_phase_survives_backfill_ring_eviction() {
-    // Ring capacity 2, four live arrivals during the parked backfill
-    // (ProviderConnected + three trades): the ring evicts oldest-first, so the
-    // connect control is dropped at the seam and reported as a Gap. The phase
-    // was recorded at receipt, so the stream still reads Up afterwards.
+    // Ring capacity 2, four live arrivals during the parked backfill (the
+    // connect + three trades): the connect changes no subscription state, so
+    // it never reaches the ring, and the ring evicts the oldest trade, which
+    // the seam reports as a Gap. The phase was recorded at receipt, so the
+    // stream still reads Up afterwards.
     let (provider, ctrl, gate) = LiveProvider::gated("fake");
     let dm = Datamancer::builder()
         .provider_arc(provider)
@@ -775,7 +820,7 @@ async fn duplicate_connect_is_not_a_transition() {
     drain_until_marker(&mut stream, 0).await;
     let first = up_since(auth_snap(&dm.snapshot().await.unwrap(), "AAPL").connection);
 
-    // A second ProviderConnected while already Up (after start_live's):
+    // A second `ProviderEvent::Connected` while already Up (after start_live's):
     // no phase change, `since` keeps the original connect, no reconnect.
     ctrl.push("AAPL", connected()).await;
     ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
@@ -979,7 +1024,10 @@ async fn open_fails(error: fn() -> SubscribeError) -> datamancer_core::SystemSna
         Err(err) => assert_eq!(
             err.to_string(),
             error()
-                .into_error(&inst("AAPL"), EventKind::Trade)
+                .into_error(&SubscriptionRef {
+                    instrument: inst("AAPL"),
+                    kind: EventKind::Trade,
+                })
                 .to_string()
         ),
     }
@@ -1609,12 +1657,16 @@ async fn history_surface_story(
         "stamped before the snapshot"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown, "live has no evidence");
-    // The provider-wide detail still carries it, as before (both in the
-    // in-band `ProviderError` form: message only, no provider prefix).
+    // The provider-wide detail and its notice carry it too (message only, no
+    // provider prefix).
     assert_eq!(
         provider_snap(&snap, "fake").last_error.as_deref(),
         Some("HTTP 401 from the history endpoint")
     );
+    let notices = &provider_snap(&snap, "fake").notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, "HTTP 401 from the history endpoint");
+    assert!(notices[0].at >= *failed_at && notices[0].at <= snap.captured_at);
     assert_eq!(provider_snap(&snap, "fake").surfaces, s);
     let failed_at = *failed_at;
 
@@ -1622,12 +1674,16 @@ async fn history_surface_story(
     // fetches again rather than replaying.
     fail.store(false, Ordering::SeqCst);
     run_history(dm, p, 10_000).await;
-    let s = surfaces_of(&dm.snapshot().await.unwrap());
+    let snap = dm.snapshot().await.unwrap();
+    let s = surfaces_of(&snap);
     assert!(
         matches!(s.history, SurfaceOutcome::Ok { at, .. } if at >= failed_at),
         "{s:?}"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown);
+    // The detail clears with the success; the notice keeps the past error.
+    assert_eq!(provider_snap(&snap, "fake").last_error, None);
+    assert_eq!(provider_snap(&snap, "fake").notices.len(), 1);
 }
 
 #[tokio::test]

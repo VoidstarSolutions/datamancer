@@ -4,8 +4,9 @@
 //! subscribed, emits a live trade every 50 ms. We open one stitched live session
 //! (`backfill_from`), watch the backfill splice into the live tail, then
 //! drop the stream, let events accumulate in the session's bounded resume
-//! buffer, and re-take — the stream picks up with contiguous `seq` and no
-//! gap.
+//! buffer, and re-take — the stream opens with a `Gap` of unknown span (the
+//! dropped stream may have left events unread) and picks up with contiguous
+//! `seq`.
 //!
 //! Run with:
 //!
@@ -23,7 +24,7 @@ use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
     CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
-    ProviderTrade, Result, Scope, Seq, StartError, SubscribeError, Timestamp,
+    ProviderTrade, Result, Scope, StartError, SubscribeError, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -152,19 +153,15 @@ impl LiveSubscription for SyntheticSubscription {
     }
 }
 
-/// The event's `seq`, unless it is an out-of-band synthetic control.
+/// A data event's `seq`; a control takes none.
 fn stream_seq(event: &MarketEvent) -> Option<u64> {
-    event
-        .seq()
-        .filter(|seq| *seq != Seq::SYNTHETIC)
-        .map(|seq| seq.0)
+    event.seq().map(|seq| seq.0)
 }
 
 /// A short name for a control on the stream.
 fn control_name(kind: &ControlKind) -> String {
     match kind {
-        ControlKind::ProviderConnected { .. } => "connected".to_string(),
-        ControlKind::SubscriptionChanged { active, .. } => format!("subscription active={active}"),
+        ControlKind::Stream { state, .. } => format!("state {state:?}"),
         other => format!("{other:?}"),
     }
 }
@@ -207,9 +204,7 @@ async fn main() -> Result<()> {
                 println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
                 trades += 1;
             }
-            MarketEvent::Control(c) if c.seq != Seq::SYNTHETIC => {
-                println!("  {} seq={}", control_name(&c.kind), c.seq.0);
-            }
+            MarketEvent::Control(c) => println!("  {}", control_name(&c.kind)),
             _ => {}
         }
     }
@@ -220,7 +215,8 @@ async fn main() -> Result<()> {
     println!("\nstream dropped; capturing continues detached\u{2026}");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Phase 3: re-take. Buffered events flow with contiguous seq and no Gap.
+    // Phase 3: re-take. A `Gap` of unknown span says the dropped stream may
+    // have left events unread; buffered events then flow with contiguous seq.
     let mut stream = session.take_events().await?;
     println!("re-taken — buffered events resume:");
     let mut trades = 0;
@@ -232,13 +228,17 @@ async fn main() -> Result<()> {
             assert_eq!(seq, last_seq + 1, "seq contiguous across the re-take");
             last_seq = seq;
         }
-        if let MarketEvent::Trade(t) = &event {
-            println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
-            trades += 1;
+        match &event {
+            MarketEvent::Trade(t) => {
+                println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
+                trades += 1;
+            }
+            MarketEvent::Control(c) => println!("  {}", control_name(&c.kind)),
+            _ => {}
         }
     }
 
     session.close().await?;
-    println!("\n\u{2713} re-take resumed with contiguous seq and no gap.");
+    println!("\n\u{2713} re-take resumed with contiguous seq.");
     Ok(())
 }

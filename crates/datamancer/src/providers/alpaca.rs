@@ -40,8 +40,10 @@
 //! On websocket failure the hub tears down the client, sleeps with
 //! exponential backoff per the configured [`ReconnectPolicy`], and
 //! reconnects — re-applying the aggregate subscription set. A
-//! `ProviderDisconnected` / `ProviderConnected` control pair is broadcast to
-//! every active sink so consumers see the gap window in the event stream. A
+//! `ProviderEvent::Disconnected` / `ProviderEvent::Connected` pair is sent to
+//! every active sink, and each subscription is acknowledged again after the
+//! reconnect, so consumers see each subscription go down and come back up in
+//! its state. A
 //! re-apply the venue refuses for any reason but a rejected credential keeps
 //! the link up and is tried again on the same backoff schedule until it
 //! applies.
