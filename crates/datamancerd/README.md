@@ -670,8 +670,9 @@ the catalog gets that read's answer rather than reading again.
   seed had not settled at the join: a seeded joiner's first data event is the
   seed, unless it resolves empty or a live print comes first. A `seed: false`
   joiner starts after the seed's slot; like every joiner it is first sent the
-  subscription's current state, and when the seed settles it is passed the
-  state again, with its original `seq`, if it changed meanwhile.
+  subscription's current state, and when the seed settles it is sent the
+  state again if it changed meanwhile (a state, like every control, carries no
+  `seq`).
 - `"backfill_in_flight":true` on a joiner's reply means a backfill was running
   at the join: its stream carries what is left of it, then the buffered live
   arrivals, then the live tail. A joiner that needs the whole history uses
@@ -823,8 +824,8 @@ outcome of the newest concluded attempt on it, tagged by `state`:
 `history` is recorded where the daemon joins every `fetch_history` call (queries
 and backfills alike); a fetch refused because the provider is disabled is not an
 attempt and leaves it untouched. `live` follows the open outcomes (an accepted
-subscribe, a refused one, a failed start) and the in-band connect/disconnect
-controls. Every disconnect but a deliberate disable moves it, so a provider's
+subscribe, a refused one, a failed start) and the provider's connects and
+disconnects. Every disconnect but a deliberate disable moves it, so a provider's
 own hot-apply drop (a credential rotation, a settings change) reads `failing`
 until its reconnect lands, as the provider `state` reads `disconnected` for the
 same moment. The disable itself is not an attempt and leaves it untouched, and a

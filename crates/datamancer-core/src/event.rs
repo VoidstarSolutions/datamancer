@@ -30,17 +30,19 @@ use crate::{ControlTag, Instrument, Price, Quantity};
 ///   subscription's authoritative stream observes the same `(seq, source_ts)`
 ///   for each data event.
 /// - **Data only.** A [`Control`] takes no `seq` ([`MarketEvent::seq`] is
-///   `None` for it): two data events of a subscription with only controls
-///   between them have consecutive `seq`. Within one subscription a delivered
-///   data event's `seq` never goes below an earlier one's; order among
-///   controls, and between a control and data, is delivery order.
+///   `None` for it): two data events of a subscription with no loss between
+///   them have consecutive `seq`. Within one subscription a delivered data
+///   event's `seq` never goes below an earlier one's; order among controls,
+///   and between a control and data, is delivery order.
 /// - **Loss is told.** In one delivered stream, a `seq` jump between two data
 ///   events of a subscription, with no `Ended` state between them, has a
 ///   [`ControlKind::Gap`] between them, naming the subscription. A joiner's
-///   stream starts at the session's current `seq`, which is no jump. Data
-///   still unread in a stream's channel when its consumer drops the stream is
-///   gone: the next stream opens with a `Gap` of unknown span for each
-///   subscription the dropped one had been sent anything for. A transport
+///   stream starts at the session's current `seq`, which is no jump: a
+///   joiner that does not seed gets its subscription's current state at
+///   join, then live data from there. Data still unread in a stream's
+///   channel when its consumer drops the stream is gone: the next stream
+///   opens with a `Gap` of unknown span for each live subscription the
+///   dropped one had been sent anything for. A transport
 ///   that carries the stream on tells its own loss the same way (see its
 ///   docs).
 ///

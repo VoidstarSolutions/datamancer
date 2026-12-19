@@ -25,13 +25,14 @@ Every implementation upholds the same contract (from the doc comment on
   `code`, the daemon's `verdict` on what it calls for, and a message —
   identical across transports.
 - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
-  in-band as `Control::Gap` (a numbered `seq` hole). On WebSocket, a slow
+  in-band as `ControlKind::Gap` (a numbered `seq` hole). On WebSocket, a slow
   consumer is disconnected — the stream ends — and on an event frame of a
   known `type` that the client cannot decode, or a text that is not JSON,
   the client closes the connection: the stream ends, pending and later
   control calls fail with `ConnectionClosed`, and the daemon drops the
   client's subscriptions. A frame of a `type` the client does not know (one a
-  newer server added) is skipped, and its `seq` slot reads as a hole. A
+  newer server added) is skipped; if it was data, its `seq` slot reads as a
+  hole. A
   stream that ends after a `SessionClosing` control closed gracefully; one
   that ends without it lost its connection. On iceoryx2 the event stream and every query stream also
   end when the control connection closes, a killed daemon included, after
@@ -39,8 +40,9 @@ Every implementation upholds the same contract (from the doc comment on
   terminal event then yields `ClientError::QueryDropped`. The close is seen by
   a task on the runtime `connect` was called on, so it is seen only while
   that runtime is being driven. Reconnect policy is the consumer's choice.
-- Connection-scoped provider controls are suppressed from the stream; read
-  connectivity from `Client::snapshot`.
+- A provider's errors are no control and never ride the stream; read them,
+  with connectivity, from `Client::snapshot` (the provider's `notices` and
+  `last_error`) or from the health view (its `notices` and `detail`).
 
 `connect` returns a split `(handle, events)` pair, so a consumer can issue
 control calls (`subscribe`, `unsubscribe`, `snapshot`, `instruments`,
@@ -117,7 +119,7 @@ for it; removing or renaming one is a breaking change.
 
 | Transport | Overrun / backpressure                                          | Graceful close                                                                 |
 |-----------|------------------------------------------------------------------|---------------------------------------------------------------------------------|
-| iceoryx2  | In-band `Control::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
+| iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
 | WS        | The daemon disconnects a slow consumer; the event stream simply ends (no in-band marker for this case). | Terminal `SessionClosing` frame, then a clean WS close.                          |
 
 **iceoryx2 close race (known, narrow):** on `Iceoryx2Client::close`, the
@@ -313,7 +315,9 @@ over it, because the next request would hit it too; `Connecting` means a
 requested substream has not connected yet; a stream is `Stale` only on its
 own fault evidence (its substream is down on a disconnect that is not a
 deliberate disable), with `since` set to when that disconnect arrived —
-provider errors are connection-scoped and show on the provider's `detail`; a
+a provider's errors show on its `detail` (the last one) and `notices` (the
+recent ones, at most 16, oldest dropped first, a repeat folded into the
+newest), never on a stream; a
 subscribed stream with no first event yet is `AwaitingData`; a healthy stream
 with nothing arriving past the threshold is `Quiet`. Each stream also carries
 `state`, its subscription's `SubscriptionState` as the daemon holds it, in the

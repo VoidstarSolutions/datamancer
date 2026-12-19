@@ -235,7 +235,7 @@ pub struct StreamHealth {
     /// Provider-reported market time of the last live data event (a
     /// latest-value seed is not one).
     pub last_event_source_ts: Option<Timestamp>,
-    /// Cumulative per-pair `Control::Gap` count.
+    /// Cumulative per-pair `ControlKind::Gap` count.
     pub gap_count: u64,
     /// `rx_ts`-derived; observability only, never engine logic.
     pub latency: Option<LatencySummary>,
@@ -249,7 +249,7 @@ pub struct StreamHealth {
 /// fault is `Stale`; otherwise no `last_rx_ts` is `AwaitingData`; otherwise
 /// data older than the threshold is `Quiet` (the boundary is **strict**:
 /// exact-threshold age is *not* quiet — a cycle-1 triage residual, locked in);
-/// otherwise a `Control::Gap` received within the threshold window is
+/// otherwise a `ControlKind::Gap` received within the threshold window is
 /// `Gapped`; otherwise `Live`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,7 +283,7 @@ pub enum Liveness {
         /// long the stream has been silent.
         since: Timestamp,
     },
-    /// A `Control::Gap` was received within the threshold window; data is
+    /// A `ControlKind::Gap` was received within the threshold window; data is
     /// otherwise flowing.
     Gapped {
         /// The stream's most recent gap spans, oldest first (bounded detail
@@ -308,7 +308,7 @@ impl HealthView {
     /// Shape version of the current reduction.
     pub const SCHEMA_VERSION: u32 = 5;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
-    /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
+    /// (and a `ControlKind::Gap` older than this no longer reads `Gapped`). It
     /// does not affect `Stale`, which is judged on fault evidence alone.
     pub const DEFAULT_QUIET_AFTER_NS: i64 = 5_000_000_000;
 

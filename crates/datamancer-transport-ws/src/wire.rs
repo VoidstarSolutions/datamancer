@@ -5,9 +5,10 @@
 //! Prices and quantities cross as raw fixed-point integers (`price` as `i64`,
 //! sizes/`volume` as `u64`) because core `Price`/`Quantity` do not derive
 //! `Serialize` — the plain field names carry raw 1e-9 units, not whole units.
-//! Control kinds are flattened into top-level `type` tags. Provider errors are
-//! suppressed (`to_wire` returns `None`), matching the iceoryx2 routing rule; a
-//! remote client reads the provider's state from the `snapshot` reply.
+//! Control kinds are flattened into top-level `type` tags, and every control
+//! has a frame. A provider's errors are no control, so no frame carries them;
+//! a remote client reads them from the `snapshot` reply, as the provider's
+//! `last_error` and `notices`.
 
 use datamancer_core::{
     Bar, Control, ControlKind, EventKind, GapSpan, Instrument, MarketEvent, Price, Quantity, Quote,
@@ -31,11 +32,11 @@ use serde::{Deserialize, Serialize};
 /// provider only inside its instrument.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
-/// token: a client that does not know the type skips the frame. A frame of a type the client knows whose body does
-/// not decode is lost data, and ends the client's event stream
-/// ([`EventFrame::decode`] tells the two apart). The same-host wire differs because its payload is
-/// positional: there a new control gives existing fields a new meaning, so
-/// its own version is bumped.
+/// token: a client that does not know the type skips the frame. A frame of a
+/// type the client knows whose body does not decode is lost data, and ends
+/// the client's event stream ([`EventFrame::decode`] tells the two apart).
+/// The same-host wire differs because its payload is positional: there a new
+/// control gives existing fields a new meaning, so its own version is bumped.
 ///
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the

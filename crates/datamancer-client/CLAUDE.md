@@ -29,7 +29,7 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   stable code and the daemon's verdict (identical across transports); only transport failures are the
   per-impl `Error` type.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
-  `Control::Gap`. WS: stream end. Graceful close is marked by a terminal
+  `ControlKind::Gap`. WS: stream end. Graceful close is marked by a terminal
   `SessionClosing`. The client never synthesizes events (`rx_ts` included).
 - **Pinned versions in lockstep:** tokio-tungstenite 0.29.0 and iceoryx2
   0.10.0 must match the transport crates and `datamancerd`. Separately, the

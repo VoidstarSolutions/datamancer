@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Cargo workspace (resolver 3, edition 2024) with nine crates:
 
-- **`datamancer-core`** — pure types and trait surface (`Provider`, `LiveHandle`, `LiveSubscription`, `TapLog`, `HistoricalCache`, `ReplaySource`, `EventSink`) plus the event model (`MarketEvent`, `Trade`, `Bar`, `Quote`, `Control`), `Instrument`, `Price`, and `health.rs`'s `HealthView` (schema 5: a versioned, per-pair-only reduction of `SystemSnapshot` for app-facing health rendering, judged on evidence rather than silence, with per-provider `ProviderState` — `Connected`/`Connecting`/`Disconnected`/`Unauthenticated`/`CompanionUnreachable`/`Disabled`/`Idle` — and `surfaces` (`history` and `live` judged apart), per-stream `state` (the subscription's `SubscriptionState`) and `Liveness` — `AwaitingData`/`Live`/`Stale`/`Quiet`/`Gapped`/`Backfilling` — and `daemon.credential_backend` and `daemon.switch`, the live/paper `Switch` with its mode as a wire string). No I/O, minimal deps. Provider/storage/transport implementation crates depend only on this — never on the orchestrator.
+- **`datamancer-core`** — pure types and trait surface (`Provider`, `LiveHandle`, `LiveSubscription`, `TapLog`, `HistoricalCache`, `ReplaySource`, `EventSink`) plus the event model (`MarketEvent`, `Trade`, `Bar`, `Quote`, `Control`), `Instrument`, `Price`, and `health.rs`'s `HealthView` (schema 5: a versioned, per-pair-only reduction of `SystemSnapshot` for app-facing health rendering, judged on evidence rather than silence, with per-provider `ProviderState` — `Connected`/`Connecting`/`Disconnected`/`Unauthenticated`/`CompanionUnreachable`/`Disabled`/`Idle` — `surfaces` (`history` and `live` judged apart), `detail` (its last error) and `notices` (its recent errors, bounded at 16), per-stream `state` (the subscription's `SubscriptionState`) and `Liveness` — `AwaitingData`/`Live`/`Stale`/`Quiet`/`Gapped`/`Backfilling` — and `daemon.credential_backend` and `daemon.switch`, the live/paper `Switch` with its mode as a wire string). No I/O, minimal deps. Provider/storage/transport implementation crates depend only on this — never on the orchestrator.
 - **`datamancer`** — the session orchestrator. Re-exports the core surface and adds `Datamancer`, `DatamancerBuilder`, `Session`. Holds provider integrations (`providers/alpaca*`; both Alpaca providers run their one shared upstream stream connection on the generic hub in `providers/hub.rs`, which parks on a rejected watched credential until it rotates, recording the refused key's identity (`KeyIdentity`, never its secret) in the source's `Refusals` for its owner, and backs off on other failures; `providers/yahoo` is a keyless, polled demo provider of delayed daily bars with one shared poller per provider) and storage backends (`storage/turso`) behind cargo features. Per-provider settings arrive via `SettingsSource<T>` (`Static` or `Watch`, alongside the credential-source `CredentialsSource` API) — `Watch(None)` parks a compiled-in provider disabled without tearing it down, so a settings hot-apply (daemon `configure-provider`/`remove-provider`) enables/disables it without a restart.
 - **`datamancer-transport-iceoryx2`** — optional same-host zero-copy iceoryx2 transport (data + diagnostics planes). Depends on `datamancer-core` only; isolates the heavy iceoryx2 dependency tree behind a hard crate boundary. `datamancer` pulls it in via the `transport-iceoryx2` feature and re-exports it as `datamancer::transport`. `SymbolId`/interning are sink-local, never core.
 - **`datamancer-transport-ws`** — optional remote WebSocket client transport (one connection = one client; JSON control + event frames, instrument carried inline, no interning). Depends on `datamancer-core` only. `datamancer` pulls it in via the `transport-ws` feature and re-exports it as `datamancer::transport_ws`; `datamancerd` gates its listener/connection glue behind its own `ws` feature. Both features are **off by default**. Alongside `datamancer-transport-iceoryx2`, the two worked examples for a future unified client-transport trait.
@@ -91,40 +91,47 @@ These are load-bearing design rules — violating them breaks downstream consume
 - **Three timestamp fields, distinct roles** (on every data event):
   - `source_ts` — provider-reported market time. **Only** field engine logic should reason about. Never assigned by datamancer.
   - `seq: u64` — **per-`(instrument, kind)`** ordering field of **data events
-    only**, stamped **once at the source**
-    of the authoritative per-`(instrument, kind)` session by a single-writer
-    controller counter, in canonical delivery order, before any sink (Phase 1:
-    `stamp → tee → emit`). Identical across all consumers of that symbol — it is
-    a property of the shared stream, not of per-consumer poll timing. **The sole
-    ordering field**, per `(instrument, kind)` only (there is no order across
-    pairs; the multiplex key is `(instrument, kind, seq)` — true fan-out lands
-    in Phase 2). Live:
-    arrival order. Historical fetch: source-timestamp order. A `Control` takes
-    no `seq` (`Control { at, kind }`; `MarketEvent::seq()` is `None` for it), so
-    order is promised for data only: within a subscription a delivered data
-    event's `seq` never goes below an earlier one's, two data events with only
-    controls between them have consecutive `seq`, and a control placed ahead
-    of an older one (an owed `Gap` before an owed state) breaks no order.
-    Holes are **real**: an evicted data event consumes its slot
-    whether it was stamped at push (the resume buffer) or would have been
-    stamped at the seam (a backfill's pending ring, whose flush skips the
-    evicted slots), so an overflow is a real `seq` hole, surfaced in-band as
-    `Control::Gap` at the evicted span; the delivered stream is contiguous only
-    while no data is lost. The pending ring holds each subscription state
-    where it arrived, so its data goes out under the state it arrived under;
-    states with no data between them fold into the last unless the last is
-    `Ended` (then the new one follows; an `Ended` replaces the state before
-    it, as an owed one does), a state that arrives with no data
-    and no state held is owed and sent first, a state is never
-    evicted (one ahead of evicted data is owed and sent after the loss's
-    `Gap`), and a state equal to the one already sent is not sent again. It
-    evicts everything else oldest first, and an evicted control leaves no
-    hole. A late joiner has lost nothing:
-    `Subscribed` says what its stream carries. The tap log persists this
-    source `seq` verbatim (it no longer mints its own), so tap-log replay
-    reproduces the delivered stream's `seq`.
+    only**, stamped **once at the source** of the authoritative
+    per-`(instrument, kind)` session by a single-writer controller counter, in
+    canonical delivery order, before any sink (`stamp → tee → emit`). Identical
+    across all consumers of that subscription — it is a property of the shared
+    stream, not of per-consumer poll timing. **The sole ordering field**, per
+    `(instrument, kind)` only (there is no order across subscriptions; the
+    multiplex key is `(instrument, kind, seq)`). Live: arrival order.
+    Historical fetch: source-timestamp order. A `Control` takes no `seq`
+    (`Control { at, kind }`; `MarketEvent::seq()` is `None` for it): only data
+    is stamped. Within a subscription a delivered data event's `seq` never goes
+    below an earlier one's, and two data events with no loss between them have
+    consecutive `seq`. A hole means loss, and the loss is told by a
+    `ControlKind::Gap` naming the subscription: an evicted data event consumes
+    its slot whether it was stamped at push (the resume buffer) or would have
+    been stamped at the seam (a backfill's pending ring, whose flush skips the
+    evicted slots). The delivered stream is contiguous only while no data is
+    lost. The tap log persists the source `seq` verbatim (it no longer mints
+    its own), so tap-log replay reproduces the delivered stream's `seq`.
   - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Collapses to `source_ts` in pure-historical replay.
-- **`Control` events ride the data stream.** Connectivity changes, gaps, subscription state — all in-band, not a side channel.
+- **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`, bounded at 16 with the oldest dropped, a repeat of a kept notice folded into it, which becomes the newest) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
+- **One state per subscription.** Each `SubscriptionRef` has one
+  `SubscriptionState` (`Pending`, `Up { data: MarketDataState }`,
+  `Down { cause: DownCause }`, `Ended`; `DownCause` is `Provider(DisconnectCause)`,
+  `Link` or `Refused`), told by `ControlKind::Stream { subscription, state }`.
+  Its first event is its current state, for its creator and for a joiner
+  alike, and a state is sent only when it changes. The controls are `Stream`,
+  `Gap { subscription, span: Option<GapSpan> }` and `SessionClosing`.
+- **Owed order.** A consumer that falls behind is owed, per subscription,
+  the pending `Gap`, then `Ended`, then the last state, then the next event.
+  The seam's pending ring holds each state where it arrived, so its data goes
+  out under the state it arrived under; a state is never evicted, and an
+  evicted control leaves no hole.
+- **Loss rule.** Every loss is a `Gap`: a lost stretch of unknown span is
+  still a `Gap { span: None }`, and every failed fetch sends a `Gap`. A
+  stream taken again opens with a `Gap { span: None }` for what the dropped
+  stream left unread, then the last state it was sent, for each live
+  subscription it had been sent anything for; a subscription no longer live
+  is told the `Ended` it was sent, with no `Gap`. The iceoryx2 sink refuses a
+  sample when no subscriber is attached, and the daemon holds it until a
+  consumer attaches; a transport failure stops that client's pump with a
+  warn.
 - **No timestamp re-sort.** Events emit in arrival order, not re-sorted by `source_ts`. Consumers needing strict timestamp ordering buffer themselves.
 - **Replay drains as fast as the consumer reads.** No wall-clock pacing. A live session's backfill sends only when every pacing subscriber has room; a subscriber stops pacing after 30 s without freeing a slot, after the waits on it that began with another subscriber already having room reach 30 s, or when it is full as a seam flush loses a whole ring, and gets a `Gap`.
 - **`Instrument` is `(provider, symbol)`.** The provider's canonical symbol, qualified by its provider; one text form, `Instrument::key` (`"provider:symbol"`). Asset class is catalog metadata (`InstrumentMetadata::asset_class`, held by an `InstrumentEntry` and by a catalog row `InstrumentInfo`), not identity. Further structured fields (exchange, contract spec) only when a real use case demands them.
@@ -151,7 +158,11 @@ diagnostics plane carrying the serialized `SystemSnapshot`. The POD data payload
 preserves the timestamp triple end-to-end (`rx_ts` stays observability-only,
 never reconstructed by the subscriber) and carries a sink-local `SymbolId` in
 place of `Instrument`. Provider errors are diagnostics-plane only; a
-subscription's state and its gaps ride the data plane. Flush/shutdown ordering is load-bearing:
+subscription's state and its gaps ride the data plane. Wire versions: iceoryx2
+`WIRE_VERSION` 6, the WS subprotocol `datamancer.v4`, `HealthView`
+`SCHEMA_VERSION` 5; every JSON name is snake_case, `MarketDataState` and
+`ControlKind` included, except the snapshot's `ConnectionState`, which is
+still PascalCase. Flush/shutdown ordering is load-bearing:
 **tap-log flush before sink flush before service drop** — the sink never drops
 samples that `flush` promised, but makes no guarantee a crashed/slow subscriber
 consumed them (same-host best-effort; cross-process backpressure deferred).

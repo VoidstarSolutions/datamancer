@@ -497,7 +497,7 @@ impl LiveStats {
     }
 
     /// Record one fan-out event: advance the last-`seq`/timestamps and bump the
-    /// gap counter on a `Control::Gap`.
+    /// gap counter on a `ControlKind::Gap`.
     pub(crate) fn record_event(&self, ev: &MarketEvent) {
         self.record_seq(ev);
         match ev {
@@ -581,7 +581,7 @@ impl LiveStats {
             .then(|| Timestamp(self.last_rx_ts.load(Ordering::Relaxed)))
     }
 
-    /// Cumulative `Control::Gap` count for this symbol.
+    /// Cumulative `ControlKind::Gap` count for this symbol.
     pub(crate) fn gap_count(&self) -> u64 {
         self.gap_count.load(Ordering::Relaxed)
     }
@@ -1428,7 +1428,7 @@ fn is_end(control: &Control) -> bool {
 ///
 /// A single per-client ring backs the multiplexed stream, but overflow must not
 /// conflate losses across subscriptions: what it evicts is owed to its own
-/// subscription ([`Owed`]). Evicted data, or an evicted `Control::Gap`,
+/// subscription ([`Owed`]). Evicted data, or an evicted `ControlKind::Gap`,
 /// extends the subscription's pending `Gap`, which records the first-evicted
 /// `seq` (the hole start). An evicted `Stream` state is not lost: the ring
 /// keeps the subscription's last `Ended` and its last other state. Other
@@ -1648,7 +1648,7 @@ enum ClientSink {
 type SubStream = std::pin::Pin<Box<dyn futures::Stream<Item = SubMsg> + Send>>;
 
 /// The multiplex task. Owns the subscription set, the interleave, the
-/// per-client resume buffer, and the connection-scoped control coalescer.
+/// per-client resume buffer, and what each subscription is owed.
 struct ClientController {
     dm: Datamancer,
     cmd_rx: mpsc::Receiver<ClientCommand>,
@@ -2538,15 +2538,20 @@ impl ClientSession {
 
     /// Take the multiplexed event stream. Multi-shot: dropping the stream
     /// detaches the consumer (events buffer into the per-client resume ring); a
-    /// later call re-attaches, first surfacing one `Gap` per affected instrument
-    /// for anything the buffer evicted and each subscription's last evicted
-    /// state ([`ControlKind::Stream`]), in `seq` order (the ordering and its
-    /// exceptions are on [`MarketEvent`]). Events still unread in a dropped
-    /// stream's channel are lost, and how many is not known: the next stream
-    /// opens with a `Gap` of unknown span for each subscription the dropped
-    /// one had been sent anything for, and goes on past their `seq` slots.
-    /// Drain before dropping to keep them. A lost state is not told again
-    /// until it changes.
+    /// later call re-attaches, first surfacing what each subscription is owed
+    /// (the pending `Gap` for anything the buffer evicted, then its `Ended`,
+    /// then its last evicted state, a [`ControlKind::Stream`]), then the
+    /// buffered events in arrival order (the ordering and its exceptions are
+    /// on [`MarketEvent`]). Events still unread in a dropped stream's channel
+    /// are lost, and how many is not known: the next stream opens with a
+    /// `Gap { span: None }` for each live subscription the dropped one had
+    /// been sent anything for, then the last state the dropped one was sent
+    /// for it, and goes on past their `seq` slots. A subscription no longer
+    /// live whose `Ended` the dropped stream was sent is told it again, with
+    /// no `Gap`.
+    /// These are owed even when the dropped stream was fully drained, so a
+    /// `Gap` may report a loss that did not happen and a state or an end may
+    /// be told twice. Drain before dropping to keep the events.
     ///
     /// # Errors
     ///
@@ -3361,7 +3366,7 @@ mod fanout_tests {
                 }
                 other => panic!("expected Gap, got {other:?}"),
             },
-            other => panic!("expected a Control::Gap, got {other:?}"),
+            other => panic!("expected a ControlKind::Gap, got {other:?}"),
         }
     }
 

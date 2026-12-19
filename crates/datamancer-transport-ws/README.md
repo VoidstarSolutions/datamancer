@@ -156,7 +156,8 @@ hardened public endpoint.
 
 ## Tests
 
-Unit tests cover wire round-trips per frame variant (including the suppressed
-connection-scoped controls and a control's `at`), the sink's
+Unit tests cover wire round-trips per frame variant (including every
+subscription state on a `stream` frame, a `gap` with and without its span, and
+a control's `at` and missing `seq`), frame decoding, the sink's
 deliver/reject-on-full-channel behavior, and the writer's string-to-`Message`
 framing. They run under normal CI (no live socket required).

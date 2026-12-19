@@ -78,7 +78,8 @@ concrete transport.
 ## Tests
 
 Unit tests in each module (`wire.rs`, `sink.rs`, `writer.rs`) cover wire
-round-trips per frame variant (including suppressed connection-scoped
-controls and a control's `at`), sink deliver/reject-on-full-channel behavior,
+round-trips per frame variant (including every subscription state on a
+`stream` frame, a `gap` with and without its span, and a control's `at` and
+missing `seq`), frame decoding, sink deliver/reject-on-full-channel behavior,
 and writer framing/shutdown. All run under normal CI — no live socket or
 network required.
