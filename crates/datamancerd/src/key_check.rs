@@ -769,7 +769,8 @@ mod tests {
                 .iter()
                 .map(|(provider, state, detail)| {
                     serde_json::from_value(serde_json::json!({
-                        "provider": provider, "state": state, "detail": detail
+                        "provider": provider, "state": state, "detail": detail,
+                        "notices": [],
                     }))
                     .expect("a provider health row")
                 })
@@ -1392,6 +1393,7 @@ mod tests {
         fn failing_at(provider: &str, at: i64) -> ProviderHealth {
             serde_json::from_value(serde_json::json!({
                 "provider": provider, "state": "unauthenticated", "detail": null,
+                "notices": [],
                 "surfaces": {
                     "history": {"state": "unknown"},
                     "live": {"state": "failing", "at": at, "error": "connection reset"},

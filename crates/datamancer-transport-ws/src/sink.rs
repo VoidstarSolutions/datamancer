@@ -41,39 +41,20 @@ impl WsDataSink {
 impl EventSink for WsDataSink {
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
         let Some(frame) = to_wire(&ev) else {
-            // `to_wire` returns `None` for intentionally-suppressed
-            // connection-scoped controls (legitimately "delivered") and for
-            // unknown future non-`Control` data variants (must be surfaced).
-            if matches!(ev, MarketEvent::Control(_)) {
-                return PublishOutcome::Delivered;
-            }
-            return PublishOutcome::Failed {
-                event: ev,
-                error: datamancer_core::Error::Io(std::io::Error::other(
-                    "event variant not encodable by this transport build",
-                )),
-            };
+            // Every control has a frame, so `None` is a data variant newer
+            // than this transport build: surfaced, never acked.
+            return failed(ev, "event variant not encodable by this transport build");
         };
         let json = match serde_json::to_string(&frame) {
             Ok(json) => json,
-            Err(e) => {
-                return PublishOutcome::Failed {
-                    event: ev,
-                    error: datamancer_core::Error::Io(std::io::Error::other(e)),
-                };
-            }
+            Err(e) => return failed(ev, e),
         };
         match self.tx.send_timeout(json, PUBLISH_WAIT).await {
             Ok(()) => PublishOutcome::Delivered,
             // Still full after the wait: a consumer that stopped reading.
             Err(SendTimeoutError::Timeout(_)) => PublishOutcome::Rejected(ev),
             // The writer task is gone: the socket will never take it.
-            Err(SendTimeoutError::Closed(_)) => PublishOutcome::Failed {
-                event: ev,
-                error: datamancer_core::Error::Io(std::io::Error::other(
-                    "the connection's writer is gone",
-                )),
-            },
+            Err(SendTimeoutError::Closed(_)) => failed(ev, "the connection's writer is gone"),
         }
     }
 
@@ -84,12 +65,23 @@ impl EventSink for WsDataSink {
     }
 }
 
+/// `event` handed back as failed, for `error`.
+fn failed(
+    event: MarketEvent,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> PublishOutcome {
+    PublishOutcome::Failed {
+        event,
+        error: datamancer_core::Error::Io(std::io::Error::other(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WsDataSink;
     use datamancer_core::{
-        Control, ControlKind, EventSink, Instrument, MarketEvent, Price, ProviderId,
-        PublishOutcome, Quantity, Seq, Timestamp, Trade,
+        EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Quantity, Seq,
+        Timestamp, Trade,
     };
     use std::time::Duration;
 
@@ -167,21 +159,5 @@ mod tests {
             other => panic!("expected Failed, got {other:?}"),
         }
         assert_eq!(started.elapsed(), Duration::ZERO, "no wait for room");
-    }
-
-    #[tokio::test]
-    async fn a_provider_error_is_suppressed_but_delivered() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
-        let sink = WsDataSink::new(tx);
-        let ev = MarketEvent::Control(Control {
-            at: Timestamp(1),
-            kind: ControlKind::fanout_error(ProviderId::from_static("alpaca"), "boom"),
-        });
-        // Suppressed frames are acked as Delivered but put nothing on the wire.
-        assert!(matches!(sink.publish(ev).await, PublishOutcome::Delivered));
-        assert!(
-            rx.try_recv().is_err(),
-            "no frame emitted for suppressed control"
-        );
     }
 }

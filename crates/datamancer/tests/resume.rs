@@ -103,6 +103,14 @@ impl FakeHandles {
         }
     }
 
+    /// Send `ev` on the live sink as the provider's own event.
+    async fn push_event(&self, ev: ProviderEvent) {
+        let guard = self.state.lock().await;
+        if let Some(sink) = guard.sink.as_ref() {
+            let _ = sink.send(ev).await;
+        }
+    }
+
     async fn set_history(&self, events: Vec<ProviderData>) {
         self.state.lock().await.history = events;
     }
@@ -568,6 +576,106 @@ async fn failed_backfill_gaps_to_the_live_edge_and_live_continues() {
     assert_eq!(
         remaining,
         vec![GapSpan::new(Timestamp(601), Timestamp(1000))]
+    );
+    let _ = session.close().await;
+}
+
+/// The next spanned `Gap` on `stream`, as `(at, span)`.
+async fn next_spanned_gap(stream: &mut datamancer::EventStream) -> (i64, GapSpan) {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("timed out waiting for a Gap")
+            .expect("stream ended early");
+        if let MarketEvent::Control(c) = ev
+            && let ControlKind::Gap {
+                span: Some(span), ..
+            } = c.kind
+        {
+            return (c.at.0, span);
+        }
+    }
+}
+
+/// In a live session a spanned `Gap` is raised at the wall clock, like a data
+/// event's `rx_ts`: its span alone carries source time. Both a failed
+/// backfill fetch's `Gap` and a provider's own `Gap` are stamped so.
+#[tokio::test]
+async fn a_live_sessions_spanned_gap_is_raised_at_the_clock_not_its_span_start() {
+    let (provider, handles) = FakeProvider::new("fake");
+    let provider = provider.with_fail_at(900);
+    handles.set_history(vec![trade(600), trade(900)]).await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .build()
+        .unwrap();
+    let before = wall_now();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::live_backfill(Timestamp(0)),
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+
+    let (at, span) = next_spanned_gap(&mut stream).await;
+    assert_eq!(span.from_source_ts, Timestamp(601), "the failed remainder");
+    assert!(
+        at >= before && at <= wall_now(),
+        "a failed fetch's Gap is raised at the clock, not at {}: {at}",
+        span.from_source_ts.0
+    );
+
+    let provider_gap = GapSpan::new(Timestamp(5_000), Timestamp(6_000));
+    let sent = wall_now();
+    handles
+        .push_event(ProviderEvent::Gap {
+            span: provider_gap.clone(),
+        })
+        .await;
+    let (at, span) = next_spanned_gap(&mut stream).await;
+    assert_eq!(span, provider_gap);
+    assert!(
+        at >= sent && at <= wall_now(),
+        "a provider's Gap is raised at receipt: {at}"
+    );
+    let _ = session.close().await;
+}
+
+/// In a historical session too, `at` is the wall clock when the control
+/// was raised, as the fetched data's `rx_ts` is: a failed fetch's `Gap`
+/// carries its source time in its span alone.
+#[tokio::test]
+async fn a_historical_sessions_gap_is_raised_at_the_clock() {
+    let (provider, handles) = FakeProvider::new("fake");
+    let provider = provider.with_fail_at(900);
+    handles.set_history(vec![trade(600), trade(900)]).await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1_000),
+            },
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let sent = wall_now();
+    let mut stream = session.take_events().await.unwrap();
+    let (at, span) = next_spanned_gap(&mut stream).await;
+    assert_eq!(span.from_source_ts, Timestamp(601));
+    assert!(
+        at >= sent && at <= wall_now(),
+        "raised at the clock, not at its span's start: {at}"
     );
     let _ = session.close().await;
 }

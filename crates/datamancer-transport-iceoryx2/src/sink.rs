@@ -236,9 +236,8 @@ impl Iceoryx2DataSink {
     }
 
     /// Convert to POD (interning + announce-if-new), then publish on the data
-    /// plane. Returns `Ok(true)` if delivered or deliberately suppressed (a
-    /// connection-scoped control), `Ok(false)` if no subscriber received it
-    /// (the caller keeps it, to send again).
+    /// plane. Returns `Ok(true)` if delivered, `Ok(false)` if no subscriber
+    /// received it (the caller keeps it, to send again).
     ///
     /// While a subscriber is connected and refuses the sample because its
     /// queue is full, the same sample is sent again after a sleep that starts
@@ -259,19 +258,11 @@ impl Iceoryx2DataSink {
         let (pod, pending_announcement) = {
             let mut state = self.state.lock().expect("sink state poisoned");
             let Some(pod) = to_pod(ev, &mut state.table) else {
-                // `to_pod` returns `None` for two reasons, which must not be
-                // conflated. A `Control` is *intentional* suppression
-                // (connection-scoped controls ride the diagnostics plane) —
-                // legitimately "delivered". Any non-`Control` `None` is an
-                // unknown future `MarketEvent` data variant this transport build
-                // cannot encode (`control_to_pod` is exhaustive, so a Control is
-                // never the unknown case); surface it rather than silently
-                // acking it as delivered. (It becomes `Failed` upstream; a
-                // build whose core outpaces its transport is the signal to
-                // update this crate.)
-                if matches!(ev, MarketEvent::Control(_)) {
-                    return Ok(true);
-                }
+                // Every control encodes, so `None` is an unknown future
+                // `MarketEvent` data variant this transport build cannot
+                // encode: surface it rather than acking it as delivered. (It
+                // becomes `Failed` upstream; a build whose core outpaces its
+                // transport is the signal to update this crate.)
                 return Err(TransportError::Unsupported(format!(
                     "MarketEvent variant not encodable by this transport build: {ev:?}"
                 )));

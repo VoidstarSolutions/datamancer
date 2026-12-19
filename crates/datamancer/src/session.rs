@@ -1144,6 +1144,7 @@ impl Datamancer {
                 .with_enabled(enabled)
                 .with_active_subscriptions(u32::try_from(active).unwrap_or(u32::MAX))
                 .with_surfaces(acc.surfaces())
+                .with_notices(acc.notices())
             })
             .collect();
 
@@ -1689,18 +1690,6 @@ impl DataPath {
     }
 }
 
-/// Whether a live session's fan-out holds a delivered event as its pair's
-/// state for a late joiner.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kept {
-    /// A subscription, data or connection control is held as the pair's
-    /// state; any other event is passed on alone.
-    AsState,
-    /// Passed on and never held: a failed history fetch's error, which is
-    /// not the subscription's state.
-    Passing,
-}
-
 /// In-process [`EventSink`]: wraps the consumer-facing channel. `publish`
 /// hands back a rejected event (consumer dropped its stream) so the controller
 /// can divert it to the resume buffer. `flush` is a no-op — the channel has no
@@ -1894,10 +1883,9 @@ impl Controller {
         // The fetch task owns the only `provider_tx`; the loop broke because
         // that sender dropped — which also happens when the fetch returns
         // `Err` before sending anything (e.g. missing credentials). Join it so
-        // a fetch failure surfaces as a `Gap` over what it did not confirm and
-        // an in-band `ProviderError`, instead of an empty, success-looking
-        // result.
-        let error_ts = max_data_ts.unwrap_or(from);
+        // a fetch failure surfaces as a `Gap` over what it did not confirm,
+        // with its error a notice of the provider, instead of an empty,
+        // success-looking result.
         let mut io = ReplayIo {
             cmd_rx: &mut cmd_rx,
             remove_rx: None,
@@ -1910,7 +1898,7 @@ impl Controller {
         if let FetchConclusion::Failed(message) = conclusion {
             self.emit_gap_of(Some(unconfirmed(max_data_ts, from, to)))
                 .await;
-            self.emit_provider_error(error_ts, message).await;
+            self.note_fetch_error(&message);
         }
 
         self.finish_historical(&mut cmd_rx).await;
@@ -1929,9 +1917,11 @@ impl Controller {
             self.shutdown().await;
             return;
         }
-        let now = wall_clock_ts();
-        self.emit(Unnumbered::control(now, ControlKind::SessionClosing))
-            .await;
+        self.emit(Unnumbered::control(
+            wall_clock_ts(),
+            ControlKind::SessionClosing,
+        ))
+        .await;
         // Wait for the consumer to drain (channel closes on drop). If the
         // consumer already detached, there is nobody left to drain to.
         let tx = match &self.sink {
@@ -1955,68 +1945,34 @@ impl Controller {
     }
 
     /// Forward an in-band `Gap` control covering `[from, to)` for this
-    /// session's instrument, stamped at `source_ts`. Goes through `forward()`
-    /// so it gets a `seq`. The caller chooses `source_ts`: the live backfill
-    /// seam uses the wall clock (the seam is "now"); historical paths pass an
-    /// in-range timestamp so the control stays ordered within the source-time
-    /// stream rather than jumping to wall-clock ahead of older events.
-    async fn emit_gap(&mut self, source_ts: Timestamp, from: Timestamp, to: Timestamp) {
+    /// session's instrument, raised now: its `at` is the wall clock, as a
+    /// data event's `rx_ts` is, and its span alone carries source time.
+    /// Goes through `forward()` like every control, and takes no `seq`.
+    async fn emit_gap(&mut self, from: Timestamp, to: Timestamp) {
+        self.emit_gap_of(Some(GapSpan::new(from, to))).await;
+    }
+
+    /// Forward an in-band `Gap` of `span`, `None` when it is not known,
+    /// raised now as [`Self::emit_gap`] raises one.
+    async fn emit_gap_of(&mut self, span: Option<GapSpan>) {
         self.forward(Unnumbered::control(
-            source_ts,
+            wall_clock_ts(),
             ControlKind::Gap {
                 subscription: self.subscription(),
-                span: Some(GapSpan::new(from, to)),
+                span,
             },
         ))
         .await;
     }
 
-    /// Forward an in-band `Gap` of `span`, raised at its start, or at the
-    /// wall clock when the span is not known.
-    async fn emit_gap_of(&mut self, span: Option<GapSpan>) {
-        match span {
-            Some(span) => {
-                self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
-                    .await;
-            }
-            None => {
-                self.forward(Unnumbered::control(
-                    wall_clock_ts(),
-                    ControlKind::Gap {
-                        subscription: self.subscription(),
-                        span: None,
-                    },
-                ))
-                .await;
-            }
-        }
-    }
-
-    /// Forward an in-band `ProviderError` control surfacing a failed provider
-    /// fetch (missing credentials, an auth rejection, a mid-stream transport
-    /// fault). Historical fetches run the provider call detached, so without
-    /// this the failure is invisible to the consumer — the event stream just
-    /// ends with no data, indistinguishable from an empty range. Stamped at an
-    /// in-range `source_ts` so it stays ordered within the source-time stream.
-    /// It is the fetch's error, not the subscription's state, so a live
-    /// session's fan-out does not replay it to a late joiner.
-    async fn emit_provider_error(&mut self, source_ts: Timestamp, message: String) {
-        // Controller-originated, so it never passes `note_provider_arrival`:
-        // record the provider's last error here.
-        self.accounting.record_error(&message);
-        self.forward_with(
-            Unnumbered::control(
-                source_ts,
-                ControlKind::subscription_error(
-                    self.inner.instrument.clone(),
-                    self.inner.kind,
-                    message,
-                ),
-            ),
-            Arrival::Live,
-            Kept::Passing,
-        )
-        .await;
+    /// Record a failed provider fetch (missing credentials, an auth
+    /// rejection, a mid-stream transport fault) as the provider's error on
+    /// its history surface: its last error and a notice. The fetch's `Gap`
+    /// already tells the consumer what it did not confirm; the error itself
+    /// is the provider's, not the subscription's, so it rides no stream.
+    fn note_fetch_error(&self, message: &str) {
+        self.accounting
+            .record_error(Surface::History, wall_clock_ts(), message);
     }
 
     /// Await `work` while taking commands, removals and live arrivals. `None`
@@ -2209,7 +2165,7 @@ impl Controller {
                     let Some(cache) = self.historical_cache.clone() else {
                         // Covered segments only arise from a cache's gaps()
                         // report; defensively gap it if the cache vanished.
-                        self.emit_gap(f, f, t).await;
+                        self.emit_gap(f, t).await;
                         continue;
                     };
                     let source = cache.as_replay_source(CacheKey {
@@ -2238,9 +2194,7 @@ impl Controller {
                                 error = %e,
                                 "cache replay open failed; emitting gap for covered segment"
                             );
-                            // Stamp the gap at the segment start (in-range) so
-                            // it stays ordered ahead of later segments.
-                            self.emit_gap(f, f, t).await;
+                            self.emit_gap(f, t).await;
                             continue;
                         }
                     };
@@ -2267,7 +2221,7 @@ impl Controller {
                 }
                 Segment::Gap { from: f, to: t } => {
                     if fetch_failed {
-                        self.emit_gap(f, f, t).await;
+                        self.emit_gap(f, t).await;
                         continue;
                     }
                     let request = HistoryRequest {
@@ -2333,16 +2287,11 @@ impl Controller {
                         let gap_to = edge.unwrap_or(t);
                         self.emit_gap_of(Some(unconfirmed(max_data_ts, f, gap_to)))
                             .await;
-                        // The gap above only records coverage; surface the
-                        // underlying cause so the consumer can tell a failed
-                        // fetch from a legitimately empty range. Stamp it at the
-                        // confirmed prefix boundary (matching the gap) so the
-                        // control stays ordered after the data already emitted.
+                        // The gap above only records coverage; the underlying
+                        // cause is the provider's notice, so its health tells a
+                        // failed fetch from a legitimately empty range.
                         if let Some(message) = fetch_error {
-                            if !self.pace(io).await {
-                                return SegmentOutcome::Closed;
-                            }
-                            self.emit_provider_error(confirmed_to, message).await;
+                            self.note_fetch_error(&message);
                         }
                         if edge.is_some() {
                             break;
@@ -2652,7 +2601,7 @@ impl Controller {
                         // data_forwarded so nothing else can seed. The seed
                         // is not a live arrival, so stats and accounting see it
                         // as `Arrival::Seed`.
-                        self.forward_with(Unnumbered::Data(seed), Arrival::Seed, Kept::AsState)
+                        self.forward_with(Unnumbered::Data(seed), Arrival::Seed)
                             .await;
                     }
                     self.settle_seed();
@@ -2759,9 +2708,8 @@ impl Controller {
     /// is a real `seq` hole reported as `Control::Gap`. While detached there is
     /// no other producer into the outbound order, so push order == canonical
     /// delivery order. The event's [`Arrival`] chooses what the per-pair
-    /// stats record, and its [`Kept`] whether a live session's fan-out holds
-    /// it as its pair's state for a late joiner.
-    async fn deliver_with(&mut self, ev: MarketEvent, arrival: Arrival, kept: Kept) {
+    /// stats record.
+    async fn deliver_with(&mut self, ev: MarketEvent, arrival: Arrival) {
         // Live authoritative session: fan the stamped event out to every
         // referrer. Each referrer owns its per-client resume buffer, so there is
         // no core-side ring here.
@@ -2772,10 +2720,7 @@ impl Controller {
                 Arrival::Seed => self.stats.record_seed(&ev),
             }
             if let Some(fanout) = self.fanout.as_mut() {
-                match kept {
-                    Kept::AsState => fanout.fanout(&ev),
-                    Kept::Passing => fanout.fanout_passing(&ev),
-                }
+                fanout.fanout(&ev);
             }
             return;
         }
@@ -2800,7 +2745,7 @@ impl Controller {
     /// `SessionClosing`) that do not tee.
     async fn emit(&mut self, ev: Unnumbered) {
         let ev = self.stamp(ev);
-        self.deliver_with(ev, Arrival::Replay, Kept::AsState).await;
+        self.deliver_with(ev, Arrival::Replay).await;
     }
 
     /// Stamp `seq` at the source, tee the (stamped) data event to the tap log
@@ -2810,14 +2755,13 @@ impl Controller {
     /// must not come through here — `stream_segments` emits it directly, so only
     /// the live tail lands in the log (backfill data belongs to the cache).
     async fn forward(&mut self, ev: Unnumbered) {
-        self.forward_with(ev, Arrival::Live, Kept::AsState).await;
+        self.forward_with(ev, Arrival::Live).await;
     }
 
-    /// [`forward`](Self::forward), with the event's [`Arrival`] and
-    /// [`Kept`]. A seed is stamped, teed and delivered exactly like live
-    /// data; only the stats and the provider's live `messages` count leave
-    /// it out.
-    async fn forward_with(&mut self, ev: Unnumbered, arrival: Arrival, kept: Kept) {
+    /// [`forward`](Self::forward), with the event's [`Arrival`]. A seed is
+    /// stamped, teed and delivered exactly like live data; only the stats and
+    /// the provider's live `messages` count leave it out.
+    async fn forward_with(&mut self, ev: Unnumbered, arrival: Arrival) {
         let ev = self.stamp(ev);
         if matches!(
             ev,
@@ -2836,7 +2780,7 @@ impl Controller {
         self.accounting
             .record_forwarded(&ev, self.fanout.is_some() && arrival == Arrival::Live);
         self.tee(&ev).await;
-        self.deliver_with(ev, arrival, kept).await;
+        self.deliver_with(ev, arrival).await;
     }
 
     /// Take one event from the provider's live sink, at receipt: fold it into
@@ -3018,9 +2962,11 @@ impl Controller {
     }
 
     async fn shutdown(&mut self) {
-        let now = wall_clock_ts();
-        self.emit(Unnumbered::control(now, ControlKind::SessionClosing))
-            .await;
+        self.emit(Unnumbered::control(
+            wall_clock_ts(),
+            ControlKind::SessionClosing,
+        ))
+        .await;
         if let Some(log) = &self.tap_log {
             let _ = log.flush().await;
         }
@@ -3563,10 +3509,11 @@ impl<E: Buffered> EventRing<E> {
     }
 }
 
-/// Provider-local message for an in-band `ProviderError` control. The control
-/// already carries the provider id separately, so `Error::Provider`'s
-/// `provider {id}: …` Display prefix would duplicate it — strip it down to the
-/// inner message. Other error variants keep their full Display.
+/// Provider-local message for a failed fetch, as the provider's notice and
+/// history surface record it. Both belong to the provider already, so
+/// `Error::Provider`'s `provider {id}: …` Display prefix would duplicate it —
+/// strip it down to the inner message. Other error variants keep their full
+/// Display.
 fn provider_error_message(e: &Error) -> String {
     match e {
         Error::Provider { message, .. } | Error::ProviderRefused { message, .. } => message.clone(),
@@ -3692,30 +3639,27 @@ fn cache_records(batch: Vec<ProviderData>) -> Vec<MarketEvent> {
 
 /// What the session delivers of a provider's event on the live sink of
 /// `subscription`, received at `at`, beside the state it folds into: data as
-/// it is, a provider's gap as the subscription's `Gap`, and an error as a
-/// provider error, stamped `at`. A failed subscribe's message is an error
-/// about the subscription; a venue's error is a fan-out error with an id
-/// minted here, one per subscription it reaches. Every other event is the
+/// it is, and a provider's gap as the subscription's `Gap`, stamped `at`. A
+/// provider's error is a notice of its health, folded at receipt
+/// ([`Controller::note_provider_arrival`]), and every other event is the
 /// subscription's state alone.
 fn admitted(subscription: SubscriptionRef, ev: ProviderEvent, at: Timestamp) -> Option<Unnumbered> {
-    let control = match ev {
-        ProviderEvent::Data(data) => return Some(Unnumbered::Data(data)),
-        ProviderEvent::Gap { span } => ControlKind::Gap {
-            subscription,
-            span: Some(span),
-        },
-        ProviderEvent::SubscribeFailed { message } => {
-            ControlKind::subscription_error(subscription.instrument, subscription.kind, message)
-        }
-        ProviderEvent::Error { message } => {
-            ControlKind::fanout_error(subscription.instrument.provider().clone(), message)
-        }
+    match ev {
+        ProviderEvent::Data(data) => Some(Unnumbered::Data(data)),
+        ProviderEvent::Gap { span } => Some(Unnumbered::control(
+            at,
+            ControlKind::Gap {
+                subscription,
+                span: Some(span),
+            },
+        )),
         ProviderEvent::Connected
         | ProviderEvent::Disconnected { .. }
         | ProviderEvent::Subscription { .. }
-        | ProviderEvent::DataState { .. } => return None,
-    };
-    Some(Unnumbered::control(at, control))
+        | ProviderEvent::SubscribeFailed { .. }
+        | ProviderEvent::DataState { .. }
+        | ProviderEvent::Error { .. } => None,
+    }
 }
 
 /// Check that a backfill in `scope` has something to fetch.
@@ -4253,7 +4197,7 @@ mod event_ring_tests {
     }
 
     /// A seam ring keeps the subscription's state through an overflow of
-    /// provider controls: an overflow evicts no state, and owes one ahead of
+    /// other controls: an overflow evicts no state, and owes one ahead of
     /// what it evicts.
     #[test]
     fn a_seam_ring_keeps_the_subscription_state_through_an_overflow() {
@@ -4261,10 +4205,7 @@ mod event_ring_tests {
         let mut ring = EventRing::seam(1);
         ring.push(state(7, SubscriptionState::Pending));
         for ts in 1..=100 {
-            ring.push(MarketEvent::Control(Control {
-                at: Timestamp(ts),
-                kind: ControlKind::fanout_error(ProviderId::from_static("t"), "venue"),
-            }));
+            ring.push(control(ts));
         }
         assert_eq!(ring.lost(), 0, "an evicted control is no loss");
         assert_eq!(popped(ring), vec![7, 100]);

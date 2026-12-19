@@ -8,10 +8,9 @@
 //! A control's tag in [`DataPayload::control_tag`] is core's [`ControlTag`]
 //! code, from [`ControlKind::tag`]: this crate keeps no table of its own, and
 //! a tag core does not know (the retired tag 3 among them) is refused on
-//! decode. A control with no tag, a `ProviderError`, is **suppressed** here
-//! — the provider's state rides the diagnostics plane only — so [`to_pod`]
-//! returns `None` for it. `SessionClosing` is a bare tag routed to
-//! [`SymbolId::CONNECTION`]; a subscription's `Gap` and `Stream` carry their
+//! decode. A provider's errors are no control: they ride the diagnostics
+//! plane only, as its health's notices. `SessionClosing` is a bare tag routed
+//! to [`SymbolId::CONNECTION`]; a subscription's `Gap` and `Stream` carry their
 //! real [`SymbolId`], whose resolved [`Instrument`] names the provider, and
 //! the subscription's kind in `sub_kind` and `interval`, as a bar's interval
 //! rides `interval`.
@@ -162,9 +161,7 @@ impl DataPayload {
 
 /// Convert a logical event to its wire payload, interning its instrument.
 ///
-/// Returns `None` for a `ProviderError`, which is **suppressed on the data
-/// plane**; the provider's state surfaces on the diagnostics plane instead. Also
-/// `None` for a `MarketEvent` variant newer than this transport build.
+/// Returns `None` for a `MarketEvent` variant newer than this transport build.
 pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> {
     let payload = match ev {
         MarketEvent::Trade(t) => {
@@ -207,7 +204,7 @@ pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> 
             p.size0 = b.volume.raw();
             p
         }
-        MarketEvent::Control(c) => return control_to_pod(c, table),
+        MarketEvent::Control(c) => control_to_pod(c, table),
         // `MarketEvent` is `#[non_exhaustive]`: a future data variant is not
         // known to this transport version, so it is not forwarded on the data
         // plane (it would surface via a newer transport build).
@@ -216,42 +213,35 @@ pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> 
     Some(payload)
 }
 
-fn control_to_pod(c: &Control, table: &mut SymbolTable) -> Option<DataPayload> {
-    // No tag: free text, suppressed on the data plane.
-    let tag = c.kind.tag()?;
-    let blank = |symbol: SymbolId| {
-        let mut p = DataPayload::blank(PayloadKind::Control, symbol, c.at.0, c.at.0, 0);
-        p.control_tag = tag.to_wire();
-        p
-    };
-    let payload = match &c.kind {
-        // Unreachable: `tag()` above returned `None` for it. The arm is here
-        // so the match stays exhaustive.
-        ControlKind::ProviderError { .. } => return None,
-        ControlKind::SessionClosing => blank(SymbolId::CONNECTION),
-        ControlKind::Gap { subscription, span } => {
-            let mut p = blank(table.intern(&subscription.instrument));
-            (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
-            if let Some(span) = span {
-                p.active = 1;
-                p.a = span.from_source_ts.0;
-                p.b = span.to_source_ts.0;
-            }
-            p
-        }
-        ControlKind::Stream {
-            subscription,
-            state,
+fn control_to_pod(c: &Control, table: &mut SymbolTable) -> DataPayload {
+    let mut p = DataPayload::blank(
+        PayloadKind::Control,
+        SymbolId::CONNECTION,
+        c.at.0,
+        c.at.0,
+        0,
+    );
+    p.control_tag = c.kind.tag().to_wire();
+    if let Some(subscription) = c.kind.subscription() {
+        p.symbol = table.intern(&subscription.instrument);
+        (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
+    }
+    match &c.kind {
+        ControlKind::Gap {
+            span: Some(span), ..
         } => {
-            let mut p = blank(table.intern(&subscription.instrument));
-            (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
+            p.active = 1;
+            p.a = span.from_source_ts.0;
+            p.b = span.to_source_ts.0;
+        }
+        ControlKind::Gap { span: None, .. } | ControlKind::SessionClosing => {}
+        ControlKind::Stream { state, .. } => {
             let code = state.to_wire();
             p.active = code.tag;
             p.a = i64::from(code.payload);
-            p
         }
-    };
-    Some(payload)
+    }
+    p
 }
 
 /// Error reconstructing a logical event from a wire payload.
@@ -619,7 +609,7 @@ mod tests {
             ControlKind::SessionClosing,
         ];
         for kind in kinds {
-            let tag = kind.tag().expect("a carried control has a tag");
+            let tag = kind.tag();
             let ev = control(kind);
             let (pod, _) = encoded(&ev);
             assert_eq!(pod.kind, PayloadKind::Control as u8);
@@ -678,21 +668,6 @@ mod tests {
         let pod = to_pod(&ev, &mut table).unwrap();
         assert_eq!((pod.source_ts, pod.rx_ts, pod.seq), (7, 7, 0));
         assert_eq!(round_trip(&ev), ev);
-    }
-
-    #[test]
-    fn provider_errors_are_suppressed() {
-        for kind in [
-            ControlKind::fanout_error(ProviderId::from_static("alpaca"), "boom"),
-            ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
-        ] {
-            let ev = MarketEvent::Control(Control {
-                at: Timestamp(1),
-                kind,
-            });
-            let mut table = SymbolTable::new();
-            assert!(to_pod(&ev, &mut table).is_none());
-        }
     }
 
     #[test]

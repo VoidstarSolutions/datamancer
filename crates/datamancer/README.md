@@ -18,7 +18,7 @@ The supported providers are Alpaca equities and Alpaca crypto. Provider integrat
 - **Historical fetch.** Pulling bar (and eventually trade and quote) history for an instrument set over a date range, with pagination and rate-limit handling abstracted away.
 - **Replay.** Presenting historical or persisted data as an ordered event stream that is indistinguishable in shape from a live stream. Replay always runs as fast as the consumer can drain it.
 - **Stitched streams.** "Backfill the last N days, then continue with live" is a first-class operation, not something the consumer assembles by hand.
-- **Connectivity reporting.** Gaps, reconnects, subscription state changes, and provider errors are reported in-band as event-stream entries, not via side channels.
+- **Connectivity reporting.** Gaps, reconnects and subscription state changes are reported in-band as event-stream entries, not via side channels. A provider's errors are notices of its health (`ProviderHealth.notices`), never on a subscription's stream.
 - **Persistence.** A live tap log of received events and a local cache of historical fetches are implemented and first-class. Replay from a tap log is in scope; the session API is kept free of choices that would preclude it.
 
 ## What Datamancer Does Not Do
@@ -450,8 +450,8 @@ transport or daemon. It composes three things:
   (subscriber refcount, last source/rx timestamps, `latency_ns =
   rx_ts − source_ts`, per-pair gap count, seq position, the substream's own
   `connection` phase — `pending`/`up`/`down`, each with the receipt time of the
-  control that entered it; a `ProviderError`, whether sent to every stream or
-  about one subscription, lands in the provider's `last_error`, not here) and per-client
+  control that entered it; a provider's error lands in the provider's
+  `last_error` and `notices`, not here) and per-client
   `ClientSessionSnapshot` (subscriptions + resume-buffer occupancy/drops).
   The timestamps, `latency_ns` and the provider's `messages` describe live
   arrivals only: the pure-live latest-value seed is delivered, teed and takes
@@ -485,13 +485,10 @@ ride one logical client connection:
   merge-sort.
 - **Diagnostics plane** — a separate service publishing the serialized
   `SystemSnapshot` (provider health/connectivity, cache catalog, live state).
-  `ProviderError` is **suppressed** on the data plane and surfaces here
-  instead; remote consumers read provider connectivity + last-error from
-  `ProviderSnapshot`. A `ProviderError` has two origins, one sent to every
-  subscription and one about a single subscription (a failed backfill fetch);
-  both are suppressed alike, so a remote consumer sees neither in its stream.
-  A subscription's state (`Stream`) and its `Gap`s, and `SessionClosing`,
-  ride the data plane.
+  A provider's errors are no control and surface here only; remote consumers
+  read provider connectivity, the last error and the recent errors
+  (`notices`) from `ProviderSnapshot`. A subscription's state (`Stream`) and
+  its `Gap`s, and `SessionClosing`, ride the data plane.
 
 The POD payload preserves the timestamp triple end-to-end — `rx_ts` stays
 **observability-only** and is never reconstructed/synthesized by the subscriber.

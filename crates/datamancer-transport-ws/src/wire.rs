@@ -412,10 +412,8 @@ impl FrameType {
 
 /// Convert a logical event to its wire frame.
 ///
-/// Returns `None` for a `ProviderError`, suppressed on the event stream,
-/// **and** for any
-/// unknown future non-`Control` data variant (`MarketEvent` is `#[non_exhaustive]`);
-/// the sink distinguishes the two.
+/// Returns `None` only for an unknown future data variant (`MarketEvent` is
+/// `#[non_exhaustive]`): every control has a frame.
 #[must_use]
 pub fn to_wire(ev: &MarketEvent) -> Option<EventFrame> {
     match ev {
@@ -449,30 +447,29 @@ pub fn to_wire(ev: &MarketEvent) -> Option<EventFrame> {
             close: b.close.0,
             volume: b.volume.raw(),
         }),
-        MarketEvent::Control(c) => control_to_wire(c),
+        MarketEvent::Control(c) => Some(control_to_wire(c)),
         _ => None,
     }
 }
 
-fn control_to_wire(c: &Control) -> Option<EventFrame> {
+fn control_to_wire(c: &Control) -> EventFrame {
     match &c.kind {
-        ControlKind::ProviderError { .. } => None,
-        ControlKind::Gap { subscription, span } => Some(EventFrame::Gap {
+        ControlKind::Gap { subscription, span } => EventFrame::Gap {
             instrument: subscription.instrument.clone(),
             kind: subscription.kind,
             at: c.at,
             span: span.clone(),
-        }),
+        },
         ControlKind::Stream {
             subscription,
             state,
-        } => Some(EventFrame::Stream {
+        } => EventFrame::Stream {
             instrument: subscription.instrument.clone(),
             kind: subscription.kind,
             at: c.at,
             state: *state,
-        }),
-        ControlKind::SessionClosing => Some(EventFrame::SessionClosing { at: c.at }),
+        },
+        ControlKind::SessionClosing => EventFrame::SessionClosing { at: c.at },
     }
 }
 
@@ -1146,19 +1143,5 @@ mod tests {
         };
         assert_eq!(t.rx_ts, Timestamp(999_999));
         assert_ne!(t.rx_ts, t.source_ts);
-    }
-
-    #[test]
-    fn provider_errors_are_suppressed() {
-        for kind in [
-            ControlKind::fanout_error(ProviderId::from_static("alpaca"), "boom"),
-            ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
-        ] {
-            let ev = MarketEvent::Control(Control {
-                at: Timestamp(1),
-                kind,
-            });
-            assert!(to_wire(&ev).is_none(), "provider error suppressed");
-        }
     }
 }

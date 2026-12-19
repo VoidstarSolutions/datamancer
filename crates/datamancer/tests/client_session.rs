@@ -1,7 +1,7 @@
-//! End-to-end tests for the Phase 2 client session: multiplex interleave,
-//! runtime subscribe/unsubscribe, refcounted sharing + teardown, per-client
-//! per-instrument resume buffering, connection-scoped control coalescing, and
-//! the synthetic client-local controls.
+//! End-to-end tests for the client session: multiplex interleave, runtime
+//! subscribe/unsubscribe, refcounted sharing + teardown, per-client resume
+//! buffering, one state per subscription, the loss rule, and a provider's
+//! errors as its notices.
 
 mod common;
 
@@ -1310,8 +1310,8 @@ async fn runtime_unsubscribe_removes_instrument_midstream() {
 }
 
 /// Controls take no `seq`: two prints of one subscription with only
-/// controls between them, a state change and a provider error, are numbered
-/// one after the other, and no control carries a `seq`.
+/// controls between them are numbered one after the other, and no control
+/// carries a `seq`. A provider error between them is no control at all.
 #[tokio::test]
 async fn controls_between_two_prints_leave_their_seqs_consecutive() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
@@ -1341,7 +1341,7 @@ async fn controls_between_two_prints_leave_their_seqs_consecutive() {
             other => panic!("unexpected event {other:?}"),
         }
     }
-    assert!(controls >= 2, "the state change and the error came between");
+    assert!(controls >= 1, "the state change came between");
     assert_eq!(seqs[1], seqs[0] + 1, "{seqs:?}");
     let _ = client.close().await;
 }
@@ -1741,15 +1741,14 @@ async fn each_subscriptions_state_rides_through_the_multiplex() {
     let _ = client.close().await;
 }
 
-/// A fan-out error from the fake provider: the session mints the delivered
-/// error's id.
+/// A venue error from the fake provider, naming no subscription.
 fn fanout_error(message: &str) -> ProviderEvent {
     ProviderEvent::Error {
         message: message.to_string(),
     }
 }
 
-/// An error about the one subscription it arrives on.
+/// A refused subscribe of the one subscription it arrives on.
 fn subscription_error(message: &str) -> ProviderEvent {
     ProviderEvent::SubscribeFailed {
         message: message.to_string(),
@@ -1764,18 +1763,33 @@ fn disconnected() -> ProviderEvent {
     }
 }
 
-/// Read until `last` trade's `source_ts`, counting the `ProviderError`s.
-async fn errors_until(stream: &mut datamancer::EventStream, last: i64) -> usize {
-    let mut errors = 0;
+/// Read until `last` trade's `source_ts`, counting the `Gap`s; a control
+/// other than a `Gap` or a state fails the test.
+async fn gaps_until(stream: &mut datamancer::EventStream, last: i64) -> usize {
+    let mut gaps = 0;
     loop {
         match next_ev(stream).await {
-            MarketEvent::Trade(t) if t.source_ts.0 == last => return errors,
-            MarketEvent::Control(c) if matches!(c.kind, ControlKind::ProviderError { .. }) => {
-                errors += 1;
-            }
+            MarketEvent::Trade(t) if t.source_ts.0 == last => return gaps,
+            MarketEvent::Control(c) => match c.kind {
+                ControlKind::Gap { .. } => gaps += 1,
+                ControlKind::Stream { .. } => {}
+                ControlKind::SessionClosing => panic!("the session closed"),
+            },
             _ => {}
         }
     }
+}
+
+/// The fake provider's notices, as their texts.
+async fn notices(dm: &Datamancer) -> Vec<String> {
+    dm.snapshot()
+        .await
+        .unwrap()
+        .providers
+        .into_iter()
+        .filter(|p| p.provider == fake())
+        .flat_map(|p| p.notices.into_iter().map(|n| n.text))
+        .collect()
 }
 
 /// Subscribe `client` to `symbol`'s live trades.
@@ -1802,55 +1816,106 @@ async fn two_symbol_client(
     (client, stream)
 }
 
+/// A provider's error is a notice of its provider, stamped when it arrived:
+/// it rides on no subscription's stream, and the copies the provider sends
+/// on each subscription's sink are one notice.
 #[tokio::test]
-async fn a_provider_error_repeated_after_a_reconnect_is_delivered() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    subscribe_live(&client, "AAPL").await;
-    let mut stream = client.take_events().await.unwrap();
-    ctrl.send("AAPL", fanout_error("HTTP 403")).await;
-    ctrl.send("AAPL", disconnected()).await;
-    ctrl.send("AAPL", ProviderEvent::Connected).await;
-    // Same text, but a second broadcast: its own fan-out id.
-    ctrl.send("AAPL", fanout_error("HTTP 403")).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    assert_eq!(
-        errors_until(&mut stream, 100).await,
-        2,
-        "the error after the reconnect is a new one"
-    );
-    let _ = client.close().await;
-}
-
-/// A provider sends a venue error on each subscription's sink. Each
-/// subscription's session builds its own `ProviderError` from it, with an id
-/// that session minted, so a client subscribed to both receives one per
-/// subscription.
-#[tokio::test]
-async fn a_provider_error_sent_on_two_subscriptions_reaches_the_client_from_each() {
+async fn a_provider_error_is_a_notice_and_on_no_stream() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     let dm = Datamancer::builder()
         .provider_arc(provider)
         .build()
         .unwrap();
     let (client, mut stream) = two_symbol_client(&dm).await;
-    let error = ProviderEvent::Error {
-        message: "HTTP 403".to_string(),
-    };
+    let error = fanout_error("HTTP 403");
     ctrl.send("AAPL", error.clone()).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    assert_eq!(errors_until(&mut stream, 100).await, 1);
     ctrl.send("MSFT", error).await;
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
     ctrl.push("MSFT", trade("MSFT", 200)).await;
+    let (_, mut controls) = drain_data(&mut stream, 2).await;
+    // Both copies are in before the next error: each session takes its
+    // sink in order.
+    ctrl.send("AAPL", subscription_error("subscribe refused"))
+        .await;
+    ctrl.push("AAPL", trade("AAPL", 300)).await;
+    controls.extend(drain_data(&mut stream, 1).await.1);
+    for control in &controls {
+        assert!(
+            matches!(control, ControlKind::Stream { .. }),
+            "only states ride the stream here: {controls:?}"
+        );
+    }
+    let snap = dm.snapshot().await.unwrap();
+    let notices: Vec<_> = snap
+        .providers
+        .iter()
+        .find(|p| p.provider == fake())
+        .unwrap()
+        .notices
+        .iter()
+        .map(|n| (n.text.clone(), n.at.0 > 0 && n.at <= snap.captured_at))
+        .collect();
     assert_eq!(
-        errors_until(&mut stream, 200).await,
-        1,
-        "MSFT's session built its own error from its sink's"
+        notices,
+        vec![
+            ("HTTP 403".to_string(), true),
+            ("subscribe refused".to_string(), true),
+        ]
     );
+    let _ = client.close().await;
+}
+
+/// A retaken stream opens with a `Gap` of unknown span for each
+/// subscription the dropped stream may have left unread, but not for one
+/// that has gone since: unsubscribed, or ended by its session.
+#[tokio::test]
+async fn a_retake_owes_no_gap_to_a_subscription_that_has_gone() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    for symbol in ["AAPL", "MSFT", "TSLA"] {
+        subscribe_live(&client, symbol).await;
+    }
+    let mut stream = client.take_events().await.unwrap();
+    for (symbol, ts) in [("AAPL", 100), ("MSFT", 200), ("TSLA", 300)] {
+        ctrl.push(symbol, trade(symbol, ts)).await;
+    }
+    let _ = drain_data(&mut stream, 3).await;
+    client
+        .unsubscribe(inst("MSFT"), EventKind::Trade)
+        .await
+        .unwrap();
+    ctrl.send("TSLA", ProviderEvent::Subscription { active: false })
+        .await;
+    let mut ended = Vec::new();
+    while ended.len() < 2 {
+        let ev = next_ev(&mut stream).await;
+        if let Some((subscription, SubscriptionState::Ended)) = stream_state(&ev) {
+            ended.push(subscription.instrument.symbol().to_string());
+        }
+    }
+    ended.sort();
+    assert_eq!(ended, ["MSFT", "TSLA"]);
+    drop(stream);
+
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.push("AAPL", trade("AAPL", 400)).await;
+    let mut gaps = Vec::new();
+    loop {
+        match next_ev(&mut stream).await {
+            MarketEvent::Trade(t) if t.source_ts.0 == 400 => break,
+            MarketEvent::Control(c) => {
+                if let ControlKind::Gap { subscription, .. } = c.kind {
+                    gaps.push(subscription.instrument.symbol().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(gaps, ["AAPL"]);
     let _ = client.close().await;
 }
 
@@ -4395,11 +4460,11 @@ async fn client_subscribe_refuses_a_backfill_from_at_or_past_the_live_edge() {
 }
 
 /// A retried backfill over the same range that fails the way the first did
-/// is a second fetch failing, and its `ProviderError` must reach the client:
-/// a `Subscription` error is never dropped as a copy, and without it the failure is
-/// indistinguishable from an empty range.
+/// is a second fetch failing, and its `Gap` must reach the client: without
+/// it the failure is indistinguishable from an empty range. The error is the
+/// provider's notice, never in the stream.
 #[tokio::test]
-async fn a_retried_backfill_failing_the_same_way_is_delivered() {
+async fn a_retried_backfill_failing_the_same_way_sends_its_gap_again() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     ctrl.shared.lock().await.history_error = Some("HTTP 403".to_string());
     let dm = Datamancer::builder()
@@ -4421,10 +4486,9 @@ async fn a_retried_backfill_failing_the_same_way_is_delivered() {
         wait_for_fetches(&ctrl, attempt).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         ctrl.push("AAPL", trade("AAPL", sentinel)).await;
-        assert_eq!(
-            errors_until(&mut stream, sentinel).await,
-            1,
-            "attempt {attempt}: the failed fetch's ProviderError reached the client"
+        assert!(
+            gaps_until(&mut stream, sentinel).await >= 1,
+            "attempt {attempt}: the failed fetch's Gap reached the client"
         );
         client
             .unsubscribe(inst("AAPL"), EventKind::Trade)
@@ -4432,13 +4496,15 @@ async fn a_retried_backfill_failing_the_same_way_is_delivered() {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(notices(&dm).await, ["HTTP 403"]);
     let _ = client.close().await;
 }
 
-/// A failed backfill's `ProviderError` names the subscription it is about,
-/// so a consumer of the multiplexed stream can tell which pair failed.
+/// One client whose two subscriptions' backfills both fail gets a `Gap` for
+/// each subscription, and the provider one notice: the same error, reported
+/// by both fetches, folds into it.
 #[tokio::test]
-async fn a_failed_backfills_error_names_its_subscription() {
+async fn two_subscriptions_whose_backfills_fail_each_get_a_gap_and_one_notice() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     ctrl.shared.lock().await.history_error = Some("HTTP 403".to_string());
     let dm = Datamancer::builder()
@@ -4447,46 +4513,7 @@ async fn a_failed_backfills_error_names_its_subscription() {
         .unwrap();
     let client = dm.client_session();
     let mut stream = client.take_events().await.unwrap();
-    client
-        .subscribe(
-            inst("AAPL"),
-            EventKind::Trade,
-            LiveScope::backfill(Timestamp(0)),
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let subscription = loop {
-        if let MarketEvent::Control(c) = next_ev(&mut stream).await
-            && let ControlKind::ProviderError { subscription, .. } = c.kind
-        {
-            break subscription;
-        }
-    };
-    assert_eq!(
-        subscription,
-        Some(datamancer::SubscriptionRef {
-            instrument: inst("AAPL"),
-            kind: EventKind::Trade,
-        })
-    );
-    let _ = client.close().await;
-}
-
-/// Two backfills on two instruments, both from 0, failing the same way:
-/// each is its own fetch failure, a `Subscription` error, so both reach the
-/// client.
-#[tokio::test]
-async fn adv_two_instruments_backfill_failures_both_delivered() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    ctrl.shared.lock().await.history_error = Some("HTTP 403".to_string());
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    let mut stream = client.take_events().await.unwrap();
-    for (n, symbol) in [(1usize, "AAPL"), (2, "MSFT")] {
+    for symbol in ["AAPL", "MSFT"] {
         client
             .subscribe(
                 inst(symbol),
@@ -4496,182 +4523,19 @@ async fn adv_two_instruments_backfill_failures_both_delivered() {
             )
             .await
             .unwrap();
-        wait_for_fetches(&ctrl, n).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    ctrl.push("MSFT", trade("MSFT", 200)).await;
-    let (mut errors, mut seen) = (0, 0);
-    while seen < 2 {
-        match next_ev(&mut stream).await {
-            MarketEvent::Trade(t) if t.source_ts.0 == 100 || t.source_ts.0 == 200 => seen += 1,
-            MarketEvent::Control(c) if matches!(c.kind, ControlKind::ProviderError { .. }) => {
-                errors += 1;
-            }
-            _ => {}
+    wait_for_fetches(&ctrl, 2).await;
+    let mut gapped = Vec::new();
+    while gapped.len() < 2 {
+        if let MarketEvent::Control(c) = next_ev(&mut stream).await
+            && let ControlKind::Gap { subscription, .. } = c.kind
+        {
+            gapped.push(subscription.instrument.symbol().to_string());
         }
     }
-    assert_eq!(
-        errors, 2,
-        "each instrument's failed backfill keeps its ProviderError"
-    );
-    let _ = client.close().await;
-}
-
-/// A fan-out whose first copy a detached client's resume buffer evicted was
-/// never delivered, so by the `Seq` contract ("already delivered only as a
-/// copy of an `ErrorOrigin::Fanout` whose `FanoutId` the client already
-/// delivered") a later copy on another subscription is not a copy of a
-/// delivered error and must reach the consumer.
-#[tokio::test]
-async fn a_fanout_copy_after_the_first_was_evicted_is_delivered() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .resume_buffer_events(2)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    for symbol in ["AAPL", "MSFT"] {
-        subscribe_live(&client, symbol).await;
-    }
-    // Detached (stream never taken): events go to the per-client ring, cap 2.
-    ctrl.send("AAPL", fanout_error("HTTP 403")).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    ctrl.push("AAPL", trade("AAPL", 101)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // AAPL's copy is evicted by now; MSFT's copy arrives after the eviction
-    // and fits in the ring.
-    ctrl.send("MSFT", fanout_error("HTTP 403")).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut stream = client.take_events().await.unwrap();
-    ctrl.push("MSFT", trade("MSFT", 200)).await;
-    assert_eq!(
-        errors_until(&mut stream, 200).await,
-        1,
-        "the fan-out was never delivered; MSFT's copy is not a copy of a delivered error"
-    );
-    let _ = client.close().await;
-}
-
-/// MSFT's copy of a fan-out arrives while AAPL's copy is still only buffered
-/// in the detached client's resume ring, then the ring evicts AAPL's copy.
-/// Neither copy was ever delivered, so by the `Seq` contract ("already
-/// delivered only as a copy of an `ErrorOrigin::Fanout` whose `FanoutId` the
-/// client already delivered") MSFT's copy was not a copy of a delivered error
-/// and the fan-out must still reach the consumer.
-#[tokio::test]
-async fn a_fanout_copy_dropped_while_the_first_was_buffered_is_not_lost() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .resume_buffer_events(2)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    for symbol in ["AAPL", "MSFT"] {
-        subscribe_live(&client, symbol).await;
-    }
-    // Detached (stream never taken): events go to the per-client ring, cap 2.
-    ctrl.send("AAPL", fanout_error("HTTP 403")).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // The ring is [AAPL's copy, trade 100]. MSFT's copy arrives while AAPL's
-    // sits, undelivered, in the ring.
-    ctrl.send("MSFT", fanout_error("HTTP 403")).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // One more event fills past capacity and evicts AAPL's copy.
-    ctrl.push("AAPL", trade("AAPL", 101)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut stream = client.take_events().await.unwrap();
-    ctrl.push("MSFT", trade("MSFT", 200)).await;
-    assert_eq!(
-        errors_until(&mut stream, 200).await,
-        1,
-        "the fan-out was never delivered; MSFT's copy was not a copy of a delivered error"
-    );
-    let _ = client.close().await;
-}
-
-/// `ControlKind::subscription_error`: "an error about one subscription, which
-/// a client session never drops as a copy of another". One that meets a full channel must not
-/// be replaced by a later, unrelated fan-out error on the same provider: the
-/// fan-out has copies elsewhere, the subscription error has none.
-#[tokio::test]
-async fn a_subscription_error_owed_on_a_full_channel_survives_a_later_fanout() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    subscribe_live(&client, "AAPL").await;
-    let mut stream = client.take_events().await.unwrap();
-    // Fill the client's channel and the session-to-client channel without
-    // reading, so the next controls meet a full channel.
-    for ts in 0..2200 {
-        ctrl.push("AAPL", trade("AAPL", ts)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    ctrl.send("AAPL", subscription_error("backfill fetch failed"))
-        .await;
-    ctrl.send("AAPL", fanout_error("unrelated")).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Read what is queued, then a sentinel lets the owed controls out.
-    let mut subscription_errors = 0;
-    let mut fanout_errors = 0;
-    let mut sentinel_pushed = false;
-    loop {
-        let ev = match tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => panic!("stream ended"),
-            Err(_) => {
-                assert!(!sentinel_pushed, "timed out after the sentinel");
-                ctrl.push("AAPL", trade("AAPL", 99_999)).await;
-                sentinel_pushed = true;
-                continue;
-            }
-        };
-        match ev {
-            MarketEvent::Trade(t) if t.source_ts.0 == 99_999 => break,
-            MarketEvent::Control(c) => match c.kind {
-                ControlKind::ProviderError {
-                    origin: datamancer::ErrorOrigin::Subscription,
-                    ..
-                } => subscription_errors += 1,
-                ControlKind::ProviderError { .. } => fanout_errors += 1,
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    assert_eq!(fanout_errors, 1, "the fan-out arrives");
-    assert_eq!(
-        subscription_errors, 1,
-        "the subscription error is always delivered"
-    );
-    let _ = client.close().await;
-}
-
-/// `resume_buffer_events` documents no upper limit. A subscription error is
-/// delivered with the largest buffer; a fan-out error must be too.
-#[tokio::test]
-async fn a_fanout_error_is_delivered_with_the_largest_resume_buffer() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .resume_buffer_events(usize::MAX)
-        .build()
-        .unwrap();
-    let client = dm.client_session();
-    subscribe_live(&client, "AAPL").await;
-    let mut stream = client.take_events().await.unwrap();
-    ctrl.send("AAPL", subscription_error("HTTP 403")).await;
-    ctrl.push("AAPL", trade("AAPL", 50)).await;
-    assert_eq!(errors_until(&mut stream, 50).await, 1, "control case");
-    ctrl.send("AAPL", fanout_error("HTTP 403")).await;
-    ctrl.push("AAPL", trade("AAPL", 100)).await;
-    assert_eq!(errors_until(&mut stream, 100).await, 1);
+    gapped.sort();
+    assert_eq!(gapped, ["AAPL", "MSFT"], "one Gap per subscription");
+    assert_eq!(notices(&dm).await, ["HTTP 403"]);
     let _ = client.close().await;
 }
 
@@ -4791,7 +4655,7 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
             MarketEvent::Control(c) => match c.kind {
                 ControlKind::Stream { state, .. } => format!("{state:?}"),
                 ControlKind::Gap { .. } => "gap".to_string(),
-                _ => "other".to_string(),
+                ControlKind::SessionClosing => "other".to_string(),
             },
             _ => format!("data {}", ev.seq().unwrap().0),
         });
@@ -4861,10 +4725,10 @@ async fn an_unsubscribed_pairs_kept_state_is_gone_at_reattach() {
 }
 
 /// A subscription's state held by a backfill seam is delivered however many
-/// provider errors the seam also holds: past its control cap the seam drops
-/// older controls, never the state.
+/// provider gaps the seam also holds: past its cap the seam drops older
+/// events, never the state.
 #[tokio::test]
-async fn a_state_survives_a_backfill_seam_full_of_errors() {
+async fn a_state_survives_a_backfill_seam_full_of_gaps() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     let gate = Arc::new(tokio::sync::Notify::new());
     ctrl.set_history(vec![trade("AAPL", 1)]).await;
@@ -4887,7 +4751,8 @@ async fn a_state_survives_a_backfill_seam_full_of_errors() {
     ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
         .await;
     for i in 0..65 {
-        ctrl.send("AAPL", fanout_error(&format!("error {i}"))).await;
+        let span = datamancer::GapSpan::new(Timestamp(10 + i), Timestamp(11 + i));
+        ctrl.send("AAPL", ProviderEvent::Gap { span }).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     gate.notify_one();
@@ -5052,11 +4917,13 @@ async fn a_late_joiner_after_a_failed_resubscribe_is_not_told_the_pair_is_active
     ctrl.send("AAPL", ProviderEvent::Connected).await;
     ctrl.send("AAPL", subscription_error("re-subscribe refused"))
         .await;
-    loop {
-        if let MarketEvent::Control(c) = next_ev(&mut first_stream).await
-            && matches!(c.kind, ControlKind::ProviderError { .. })
+    // The refusal is the second fault: the reset took the pair down first.
+    let mut downs = 0;
+    while downs < 2 {
+        if let Some((_, SubscriptionState::Down { .. })) =
+            stream_state(&next_ev(&mut first_stream).await)
         {
-            break;
+            downs += 1;
         }
     }
 
@@ -5114,9 +4981,14 @@ async fn a_late_joiner_after_a_failure_held_at_the_seam_is_replayed_it() {
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     gate.notify_one();
+    // The seam flushes the history, then the state it held: the refusal.
+    let mut history_read = false;
     loop {
-        if let MarketEvent::Control(c) = next_ev(&mut first_stream).await
-            && matches!(c.kind, ControlKind::ProviderError { .. })
+        let ev = next_ev(&mut first_stream).await;
+        if matches!(&ev, MarketEvent::Trade(t) if t.source_ts == Timestamp(1)) {
+            history_read = true;
+        } else if history_read
+            && matches!(stream_state(&ev), Some((_, SubscriptionState::Down { .. })))
         {
             break;
         }
@@ -5143,10 +5015,10 @@ async fn a_late_joiner_after_a_failure_held_at_the_seam_is_replayed_it() {
 }
 
 /// A client that joins after a backfill whose history fetch failed is not
-/// replayed the fetch's error: it is the fetch's failure, not the state of
-/// the live subscription, which the provider never failed.
+/// replayed the fetch's `Gap`: it is the fetch's loss, not the state of the
+/// live subscription, which the provider never failed.
 #[tokio::test]
-async fn a_late_joiner_after_a_failed_backfill_fetch_is_not_replayed_its_error() {
+async fn a_late_joiner_after_a_failed_backfill_fetch_is_not_replayed_its_gap() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     ctrl.shared.lock().await.history_error = Some("HTTP 403".to_string());
     let dm = Datamancer::builder()
@@ -5166,7 +5038,7 @@ async fn a_late_joiner_after_a_failed_backfill_fetch_is_not_replayed_its_error()
     let mut first_stream = first.take_events().await.unwrap();
     loop {
         if let MarketEvent::Control(c) = next_ev(&mut first_stream).await
-            && matches!(c.kind, ControlKind::ProviderError { .. })
+            && matches!(c.kind, ControlKind::Gap { .. })
         {
             break;
         }
@@ -5183,9 +5055,9 @@ async fn a_late_joiner_after_a_failed_backfill_fetch_is_not_replayed_its_error()
     assert!(
         !seen.iter().any(|ev| matches!(
             ev,
-            MarketEvent::Control(c) if matches!(c.kind, ControlKind::ProviderError { .. })
+            MarketEvent::Control(c) if matches!(c.kind, ControlKind::Gap { .. })
         )),
-        "the joiner was replayed the failed fetch's error: {seen:?}"
+        "the joiner was replayed the failed fetch's Gap: {seen:?}"
     );
     let _ = joiner.close().await;
     let _ = first.close().await;
@@ -5656,5 +5528,214 @@ async fn a_stream_taken_again_opens_with_a_gap_per_subscription_the_dropped_one_
         gaps,
         [("AAPL".to_string(), None), ("MSFT".to_string(), None)]
     );
+    let _ = client.close().await;
+}
+
+/// AAPL trades' events on `stream` until MSFT's print at `ts`, which ends
+/// the read.
+async fn aapl_events_until_msft(stream: &mut datamancer::EventStream, ts: i64) -> Vec<ControlKind> {
+    let mut events = Vec::new();
+    loop {
+        match next_ev(stream).await {
+            MarketEvent::Trade(t) if t.instrument.symbol() == "MSFT" && t.source_ts.0 == ts => {
+                return events;
+            }
+            MarketEvent::Control(c) if c.kind.subscription() == Some(&aapl_trades()) => {
+                events.push(c.kind);
+            }
+            MarketEvent::Trade(t) if t.instrument.symbol() == "AAPL" => {
+                panic!("an AAPL print after the retake: {t:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A stream taken again opens, for each live subscription the dropped one
+/// was sent anything for, with a `Gap` of unknown span and then the state
+/// the subscription is in: a consumer that left the state unread is not
+/// left believing the one before it.
+#[tokio::test]
+async fn a_stream_taken_again_tells_each_live_subscription_its_state_after_its_gap() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let (client, mut stream) = two_symbol_client(&dm).await;
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    let _ = drain_data(&mut stream, 1).await;
+    ctrl.send("AAPL", disconnected()).await;
+    let down = SubscriptionState::Down {
+        cause: datamancer::DownCause::Provider(datamancer::DisconnectCause::Error),
+    };
+    read_to_state(&mut stream, down).await;
+    drop(stream);
+
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.push("MSFT", trade("MSFT", 200)).await;
+    assert_eq!(
+        aapl_events_until_msft(&mut stream, 200).await,
+        vec![
+            ControlKind::Gap {
+                subscription: aapl_trades(),
+                span: None,
+            },
+            ControlKind::Stream {
+                subscription: aapl_trades(),
+                state: down,
+            },
+        ]
+    );
+    let _ = client.close().await;
+}
+
+/// A subscription that ended and was subscribed again before the stream was
+/// dropped is live: the stream taken next tells it a `Gap` and its state,
+/// never the old subscription's `Ended`.
+#[tokio::test]
+async fn a_stream_taken_again_tells_no_old_end_to_a_subscription_held_again() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let (client, mut stream) = two_symbol_client(&dm).await;
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    let _ = drain_data(&mut stream, 1).await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
+        .await;
+    read_to_state(&mut stream, SubscriptionState::Ended).await;
+    client
+        .unsubscribe(inst("AAPL"), EventKind::Trade)
+        .await
+        .unwrap();
+    subscribe_live(&client, "AAPL").await;
+    loop {
+        if let Some((subscription, state)) = stream_state(&next_ev(&mut stream).await)
+            && subscription == aapl_trades()
+            && state != SubscriptionState::Ended
+        {
+            break;
+        }
+    }
+    drop(stream);
+
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.push("MSFT", trade("MSFT", 200)).await;
+    let events = aapl_events_until_msft(&mut stream, 200).await;
+    assert_eq!(
+        events.first(),
+        Some(&ControlKind::Gap {
+            subscription: aapl_trades(),
+            span: None,
+        }),
+        "the held subscription opens with its gap: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|kind| matches!(
+            kind,
+            ControlKind::Stream {
+                state: SubscriptionState::Ended,
+                ..
+            }
+        )),
+        "no old end for a subscription held again: {events:?}"
+    );
+    let _ = client.close().await;
+}
+
+/// A subscription whose `Ended` the dropped stream was sent is told its end
+/// again on the stream taken next, with no `Gap`: what it lost is moot.
+#[tokio::test]
+async fn a_stream_taken_again_tells_an_end_the_dropped_one_was_sent() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let (client, mut stream) = two_symbol_client(&dm).await;
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    let _ = drain_data(&mut stream, 1).await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
+        .await;
+    read_to_state(&mut stream, SubscriptionState::Ended).await;
+    drop(stream);
+
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.push("MSFT", trade("MSFT", 200)).await;
+    assert_eq!(
+        aapl_events_until_msft(&mut stream, 200).await,
+        vec![ControlKind::Stream {
+            subscription: aapl_trades(),
+            state: SubscriptionState::Ended,
+        }]
+    );
+    let _ = client.close().await;
+}
+
+/// A stream taken again after the pair was subscribed again, with a ring
+/// roomy enough to evict nothing, counts no dropped event: the old state it
+/// forgets was sent to the dropped stream.
+#[tokio::test]
+async fn a_retake_after_a_resubscribe_counts_no_drop() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .resume_buffer_events(64)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut first = client.take_events().await.unwrap();
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    // Read up to the trade, so the stream has been sent a state and data.
+    loop {
+        if matches!(next_ev(&mut first).await, MarketEvent::Trade(_)) {
+            break;
+        }
+    }
+    drop(first);
+    client
+        .unsubscribe(inst("AAPL"), EventKind::Trade)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    ctrl.push("AAPL", trade("AAPL", 200)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut second = client.take_events().await.unwrap();
+    let mut told = Vec::new();
+    while !matches!(told.last().map(String::as_str), Some("data")) {
+        let ev = next_ev(&mut second).await;
+        told.push(match &ev {
+            MarketEvent::Control(c) => match c.kind {
+                ControlKind::Stream { state, .. } => format!("{state:?}"),
+                ControlKind::Gap { .. } => "gap".to_string(),
+                ControlKind::SessionClosing => "other".to_string(),
+            },
+            _ => "data".to_string(),
+        });
+    }
+    let dropped = dm.snapshot_live().client_sessions[0]
+        .resume_buffer
+        .dropped_events;
+    assert_eq!(dropped, 0, "the ring evicted nothing; told {told:?}");
     let _ = client.close().await;
 }

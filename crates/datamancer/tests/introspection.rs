@@ -1657,12 +1657,16 @@ async fn history_surface_story(
         "stamped before the snapshot"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown, "live has no evidence");
-    // The provider-wide detail still carries it, as before (both in the
-    // in-band `ProviderError` form: message only, no provider prefix).
+    // The provider-wide detail and its notice carry it too (message only, no
+    // provider prefix).
     assert_eq!(
         provider_snap(&snap, "fake").last_error.as_deref(),
         Some("HTTP 401 from the history endpoint")
     );
+    let notices = &provider_snap(&snap, "fake").notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, "HTTP 401 from the history endpoint");
+    assert!(notices[0].at >= *failed_at && notices[0].at <= snap.captured_at);
     assert_eq!(provider_snap(&snap, "fake").surfaces, s);
     let failed_at = *failed_at;
 
@@ -1670,12 +1674,16 @@ async fn history_surface_story(
     // fetches again rather than replaying.
     fail.store(false, Ordering::SeqCst);
     run_history(dm, p, 10_000).await;
-    let s = surfaces_of(&dm.snapshot().await.unwrap());
+    let snap = dm.snapshot().await.unwrap();
+    let s = surfaces_of(&snap);
     assert!(
         matches!(s.history, SurfaceOutcome::Ok { at, .. } if at >= failed_at),
         "{s:?}"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown);
+    // The detail clears with the success; the notice keeps the past error.
+    assert_eq!(provider_snap(&snap, "fake").last_error, None);
+    assert_eq!(provider_snap(&snap, "fake").notices.len(), 1);
 }
 
 #[tokio::test]

@@ -321,11 +321,6 @@ fn describe_control(kind: &ControlKind) -> String {
             subscription.instrument.key(),
             subscription.kind
         ),
-        ControlKind::ProviderError {
-            provider, message, ..
-        } => {
-            format!("ProviderError provider={provider} message={message}")
-        }
         ControlKind::SessionClosing => "SessionClosing".to_string(),
     }
 }

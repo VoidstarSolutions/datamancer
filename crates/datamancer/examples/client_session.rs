@@ -74,22 +74,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         t.seq.0
                     );
                 }
-                MarketEvent::Control(c) => match c.kind {
-                    ControlKind::Stream {
+                MarketEvent::Control(c) => {
+                    if let ControlKind::Stream {
                         subscription,
                         state,
-                    } => println!(
-                        "subscription {} {:?}: {state:?}",
-                        subscription.instrument.symbol(),
-                        subscription.kind
-                    ),
-                    ControlKind::ProviderError {
-                        provider, message, ..
-                    } => {
-                        eprintln!("provider {provider} error: {message}");
+                    } = c.kind
+                    {
+                        println!(
+                            "subscription {} {:?}: {state:?}",
+                            subscription.instrument.symbol(),
+                            subscription.kind
+                        );
                     }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
         }

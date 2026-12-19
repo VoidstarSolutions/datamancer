@@ -40,17 +40,13 @@ owns the listener and the per-connection orchestrator glue
   and `rx_ts` all cross unchanged; `rx_ts` stays observability-only and is
   never synthesized by `from_wire`. A control frame carries its `at` and no
   `seq`.
-- **Control routing.** A provider error (`ProviderError`) is **suppressed**
-  on the event stream (`to_wire` returns `None`), matching the iceoryx2
-  transport's rule — a remote client reads connectivity via the WS control
-  surface's `snapshot` reply instead. A subscription's state (`Stream`) and
-  its `Gap`s, and the terminal `SessionClosing`, are carried.
-  `WsDataSink::publish` distinguishes "legitimately suppressed control" (acks
-  `Delivered`, puts nothing on the wire) from "unencodable data variant"
-  (`Failed`, handing the event back) by checking `matches!(ev,
-  MarketEvent::Control(_))` when `to_wire` returns `None` — do not collapse
-  that branch, it is what keeps a future non-`Control` `MarketEvent` variant
-  (the enum is `#[non_exhaustive]`) from being silently swallowed.
+- **Control routing.** A provider's errors are no control and have no
+  frame: a remote client reads them in the health view's provider `notices`
+  and `detail`. A subscription's state (`Stream`) and its `Gap`s, and the
+  terminal `SessionClosing`, are carried; every control has a frame.
+  `to_wire` returns `None` only for a future data variant (`MarketEvent` is
+  `#[non_exhaustive]`), which `WsDataSink::publish` hands back as `Failed`
+  rather than swallowing.
 - **Single-writer task ordering.** `WsDataSink::publish` and control replies
   both enqueue onto the *same* per-connection string channel; exactly one
   task (`run_writer`) drains it to the socket. Never add a second writer onto

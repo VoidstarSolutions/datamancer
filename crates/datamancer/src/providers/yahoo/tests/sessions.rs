@@ -28,24 +28,27 @@ fn bars(events: &[MarketEvent]) -> Vec<&Bar> {
         .collect()
 }
 
-/// The subscription errors a consumer received, as `(symbol, message)`.
-fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
-    events
-        .iter()
-        .filter_map(|ev| match control(ev) {
-            Some(ControlKind::ProviderError {
-                provider,
-                message,
-                subscription: Some(sub),
-                ..
-            }) => {
-                assert_eq!(provider, &PROVIDER_ID);
-                assert_eq!(sub.kind, DAILY);
-                Some((sub.instrument.symbol().to_string(), message.clone()))
-            }
-            _ => None,
-        })
-        .collect()
+/// The provider's notices, as their texts, and its last error: a fetch's
+/// error is the provider's, never in a consumer's stream.
+async fn provider_errors(datamancer: &Datamancer) -> (Vec<String>, Option<String>) {
+    let snapshot = datamancer.snapshot().await.unwrap();
+    let provider = snapshot
+        .providers
+        .into_iter()
+        .find(|p| p.provider == PROVIDER_ID)
+        .unwrap();
+    let texts = provider.notices.into_iter().map(|n| n.text).collect();
+    (texts, provider.last_error)
+}
+
+/// Whether `events` carries a control other than a `Gap` or a state.
+fn only_gaps_and_states(events: &[MarketEvent]) -> bool {
+    events.iter().all(|ev| {
+        matches!(
+            control(ev),
+            None | Some(ControlKind::Gap { .. } | ControlKind::Stream { .. })
+        )
+    })
 }
 
 /// A [`Datamancer`] whose one provider asks `base`, otherwise as `build`
@@ -90,8 +93,8 @@ async fn aapl_history(datamancer: &Datamancer) -> Vec<MarketEvent> {
 
 /// The adjustment is the instance's, set by its builder, and a session's
 /// history request carries it: at the default the consumer of a stock's
-/// history gets a `Gap` over the range and the provider's refusal in its
-/// stream, and no bar.
+/// history gets a `Gap` over the range and no bar, and the provider's
+/// refusal is its notice.
 #[tokio::test]
 async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_no_bar() {
     let mut script = serve_script(vec![(200, AAPL.to_vec())]).await;
@@ -100,12 +103,10 @@ async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_n
     let events = aapl_history(&datamancer).await;
 
     assert!(bars(&events).is_empty(), "{events:?}");
+    let refusal = "AAPL: daily bars are split-adjusted only; ask with Adjustment::Split";
     assert_eq!(
-        subscription_errors(&events),
-        [(
-            "AAPL".to_string(),
-            "AAPL: daily bars are split-adjusted only; ask with Adjustment::Split".to_string()
-        )]
+        provider_errors(&datamancer).await,
+        (vec![refusal.to_string()], Some(refusal.to_string()))
     );
     assert!(
         matches!(
@@ -114,7 +115,7 @@ async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_n
         ),
         "{events:?}"
     );
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 1, "{events:?}");
     // The starter list knows AAPL is a stock, so Yahoo is not asked.
     assert!(script.served.try_recv().is_err());
 }
@@ -318,8 +319,8 @@ async fn a_backfilled_live_open_gives_the_day_in_progress_twice_in_order() {
 /// A live open with a backfill made inside the half-hour hold keeps its
 /// settled days: the history sends them and then fails, so the consumer
 /// gets those days, then one gap from just past the last of them to the
-/// live edge, then the provider's error, and the live stream carries on
-/// with the subscribe's bar, the last settled day again.
+/// live edge, and the live stream carries on with the subscribe's bar, the
+/// last settled day again. The provider's error is its notice.
 #[tokio::test]
 async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
     use super::rollover::NOT_SETTLED;
@@ -361,7 +362,6 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
                 assert!(opened <= span.to_source_ts, "the gap ends at the live edge");
                 Some(format!("gap from {}", span.from_source_ts.0))
             }
-            _ if is_error(event) => Some("error".to_string()),
             _ => None,
         })
         .collect();
@@ -373,14 +373,14 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
             format!("bar {}", stamps[1]),
             format!("bar {last_settled}"),
             format!("gap from {}", last_settled * NANOS_PER_SECOND + 1),
-            "error".to_string(),
             format!("bar {last_settled}"),
         ],
         "{events:?}"
     );
+    assert!(only_gaps_and_states(&events), "{events:?}");
     assert_eq!(
-        subscription_errors(&events),
-        [("BTC-USD".to_string(), NOT_SETTLED.to_string())]
+        provider_errors(&datamancer).await.0,
+        [NOT_SETTLED.to_string()]
     );
     let seqs: Vec<u64> = bars(&events).iter().map(|bar| bar.seq.0).collect();
     assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
@@ -473,11 +473,6 @@ async fn a_backfilled_crypto_open_just_before_midnight_gets_its_bars_in_order() 
     );
 }
 
-/// Whether `event` is a subscription error.
-fn is_error(event: &MarketEvent) -> bool {
-    !subscription_errors(std::slice::from_ref(event)).is_empty()
-}
-
 /// History behind an instance that caches it: a range once answered whole
 /// is served from the cache as it was first answered.
 #[cfg(feature = "storage-turso")]
@@ -562,9 +557,10 @@ mod cached {
         served(&mut script).await;
         let settled: Vec<Bar> = bars(&during).into_iter().cloned().collect();
         assert_eq!(days(&settled), stamps[..3], "the settled days");
+        assert!(only_gaps_and_states(&during), "{during:?}");
         assert_eq!(
-            subscription_errors(&during),
-            [("BTC-USD".to_string(), NOT_SETTLED.to_string())]
+            provider_errors(&datamancer).await,
+            (vec![NOT_SETTLED.to_string()], Some(NOT_SETTLED.to_string()))
         );
 
         // Two hours into the new day Yahoo answers with the days split.
@@ -575,7 +571,11 @@ mod cached {
             head.contains(&format!("period1={}", stamps[2])),
             "Yahoo is asked for the days after the last settled one: {head}"
         );
-        assert!(subscription_errors(&after).is_empty(), "{after:?}");
+        assert_eq!(
+            provider_errors(&datamancer).await,
+            (vec![NOT_SETTLED.to_string()], None),
+            "the fetch that succeeded clears the detail; the notice stays"
+        );
         let complete: Vec<Bar> = bars(&after).into_iter().cloned().collect();
         assert_eq!(days(&complete), stamps, "every day, each once");
         assert!(days(&complete).contains(&finished_day));
@@ -704,6 +704,44 @@ mod cached {
             days(&after).contains(&finished_day),
             "asked after the split, the range still lacks the finished day: {:?} (first answer: {during:?})",
             days(&after)
+        );
+    }
+
+    /// The clock the stamping test runs at: its own, so no other test's clock
+    /// moves under it.
+    static STAMP_CLOCK: AtomicI64 = AtomicI64::new(0);
+
+    /// A historical session's `Gap` is raised on the same clock its bars
+    /// were received on, the wall clock, and carries its source time in its
+    /// span alone.
+    #[tokio::test]
+    async fn a_historical_gap_is_stamped_on_its_bars_clock() {
+        let stamps = row_starts(ROLLOVER);
+        let (_finished_day, new_day) = rollover_days();
+        let mut script = serve_script(vec![(200, ROLLOVER.to_vec())]).await;
+        let datamancer = cached_instance(&script.base, || {
+            Timestamp(STAMP_CLOCK.load(Ordering::SeqCst) * NANOS_PER_SECOND)
+        })
+        .await;
+        STAMP_CLOCK.store(new_day + 300, Ordering::SeqCst);
+        let before = crate::providers::runtime::wall_clock_ts();
+        let events = cached_events(&datamancer, stamps[0], new_day + SECS_PER_DAY).await;
+        served(&mut script).await;
+        let bar_wall: Vec<bool> = bars(&events).iter().map(|b| b.rx_ts >= before).collect();
+        let gap_wall: Vec<(bool, Timestamp)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                MarketEvent::Control(Control {
+                    at,
+                    kind: ControlKind::Gap { .. },
+                }) => Some((*at >= before, *at)),
+                _ => None,
+            })
+            .collect();
+        assert!(!bar_wall.is_empty() && !gap_wall.is_empty(), "{events:?}");
+        assert!(
+            bar_wall.iter().all(|w| *w) && gap_wall.iter().all(|g| g.0),
+            "bars on the wall clock: {bar_wall:?}; gaps on the wall clock: {gap_wall:?} (before = {before:?})"
         );
     }
 }

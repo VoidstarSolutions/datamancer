@@ -703,13 +703,13 @@ subscriber has attached. A query nobody attaches to within a few seconds is
 reaped without publishing anything, holding its `max_queries` slot until then.
 A query that runs to completion ends with a terminal `SessionClosing` control
 on its data stream and the daemon reaps the entry (and the service) on its
-own — no `cancel-query` needed. A provider fetch failure is emitted
-in-band by the library, but the iceoryx2 data plane **suppresses
-provider errors** (`ProviderError`). Under every query policy a `Gap` rides
+own — no `cancel-query` needed. A provider's errors are no control and never
+ride the data plane: a fetch failure's error is the provider's notice. Under
+every query policy a `Gap` rides
 the data plane with the span each failed or skipped fetch left unserved,
 ahead of the terminal `SessionClosing`, so a failed fetch is never mistaken
 for a legitimately empty range; the error itself is on the provider's history
-surface in the health view, and in the daemon log. A failure is never a control-socket
+surface and in its `notices` in the health view, and in the daemon log. A failure is never a control-socket
 error after the reply. `cancel-query` stops an in-flight query's fetch, ends
 its data stream and frees its service and `max_queries` slot at once, even
 while its subscriber has stopped reading; a stale/finished/unknown id answers
@@ -828,7 +828,7 @@ controls. Every disconnect but a deliberate disable moves it, so a provider's
 own hot-apply drop (a credential rotation, a settings change) reads `failing`
 until its reconnect lands, as the provider `state` reads `disconnected` for the
 same moment. The disable itself is not an attempt and leaves it untouched, and a
-provider error frame stays on `detail`. Nothing is inferred from silence: an
+provider's error frame moves no surface. Nothing is inferred from silence: an
 unused surface is `unknown`, never `ok`. `history` moves when a fetch concludes,
 so during a long paced fetch it shows the last concluded attempt.
 
@@ -840,6 +840,14 @@ stamped when its subscribe returns, so a disconnect in the instant between the
 provider's ack and that stamp can be ordered before it. A view from a daemon
 that predates the field reads both `unknown`.
 
+Each provider entry carries its errors too, never on a subscription's
+stream: `detail`, the provider's last error until a newer success on the
+surface it came from clears it, and `notices`, its recent errors, oldest
+first, each `{"at", "text"}` (wall-clock `at`, free `text`). It keeps the
+newest 16. An error with a kept notice's text folds into it at the newer
+`at` and makes it the newest, so one venue error that reached every
+subscription is one notice.
+
 ```jsonc
 "providers": [{
   "provider": "alpaca", "state": "connected",
@@ -847,7 +855,10 @@ that predates the field reads both `unknown`.
   "surfaces": {
     "history": {"state": "failing", "at": 1762380000000000000, "error": "HTTP 401 from the history endpoint"},
     "live":    {"state": "ok",      "at": 1762379990000000000}
-  }
+  },
+  "notices": [
+    {"at": 1762380000000000100, "text": "HTTP 401 from the history endpoint"}
+  ]
 }]
 ```
 
@@ -1418,9 +1429,9 @@ Errors reuse the **same stable codes and verdicts** as the UDS control surface
 frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/`stream`/
 `session_closing`) and control replies share the one
 outbound socket, ordered by a single per-connection writer task — a client
-distinguishes them by the presence of `type` vs. `id`/`ok`. Connection-scoped
-controls (provider errors) are **not** carried on the event
-stream; read connectivity via the `snapshot` reply instead.
+distinguishes them by the presence of `type` vs. `id`/`ok`. A provider's
+errors are no control and have no frame; read them, and connectivity, in the
+`snapshot` reply (the provider's `last_error` and `notices`).
 
 A control frame carries its `at` and no `seq`. A `gap` or `stream` frame names
 its subscription by `instrument` and `kind`, and its provider only inside its

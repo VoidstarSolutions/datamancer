@@ -126,9 +126,9 @@ pub enum Error {
     /// refusal from a fault reports the refusal as
     /// [`ProviderRefused`](Self::ProviderRefused); one that cannot reports
     /// both as this, so a retry should be bounded. The embedded message is
-    /// provider-defined; structured provider errors should
-    /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
-    /// entries instead.
+    /// provider-defined; an error a live provider reports on its own is a
+    /// [`ProviderNotice`](crate::ProviderNotice) of the provider's health
+    /// instead.
     #[error("provider {provider}: {message}")]
     Provider {
         /// The provider id.

@@ -12,10 +12,10 @@ use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
     BarInterval, CloseError, Control, ControlKind, Datamancer, DisconnectCause, DownCause,
-    ErrorOrigin, EventKind, FanoutId, Instrument, LiveHandle, LiveScope, LiveSubscription,
-    MarketDataState, MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData,
-    ProviderEvent, ProviderId, ProviderQuote, ProviderTrade, ReplayRequest, Result, Scope, Seq,
-    StartError, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, TapLog, Timestamp,
+    EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketDataState, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
+    ProviderQuote, ProviderTrade, ReplayRequest, Result, Scope, Seq, StartError, SubscribeError,
+    Subscribed, SubscriptionRef, SubscriptionState, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -428,10 +428,11 @@ async fn historical_session_streams_provider_fetch_in_order() {
 }
 
 #[tokio::test]
-async fn historical_session_surfaces_provider_fetch_error_as_control() {
+async fn a_failed_history_fetch_is_a_gap_in_band_and_a_notice_of_its_provider() {
     // A provider whose `fetch_history` returns `Err` (e.g. missing
-    // credentials) must surface the failure in-band as a `ProviderError`
-    // control rather than ending the stream silently. The non-cached
+    // credentials) must not end the stream silently: the stream carries a
+    // `Gap` over what the fetch did not confirm, and the error is the
+    // provider's notice and history surface, never a control. The non-cached
     // historical path spawns the fetch detached, so this is the seam that
     // would otherwise drop the error.
     let (provider, ctrl) = FakeProvider::new("fake");
@@ -463,20 +464,43 @@ async fn historical_session_surfaces_provider_fetch_error_as_control() {
         }
     }
 
-    let provider_error = controls.iter().find_map(|kind| match kind {
-        ControlKind::ProviderError { message, .. } => Some(message.clone()),
-        _ => None,
-    });
+    let message = "REST client not initialized (credentials missing?)";
+    assert!(
+        controls
+            .iter()
+            .any(|kind| matches!(kind, ControlKind::Gap { span: Some(_), .. })),
+        "expected a Gap over the range; got {controls:?}"
+    );
+    assert!(
+        controls.iter().all(|kind| matches!(
+            kind,
+            ControlKind::Gap { .. } | ControlKind::Stream { .. } | ControlKind::SessionClosing
+        )),
+        "{controls:?}"
+    );
+    let snap = dm.snapshot().await.unwrap();
+    let p = snap
+        .providers
+        .iter()
+        .find(|p| p.provider.as_str() == "fake")
+        .unwrap();
     assert_eq!(
-        provider_error.as_deref(),
-        Some("REST client not initialized (credentials missing?)"),
-        "expected a ProviderError control carrying the fetch failure; got {controls:?}"
+        p.notices
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect::<Vec<_>>(),
+        [message]
+    );
+    assert_eq!(p.last_error.as_deref(), Some(message));
+    assert!(
+        matches!(&p.surfaces.history, datamancer::SurfaceOutcome::Failing { error, .. } if error == message),
+        "{:?}",
+        p.surfaces
     );
 }
 
 /// A history session's bars, and its controls in order as marks: `G(from,
-/// to)` for a `Gap` of known span, `G(?)` for one of unknown span, `E` for a
-/// provider error.
+/// to)` for a `Gap` of known span, `G(?)` for one of unknown span.
 async fn history_marks(
     dm: &Datamancer,
     persistence: PersistenceOptions,
@@ -507,7 +531,6 @@ async fn history_marks(
                     span.from_source_ts.0, span.to_source_ts.0
                 )),
                 ControlKind::Gap { span: None, .. } => marks.push("G(?)".to_string()),
-                ControlKind::ProviderError { .. } => marks.push("E".to_string()),
                 ControlKind::SessionClosing => break,
                 ControlKind::Stream { .. } => {}
             },
@@ -517,8 +540,8 @@ async fn history_marks(
     (bars, marks)
 }
 
-/// A failed fetch with no cache is a `Gap` over what it did not confirm,
-/// ahead of its error.
+/// A failed fetch with no cache is a `Gap` over what it did not confirm; its
+/// error is the provider's notice, not in the stream.
 #[tokio::test]
 async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
     let (provider, ctrl) = FakeProvider::new("fake");
@@ -533,7 +556,7 @@ async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
     let (bars, marks) = history_marks(&dm, PersistenceOptions::none()).await;
 
     assert_eq!(bars, [100, 200]);
-    assert_eq!(marks, ["G(201, 1000)", "E"]);
+    assert_eq!(marks, ["G(201, 1000)"]);
 }
 
 /// A failed fetch whose data reached the end of its range still sends a
@@ -559,7 +582,7 @@ async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
         let (bars, marks) = history_marks(&dm, persistence).await;
 
         assert_eq!(bars, [100, 999], "{persistence:?}");
-        assert_eq!(marks, ["G(999, 1000)", "E"], "{persistence:?}");
+        assert_eq!(marks, ["G(999, 1000)"], "{persistence:?}");
     }
 }
 
@@ -832,7 +855,8 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
     ctrl.push_data(trade("AAPL", 400, 4.0)).await;
 
     // The first stream may have left something unread, how much is not
-    // known: the second opens with a `Gap` of unknown span, and no other.
+    // known: the second opens with a `Gap` of unknown span, and no other,
+    // then the state the first was sent last.
     let mut second = session.take_events().await.unwrap();
     let opened = tokio::time::timeout(Duration::from_secs(2), second.next())
         .await
@@ -847,6 +871,20 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
             })
         ),
         "{opened:?}"
+    );
+    let state = tokio::time::timeout(Duration::from_secs(2), second.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            &state,
+            MarketEvent::Control(Control {
+                kind: ControlKind::Stream { .. },
+                ..
+            })
+        ),
+        "{state:?}"
     );
     for _ in 0..2 {
         let ev = tokio::time::timeout(Duration::from_secs(2), second.next())
@@ -1977,7 +2015,7 @@ async fn first_live_event_after_seed_sets_live_stats() {
 }
 
 // ---------------------------------------------------------------------------
-// A provider error: the session mints its fan-out id
+// A provider error: one notice, on no stream
 // ---------------------------------------------------------------------------
 
 /// A provider whose every live handle sends one `ProviderEvent::Error` on its
@@ -2035,41 +2073,33 @@ impl LiveSubscription for ErrorOnSubscribeHandle {
     }
 }
 
-/// The fan-out id of the first `ProviderError` on `stream`.
-async fn first_error_id(stream: &mut datamancer::EventStream) -> FanoutId {
+/// The provider's notices, as their texts, once `count` are held.
+async fn notices_once(dm: &Datamancer, count: usize) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
-            .await
-            .expect("an error within 2 s")
-            .expect("the stream stays open");
-        if let MarketEvent::Control(Control {
-            kind:
-                ControlKind::ProviderError {
-                    provider,
-                    message,
-                    origin,
-                    ..
-                },
-            ..
-        }) = ev
-        {
-            assert_eq!(provider, ProviderId::from_static("fake"));
-            assert_eq!(message, "venue down");
-            let ErrorOrigin::Fanout(id) = origin else {
-                panic!("a provider's error is a fan-out error, got {origin:?}");
-            };
-            return id;
+        let snap = dm.snapshot().await.unwrap();
+        let texts: Vec<String> = snap
+            .providers
+            .iter()
+            .filter(|p| p.provider.as_str() == "fake")
+            .flat_map(|p| p.notices.iter().map(|n| n.text.clone()))
+            .collect();
+        if texts.len() >= count || tokio::time::Instant::now() >= deadline {
+            return texts;
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
+/// A venue error the provider sends on each subscription's sink is one
+/// notice of the provider, at the newest copy's time, and rides on neither
+/// subscription's stream.
 #[tokio::test]
-async fn a_provider_error_reaches_each_subscription_with_an_id_the_session_minted() {
+async fn a_provider_error_on_each_subscription_is_one_notice_and_on_no_stream() {
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(ErrorOnSubscribe))
         .build()
         .unwrap();
-    let mut ids = Vec::new();
     let mut sessions = Vec::new();
     for symbol in ["AAPL", "MSFT"] {
         let session = dm
@@ -2081,15 +2111,22 @@ async fn a_provider_error_reaches_each_subscription_with_an_id_the_session_minte
             )
             .await
             .unwrap();
-        let mut events = session.take_events().await.unwrap();
-        ids.push(first_error_id(&mut events).await);
+        let events = session.take_events().await.unwrap();
         sessions.push((session, events));
     }
-    assert_ne!(
-        ids[0], ids[1],
-        "each subscription's session minted its own id for its handle's error"
-    );
-    for (session, _events) in sessions {
+    assert_eq!(notices_once(&dm, 1).await, ["venue down"]);
+    for (_, events) in &mut sessions {
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), events.next()).await
+        {
+            if let MarketEvent::Control(Control { kind, .. }) = ev {
+                assert!(matches!(kind, ControlKind::Stream { .. }), "{kind:?}");
+            }
+        }
+    }
+    // Each session has taken its copy in by now: still one notice.
+    assert_eq!(notices_once(&dm, 1).await, ["venue down"]);
+    for (session, _) in sessions {
         let _ = session.close().await;
     }
 }
@@ -2173,12 +2210,12 @@ async fn a_history_trade_of_another_pair_is_not_numbered_into_the_pair() {
 }
 
 /// Every state a live session's events were sent, in order, read until
-/// `last`, with the text of every provider error read on the way.
+/// `last`, with every other control read on the way.
 async fn states_until(
     stream: &mut datamancer::EventStream,
     last: SubscriptionState,
-) -> (Vec<SubscriptionState>, Vec<String>) {
-    let (mut states, mut errors) = (Vec::new(), Vec::new());
+) -> (Vec<SubscriptionState>, Vec<ControlKind>) {
+    let (mut states, mut others) = (Vec::new(), Vec::new());
     loop {
         let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
@@ -2201,11 +2238,10 @@ async fn states_until(
                 );
                 states.push(state);
                 if state == last {
-                    return (states, errors);
+                    return (states, others);
                 }
             }
-            ControlKind::ProviderError { message, .. } => errors.push(message),
-            _ => {}
+            other => others.push(other),
         }
     }
 }
@@ -2266,7 +2302,7 @@ async fn the_controller_keeps_one_state_per_subscription_sent_on_change() {
     ctrl.push_live(lost).await;
     ctrl.push_live(ProviderEvent::Connected).await;
     ctrl.push_data(trade("AAPL", 200, 2.0)).await;
-    // A failed subscribe takes it down, its message an error beside it;
+    // A failed subscribe takes it down, its message the provider's notice;
     // the venue's end ends it.
     ctrl.push_live(ProviderEvent::SubscribeFailed {
         message: "refused".into(),
@@ -2275,7 +2311,7 @@ async fn the_controller_keeps_one_state_per_subscription_sent_on_change() {
     ctrl.push_live(ProviderEvent::Subscription { active: false })
         .await;
 
-    let (states, errors) = states_until(&mut events, SubscriptionState::Ended).await;
+    let (states, others) = states_until(&mut events, SubscriptionState::Ended).await;
     assert_eq!(
         states,
         vec![
@@ -2289,7 +2325,15 @@ async fn the_controller_keeps_one_state_per_subscription_sent_on_change() {
             SubscriptionState::Ended,
         ]
     );
-    assert_eq!(errors, vec!["refused".to_string()]);
+    assert!(others.is_empty(), "no control but states: {others:?}");
+    let snap = dm.snapshot().await.unwrap();
+    let notices: Vec<&str> = snap
+        .providers
+        .iter()
+        .filter(|p| p.provider.as_str() == "fake")
+        .flat_map(|p| p.notices.iter().map(|n| n.text.as_str()))
+        .collect();
+    assert_eq!(notices, ["lost", "refused"]);
     let _ = session.close().await;
 }
 

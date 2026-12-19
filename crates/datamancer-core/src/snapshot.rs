@@ -117,6 +117,8 @@ pub struct ProviderSnapshot {
     pub messages: u64,
     pub bytes: Option<u64>,
     pub gaps_emitted: u64,
+    /// The provider's last error, until a newer success on the surface it
+    /// came from clears it.
     pub last_error: Option<String>,
     /// Whether the provider is enabled (a daemon `Watch(None)` settings
     /// source parks a compiled-in provider disabled; `Static` embedder
@@ -134,6 +136,49 @@ pub struct ProviderSnapshot {
     /// [`SurfaceOutcome::Unknown`] on frames that predate the field.
     #[serde(default)]
     pub surfaces: ProviderSurfaces,
+    /// The provider's recent errors, oldest first, at most
+    /// [`ProviderNotice::KEPT`]; none on frames that predate the field.
+    #[serde(default)]
+    pub notices: Vec<ProviderNotice>,
+}
+
+/// One error a provider reported, for a person to read: a venue's error, a
+/// refused subscribe, an auth rejection, a failed live open or history fetch.
+/// An error is reported here, never on a subscription's stream. A repeat of
+/// a kept notice's text folds into it and makes it the newest, so one venue
+/// error that reached every subscription is one notice.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderNotice {
+    /// When the error was last reported (wall clock, observability only).
+    pub at: Timestamp,
+    /// The error's text. Free text, non-contractual.
+    pub text: String,
+}
+
+impl ProviderNotice {
+    /// How many notices a provider keeps: the newest, the oldest dropped
+    /// first.
+    pub const KEPT: usize = 16;
+
+    /// A notice of `text`, reported at `at`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_core::{ProviderNotice, Timestamp};
+    ///
+    /// let notice = ProviderNotice::new(Timestamp(5), "HTTP 403");
+    /// assert_eq!(notice.at, Timestamp(5));
+    /// assert_eq!(notice.text, "HTTP 403");
+    /// ```
+    #[must_use]
+    pub fn new(at: Timestamp, text: impl Into<String>) -> Self {
+        Self {
+            at,
+            text: text.into(),
+        }
+    }
 }
 
 /// Old-frame default for [`ProviderSnapshot::enabled`]: pre-cycle-4 frames
@@ -414,6 +459,7 @@ impl ProviderSnapshot {
             enabled: true,
             active_subscriptions: 0,
             surfaces: ProviderSurfaces::default(),
+            notices: Vec::new(),
         }
     }
 
@@ -429,6 +475,13 @@ impl ProviderSnapshot {
     #[must_use]
     pub fn with_surfaces(mut self, surfaces: ProviderSurfaces) -> Self {
         self.surfaces = surfaces;
+        self
+    }
+
+    /// Set the provider's recent errors, oldest first.
+    #[must_use]
+    pub fn with_notices(mut self, notices: Vec<ProviderNotice>) -> Self {
+        self.notices = notices;
         self
     }
 
@@ -579,7 +632,7 @@ impl ClientSessionSnapshot {
 mod tests {
     use super::{
         AuthoritativeSessionSnapshot, CacheSnapshot, ClientSessionId, ClientSessionSnapshot,
-        ConnectionState, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
+        ConnectionState, ProviderNotice, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
         StreamConnection, SubscriptionRef, SurfaceOutcome, SystemSnapshot,
     };
     use crate::{
@@ -686,6 +739,7 @@ mod tests {
                     },
                     live: SurfaceOutcome::Ok { at: Timestamp(41) },
                 },
+                notices: vec![ProviderNotice::new(Timestamp(39), "boom")],
             }],
             cache: CacheSnapshot {
                 entries: vec![
@@ -768,6 +822,7 @@ mod tests {
         assert!(p.enabled);
         // Likewise `surfaces`: absent means no evidence on either.
         assert_eq!(p.surfaces, ProviderSurfaces::default());
+        assert!(p.notices.is_empty());
     }
 
     #[test]

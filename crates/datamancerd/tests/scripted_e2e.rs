@@ -1211,7 +1211,7 @@ fn health_reads_connected_while_scripted_trades_flow() {
 /// session down on a provider disconnect whose cause is `disabled`.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn remove_provider_stops_open_sessions_with_provider_disconnected() {
+fn remove_provider_takes_open_sessions_down_as_disabled() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 20\n", "");
     let node = NodeBuilder::new()
