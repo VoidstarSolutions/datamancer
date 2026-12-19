@@ -6,6 +6,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.1...v0.12.0) - 2026-12-19
+
+### Added
+
+- *(core)* [**breaking**] providers send ProviderEvent; the session builds every MarketEvent
+- *(datamancer)* [**breaking**] the Alpaca key's secret is a Secret
+- *(datamancerd)* set-credentials refuses a key no check would send, and boot leaves one out
+- *(datamancer)* [**breaking**] a watched credential source learns which key the stream refused
+- *(alpaca)* a read-only key check against the trading host
+- *(core)* health reports the daemon's live/paper switch
+- *(datamancer)* a provider's refusal for good is told apart from a fault
+- *(core)* [**breaking**] a subscribe's refusals say which they are
+- *(datamancer-core)* [**breaking**] list a provider's symbols, not instruments
+- *(core)* [**breaking**] an instrument is its provider and canonical symbol; asset class is catalog metadata
+- *(core)* [**breaking**] ProviderId is built only through its checks
+- *(datamancer)* [**breaking**] storage and the symbol table store core's text
+- *(core)* [**breaking**] asset class, event kind and bar interval serialize as their text
+- [**breaking**] configs, errors and GapSpan are non-exhaustive, with constructors
+- *(datamancer)* Yahoo demo provider serving delayed daily bars
+- *(datamancer)* re-export the text forms' error types
+- [**breaking**] carry data notes once per provider in the instrument catalog
+- *(core)* [**breaking**] say whether a pair's data is real-time, delayed or frozen
+- *(client)* [**breaking**] name futures contracts as an asset class
+- *(core)* Timestamp::MIN and Timestamp::MAX hold its range
+- *(core)* a checked text form for provider ids
+- *(core)* text forms for kinds, intervals and asset classes
+- *(core)* exact decimal text for prices and quantities
+- *(datamancer-provider)* Mode reads its wire name back
+- *(datamancer-provider)* credentials that read a newer launcher's fields and never quote a secret
+- *(datamancer-provider)* a secret that redacts, clears and compares in constant time
+- *(datamancer-provider)* a crate for the credential wire, with the provider id and mode
+- *(client)* [**breaking**] every refusal states its verdict
+- *(client)* [**breaking**] check-credentials and provider-status on the control wire
+- [**breaking**] set-mode, and the daemon keeps, serves and reports the live/paper switch
+- *(datamancerd)* [**breaking**] clear-credentials withdraws the key from the running provider
+- *(datamancerd)* serve provider-status
+- *(datamancerd)* serve check-credentials
+- *(datamancerd)* the brokerage table
+- *(datamancerd)* a hosted start is refused until it is available
+
+### Fixed
+
+- *(datamancer)* the hub reconciles the pairs it holds at the venue
+- *(datamancer)* a key check bounds the cleaning of a refusal
+- *(datamancer)* an Alpaca event whose time a Timestamp cannot hold is dropped, not stamped 0
+- *(datamancer)* a Yahoo dot symbol is refused at once, even during a rate limit
+- *(datamancer)* a Yahoo symbol is served only in Yahoo's own spelling
+- *(datamancer)* an Alpaca symbol with a lowercase letter is refused
+- *(datamancer)* [**breaking**] Alpaca requests take a symbol of the feed's own shape
+- *(alpaca)* move to oxidized_alpaca 0.0.12
+- *(core)* a malformed instrument is refused under its own name
+- *(datamancer-credentials)* a non-UTF-8 DATAMANCER_CREDENTIALS_FILE is used, not ignored
+- *(datamancer-transport-ws)* [**breaking**] an event frame is read only through EventFrame::decode
+- *(client)* [**breaking**] Judged is non-exhaustive; the daemon's check answer is not a verdict
+- *(datamancerd)* [**breaking**] a web save from an old view of the config is refused
+- *(datamancer-client)* shutdown_daemon succeeds when a shutdown is already under way
+- *(client)* order the control close before the next shm poll
+- *(client)* iceoryx2 streams end when the control connection closes
+- *(datamancerd)* a client opened with subscriptions waits for its consumer before publishing
+- *(datamancerd)* a web save's same-origin check reads every Origin and Host
+- *(datamancerd)* a config write runs to the end once started
+- *(datamancerd)* an array is not a config object
+- *(datamancerd)* a config parse error says whether the file is TOML
+- *(datamancerd)* a config reply's restart flag is the one its own request computed
+- *(datamancerd)* a config leaves the daemon only redacted
+- *(datamancerd)* a config parse error holds where it failed, never the file's text
+- *(datamancerd)* a shutdown's reply is written before the drain starts
+- *(daemon)* close a drained client's connection after its sink flush
+
+### Other
+
+- document the provider event contract and the acknowledgement after every connect
+- poll once with now_or_never, not a zero timeout
+- one credential type, the provider crate's
+- nine crates, the provider crate named, and health judged without a stale schema number
+- *(core)* a bar's source_ts is the start of its period, as its provider places it
+- *(yahoo)* the dot-symbol test matches the Unaskable variant
+- *(yahoo)* the spelling guard's comment keeps only its reason
+- *(yahoo)* the instrument-type helper keeps its own doc line
+- *(datamancer)* rewrap the README's Yahoo paragraph
+- one spelling and the provider-symbol identity
+- *(datamancer)* [**breaking**] provider ids lose their last text spelling
+- *(core)* [**breaking**] a provider is named once, by ProviderId, in errors and controls
+- *(client)* [**breaking**] specs hold core types; the Cfg mirrors are gone
+- *(yahoo)* the provider's tests run on a pinned clock
+- *(datamancer)* the Yahoo demo provider
+- *(datamancer)* control and clock helpers move to the runtime
+- *(providers)* Disconnected owns the whole wait, the backoff too
+- *(providers)* Disconnected owns the wait on its credentials
+- *(providers)* what a credentials change does to a park and to a backoff
+- *(providers)* a park on missing credentials goes on once the sender goes
+- *(providers)* say on Disconnected what a gone credentials sender does
+- [**breaking**] one ProviderCredentials, the provider crate's
+- *(core)* derive the shared tuple's Debug
+- *(core)* derive Instrument's serde as transparent
+- *(core)* Instrument shares its contents
+- *(core)* check decimal parsing against a reference reading
+- check-credentials and provider-status
+- *(client)* [**breaking**] a config op's applied scope is a value, not text
+- *(datamancerd)* sort each control request once, behind one owner gate
+- *(datamancerd)* the shared test helpers build on Windows again
+- *(datamancerd)* the settings-page check builds only with the web UI
+- *(datamancerd)* the control socket's config errors reach clients through client_message
+- *(datamancerd)* every feature set lints clean
+- *(datamancerd)* the owner's ops reach their own handlers
+- *(datamancerd)* every e2e shutdown must end in a clean exit
+- *(datamancerd)* pin the health schema at 4 and import ProviderId where it is used
+- *(daemon)* say what the stream-ending e2e tests show
+- *(daemon)* build the slow-publish sink off Windows only
+- *(daemon)* run the iceoryx2 pump drain tests off Windows only
+- *(datamancerd)* one helper for the expected Alpaca settings
+- *(datamancerd)* infer the section type in set_from_json
+- *(datamancerd)* import the provider entry list in config.rs
+- *(datamancerd)* ConfigHub::apply no longer explains send_replace
+- *(datamancerd)* a provider section needs only to deserialize
+- *(datamancerd)* the env fallback account defaults to None
+- *(datamancerd)* the built provider follows the hub's settings watch
+- *(datamancerd)* the config hub and runtime iterate the provider entries
+- *(datamancerd)* one list of provider entries for config validation and ids
+- *(datamancerd)* the ws_consumer example prints a pair's data state
+
 ## [0.11.1](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.0...v0.11.1) - 2026-11-27
 
 ### Fixed
