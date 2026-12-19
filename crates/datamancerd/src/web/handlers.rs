@@ -191,7 +191,7 @@ mod tests {
         );
         let env = HealthEnvelope::from_snapshot(&snap, &Stamp::fixed("keychain"));
         assert!(env.ready); // the disabled provider does not block readiness
-        assert_eq!(env.health.schema_version, 4);
+        assert_eq!(env.health.schema_version, 5);
         assert_eq!(env.health.providers[0].state, ProviderState::Connected);
         assert_eq!(
             env.health.daemon.credential_backend.as_deref(),

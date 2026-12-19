@@ -714,7 +714,11 @@ impl FanoutId {
 /// The default is [`MarketDataState::Unknown`], the state of a pair told
 /// none: a subscription that comes up before its provider has said how
 /// current its data is comes up with it.
+///
+/// Serde spells it in snake case (`"realtime"`, `"delayed"`, `"frozen"`,
+/// `"delayed_frozen"`, `"unknown"`), as every other wire value is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MarketDataState {
     /// The data arrives as the market makes it.
     Realtime,
@@ -750,7 +754,11 @@ pub struct SubscriptionRef {
 ///
 /// The default is [`SubscriptionState::Pending`], the state of a
 /// subscription its provider has not yet acknowledged.
+///
+/// Serde spells it in snake case: `"pending"`, `{"up":{"data":..}}`,
+/// `{"down":{"cause":..}}` and `"ended"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SubscriptionState {
     /// Asked for, and not yet acknowledged by its provider on the current
     /// connection.
@@ -773,8 +781,10 @@ pub enum SubscriptionState {
 /// Why a subscription is [`SubscriptionState::Down`].
 ///
 /// The set is closed on purpose: a new cause is a break every consumer and
-/// every wire encoding must answer.
+/// every wire encoding must answer. Serde spells it in snake case:
+/// `{"provider":<cause>}`, `"link"` and `"refused"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DownCause {
     /// Its provider's connection is down, or its provider failed it, for the
     /// [`DisconnectCause`] given.
@@ -825,6 +835,47 @@ mod serde_tests {
 
     fn aapl() -> Instrument {
         Instrument::from_static(ProviderId::from_static("p"), "AAPL")
+    }
+
+    /// A subscription's state, and why it is down, read in snake case on the
+    /// JSON wires, and read back.
+    #[test]
+    fn a_subscription_state_is_snake_case_json() {
+        let cases = [
+            (SubscriptionState::Pending, serde_json::json!("pending")),
+            (
+                SubscriptionState::Up {
+                    data: MarketDataState::Delayed,
+                },
+                serde_json::json!({ "up": { "data": "delayed" } }),
+            ),
+            (
+                SubscriptionState::Down {
+                    cause: DownCause::Provider(DisconnectCause::CompanionUnreachable),
+                },
+                serde_json::json!({ "down": { "cause": { "provider": "companion_unreachable" } } }),
+            ),
+            (
+                SubscriptionState::Down {
+                    cause: DownCause::Link,
+                },
+                serde_json::json!({ "down": { "cause": "link" } }),
+            ),
+            (
+                SubscriptionState::Down {
+                    cause: DownCause::Refused,
+                },
+                serde_json::json!({ "down": { "cause": "refused" } }),
+            ),
+            (SubscriptionState::Ended, serde_json::json!("ended")),
+        ];
+        for (state, json) in cases {
+            assert_eq!(serde_json::to_value(state).unwrap(), json, "{state:?}");
+            assert_eq!(
+                serde_json::from_value::<SubscriptionState>(json).unwrap(),
+                state
+            );
+        }
     }
 
     /// A fan-out error is about no one subscription, so it names no pair
@@ -955,10 +1006,10 @@ mod serde_tests {
     }
 
     #[test]
-    fn market_data_state_is_named_by_its_variant_on_the_wire() {
+    fn market_data_state_is_named_in_snake_case_on_the_wire() {
         assert_eq!(
             serde_json::to_string(&MarketDataState::Delayed).unwrap(),
-            "\"Delayed\""
+            "\"delayed\""
         );
     }
 
@@ -966,9 +1017,9 @@ mod serde_tests {
     fn delayed_frozen_is_named_delayed_frozen_on_the_wire() {
         assert_eq!(
             serde_json::to_string(&MarketDataState::DelayedFrozen).unwrap(),
-            "\"DelayedFrozen\""
+            "\"delayed_frozen\""
         );
-        let state: MarketDataState = serde_json::from_str("\"DelayedFrozen\"").unwrap();
+        let state: MarketDataState = serde_json::from_str("\"delayed_frozen\"").unwrap();
         assert_eq!(state, MarketDataState::DelayedFrozen);
     }
 
@@ -981,7 +1032,7 @@ mod serde_tests {
     fn an_unknown_market_data_state_is_told_as_unknown() {
         assert_eq!(
             serde_json::to_string(&MarketDataState::Unknown).unwrap(),
-            "\"Unknown\""
+            "\"unknown\""
         );
         let state: MarketDataState = serde_json::from_str("\"not_a_state_yet\"").unwrap();
         assert_eq!(state, MarketDataState::Unknown);

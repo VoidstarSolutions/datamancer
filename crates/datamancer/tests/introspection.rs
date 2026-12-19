@@ -583,6 +583,48 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
     assert_eq!(p.last_error.as_deref(), Some("boom"));
 }
 
+/// A session's snapshot, and the health view reduced from it, carry the
+/// subscription's state as the session holds it.
+#[tokio::test]
+async fn a_sessions_subscription_state_is_in_its_snapshot_and_health() {
+    use datamancer::{DownCause, MarketDataState, SubscriptionState};
+
+    let (provider, ctrl) = LiveProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+
+    ctrl.push("AAPL", disconnected()).await;
+    let down = SubscriptionState::Down {
+        cause: DownCause::Provider(DisconnectCause::Error),
+    };
+    let snap = snapshot_until(&dm, "AAPL down", |s| auth_snap(s, "AAPL").state == down).await;
+    assert_eq!(auth_snap(&snap, "AAPL").state, down);
+
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
+    drain_until_marker(&mut stream, 1).await;
+    let up = SubscriptionState::Up {
+        data: MarketDataState::Unknown,
+    };
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(auth_snap(&snap, "AAPL").state, up);
+    let health = dm.health();
+    assert_eq!(health.streams.len(), 1);
+    assert_eq!(health.streams[0].state, up);
+}
+
 #[tokio::test]
 async fn tearing_down_a_connected_session_releases_its_connection() {
     let (provider, ctrl) = LiveProvider::new("fake");

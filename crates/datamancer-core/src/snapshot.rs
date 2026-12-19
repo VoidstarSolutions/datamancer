@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    event::{DisconnectCause, EventKind, GapSpan, Seq, Timestamp},
+    event::{DisconnectCause, EventKind, GapSpan, Seq, SubscriptionState, Timestamp},
     instrument::{Instrument, ProviderId},
     traits::storage::CacheCatalogEntry,
 };
@@ -290,6 +290,9 @@ pub struct AuthoritativeSessionSnapshot {
     /// predate the field.
     #[serde(default)]
     pub connection: StreamConnection,
+    /// The subscription's state as the session holds it, folded from what
+    /// its provider sent, at receipt.
+    pub state: SubscriptionState,
 }
 
 /// One substream's upstream connection phase, judged from the provider's
@@ -485,7 +488,15 @@ impl AuthoritativeSessionSnapshot {
             last_gap_rx_ts: None,
             backfilling: false,
             connection: StreamConnection::Pending,
+            state: SubscriptionState::Pending,
         }
+    }
+
+    /// Set the subscription's state.
+    #[must_use]
+    pub fn with_state(mut self, state: SubscriptionState) -> Self {
+        self.state = state;
+        self
     }
 
     /// Set this substream's connection phase.
@@ -573,7 +584,7 @@ mod tests {
     };
     use crate::{
         Adjustment, BarInterval, CacheCatalogEntry, DisconnectCause, EventKind, GapSpan,
-        Instrument, ProviderId, Seq, Timestamp,
+        Instrument, ProviderId, Seq, SubscriptionState, Timestamp,
     };
 
     #[test]
@@ -710,6 +721,9 @@ mod tests {
                 connection: StreamConnection::Down {
                     since: Timestamp(11),
                     cause: DisconnectCause::Unauthenticated,
+                },
+                state: SubscriptionState::Down {
+                    cause: crate::DownCause::Provider(DisconnectCause::Unauthenticated),
                 },
             }],
             client_sessions: vec![ClientSessionSnapshot {

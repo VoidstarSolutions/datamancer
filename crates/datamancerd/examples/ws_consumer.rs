@@ -5,7 +5,7 @@
 //! `(provider, symbol, kind)`, and prints each live event frame the
 //! daemon serves. This is the exact path validated in the Windows live bring-up:
 //! the daemon boots WS-only on Windows and serves real market data to an
-//! external client over the `datamancer.v3` subprotocol.
+//! external client over the `datamancer.v4` subprotocol.
 //!
 //! Requires the `ws` feature. Run against a daemon started with `--features ws`
 //! and `[ws] enabled = true` (see the "Live bring-up (WS)" section of
@@ -107,15 +107,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // A control, so stderr like the others, but printed with its state:
             // the state is the point of the frame. Not counted toward `--count`.
-            Some("market_data_state") => {
+            Some("stream") => {
                 let sym = frame["instrument"]["symbol"].as_str().unwrap_or("?");
                 let kind = match &frame["kind"] {
                     serde_json::Value::String(kind) => kind.clone(),
                     other => other.to_string(),
                 };
-                let state = frame["state"].as_str().unwrap_or("?");
-                let seq = frame["seq"].as_u64().unwrap_or(0);
-                eprintln!("[ws_consumer] data state  {sym:<10}  {kind}  {state}  seq={seq}");
+                let state = &frame["state"];
+                eprintln!("[ws_consumer] state  {sym:<10}  {kind}  {state}");
             }
             // Any other control or frame kind: surface to stderr, keep the data
             // on stdout.

@@ -5,7 +5,9 @@
 //! for room, so a replay runs at the speed the remote consumer reads. A
 //! channel still full after that (a remote consumer that stopped reading)
 //! yields `PublishOutcome::Rejected`, handing the event back — the pump
-//! then stops and the connection is torn down. A consumer that keeps reading
+//! then stops and the connection is torn down. A channel whose writer is gone
+//! yields `PublishOutcome::Failed` at once, and the pump stops the same way.
+//! A consumer that keeps reading
 //! but falls behind stays connected, and its loss arrives upstream as a `Gap`.
 //! Nothing is silently dropped.
 
@@ -13,6 +15,7 @@ use async_trait::async_trait;
 use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::SendTimeoutError;
 
 use crate::wire::to_wire;
 
@@ -62,7 +65,15 @@ impl EventSink for WsDataSink {
         };
         match self.tx.send_timeout(json, PUBLISH_WAIT).await {
             Ok(()) => PublishOutcome::Delivered,
-            Err(_) => PublishOutcome::Rejected(ev),
+            // Still full after the wait: a consumer that stopped reading.
+            Err(SendTimeoutError::Timeout(_)) => PublishOutcome::Rejected(ev),
+            // The writer task is gone: the socket will never take it.
+            Err(SendTimeoutError::Closed(_)) => PublishOutcome::Failed {
+                event: ev,
+                error: datamancer_core::Error::Io(std::io::Error::other(
+                    "the connection's writer is gone",
+                )),
+            },
         }
     }
 
@@ -138,6 +149,24 @@ mod tests {
             other => panic!("expected Rejected, got {other:?}"),
         }
         assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    /// A channel whose writer is gone fails the publish at once: the socket
+    /// will never take the event.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_channel_fails_and_hands_event_back() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(1);
+        drop(rx);
+        let sink = WsDataSink::new(tx);
+        let started = tokio::time::Instant::now();
+        match sink.publish(trade()).await {
+            PublishOutcome::Failed {
+                event: MarketEvent::Trade(t),
+                ..
+            } => assert_eq!(t.price, Price(42)),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait for room");
     }
 
     #[tokio::test]

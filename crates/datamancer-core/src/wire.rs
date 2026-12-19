@@ -6,19 +6,25 @@
 //! time: a value the table lacks stops the build, and a new value must be
 //! given an arm. A code past a table's end decodes to nothing.
 
-use crate::{
-    BarInterval, DisconnectCause, DownCause, EventKind, MarketDataState, SubscriptionState,
-};
+use crate::{DisconnectCause, DownCause, MarketDataState, SubscriptionState};
 
-/// `value`'s index in `table`, compared by `same`; for a `const` block, where
-/// a value the table lacks stops the build.
+/// `value`'s index in `table`, compared by `same`, or by discriminant when
+/// no `same` is given (a fieldless enum); for a `const` block, where a value
+/// the table lacks stops the build.
 macro_rules! code_in {
-    ($table:expr, $same:expr, $value:expr) => {{
+    ($table:expr, $value:expr) => {
+        code_in!(@find $table, |entry| entry as u8 == $value as u8)
+    };
+    ($table:expr, $same:expr, $value:expr) => {
+        code_in!(@find $table, |entry| $same(entry, $value))
+    };
+    (@find $table:expr, |$entry:ident| $hit:expr) => {{
         let table = $table;
         let mut i = 0;
         loop {
             assert!(i < table.len(), "a value is missing from its wire table");
-            if $same(table[i], $value) {
+            let $entry = table[i];
+            if $hit {
                 #[allow(clippy::cast_possible_truncation, reason = "wire tables are short")]
                 break i as u8;
             }
@@ -32,14 +38,6 @@ fn decode<T: Copy>(table: &[T], code: u8) -> Option<T> {
     table.get(usize::from(code)).copied()
 }
 
-const fn same_interval(a: BarInterval, b: BarInterval) -> bool {
-    a as u8 == b as u8
-}
-
-const fn same_cause(a: DisconnectCause, b: DisconnectCause) -> bool {
-    a as u8 == b as u8
-}
-
 impl MarketDataState {
     /// Ordered as the shared-memory transport has always sent the states.
     const WIRE: [Self; 5] = [
@@ -50,19 +48,15 @@ impl MarketDataState {
         Self::DelayedFrozen,
     ];
 
-    const fn same(a: Self, b: Self) -> bool {
-        a as u8 == b as u8
-    }
-
     /// The state's wire code.
     #[must_use]
-    pub const fn to_wire(self) -> u8 {
+    pub(crate) const fn to_wire(self) -> u8 {
         match self {
-            Self::Realtime => const { code_in!(Self::WIRE, Self::same, Self::Realtime) },
-            Self::Delayed => const { code_in!(Self::WIRE, Self::same, Self::Delayed) },
-            Self::Frozen => const { code_in!(Self::WIRE, Self::same, Self::Frozen) },
-            Self::Unknown => const { code_in!(Self::WIRE, Self::same, Self::Unknown) },
-            Self::DelayedFrozen => const { code_in!(Self::WIRE, Self::same, Self::DelayedFrozen) },
+            Self::Realtime => const { code_in!(Self::WIRE, Self::Realtime) },
+            Self::Delayed => const { code_in!(Self::WIRE, Self::Delayed) },
+            Self::Frozen => const { code_in!(Self::WIRE, Self::Frozen) },
+            Self::Unknown => const { code_in!(Self::WIRE, Self::Unknown) },
+            Self::DelayedFrozen => const { code_in!(Self::WIRE, Self::DelayedFrozen) },
         }
     }
 
@@ -70,7 +64,7 @@ impl MarketDataState {
     /// know. A reader that follows the type's contract reads `None` as
     /// [`MarketDataState::Unknown`].
     #[must_use]
-    pub fn from_wire(code: u8) -> Option<Self> {
+    pub(crate) fn from_wire(code: u8) -> Option<Self> {
         decode(&Self::WIRE, code)
     }
 }
@@ -87,14 +81,12 @@ impl DisconnectCause {
     #[must_use]
     pub const fn to_wire(self) -> u8 {
         match self {
-            Self::Error => const { code_in!(Self::WIRE, same_cause, Self::Error) },
-            Self::Unauthenticated => {
-                const { code_in!(Self::WIRE, same_cause, Self::Unauthenticated) }
-            }
+            Self::Error => const { code_in!(Self::WIRE, Self::Error) },
+            Self::Unauthenticated => const { code_in!(Self::WIRE, Self::Unauthenticated) },
             Self::CompanionUnreachable => {
-                const { code_in!(Self::WIRE, same_cause, Self::CompanionUnreachable) }
+                const { code_in!(Self::WIRE, Self::CompanionUnreachable) }
             }
-            Self::Disabled => const { code_in!(Self::WIRE, same_cause, Self::Disabled) },
+            Self::Disabled => const { code_in!(Self::WIRE, Self::Disabled) },
         }
     }
 
@@ -118,7 +110,7 @@ impl DownCause {
 
     const fn same(a: Self, b: Self) -> bool {
         match (a, b) {
-            (Self::Provider(a), Self::Provider(b)) => same_cause(a, b),
+            (Self::Provider(a), Self::Provider(b)) => a as u8 == b as u8,
             (Self::Link, Self::Link) | (Self::Refused, Self::Refused) => true,
             _ => false,
         }
@@ -126,7 +118,7 @@ impl DownCause {
 
     /// The cause's wire code.
     #[must_use]
-    pub const fn to_wire(self) -> u8 {
+    pub(crate) const fn to_wire(self) -> u8 {
         use DisconnectCause as C;
         match self {
             Self::Provider(C::Error) => {
@@ -154,63 +146,7 @@ impl DownCause {
 
     /// The cause `code` names, or `None` for a code this build does not know.
     #[must_use]
-    pub fn from_wire(code: u8) -> Option<Self> {
-        decode(&Self::WIRE, code)
-    }
-}
-
-impl EventKind {
-    /// One code per kind, each bar interval its own.
-    const WIRE: [Self; 8] = [
-        Self::Trade,
-        Self::Quote,
-        Self::Bar(BarInterval::OneSecond),
-        Self::Bar(BarInterval::OneMinute),
-        Self::Bar(BarInterval::FiveMinute),
-        Self::Bar(BarInterval::FifteenMinute),
-        Self::Bar(BarInterval::OneHour),
-        Self::Bar(BarInterval::OneDay),
-    ];
-
-    const fn same(a: Self, b: Self) -> bool {
-        match (a, b) {
-            (Self::Trade, Self::Trade) | (Self::Quote, Self::Quote) => true,
-            (Self::Bar(a), Self::Bar(b)) => same_interval(a, b),
-            _ => false,
-        }
-    }
-
-    /// The kind's wire code.
-    #[must_use]
-    pub const fn to_wire(self) -> u8 {
-        use BarInterval as I;
-        match self {
-            Self::Trade => const { code_in!(Self::WIRE, Self::same, Self::Trade) },
-            Self::Quote => const { code_in!(Self::WIRE, Self::same, Self::Quote) },
-            Self::Bar(I::OneSecond) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::OneSecond)) }
-            }
-            Self::Bar(I::OneMinute) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::OneMinute)) }
-            }
-            Self::Bar(I::FiveMinute) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::FiveMinute)) }
-            }
-            Self::Bar(I::FifteenMinute) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::FifteenMinute)) }
-            }
-            Self::Bar(I::OneHour) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::OneHour)) }
-            }
-            Self::Bar(I::OneDay) => {
-                const { code_in!(Self::WIRE, Self::same, Self::Bar(I::OneDay)) }
-            }
-        }
-    }
-
-    /// The kind `code` names, or `None` for a code this build does not know.
-    #[must_use]
-    pub fn from_wire(code: u8) -> Option<Self> {
+    pub(crate) fn from_wire(code: u8) -> Option<Self> {
         decode(&Self::WIRE, code)
     }
 }
@@ -230,19 +166,13 @@ pub enum ControlTag {
 impl ControlTag {
     const WIRE: [Self; 3] = [Self::Gap, Self::Stream, Self::SessionClosing];
 
-    const fn same(a: Self, b: Self) -> bool {
-        a as u8 == b as u8
-    }
-
     /// The tag's wire code.
     #[must_use]
     pub const fn to_wire(self) -> u8 {
         match self {
-            Self::Gap => const { code_in!(Self::WIRE, Self::same, Self::Gap) },
-            Self::Stream => const { code_in!(Self::WIRE, Self::same, Self::Stream) },
-            Self::SessionClosing => {
-                const { code_in!(Self::WIRE, Self::same, Self::SessionClosing) }
-            }
+            Self::Gap => const { code_in!(Self::WIRE, Self::Gap) },
+            Self::Stream => const { code_in!(Self::WIRE, Self::Stream) },
+            Self::SessionClosing => const { code_in!(Self::WIRE, Self::SessionClosing) },
         }
     }
 
@@ -264,64 +194,72 @@ enum StateTag {
 
 impl StateTag {
     const WIRE: [Self; 4] = [Self::Pending, Self::Up, Self::Down, Self::Ended];
+}
 
-    const fn same(a: Self, b: Self) -> bool {
-        a as u8 == b as u8
-    }
+/// A [`SubscriptionState`]'s wire form, as
+/// [`SubscriptionState::to_wire`] writes it and
+/// [`SubscriptionState::from_wire`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StateCode {
+    /// The state's variant: `0` for `Pending`, `1` for `Up`, `2` for `Down`
+    /// and `3` for `Ended`.
+    pub tag: u8,
+    /// The code of the state's payload: the [`MarketDataState`] code of an
+    /// `Up`, the [`DownCause`] code of a `Down`, and `0` for a state that
+    /// carries none.
+    pub payload: u8,
 }
 
 impl SubscriptionState {
-    /// The state's wire form: its tag, and the code of its payload, which is
-    /// the [`MarketDataState`] code of an `Up`, the [`DownCause`] code of a
-    /// `Down`, and `0` for the states that carry none.
+    /// The state's wire form.
     #[must_use]
-    pub const fn to_wire(self) -> (u8, u8) {
+    pub const fn to_wire(self) -> StateCode {
         match self {
-            Self::Pending => (
-                const { code_in!(StateTag::WIRE, StateTag::same, StateTag::Pending) },
-                0,
-            ),
-            Self::Up { data } => (
-                const { code_in!(StateTag::WIRE, StateTag::same, StateTag::Up) },
-                data.to_wire(),
-            ),
-            Self::Down { cause } => (
-                const { code_in!(StateTag::WIRE, StateTag::same, StateTag::Down) },
-                cause.to_wire(),
-            ),
-            Self::Ended => (
-                const { code_in!(StateTag::WIRE, StateTag::same, StateTag::Ended) },
-                0,
-            ),
+            Self::Pending => StateCode {
+                tag: const { code_in!(StateTag::WIRE, StateTag::Pending) },
+                payload: 0,
+            },
+            Self::Up { data } => StateCode {
+                tag: const { code_in!(StateTag::WIRE, StateTag::Up) },
+                payload: data.to_wire(),
+            },
+            Self::Down { cause } => StateCode {
+                tag: const { code_in!(StateTag::WIRE, StateTag::Down) },
+                payload: cause.to_wire(),
+            },
+            Self::Ended => StateCode {
+                tag: const { code_in!(StateTag::WIRE, StateTag::Ended) },
+                payload: 0,
+            },
         }
     }
 
-    /// The state a tag and payload code name, as [`to_wire`](Self::to_wire)
-    /// writes them.
+    /// The state `code` names, as [`to_wire`](Self::to_wire) writes it.
     ///
     /// `None` for a tag this build does not know, a cause this build does not
-    /// know, or a nonzero code on a state that carries no payload. A data
-    /// state this build does not know reads as [`MarketDataState::Unknown`],
-    /// as that type's contract says.
+    /// know, or a nonzero payload on a state that carries none. A data state
+    /// this build does not know reads as [`MarketDataState::Unknown`], as
+    /// that type's contract says.
     #[must_use]
-    pub fn from_wire(tag: u8, code: u8) -> Option<Self> {
+    pub fn from_wire(code: StateCode) -> Option<Self> {
+        let StateCode { tag, payload } = code;
         match decode(&StateTag::WIRE, tag)? {
-            StateTag::Pending => (code == 0).then_some(Self::Pending),
+            StateTag::Pending => (payload == 0).then_some(Self::Pending),
             StateTag::Up => Some(Self::Up {
-                data: MarketDataState::from_wire(code).unwrap_or_default(),
+                data: MarketDataState::from_wire(payload).unwrap_or_default(),
             }),
-            StateTag::Down => DownCause::from_wire(code).map(|cause| Self::Down { cause }),
-            StateTag::Ended => (code == 0).then_some(Self::Ended),
+            StateTag::Down => DownCause::from_wire(payload).map(|cause| Self::Down { cause }),
+            StateTag::Ended => (payload == 0).then_some(Self::Ended),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        BarInterval, ControlTag, DisconnectCause, DownCause, EventKind, MarketDataState,
-        SubscriptionState,
-    };
+    use std::collections::HashSet;
+
+    use super::StateCode;
+    use crate::{ControlTag, DisconnectCause, DownCause, MarketDataState, SubscriptionState};
 
     /// Every code a table gives is distinct, reads back as its value, and
     /// the code past the table's end reads as nothing.
@@ -404,13 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn event_kinds_round_trip() {
-        let kinds: Vec<EventKind> = EventKind::enumerate().collect();
-        assert_eq!(kinds.len(), 2 + BarInterval::ALL.len());
-        round_trips(&kinds, EventKind::to_wire, EventKind::from_wire);
-    }
-
-    #[test]
     fn control_tags_keep_their_codes() {
         let tags = [
             ControlTag::Gap,
@@ -421,21 +352,23 @@ mod tests {
         round_trips(&tags, ControlTag::to_wire, ControlTag::from_wire);
     }
 
+    /// A tag and a payload code.
+    const fn code(tag: u8, payload: u8) -> StateCode {
+        StateCode { tag, payload }
+    }
+
     #[test]
-    fn subscription_states_round_trip_as_tag_and_code() {
+    fn subscription_states_round_trip_as_a_state_code() {
         let states = subscription_states();
-        let mut wires: Vec<(u8, u8)> = states.iter().map(|s| s.to_wire()).collect();
         for state in &states {
-            let (tag, code) = state.to_wire();
             assert_eq!(
-                SubscriptionState::from_wire(tag, code),
+                SubscriptionState::from_wire(state.to_wire()),
                 Some(*state),
                 "{state:?}"
             );
         }
-        wires.sort_unstable();
-        wires.dedup();
-        assert_eq!(wires.len(), states.len(), "wire forms are not distinct");
+        let codes: HashSet<StateCode> = states.iter().map(|s| s.to_wire()).collect();
+        assert_eq!(codes.len(), states.len(), "wire forms are not distinct");
         let tags: Vec<u8> = [
             SubscriptionState::Pending,
             SubscriptionState::Up {
@@ -447,23 +380,31 @@ mod tests {
             SubscriptionState::Ended,
         ]
         .iter()
-        .map(|s| s.to_wire().0)
+        .map(|s| s.to_wire().tag)
         .collect();
         assert_eq!(tags, [0, 1, 2, 3]);
-        assert_eq!(SubscriptionState::from_wire(4, 0), None);
+        assert_eq!(
+            SubscriptionState::Up {
+                data: MarketDataState::Delayed
+            }
+            .to_wire(),
+            code(1, MarketDataState::Delayed.to_wire()),
+            "the tag and the payload each name their own field"
+        );
+        assert_eq!(SubscriptionState::from_wire(code(4, 0)), None);
     }
 
     #[test]
-    fn a_subscription_states_code_is_checked_against_its_tag() {
-        // A payload-free state carries no code.
-        assert_eq!(SubscriptionState::from_wire(0, 1), None);
-        assert_eq!(SubscriptionState::from_wire(3, 1), None);
+    fn a_subscription_states_payload_is_checked_against_its_tag() {
+        // A payload-free state carries no payload.
+        assert_eq!(SubscriptionState::from_wire(code(0, 1)), None);
+        assert_eq!(SubscriptionState::from_wire(code(3, 1)), None);
         // A cause this build cannot name is refused.
-        assert_eq!(SubscriptionState::from_wire(2, u8::MAX), None);
+        assert_eq!(SubscriptionState::from_wire(code(2, u8::MAX)), None);
         // A data state this build cannot name reads as unknown, as the
         // state's own contract says.
         assert_eq!(
-            SubscriptionState::from_wire(1, u8::MAX),
+            SubscriptionState::from_wire(code(1, u8::MAX)),
             Some(SubscriptionState::Up {
                 data: MarketDataState::Unknown
             })

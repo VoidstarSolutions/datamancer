@@ -315,7 +315,11 @@ own fault evidence (its substream is down on a disconnect that is not a
 deliberate disable), with `since` set to when that disconnect arrived —
 provider errors are connection-scoped and show on the provider's `detail`; a
 subscribed stream with no first event yet is `AwaitingData`; a healthy stream
-with nothing arriving past the threshold is `Quiet`. Both enums are
+with nothing arriving past the threshold is `Quiet`. Each stream also carries
+`state`, its subscription's `SubscriptionState` as the daemon holds it, in the
+same snake-case JSON a `stream` event frame carries (`"pending"`,
+`{"up":{"data":…}}`, `{"down":{"cause":…}}`, `"ended"`); schema 5 added it.
+Both enums are
 `#[non_exhaustive]`, so match with a wildcard arm. `Unauthenticated` is
 produced on an Alpaca auth rejection, and by a live open that fails for want
 of credentials;

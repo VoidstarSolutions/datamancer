@@ -537,4 +537,50 @@ mod tests {
         assert!(!authorized(Some("battery-staple"), &expected));
         assert!(!authorized(None, &expected));
     }
+
+    /// A client that offers only an older event-frame version, `v3`, is
+    /// refused at the handshake with 400; one that offers this version is
+    /// accepted, and the version is echoed.
+    #[tokio::test]
+    async fn the_v3_handshake_is_refused_and_this_versions_is_accepted() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        for (offer, accepted) in [("datamancer.v3", false), (super::WS_SUBPROTOCOL, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                super::accept_with_auth(tcp, None).await.is_ok()
+            });
+            let mut request = format!("ws://{addr}/")
+                .into_client_request()
+                .expect("request");
+            request
+                .headers_mut()
+                .insert("sec-websocket-protocol", offer.parse().expect("header"));
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((_, response)) => {
+                    assert!(accepted, "{offer} was accepted");
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get("sec-websocket-protocol")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(super::WS_SUBPROTOCOL)
+                    );
+                }
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    assert!(!accepted, "{offer} was refused");
+                    assert_eq!(
+                        response.status(),
+                        tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST
+                    );
+                }
+                Err(e) => panic!("{offer}: {e}"),
+            }
+            assert_eq!(server.await.expect("server"), accepted, "{offer}");
+        }
+    }
 }

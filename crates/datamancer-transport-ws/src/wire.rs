@@ -23,7 +23,11 @@ use serde::{Deserialize, Serialize};
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
 /// as raw 1e-9 `Quantity` units; v3 spells event kinds and bar intervals as
 /// core's text (`"bar1m"`, `"1m"`) and carries an instrument as its provider
-/// and symbol, with no asset class; a `gap` or `stream` frame names its
+/// and symbol, with no asset class; v4 carries a subscription's whole state
+/// in one `stream` frame (replacing `subscription_changed` and
+/// `market_data_state`), its state and down cause in snake case, gives a
+/// `gap` its subscription's kind and an optional span, and gives a control
+/// frame its `at` and no `seq`. A `gap` or `stream` frame names its
 /// provider only inside its instrument.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the
 /// missing echo is the only mismatch signal on the client side).
-pub const WS_SUBPROTOCOL: &str = "datamancer.v3";
+pub const WS_SUBPROTOCOL: &str = "datamancer.v4";
 
 /// The tagged JSON event frame. One `type` per data/control kind.
 ///
@@ -585,8 +589,8 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_subprotocol_names_v3() {
-        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v3");
+    fn the_subprotocol_names_v4() {
+        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v4");
     }
 
     use super::{Decoded, EventFrame, FrameType, from_wire, to_wire};
@@ -1033,9 +1037,32 @@ mod tests {
                 "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
                 "kind": "trade",
                 "at": 1,
-                "state": { "Up": { "data": "Delayed" } },
+                "state": { "up": { "data": "delayed" } },
             })
         );
+    }
+
+    /// A down state's frame spells its state and cause in snake case.
+    #[test]
+    fn a_down_stream_frame_is_snake_case() {
+        let ev = event(ControlKind::Stream {
+            subscription: btc_trades(),
+            state: SubscriptionState::Down {
+                cause: DownCause::Provider(DisconnectCause::Unauthenticated),
+            },
+        });
+        let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "stream",
+                "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
+                "kind": "trade",
+                "at": 1,
+                "state": { "down": { "cause": { "provider": "unauthenticated" } } },
+            })
+        );
+        assert_eq!(round_trip(&ev), ev);
     }
 
     #[test]
@@ -1075,7 +1102,7 @@ mod tests {
             },
         });
         let mut json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
-        json["state"]["Up"]["data"] = serde_json::Value::from("not_a_state_yet");
+        json["state"]["up"]["data"] = serde_json::Value::from("not_a_state_yet");
         let MarketEvent::Control(Control {
             kind: ControlKind::Stream { state, .. },
             ..
