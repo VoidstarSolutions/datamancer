@@ -1172,9 +1172,9 @@ async fn multiplex_interleaves_two_instruments_in_arrival_order() {
     // Each (instrument, kind) substream is internally seq-monotonic (source-stamped).
     let aapl: Vec<u64> = data.iter().filter(|d| d.0 == "AAPL").map(|d| d.2).collect();
     let msft: Vec<u64> = data.iter().filter(|d| d.0 == "MSFT").map(|d| d.2).collect();
-    // Slot 0 is each subscription's opening state, slot 1 its state up.
-    assert_eq!(aapl, vec![2, 3]);
-    assert_eq!(msft, vec![2]);
+    // The states take no slot: each subscription's data starts at 0.
+    assert_eq!(aapl, vec![0, 1]);
+    assert_eq!(msft, vec![0]);
     // No cross-pair order is asserted (arrival order only).
     let _ = client.close().await;
 }
@@ -1201,9 +1201,9 @@ async fn client_output_stream_does_not_restamp_seq() {
         ctrl.push("AAPL", trade("AAPL", ts)).await;
     }
     let (data, _) = drain_data(&mut stream, 3).await;
-    // The seq a client observes equals the source-stamped seq, 2..4, after
-    // the opening state and the state up.
-    assert_eq!(data.iter().map(|d| d.2).collect::<Vec<_>>(), vec![2, 3, 4]);
+    // The seq a client observes equals the source-stamped seq, 0..2: the
+    // opening state and the state up take none.
+    assert_eq!(data.iter().map(|d| d.2).collect::<Vec<_>>(), vec![0, 1, 2]);
     let _ = client.close().await;
 }
 
@@ -1298,11 +1298,7 @@ async fn runtime_unsubscribe_removes_instrument_midstream() {
             && subscription.instrument.symbol() == "MSFT"
             && state == SubscriptionState::Ended
         {
-            assert_eq!(
-                ev.seq(),
-                Some(Seq::SYNTHETIC),
-                "client-local control rides SYNTHETIC"
-            );
+            assert_eq!(ev.seq(), None, "a control takes no seq");
             saw_ended = true;
         }
     }
@@ -1310,6 +1306,43 @@ async fn runtime_unsubscribe_removes_instrument_midstream() {
         client.subscriptions().await,
         vec![(inst("AAPL"), EventKind::Trade)]
     );
+    let _ = client.close().await;
+}
+
+/// Controls take no `seq`: two prints of one subscription with only
+/// controls between them, a state change and a provider error, are numbered
+/// one after the other, and no control carries a `seq`.
+#[tokio::test]
+async fn controls_between_two_prints_leave_their_seqs_consecutive() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    subscribe_live(&client, "AAPL").await;
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
+        .await;
+    ctrl.send("AAPL", fanout_error("venue hiccup")).await;
+    ctrl.push("AAPL", trade("AAPL", 101)).await;
+
+    let mut seqs = Vec::new();
+    let mut controls = 0;
+    while seqs.len() < 2 {
+        let ev = next_ev(&mut stream).await;
+        match &ev {
+            MarketEvent::Trade(t) => seqs.push(t.seq.0),
+            MarketEvent::Control(_) => {
+                assert_eq!(ev.seq(), None, "a control carries no seq: {ev:?}");
+                controls += 1;
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert!(controls >= 2, "the state change and the error came between");
+    assert_eq!(seqs[1], seqs[0] + 1, "{seqs:?}");
     let _ = client.close().await;
 }
 
@@ -1350,7 +1383,7 @@ async fn two_clients_sharing_one_authoritative_see_identical_seq_source_ts() {
         let (data, _) = drain_data(stream, 2).await;
         assert_eq!(
             data.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(),
-            vec![(100, 2), (200, 3)]
+            vec![(100, 0), (200, 1)]
         );
     }
     let _ = a.close().await;
@@ -1951,7 +1984,7 @@ async fn a_backfill_leaves_the_live_timestamps_alone() {
     assert_eq!(session.last_source_ts, None, "a replayed print is not live");
     assert_eq!(session.last_rx_ts, None, "a replayed print is not live");
     assert_eq!(session.latency_ns, None);
-    assert_eq!(session.seq_position, Some(Seq(2)));
+    assert_eq!(session.seq_position, Some(Seq(1)));
 
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     drain_data(&mut stream, 1).await;
@@ -2005,9 +2038,9 @@ async fn client_subscribe_with_backfill_serves_history_then_buffered_then_live()
     assert_eq!(
         data,
         vec![
-            ("AAPL".to_string(), 1, 1),
-            ("AAPL".to_string(), 2, 2),
-            ("AAPL".to_string(), 200, 4),
+            ("AAPL".to_string(), 1, 0),
+            ("AAPL".to_string(), 2, 1),
+            ("AAPL".to_string(), 200, 2),
         ]
     );
     assert_eq!(
@@ -2019,7 +2052,7 @@ async fn client_subscribe_with_backfill_serves_history_then_buffered_then_live()
     // The live tail continues after the seam.
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     let (tail, more_controls) = drain_data(&mut stream, 1).await;
-    assert_eq!(tail, vec![("AAPL".to_string(), 300, 5)]);
+    assert_eq!(tail, vec![("AAPL".to_string(), 300, 3)]);
     for control in controls.into_iter().chain(more_controls) {
         assert!(
             !matches!(control, ControlKind::Gap { .. }),
@@ -2074,13 +2107,13 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
     while seen.len() < 7 {
         let ev = next_ev(&mut stream).await;
         match stream_state(&ev) {
-            Some((_, state)) => states.push((ev.seq().unwrap().0, state)),
+            Some((_, state)) => states.push((seen.len(), state)),
             None => seen.push(ev),
         }
     }
     let describe = |ev: &MarketEvent| match ev {
         MarketEvent::Trade(t) => format!("trade ts={} seq={}", t.source_ts.0, t.seq.0),
-        MarketEvent::Control(c) => format!("control {:?} seq={}", c.kind, c.seq.0),
+        MarketEvent::Control(c) => format!("control {:?}", c.kind),
         other => format!("{other:?}"),
     };
     let listing: Vec<String> = seen.iter().map(describe).collect();
@@ -2088,17 +2121,13 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         MarketEvent::Trade(t) => (t.source_ts.0, t.seq.0),
         other => panic!("expected a trade at {i}, got {other:?}: {listing:?}"),
     };
-    assert_eq!(trade_at(0), (1, 1), "{listing:?}");
-    assert_eq!(trade_at(1), (2, 2), "{listing:?}");
+    assert_eq!(trade_at(0), (1, 0), "{listing:?}");
+    assert_eq!(trade_at(1), (2, 1), "{listing:?}");
     match &seen[2] {
         MarketEvent::Control(c) => match &c.kind {
             ControlKind::Gap {
                 span: Some(span), ..
             } => {
-                assert_eq!(
-                    c.seq.0, 3,
-                    "the Gap takes the first evicted print's slot: {listing:?}"
-                );
                 assert_eq!(span.from_source_ts.0, 100, "{listing:?}");
                 assert_eq!(span.to_source_ts.0, 201, "{listing:?}");
             }
@@ -2106,12 +2135,13 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         },
         other => panic!("expected the Gap after the history, got {other:?}: {listing:?}"),
     }
-    // Slot 4 belonged to the second evicted print and stays empty: the hole
+    // Slots 2 and 3 belonged to the evicted prints and stay empty: the hole
     // is real, as after a resume-buffer overflow. The state the first live
-    // print brought up stays in the ring and takes the slot after the hole.
+    // print brought up stays in the ring and goes out after the Gap, ahead
+    // of the survivors; it takes no slot.
     assert_eq!(
         (3..7).map(trade_at).collect::<Vec<_>>(),
-        vec![(300, 6), (400, 7), (500, 8), (600, 9)],
+        vec![(300, 4), (400, 5), (500, 6), (600, 7)],
         "the survivors follow the hole in arrival order: {listing:?}"
     );
     assert_eq!(
@@ -2119,7 +2149,7 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         [
             (0, SubscriptionState::Pending),
             (
-                5,
+                3,
                 SubscriptionState::Up {
                     data: MarketDataState::Unknown
                 }
@@ -2165,22 +2195,26 @@ async fn a_seam_overflow_of_prints_leaves_a_hole_for_the_prints_only() {
     gate.notify_one();
 
     let mut trades = Vec::new();
-    let mut gap_seq = None;
+    let mut gap_after = None;
     while trades.len() < 6 {
         match next_ev(&mut stream).await {
             MarketEvent::Trade(t) => trades.push((t.source_ts.0, t.seq.0)),
             MarketEvent::Control(c) if matches!(c.kind, ControlKind::Gap { .. }) => {
-                gap_seq = Some(c.seq.0);
+                gap_after = Some(trades.len());
             }
             MarketEvent::Control(_) => {}
             other => panic!("unexpected event: {other:?}"),
         }
     }
-    assert_eq!(gap_seq, Some(3), "{trades:?}");
+    assert_eq!(
+        gap_after,
+        Some(2),
+        "the Gap follows the history: {trades:?}"
+    );
     assert_eq!(
         trades,
-        vec![(1, 1), (2, 2), (300, 6), (400, 7), (500, 8), (600, 9)],
-        "the opening state takes slot 0, the Gap 3, slot 4 stays empty, the state the ring kept takes 5"
+        vec![(1, 0), (2, 1), (300, 4), (400, 5), (500, 6), (600, 7)],
+        "slots 2 and 3, the evicted prints', stay empty; no control takes one"
     );
     let _ = client.close().await;
 }
@@ -3589,10 +3623,10 @@ async fn a_small_flush_overflow_keeps_a_reader_paced() {
     }
     assert_eq!(gaps, 1);
     let last_history = trades.iter().find(|t| t.0 == 2300).expect("history").1;
-    // The state the first live print brought up takes the slot after the
-    // history.
+    // Live print 5000 takes the slot after the history; the state the
+    // first live print brought up takes none.
     for (ts, seq) in trades.iter().filter(|t| t.0 >= 5000) {
-        let slot = u64::try_from(ts - 5000).unwrap() + 2;
+        let slot = u64::try_from(ts - 5000).unwrap() + 1;
         assert_eq!(
             *seq,
             last_history + slot,
@@ -3900,7 +3934,7 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
     gate.notify_one();
 
     let mut trades = Vec::new();
-    let mut subscription_seq = None;
+    let mut up_after = None;
     while trades.len() < 6 {
         match next_ev(&mut stream).await {
             MarketEvent::Trade(t) => trades.push((t.source_ts.0, t.seq.0)),
@@ -3912,17 +3946,21 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
                         ..
                     }
                 ) {
-                    subscription_seq = Some(c.seq.0);
+                    up_after = Some(trades.len());
                 }
             }
             other => panic!("unexpected event: {other:?}"),
         }
     }
-    assert_eq!(subscription_seq, Some(4), "{trades:?}");
+    assert_eq!(
+        up_after,
+        Some(2),
+        "the kept state follows the history: {trades:?}"
+    );
     assert_eq!(
         trades,
-        vec![(1, 1), (2, 2), (200, 5), (300, 6), (400, 7), (500, 8)],
-        "the opening state takes slot 0, the Gap 3, the state the ring kept 4"
+        vec![(1, 0), (2, 1), (200, 3), (300, 4), (400, 5), (500, 6)],
+        "slot 2, the evicted print's, stays empty; no control takes one"
     );
 
     let joiner = dm.client_session();
@@ -4108,7 +4146,7 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
         .unwrap();
     let mut creator_stream = creator.take_events().await.unwrap();
     let (head, _) = drain_data(&mut creator_stream, 1).await;
-    assert_eq!(head, vec![("AAPL".to_string(), 1, 1)]);
+    assert_eq!(head, vec![("AAPL".to_string(), 1, 0)]);
 
     let joiner = dm.client_session();
     let outcome = joiner
@@ -4133,15 +4171,15 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
     assert_eq!(
         remainder,
         vec![
-            ("AAPL".to_string(), 2, 2),
-            ("AAPL".to_string(), 3, 3),
-            ("AAPL".to_string(), 200, 5),
+            ("AAPL".to_string(), 2, 1),
+            ("AAPL".to_string(), 3, 2),
+            ("AAPL".to_string(), 200, 3),
         ]
     );
 
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     let (tail, more_controls) = drain_data(&mut joiner_stream, 1).await;
-    assert_eq!(tail, vec![("AAPL".to_string(), 300, 6)]);
+    assert_eq!(tail, vec![("AAPL".to_string(), 300, 4)]);
     controls.extend(more_controls);
     assert!(
         !controls
@@ -4153,7 +4191,7 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
     let (creator_rest, _) = drain_data(&mut creator_stream, 4).await;
     assert_eq!(
         creator_rest.last(),
-        Some(&("AAPL".to_string(), 300, 6)),
+        Some(&("AAPL".to_string(), 300, 4)),
         "both consumers observe one stream"
     );
     let _ = joiner.close().await;
@@ -4697,8 +4735,9 @@ async fn a_kept_state_is_not_counted_as_dropped() {
 /// A detached client that unsubscribes a pair it held alone and subscribes it
 /// again gets a new authoritative session, whose `seq` starts over. When its
 /// resume buffer evicts the first subscription's events, its own `Ended`
-/// included, the state kept from that subscription is
-/// forgotten with them, so the pair's `seq` rises across the re-attach.
+/// included, the state kept from that subscription is forgotten with them:
+/// the re-attached stream tells the end, then only the second
+/// subscription's states and data.
 #[tokio::test]
 async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
@@ -4717,8 +4756,8 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
         )
         .await
         .unwrap();
-    // First subscription: two states (seq 0 and 1), and no data, so nothing
-    // is lost and no `Gap` is due.
+    // First subscription: two states, and no data, so nothing is lost and no
+    // `Gap` is due.
     ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4737,7 +4776,7 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
         .await
         .unwrap();
     assert_eq!(ctrl.live_starts(), 2, "a new authoritative session");
-    // Second subscription: pending 0, up 1, trades 2 and 3.
+    // Second subscription: pending, up, trades 0 and 1.
     ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
         .await;
     ctrl.push("AAPL", trade("AAPL", 200)).await;
@@ -4745,25 +4784,28 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut stream = client.take_events().await.unwrap();
-    let mut seqs = Vec::new();
-    while seqs.last() != Some(&(3, "data")) {
+    let mut told = Vec::new();
+    while told.last().map(String::as_str) != Some("data 1") {
         let ev = next_ev(&mut stream).await;
-        let what = match &ev {
+        told.push(match &ev {
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::Stream { .. } => "state",
-                ControlKind::Gap { .. } => "gap",
-                _ => "other",
+                ControlKind::Stream { state, .. } => format!("{state:?}"),
+                ControlKind::Gap { .. } => "gap".to_string(),
+                _ => "other".to_string(),
             },
-            _ => "data",
-        };
-        let seq = ev.seq().unwrap();
-        if seq != Seq::SYNTHETIC {
-            seqs.push((seq.0, what));
-        }
+            _ => format!("data {}", ev.seq().unwrap().0),
+        });
     }
-    assert!(
-        seqs.windows(2).all(|w| w[0].0 < w[1].0),
-        "the pair's seq falls: {seqs:?}"
+    assert_eq!(
+        told,
+        [
+            "Ended",
+            "Pending",
+            "Up { data: Delayed }",
+            "data 0",
+            "data 1"
+        ],
+        "the first subscription's kept state opened the second"
     );
     let _ = client.close().await;
 }
@@ -5331,42 +5373,35 @@ async fn an_evicted_end_reaches_a_reattaching_client() {
         let (provider, ctrl) = FakeProvider::new("fake", false);
         let dm = Datamancer::builder()
             .provider_arc(provider)
-            .resume_buffer_events(2)
+            .resume_buffer_events(1)
             .build()
             .unwrap();
         let client = dm.client_session();
+        let missed = || {
+            let snap = dm.snapshot_live();
+            let ring = &snap.client_sessions[0].resume_buffer;
+            (ring.occupancy, ring.dropped_events)
+        };
         subscribe_live(&client, "AAPL").await;
-        subscribe_live(&client, "MSFT").await;
         ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
             .await;
         ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
             .await;
-        // AAPL's session has sent its end (seq 2, after the opening state
-        // and the acknowledged one), and the ring is full.
-        wait_until(|| {
-            let snap = dm.snapshot_live();
-            let aapl_ended = snap
-                .authoritative_sessions
-                .iter()
-                .filter(|s| s.instrument == inst("AAPL"))
-                .all(|s| s.seq_position >= Some(Seq(2)));
-            aapl_ended && snap.client_sessions[0].resume_buffer.occupancy == 2
-        })
-        .await;
+        // The ring of one holds AAPL's end: it evicted the opening state,
+        // which it keeps, then the acknowledged one, which replaced it, so
+        // the client has missed one.
+        wait_until(|| missed() == (1, 1)).await;
         // Later events of another subscription evict AAPL's end.
+        subscribe_live(&client, "MSFT").await;
         for ts in [100, 200, 300, 400] {
             ctrl.push("MSFT", trade("MSFT", ts)).await;
         }
-        // Every event has reached the ring: of the nine, the two last prints
-        // stay, and it has missed five (AAPL's acknowledged state and the one
-        // its end replaced, MSFT's opening state, and prints 100 and 200);
-        // what it keeps is each subscription's last state and AAPL's end.
-        wait_until(|| {
-            let snap = dm.snapshot_live();
-            let ring = &snap.client_sessions[0].resume_buffer;
-            ring.occupancy == 2 && ring.dropped_events == 5
-        })
-        .await;
+        // Every event has reached the ring: the last print stays, and it has
+        // missed six (AAPL's acknowledged state and the one its end
+        // replaced, MSFT's opening state, which the state its first print
+        // brought up replaced, and prints 100 to 300); what it keeps is
+        // AAPL's end and MSFT's last state.
+        wait_until(|| missed() == (1, 6)).await;
         if unsubscribe {
             let _ = client.unsubscribe(inst("AAPL"), EventKind::Trade).await;
         }

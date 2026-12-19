@@ -329,9 +329,7 @@ mod tests {
 
     fn control(kind: ControlKind) -> MarketEvent {
         MarketEvent::Control(Control {
-            source_ts: Timestamp(0),
-            rx_ts: Timestamp(0),
-            seq: Seq(0),
+            at: Timestamp(0),
             kind,
         })
     }

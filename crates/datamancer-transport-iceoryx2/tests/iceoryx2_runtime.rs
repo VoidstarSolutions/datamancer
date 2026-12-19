@@ -133,9 +133,7 @@ async fn flush_drains_before_exit() {
 
     sink.publish(trade("BTC/USD", 0, 100)).await;
     sink.publish(MarketEvent::Control(Control {
-        source_ts: Timestamp(1),
-        rx_ts: Timestamp(2),
-        seq: Seq::SYNTHETIC,
+        at: Timestamp(1),
         kind: ControlKind::SessionClosing,
     }))
     .await;

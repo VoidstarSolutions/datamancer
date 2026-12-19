@@ -90,8 +90,10 @@ fn tags_to_event_kind(kind_tag: u8, interval_tag: u8) -> Option<EventKind> {
 
 /// The flat, fixed-size, `Copy` wire record. All variants share one layout;
 /// only the fields meaningful for `kind` (and `control_tag` when `kind` is
-/// `Control`) are populated. Timestamp/order fields (`source_ts`, `rx_ts`,
-/// `seq`) are preserved end-to-end; `seq` carries [`Seq::SYNTHETIC`] verbatim.
+/// `Control`) are populated. A data event's timestamp/order fields
+/// (`source_ts`, `rx_ts`, `seq`) are preserved end-to-end. A control takes
+/// no `seq`: its time rides `source_ts` and `rx_ts` alike, and `seq` is 0
+/// and read by no one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ZeroCopySend)]
 #[repr(C)]
 pub struct DataPayload {
@@ -213,13 +215,7 @@ pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> 
 
 fn control_to_pod(c: &Control, table: &mut SymbolTable) -> Option<DataPayload> {
     let blank = |tag: ControlTag, symbol: SymbolId| {
-        let mut p = DataPayload::blank(
-            PayloadKind::Control,
-            symbol,
-            c.source_ts.0,
-            c.rx_ts.0,
-            c.seq.0,
-        );
+        let mut p = DataPayload::blank(PayloadKind::Control, symbol, c.at.0, c.at.0, 0);
         p.control_tag = tag as u8;
         p
     };
@@ -332,9 +328,7 @@ pub fn from_pod(p: &DataPayload, resolver: &SymbolResolver) -> Result<MarketEven
                 volume: Quantity::from_raw(p.size0),
             }))
         }
-        x if x == PayloadKind::Control as u8 => {
-            control_from_pod(p, resolver, source_ts, rx_ts, seq)
-        }
+        x if x == PayloadKind::Control as u8 => control_from_pod(p, resolver, source_ts),
         _ => Err(FromPodError::BadDiscriminant),
     }
 }
@@ -352,9 +346,7 @@ fn subscription_of(
 fn control_from_pod(
     p: &DataPayload,
     resolver: &SymbolResolver,
-    source_ts: Timestamp,
-    rx_ts: Timestamp,
-    seq: Seq,
+    at: Timestamp,
 ) -> Result<MarketEvent, FromPodError> {
     let kind = match p.control_tag {
         x if x == ControlTag::SessionClosing as u8 => ControlKind::SessionClosing,
@@ -379,12 +371,7 @@ fn control_from_pod(
         }
         _ => return Err(FromPodError::BadDiscriminant),
     };
-    Ok(MarketEvent::Control(Control {
-        source_ts,
-        rx_ts,
-        seq,
-        kind,
-    }))
+    Ok(MarketEvent::Control(Control { at, kind }))
 }
 
 #[cfg(test)]
@@ -484,9 +471,7 @@ mod tests {
 
     fn control(kind: ControlKind) -> MarketEvent {
         MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
+            at: Timestamp(1),
             kind,
         })
     }
@@ -612,9 +597,7 @@ mod tests {
     #[test]
     fn session_closing_routes_to_connection_sentinel() {
         let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq::SYNTHETIC,
+            at: Timestamp(1),
             kind: ControlKind::SessionClosing,
         });
         let mut table = SymbolTable::new();
@@ -625,17 +608,16 @@ mod tests {
         assert_eq!(from_pod(&pod, &resolver).unwrap(), ev);
     }
 
+    /// A control carries its time and no `seq`.
     #[test]
-    fn synthetic_seq_survives_round_trip() {
+    fn a_control_round_trips_its_time_and_no_seq() {
         let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq::SYNTHETIC,
+            at: Timestamp(7),
             kind: ControlKind::SessionClosing,
         });
         let mut table = SymbolTable::new();
         let pod = to_pod(&ev, &mut table).unwrap();
-        assert_eq!(pod.seq, u64::MAX);
+        assert_eq!((pod.source_ts, pod.rx_ts, pod.seq), (7, 7, 0));
         assert_eq!(round_trip(&ev), ev);
     }
 
@@ -646,9 +628,7 @@ mod tests {
             ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
         ] {
             let ev = MarketEvent::Control(Control {
-                source_ts: Timestamp(1),
-                rx_ts: Timestamp(2),
-                seq: Seq(3),
+                at: Timestamp(1),
                 kind,
             });
             let mut table = SymbolTable::new();
@@ -659,9 +639,7 @@ mod tests {
     #[test]
     fn per_symbol_controls_carry_real_symbol_not_sentinel() {
         let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(3),
+            at: Timestamp(1),
             kind: ControlKind::Gap {
                 subscription: btc_bars(),
                 span: Some(GapSpan::new(Timestamp(0), Timestamp(1))),

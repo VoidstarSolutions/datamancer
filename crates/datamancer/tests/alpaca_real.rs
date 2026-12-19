@@ -111,12 +111,12 @@ async fn live_test_feed_delivers_a_trade() {
             .expect("timed out waiting for a Trade")
             .expect("stream closed before a Trade arrived");
 
-        // Sanity-check per-pair seq while we're here.
+        // Sanity-check the subscription's data seq while we're here; a
+        // control takes none.
         if let Some(seq) = match &ev {
             MarketEvent::Trade(t) => Some(t.seq.0),
             MarketEvent::Quote(q) => Some(q.seq.0),
             MarketEvent::Bar(b) => Some(b.seq.0),
-            MarketEvent::Control(c) => Some(c.seq.0),
             _ => None,
         } {
             if let Some(prev) = last_seq {

@@ -13,64 +13,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ControlTag, Instrument, Price, ProviderId, Quantity};
 
-/// A per-`(instrument, kind)` ordering identifier stamped **once at the
-/// source** of that pair's authoritative session, in the session's canonical
-/// delivery order, before any sink.
+/// A data event's place in its subscription's order: a per-`(instrument,
+/// kind)` number stamped **once at the source** of that subscription's
+/// authoritative session, in the shared stream's delivery order, before any
+/// sink.
 ///
-/// **The sole ordering field for the stream.** Invariants:
+/// **The sole ordering field for the stream, and for data events only.**
+/// Invariants:
 ///
-/// - **Per `(instrument, kind)`, not global.** `seq` orders one pair's stream;
-///   there is no order across pairs. The multiplex ordering key is
-///   `(instrument, kind, seq)`.
+/// - **Per `(instrument, kind)`, not global.** `seq` orders one subscription's
+///   data; there is no order across subscriptions. The multiplex ordering key
+///   is `(instrument, kind, seq)`.
 /// - **Stamped at the source.** The authoritative controller assigns `seq` once,
 ///   in delivery order, before the event reaches any sink — so it is a property
 ///   of the shared stream, not of a particular consumer's poll timing.
-/// - **Identical across a pair's consumers.** Every consumer of one pair's
-///   authoritative stream observes the same `(seq, source_ts)` for each event.
-/// - **Controls occupy slots.** In-band [`Control`] events are stamped here too,
-///   so they consume a `seq` slot like data events.
-/// - **Holes are real.** A consumer that loses data (a resume-buffer or
-///   backfill-seam overflow) observes a real `seq` hole, surfaced in-band as
-///   [`ControlKind::Gap`]. In a client session's stream as the session
-///   delivers it, a hole with no `Gap` is one of these, and only the first
-///   is loss (a transport that carries the stream on may add holes of its
-///   own, see its docs):
-///   - events still unread in a stream's channel when its consumer drops it
-///     are gone, and the next stream goes on past their slots;
-///   - a [`ControlKind::ProviderError`] the client has already delivered for
-///     that provider, on another subscription or earlier, is dropped and its
-///     slot stays empty: of the copies of one [`ErrorOrigin::Fanout`] a
-///     client session delivers one, on whichever subscription, and the
-///     others' slots stay empty. A copy handed to the consumer's stream is
-///     the delivered one even if that stream is then dropped unread. The
-///     session remembers a bounded number of delivered fan-outs, so a copy
-///     that arrives long after may be delivered again. An
-///     [`ErrorOrigin::Subscription`] error is never dropped as a copy of
-///     another;
-///   - a provider error that a detached client's resume buffer evicted is
-///     gone and its slot stays empty, with no `Gap` since no data was lost.
-///     Of the [`ControlKind::Stream`] states it evicted, the last of each
-///     subscription is delivered when the client re-attaches, with its
-///     original `seq`, and only the older ones' slots stay empty; a
-///     subscription that ended while the client was detached is the
-///     exception, and its evicted states are gone with it;
-///   - a joiner's stream opens with the subscription's current
-///     [`ControlKind::Stream`] state, replayed with its original `seq`, and
-///     goes on from the session's current `seq`; a failed history fetch's
-///     error is never replayed;
-///   - a `seed: false` joiner that joins while the latest-value seed is
-///     pending starts after the seed's slot. Of what the session delivers
-///     before the seed settles, it is passed only the current state, replayed
-///     with its original `seq` when the seed settles, if it changed;
-///   - a [`ControlKind::Stream`] or fan-out error that met a full consumer
-///     channel, and was superseded by a newer one for the same subscription
-///     or provider before the channel had room, is dropped and its slot stays
-///     empty;
-///   - a subscription error that met a full consumer channel, with 64 newer
-///     ones owed to it before the channel had room, is dropped and its slot
-///     stays empty.
-/// - **`SYNTHETIC` is exempt.** [`Seq::SYNTHETIC`] tags out-of-band synthetic
-///   control events and is exempt from per-`(instrument, kind)` monotonicity.
+/// - **Identical across a subscription's consumers.** Every consumer of one
+///   subscription's authoritative stream observes the same `(seq, source_ts)`
+///   for each data event.
+/// - **Data only.** A [`Control`] takes no `seq` ([`MarketEvent::seq`] is
+///   `None` for it): two data events of a subscription with only controls
+///   between them have consecutive `seq`. Within one subscription a delivered
+///   data event's `seq` never goes below an earlier one's; order among
+///   controls, and between a control and data, is delivery order.
+/// - **Loss is told.** In one delivered stream, a `seq` jump between two data
+///   events of a subscription, with no `Ended` state between them, has a
+///   [`ControlKind::Gap`] between them, naming the subscription. A joiner's
+///   stream starts at the session's current `seq`, which is no jump. Data
+///   still unread in a stream's channel when its consumer drops the stream is
+///   gone, and the next stream goes on past it; a transport that carries the
+///   stream on may lose data of its own (see its docs).
 ///
 /// In a live session `seq` is assigned in arrival order; for historical fetch
 /// it is assigned in source-timestamp order during fetch, so `seq` order
@@ -78,16 +49,6 @@ use crate::{ControlTag, Instrument, Price, ProviderId, Quantity};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Seq(pub u64);
-
-impl Seq {
-    /// Sentinel `seq` for synthetic control events that do not belong to an
-    /// authoritative stream's monotonic order (e.g. per-client controls minted
-    /// outside the source counter). `Seq(u64::MAX)` is **reserved**: the source
-    /// counter stamps only in `[0, u64::MAX - 1]` and treats the reservation
-    /// boundary as counter exhaustion, so this value never collides with a
-    /// stamped event. It is exempt from per-`(instrument, kind)` monotonicity.
-    pub const SYNTHETIC: Seq = Seq(u64::MAX);
-}
 
 /// A timestamp expressed in nanoseconds since the Unix epoch.
 ///
@@ -354,23 +315,15 @@ pub enum MarketEvent {
 }
 
 impl MarketEvent {
-    /// The per-`(instrument, kind)` ordering field. A control stamped
-    /// [`Seq::SYNTHETIC`] is in no pair's order. Any other control takes a slot
-    /// in one pair's order, and [`ControlKind::subscription`] says which
-    /// subscription it names, if any; the rest occupy an unnamed pair's slot.
-    /// `None` is reserved for future metadata-only entries; nothing returns it
-    /// today.
+    /// A data event's place in its subscription's order; `None` for a
+    /// [`Control`], which takes no place in it.
     #[must_use]
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Option is forward-compat: future metadata-only control entries will return None"
-    )]
     pub fn seq(&self) -> Option<Seq> {
         match self {
             MarketEvent::Trade(t) => Some(t.seq),
             MarketEvent::Quote(q) => Some(q.seq),
             MarketEvent::Bar(b) => Some(b.seq),
-            MarketEvent::Control(c) => Some(c.seq),
+            MarketEvent::Control(_) => None,
         }
     }
 }
@@ -424,11 +377,15 @@ pub struct Bar {
 /// connectivity changes are part of the session's truth — a gap can invalidate
 /// downstream signals, and forcing consumers to acknowledge them in-band is
 /// safer than offering a separate stream they may forget to subscribe to.
+///
+/// A control takes no [`Seq`]: `seq` orders a subscription's data, and a
+/// control sits between data events where it was delivered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Control {
-    pub source_ts: Timestamp,
-    pub rx_ts: Timestamp,
-    pub seq: Seq,
+    /// When datamancer raised the control, by the wall clock; for a `Gap`
+    /// of a known span, the span's start. Observability only, like a data
+    /// event's `rx_ts`.
+    pub at: Timestamp,
     pub kind: ControlKind,
 }
 
@@ -487,7 +444,7 @@ pub enum ControlKind {
     ///
     /// use datamancer_core::{
     ///     Control, ControlKind, EventKind, Instrument, MarketDataState, MarketEvent,
-    ///     ProviderId, Seq, SubscriptionRef, SubscriptionState, Timestamp,
+    ///     ProviderId, SubscriptionRef, SubscriptionState, Timestamp,
     /// };
     ///
     /// type States = HashMap<SubscriptionRef, SubscriptionState>;
@@ -514,9 +471,7 @@ pub enum ControlKind {
     /// hold(
     ///     &mut states,
     ///     &MarketEvent::Control(Control {
-    ///         source_ts: Timestamp(0),
-    ///         rx_ts: Timestamp(0),
-    ///         seq: Seq(0),
+    ///         at: Timestamp(0),
     ///         kind: ControlKind::Stream { subscription: trades.clone(), state: up },
     ///     }),
     /// );
@@ -861,8 +816,8 @@ mod serde_tests {
     }
 
     use super::{
-        BarInterval, ControlKind, DisconnectCause, DownCause, ErrorOrigin, EventKind, FanoutId,
-        GapSpan, MarketDataState, Seq, SubscriptionState, Timestamp,
+        BarInterval, Control, ControlKind, DisconnectCause, DownCause, ErrorOrigin, EventKind,
+        FanoutId, GapSpan, MarketDataState, MarketEvent, Seq, SubscriptionState, Timestamp,
     };
     use crate::{ControlTag, Instrument, ProviderId, SubscriptionRef};
 
@@ -1131,6 +1086,29 @@ mod serde_tests {
                 serde_json::from_str::<DisconnectCause>(&json).unwrap(),
                 cause
             );
+        }
+    }
+
+    #[test]
+    fn a_control_has_no_seq() {
+        let subscription = aapl_trades();
+        for kind in [
+            ControlKind::Stream {
+                subscription: subscription.clone(),
+                state: SubscriptionState::Pending,
+            },
+            ControlKind::Gap {
+                subscription: subscription.clone(),
+                span: None,
+            },
+            ControlKind::SessionClosing,
+            ControlKind::fanout_error(ProviderId::from_static("p"), "down"),
+        ] {
+            let ev = MarketEvent::Control(Control {
+                at: Timestamp(1),
+                kind,
+            });
+            assert_eq!(ev.seq(), None, "{ev:?}");
         }
     }
 

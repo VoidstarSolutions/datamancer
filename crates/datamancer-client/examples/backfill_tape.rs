@@ -46,11 +46,8 @@
 //!   live session can receive the seed if it joined before the seed was
 //!   delivered; the seed's older `source_ts` tags it `hist`, so it can be the
 //!   summary's newest `hist` timestamp.
-//! - A `seq` slot that holds no print is not loss: the subscription's state
-//!   (`Stream`) takes a slot of its own, opening the stream and again when the
-//!   provider's acknowledgement or first live print brings it up; a provider
-//!   error (`ProviderError`) takes a slot but rides the daemon's diagnostics
-//!   plane, not the data plane this tape reads, and leaves a hole. Known loss
+//! - Only prints take a `seq`: a control (the subscription's state, a `Gap`)
+//!   takes none, so a `seq` hole between two prints is loss. Known loss
 //!   is announced in-band as a `Gap`
 //!   control whose span names the missing range; an event at the live edge
 //!   can be missing, or arrive twice, with no `Gap`.
@@ -180,12 +177,8 @@ impl Tape {
         (ts.0 - self.requested_at) as f64 / NANOS_PER_SECOND as f64
     }
 
-    /// Track `seq` continuity. Synthetic controls (`Seq::SYNTHETIC`) are
-    /// out-of-band and exempt.
+    /// Track the continuity of data `seq`; a control takes none.
     fn note_seq(&mut self, seq: Seq) {
-        if seq == Seq::SYNTHETIC {
-            return;
-        }
         if let Some(last) = self.last_seq
             && seq.0 != last + 1
         {
@@ -220,11 +213,9 @@ impl Tape {
             ),
             MarketEvent::Control(c) => {
                 self.controls += 1;
-                self.note_seq(c.seq);
                 println!(
-                    "  CONTROL seq={} src={:+.3}s {}",
-                    seq_label(c.seq),
-                    self.offset(c.source_ts),
+                    "  CONTROL at={:+.3}s {}",
+                    self.offset(c.at),
                     describe_control(&c.kind)
                 );
                 return;
@@ -257,7 +248,7 @@ impl Tape {
         if shown < budget {
             println!(
                 "  {tag} seq={} src={:+.3}s {line}",
-                seq_label(seq),
+                seq.0,
                 self.offset(source_ts)
             );
             if shown + 1 == budget {
@@ -298,14 +289,6 @@ impl Tape {
             self.last_seq
                 .map_or_else(|| "none".to_string(), |s| s.to_string())
         );
-    }
-}
-
-fn seq_label(seq: Seq) -> String {
-    if seq == Seq::SYNTHETIC {
-        "synthetic".to_string()
-    } else {
-        seq.0.to_string()
     }
 }
 
