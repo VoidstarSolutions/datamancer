@@ -465,6 +465,8 @@ enum QueryOutcome {
     Expired,
     /// The sink refused an event part-way through.
     Rejected,
+    /// The sink's transport failed part-way through.
+    Failed,
     /// The pump panicked.
     Panicked,
 }
@@ -1712,7 +1714,7 @@ impl Server {
         };
         let (closing, _) = watch::channel(false);
         let pump = if subscriptions.is_empty() {
-            spawn_pump(stream, sink.clone())
+            spawn_pump(stream, sink.clone(), closing.subscribe())
         } else {
             spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe())
         };
@@ -2245,28 +2247,67 @@ pub(crate) fn reject_keys_not_round_tripped(
 /// sequential pump preserves the stream's existing order. Unix/macOS only —
 /// this drives the iceoryx2 `open-client` sink; the WS surface has its own
 /// pump (`ws/conn.rs`).
+///
+/// An event the sink refuses, as the iceoryx2 sink does while no consumer is
+/// attached, is held and published again, after a wait that starts at
+/// [`REPUBLISH_FIRST_WAIT`] and doubles up to [`REPUBLISH_MAX_WAIT`], until
+/// the sink takes it or the client is `closing`. Meanwhile the pump reads
+/// nothing more, so the client session holds what follows and tells its own
+/// loss there, as a `Gap` per subscription. A publish that fails, rather than
+/// is refused, is a broken transport: the pump logs it and stops.
 #[cfg(not(windows))]
-fn spawn_pump<S>(stream: S, sink: Arc<dyn EventSink>) -> JoinHandle<()>
+fn spawn_pump<S>(
+    stream: S,
+    sink: Arc<dyn EventSink>,
+    closing: watch::Receiver<bool>,
+) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    tokio::spawn(pump(stream, sink))
+    tokio::spawn(pump(stream, sink, closing))
 }
 
-/// The body of [`spawn_pump`]: publish until the stream ends or the sink
-/// rejects an event, then flush.
+/// First wait before a client's pump publishes a refused event again.
 #[cfg(not(windows))]
-async fn pump<S>(mut stream: S, sink: Arc<dyn EventSink>)
+const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
+
+/// Longest wait between two publishes of a refused event.
+#[cfg(not(windows))]
+const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
+
+/// The body of [`spawn_pump`]: publish until the stream ends or a publish
+/// fails, holding a refused event until the sink takes it, then flush. A client `closing`
+/// while an event is refused ends the pump: nobody is left to take it.
+#[cfg(not(windows))]
+async fn pump<S>(mut stream: S, sink: Arc<dyn EventSink>, mut closing: watch::Receiver<bool>)
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    while let Some(ev) = stream.next().await {
-        match sink.publish(ev).await {
-            PublishOutcome::Delivered => {}
-            PublishOutcome::Rejected(_) => {
-                tracing::warn!("sink rejected event; stopping pump");
-                break;
+    'events: while let Some(mut ev) = stream.next().await {
+        let mut wait = REPUBLISH_FIRST_WAIT;
+        loop {
+            match sink.publish(ev).await {
+                PublishOutcome::Delivered => break,
+                PublishOutcome::Rejected(refused) => {
+                    if wait == REPUBLISH_FIRST_WAIT {
+                        tracing::debug!("sink refused an event; holding it until it is taken");
+                    }
+                    ev = refused;
+                }
+                PublishOutcome::Failed { error, .. } => {
+                    tracing::warn!(%error, "sink failed; stopping pump");
+                    break 'events;
+                }
             }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                // A sender gone counts as closing: its client is gone.
+                _ = closing.wait_for(|closing| *closing) => {
+                    tracing::debug!("client closing with an event refused; stopping pump");
+                    break 'events;
+                }
+            }
+            wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
         }
     }
     if let Err(e) = sink.flush().await {
@@ -2279,9 +2320,10 @@ where
 /// reply. The pump publishes nothing until the consumer has attached, or
 /// [`QUERY_ATTACH_GRACE`] has passed, as a query's pump waits, or the client
 /// is `closing`, whose close then waits on no consumer; the client session
-/// holds the events meanwhile. Published before the attach, a
-/// symbol's one announcement would never reach the consumer, which would
-/// then hold every event of that symbol.
+/// holds the events meanwhile. Past the wait the pump publishes as
+/// [`spawn_pump`] does: the sink refuses an event while no consumer is
+/// attached, and the pump holds it until one is, so the first state still
+/// reaches a consumer that attaches after the grace.
 #[cfg(not(windows))]
 fn spawn_pump_after_attach<S>(
     stream: S,
@@ -2297,14 +2339,14 @@ where
                 if !attached {
                     tracing::debug!(
                         service = %sink.data_service_name(),
-                        "no consumer attached within the grace; publishing anyway"
+                        "no consumer attached within the grace; holding what it refuses"
                     );
                 }
             }
             // A sender gone counts as closing: its client is gone.
             _ = closing.wait_for(|closing| *closing) => {}
         }
-        pump(stream, sink).await;
+        pump(stream, sink, closing).await;
     })
 }
 
@@ -2394,9 +2436,17 @@ async fn pump_query(
             &ev,
             datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing
         );
-        if let PublishOutcome::Rejected(_) = sink.publish(ev).await {
-            outcome = QueryOutcome::Rejected;
-            break;
+        match sink.publish(ev).await {
+            PublishOutcome::Delivered => {}
+            PublishOutcome::Rejected(_) => {
+                outcome = QueryOutcome::Rejected;
+                break;
+            }
+            PublishOutcome::Failed { error, .. } => {
+                tracing::warn!(query, %error, "query sink failed; stopping pump");
+                outcome = QueryOutcome::Failed;
+                break;
+            }
         }
         if terminal {
             break;
@@ -3164,6 +3214,57 @@ mod tests {
         assert!(!text.contains("Recovering"), "{text}");
     }
 
+    /// A client's pump holds an event its sink refused for want of a
+    /// consumer, and delivers it once one attaches, ahead of what follows:
+    /// nothing the stream was sent is lost to a late consumer.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_pump_holds_what_no_consumer_took_until_one_attaches() {
+        use datamancer::transport::{DataSubscriber, Polled};
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
+
+        let node = create_node().expect("node");
+        let prefix = effective_service_prefix("pump-hold-test").expect("prefix");
+        let sink =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
+        let print = |seq: u64| {
+            let ts = i64::try_from(seq).expect("small");
+            datamancer::MarketEvent::Trade(Trade {
+                instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
+                source_ts: Timestamp(ts),
+                rx_ts: Timestamp(ts),
+                seq: Seq(seq),
+                price: Price::from_f64_round(1.0),
+                size: Quantity::from_units(1),
+            })
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (_closing, closed) = watch::channel(false);
+        let pump = spawn_pump(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            closed,
+        );
+        tx.send(print(0)).await.expect("queued");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut sub = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
+        tx.send(print(1)).await.expect("queued");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut seqs = Vec::new();
+        while seqs.len() < 2 && tokio::time::Instant::now() < deadline {
+            match sub.poll().expect("poll") {
+                Polled::Events(events) => seqs.extend(events.into_iter().filter_map(|ev| ev.seq())),
+                Polled::Closed => break,
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(seqs, [Seq(0), Seq(1)], "held {}", sub.held_len());
+        drop(tx);
+        pump.await.expect("the pump ends with its stream");
+    }
+
     /// A client opened with initial subscriptions has events before its
     /// consumer can attach, which is only after the reply. A consumer that
     /// attaches then resolves the pair's symbol and receives its events.
@@ -3344,7 +3445,8 @@ mod tests {
                     size: Quantity::from_units(1),
                 })
             }));
-            let pump = spawn_pump(events, sink as Arc<dyn EventSink>);
+            let (_closing, closed) = watch::channel(false);
+            let pump = spawn_pump(events, sink as Arc<dyn EventSink>, closed);
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(
                 !pump.is_finished(),
@@ -3375,6 +3477,71 @@ mod tests {
         async fn flush(&self) -> datamancer::Result<()> {
             std::future::pending().await
         }
+    }
+
+    /// A sink whose transport has failed: every publish fails, and none is a
+    /// refusal for want of a consumer.
+    #[cfg(not(windows))]
+    #[derive(Default)]
+    struct FailingSink {
+        publishes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(not(windows))]
+    #[async_trait]
+    impl EventSink for FailingSink {
+        async fn publish(&self, ev: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            datamancer::traits::PublishOutcome::Failed {
+                event: ev,
+                error: datamancer::Error::Io(std::io::Error::other("transport broke")),
+            }
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sink that fails, rather than refuses, ends its client's pump at
+    /// once: the pump does not hold the event and publish it again, and it
+    /// reads nothing more.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_pump_stops_on_a_failed_publish_and_does_not_retry() {
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
+
+        let trade = |seq: u64| {
+            let ts = i64::try_from(seq).expect("small");
+            datamancer::MarketEvent::Trade(Trade {
+                instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
+                source_ts: Timestamp(ts),
+                rx_ts: Timestamp(ts),
+                seq: Seq(seq),
+                price: Price::from_f64_round(1.0),
+                size: Quantity::from_units(1),
+            })
+        };
+        let sink = Arc::new(FailingSink::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(trade(0)).await.expect("queued");
+        tx.send(trade(1)).await.expect("queued");
+        let (_closing, closed) = watch::channel(false);
+        let pump = spawn_pump(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            closed,
+        );
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("the pump stops on a failed publish, with its stream still open")
+            .expect("the pump ends cleanly");
+        assert_eq!(
+            sink.publishes.load(Ordering::SeqCst),
+            1,
+            "the failed event is not published again, and nothing after it is"
+        );
+        drop(tx);
     }
 
     /// A sink whose flush returns at once.
@@ -3495,14 +3662,15 @@ mod tests {
         let session = dm.client_session();
         let stream = session.take_events().await.expect("stream");
         let sink: Arc<dyn EventSink> = Arc::new(ReadySink);
-        let pump = spawn_pump(stream, sink.clone());
+        let (closing, closed) = watch::channel(false);
+        let pump = spawn_pump(stream, sink.clone(), closed);
         let mut entry = ClientEntry {
             name: "closing".to_string(),
             session: None,
             sink,
             pump,
             service: "service".to_string(),
-            closing: watch::channel(false).0,
+            closing,
             commands: CommandCount::default(),
             opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
@@ -4535,7 +4703,7 @@ always_on = true
             size: Quantity::from_units(1),
         })])
         .chain(futures::stream::pending());
-        entry.pump = spawn_pump(events, sink);
+        entry.pump = spawn_pump(events, sink, entry.closing.subscribe());
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let draining = spawn_drain_of(entry, Duration::from_millis(100));
@@ -4607,6 +4775,7 @@ always_on = true
                 kind: ControlKind::SessionClosing,
             })]),
             sink,
+            entry.closing.subscribe(),
         );
 
         let recorder = DrainRecorder::default();

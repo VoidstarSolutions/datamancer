@@ -17,12 +17,14 @@
 //! subscriber has room. The wait is an async sleep, so it holds no thread and
 //! dropping the future ends it.
 //!
-//! With no subscriber attached, `publish` sends a sample once and reports it
-//! delivered. The service keeps the last 16 samples as history: a subscriber
-//! that attaches later receives those and nothing before them, a `seq` hole
-//! with no `Gap`. A subscriber that replaces a departed one while a sample is
-//! being sent again can receive that sample twice, from the history and from
-//! the resend.
+//! With no subscriber attached, `publish` refuses a sample
+//! ([`PublishOutcome::Rejected`]); a transport fault, or an event this build
+//! cannot encode, fails it ([`PublishOutcome::Failed`]). The service keeps
+//! no history: a subscriber receives only what is published after it attached, so a
+//! caller that holds a refused sample and sends it again leaves no `seq`
+//! hole. A sample reaches a subscriber at most once. After a refusal each
+//! symbol is announced again on its next send, so a subscriber that attaches
+//! later resolves it.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -44,8 +46,13 @@ const DATA_MAX_SUBSCRIBERS: usize = 1;
 /// Default subscriber count for the per-client announcement service.
 const DEFAULT_MAX_SUBSCRIBERS: usize = 8;
 
-/// Default retained-history depth for late-joiner catch-up on the data plane.
-const DEFAULT_DATA_HISTORY: usize = 16;
+/// Samples the data service keeps for a subscriber that attaches later:
+/// none, so a sample with no subscriber is refused rather than kept, and a
+/// late subscriber starts at the next sample it is sent.
+const DATA_HISTORY: usize = 0;
+
+/// Samples a data subscriber's queue holds before it refuses one.
+const DATA_SUBSCRIBER_BUFFER: usize = 32;
 
 /// Republish the full announcement table every this many data sends. With
 /// single-shot announcements a subscriber that joins after a symbol's
@@ -114,9 +121,8 @@ impl Iceoryx2DataSink {
             // No silent overflow: a full subscriber refuses the sample and
             // `deliver` sends it again.
             .enable_safe_overflow(false)
-            .history_size(DEFAULT_DATA_HISTORY)
-            // The subscriber buffer must exceed the history size; over-provision.
-            .subscriber_max_buffer_size(DEFAULT_DATA_HISTORY * 2)
+            .history_size(DATA_HISTORY)
+            .subscriber_max_buffer_size(DATA_SUBSCRIBER_BUFFER)
             .max_subscribers(DATA_MAX_SUBSCRIBERS)
             .open_or_create()
             .map_err(|e| crate::error::open_or_create_error(data_name.as_str(), e))?;
@@ -166,9 +172,10 @@ impl Iceoryx2DataSink {
 
     /// Wait for a subscriber to attach to both the data and the announcement
     /// service. Returns `true` once one has, and it then receives everything
-    /// published from here on, resolving a symbol announced before it
-    /// attached only once [`flush`](EventSink::flush) has republished the
-    /// announcements; returns `false` if none has after `within`.
+    /// published from here on, each symbol announced to it with that
+    /// symbol's next sample when no subscriber took the last one, else once
+    /// [`flush`](EventSink::flush) has republished the announcements; returns
+    /// `false` if none has after `within`.
     ///
     /// # Arguments
     ///
@@ -218,15 +225,14 @@ impl Iceoryx2DataSink {
 
     /// Convert to POD (interning + announce-if-new), then publish on the data
     /// plane. Returns `Ok(true)` if delivered or deliberately suppressed (a
-    /// connection-scoped control), `Ok(false)` if the transport refused it
-    /// (caller should buffer).
+    /// connection-scoped control), `Ok(false)` if no subscriber received it
+    /// (the caller keeps it, to send again).
     ///
     /// While a subscriber is connected and refuses the sample because its
     /// queue is full, the same sample is sent again after a sleep that starts
-    /// at [`RESEND_FIRST_WAIT`] and doubles up to [`RESEND_MAX_WAIT`]. Whether
-    /// one is connected is read before the first send: with none, the sample
-    /// is sent once and stays in the service's history, where a subscriber
-    /// that attaches later receives it.
+    /// at [`RESEND_FIRST_WAIT`] and doubles up to [`RESEND_MAX_WAIT`]. With
+    /// no subscriber connected the sample is sent once and dropped: the
+    /// service keeps no history, so no subscriber receives it.
     async fn deliver(&self, ev: &MarketEvent) -> Result<bool> {
         self.deliver_observed(ev, || {}).await
     }
@@ -248,7 +254,7 @@ impl Iceoryx2DataSink {
                 // unknown future `MarketEvent` data variant this transport build
                 // cannot encode (`control_to_pod` is exhaustive, so a Control is
                 // never the unknown case); surface it rather than silently
-                // acking it as delivered. (It becomes `Rejected` upstream; a
+                // acking it as delivered. (It becomes `Failed` upstream; a
                 // build whose core outpaces its transport is the signal to
                 // update this crate.)
                 if matches!(ev, MarketEvent::Control(_)) {
@@ -282,14 +288,12 @@ impl Iceoryx2DataSink {
                 .insert(pod.symbol.0);
         }
 
-        // Read before the send: a subscriber that registers after it receives
-        // this sample from the history, so a resend would give it a second
-        // copy.
-        let connected = self.has_data_subscriber();
+        // The service keeps no history, so a sample no subscriber received
+        // reached none: sending it again cannot give one a second copy.
         let mut received = self.send_data(pod)?;
         after_first_send();
         let mut wait = RESEND_FIRST_WAIT;
-        while received == 0 && connected && self.has_data_subscriber() {
+        while received == 0 && self.has_data_subscriber() {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RESEND_MAX_WAIT);
             received = self.send_data(pod)?;
@@ -305,7 +309,17 @@ impl Iceoryx2DataSink {
         if (n + 1).is_multiple_of(REANNOUNCE_INTERVAL) {
             self.republish_all_announcements()?;
         }
-        Ok(true)
+        if received == 0 {
+            // No subscriber took it, so none may have taken an announcement
+            // either: announce each symbol again on its next send, which
+            // reaches the subscriber that attaches.
+            self.state
+                .lock()
+                .expect("sink state poisoned")
+                .announced
+                .clear();
+        }
+        Ok(received > 0)
     }
 
     /// Republish the entire symbol table (idempotent upserts) — used on flush so
@@ -327,14 +341,22 @@ impl EventSink for Iceoryx2DataSink {
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
         match self.deliver(&ev).await {
             Ok(true) => PublishOutcome::Delivered,
-            Ok(false) | Err(_) => PublishOutcome::Rejected(ev),
+            Ok(false) => PublishOutcome::Rejected(ev),
+            Err(e) => PublishOutcome::Failed {
+                event: ev,
+                error: e.into(),
+            },
         }
     }
 
     async fn publish_borrowed(&self, ev: &MarketEvent) -> PublishOutcome {
         match self.deliver(ev).await {
             Ok(true) => PublishOutcome::Delivered,
-            Ok(false) | Err(_) => PublishOutcome::Rejected(ev.clone()),
+            Ok(false) => PublishOutcome::Rejected(ev.clone()),
+            Err(e) => PublishOutcome::Failed {
+                event: ev.clone(),
+                error: e.into(),
+            },
         }
     }
 
@@ -431,9 +453,55 @@ mod tests {
         assert_eq!(trade_seqs(&mut subscriber), vec![0]);
     }
 
-    /// A subscriber that attaches between a sample's first send and the
-    /// check for a connected subscriber receives that sample once, from the
-    /// history, and no resend repeats it.
+    /// A sample published with no subscriber attached is refused, not
+    /// reported delivered, and is not kept: a subscriber that attaches
+    /// afterwards receives only what is published from then on, so the
+    /// caller that holds a refused sample can send it again with no `seq`
+    /// jump.
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_sample_with_no_subscriber_is_refused_and_not_kept() {
+        use datamancer_core::PublishOutcome;
+
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let prefix = ServicePrefix::new("sink-refuse-test")
+            .expect("prefix")
+            .boot_scoped(0, std::process::id())
+            .expect("fits");
+        let sink = Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 1)).expect("sink");
+        for seq in 0..3 {
+            assert!(
+                matches!(sink.publish(trade(seq)).await, PublishOutcome::Rejected(_)),
+                "sample {seq} was reported delivered with no subscriber"
+            );
+        }
+        let mut subscriber = DataSubscriber::open(&node, sink.data_service_name()).expect("open");
+        // The caller still holds sample 0, and sends it again.
+        for seq in 0..2 {
+            assert!(matches!(
+                sink.publish(trade(seq)).await,
+                PublishOutcome::Delivered
+            ));
+        }
+
+        let mut seqs = Vec::new();
+        for _ in 0..200 {
+            seqs.extend(trade_seqs(&mut subscriber));
+            if seqs.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        seqs.extend(trade_seqs(&mut subscriber));
+        assert_eq!(seqs, vec![0, 1], "nothing kept from before the attach");
+    }
+
+    /// A subscriber that attaches just after a sample's first send, which
+    /// reached nobody, receives that sample once, from the resend, and the
+    /// sample is reported delivered.
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
     async fn a_subscriber_attaching_during_a_send_receives_the_sample_once() {

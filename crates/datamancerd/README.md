@@ -292,9 +292,12 @@ isolated.
 A client data service takes one subscriber; a second is refused at open while
 the first is attached, or after it crashed until iceoryx2 cleans up the dead
 node. A full subscriber makes the client's stream wait for it. With no
-subscriber attached, events go to the service's 16-sample history: a subscriber
-that attaches later receives those and nothing before them, a `seq` hole with
-no `gap`.
+subscriber attached the service refuses an event and keeps no history: the
+daemon holds the refused event and publishes it again until a subscriber
+takes it or the client closes, while the client's session holds what follows
+and reports any loss there as a `Gap` per subscription. A subscriber that
+attaches later starts at the held event, with no `seq` hole that has no
+`Gap`.
 
 A graceful `close-client` or a connection **EOF** tears the client down,
 flushing its sink and releasing its authoritative refcounts. `close-client`
@@ -623,7 +626,8 @@ the catalog gets that read's answer rather than reading again.
   events wait in the client's session, so a consumer that attaches after the
   reply receives them from the first.
   The wait covers the consumer's first attach only; a later detach does not
-  hold publishing again. A client closed during the wait stops waiting, so
+  hold publishing again, though an event no consumer takes is held as above.
+  A client closed during the wait stops waiting, so
   its close is not held up by a consumer that never attached.
 - `provider` is a provider id, and only that provider serves the subscription.
   An id no provider owns is `unknown_provider`, here and on `open-query`; an
@@ -701,13 +705,11 @@ A query that runs to completion ends with a terminal `SessionClosing` control
 on its data stream and the daemon reaps the entry (and the service) on its
 own — no `cancel-query` needed. A provider fetch failure is emitted
 in-band by the library, but the iceoryx2 data plane **suppresses
-provider errors** (`ProviderError`). Under
-a query policy that uses the cache, a `Gap` rides the data plane with the span
-each failed or skipped fetch left unserved, ahead of the terminal
-`SessionClosing`. Otherwise no `Gap` is emitted: a consumer observes an
-empty or truncated stream ending in the terminal `SessionClosing`, on the data
-plane alone indistinguishable from a legitimately empty range; the daemon log
-and the diagnostics plane tell them apart. A failure is never a control-socket
+provider errors** (`ProviderError`). Under every query policy a `Gap` rides
+the data plane with the span each failed or skipped fetch left unserved,
+ahead of the terminal `SessionClosing`, so a failed fetch is never mistaken
+for a legitimately empty range; the error itself is on the provider's history
+surface in the health view, and in the daemon log. A failure is never a control-socket
 error after the reply. `cancel-query` stops an in-flight query's fetch, ends
 its data stream and frees its service and `max_queries` slot at once, even
 while its subscriber has stopped reading; a stale/finished/unknown id answers

@@ -5595,3 +5595,66 @@ async fn seam_states_around(
     }
     (before, after)
 }
+
+/// A stream taken again after the one before it was dropped opens with a
+/// `Gap` of unknown span for each subscription the dropped stream had been
+/// sent anything for: what it left unread is lost, and how much is not
+/// known. A subscription made while no stream was taken had nothing sent to
+/// the dropped one, and gets no `Gap`.
+#[tokio::test]
+async fn a_stream_taken_again_opens_with_a_gap_per_subscription_the_dropped_one_was_sent() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let mut first = client.take_events().await.unwrap();
+    for symbol in ["AAPL", "MSFT"] {
+        client
+            .subscribe(
+                inst(symbol),
+                EventKind::Trade,
+                LiveScope::unseeded(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+    }
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    ctrl.push("MSFT", trade("MSFT", 200)).await;
+    drain_data(&mut first, 2).await;
+    drop(first);
+    client
+        .subscribe(
+            inst("GOOG"),
+            EventKind::Trade,
+            LiveScope::unseeded(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    ctrl.push("GOOG", trade("GOOG", 300)).await;
+
+    let mut second = client.take_events().await.unwrap();
+    let mut gaps = Vec::new();
+    loop {
+        match next_ev(&mut second).await {
+            MarketEvent::Control(datamancer::Control {
+                kind: ControlKind::Gap { subscription, span },
+                ..
+            }) => gaps.push((subscription.instrument.symbol().to_string(), span)),
+            MarketEvent::Trade(t) => {
+                assert_eq!(t.instrument.symbol(), "GOOG");
+                break;
+            }
+            _ => {}
+        }
+    }
+    gaps.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        gaps,
+        [("AAPL".to_string(), None), ("MSFT".to_string(), None)]
+    );
+    let _ = client.close().await;
+}

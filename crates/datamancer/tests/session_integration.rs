@@ -474,6 +474,95 @@ async fn historical_session_surfaces_provider_fetch_error_as_control() {
     );
 }
 
+/// A history session's bars, and its controls in order as marks: `G(from,
+/// to)` for a `Gap` of known span, `G(?)` for one of unknown span, `E` for a
+/// provider error.
+async fn history_marks(
+    dm: &Datamancer,
+    persistence: PersistenceOptions,
+) -> (Vec<i64>, Vec<String>) {
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Bar(BarInterval::OneMinute),
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1000),
+            },
+            persistence,
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    let mut bars = Vec::new();
+    let mut marks = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+        match ev {
+            MarketEvent::Bar(b) => bars.push(b.source_ts.0),
+            MarketEvent::Control(c) => match c.kind {
+                ControlKind::Gap {
+                    span: Some(span), ..
+                } => marks.push(format!(
+                    "G({}, {})",
+                    span.from_source_ts.0, span.to_source_ts.0
+                )),
+                ControlKind::Gap { span: None, .. } => marks.push("G(?)".to_string()),
+                ControlKind::ProviderError { .. } => marks.push("E".to_string()),
+                ControlKind::SessionClosing => break,
+                ControlKind::Stream { .. } => {}
+            },
+            _ => {}
+        }
+    }
+    (bars, marks)
+}
+
+/// A failed fetch with no cache is a `Gap` over what it did not confirm,
+/// ahead of its error.
+#[tokio::test]
+async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
+    let (provider, ctrl) = FakeProvider::new("fake");
+    ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 200, 2.0)])
+        .await;
+    ctrl.set_history_error("HTTP 500").await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+
+    let (bars, marks) = history_marks(&dm, PersistenceOptions::none()).await;
+
+    assert_eq!(bars, [100, 200]);
+    assert_eq!(marks, ["G(201, 1000)", "E"]);
+}
+
+/// A failed fetch whose data reached the end of its range still sends a
+/// `Gap`: the failure may have cut the last instant short.
+#[tokio::test]
+async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
+    for persistence in [PersistenceOptions::none(), PersistenceOptions::cached()] {
+        let (provider, ctrl) = FakeProvider::new("fake");
+        ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 999, 2.0)])
+            .await;
+        ctrl.set_history_error("HTTP 500").await;
+        let cache = Arc::new(
+            datamancer::storage::TursoCache::open(datamancer::storage::TursoCacheConfig::Memory)
+                .await
+                .unwrap(),
+        );
+        let dm = Datamancer::builder()
+            .provider_arc(provider)
+            .historical_cache_arc(cache)
+            .build()
+            .unwrap();
+
+        let (bars, marks) = history_marks(&dm, persistence).await;
+
+        assert_eq!(bars, [100, 999], "{persistence:?}");
+        assert_eq!(marks, ["G(999, 1000)", "E"], "{persistence:?}");
+    }
+}
+
 #[tokio::test]
 async fn persist_true_without_persistence_layer_errors() {
     let (provider, _ctrl) = FakeProvider::new("fake");
@@ -742,7 +831,23 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
     ctrl.push_data(trade("AAPL", 300, 3.0)).await;
     ctrl.push_data(trade("AAPL", 400, 4.0)).await;
 
+    // The first stream may have left something unread, how much is not
+    // known: the second opens with a `Gap` of unknown span, and no other.
     let mut second = session.take_events().await.unwrap();
+    let opened = tokio::time::timeout(Duration::from_secs(2), second.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            &opened,
+            MarketEvent::Control(Control {
+                kind: ControlKind::Gap { span: None, .. },
+                ..
+            })
+        ),
+        "{opened:?}"
+    );
     for _ in 0..2 {
         let ev = tokio::time::timeout(Duration::from_secs(2), second.next())
             .await
@@ -750,11 +855,11 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
             .unwrap();
         match ev {
             MarketEvent::Trade(t) => seqs.push((t.source_ts.0, t.seq.0)),
-            other => panic!("expected Trade (no Gap on a clean re-take), got {other:?}"),
+            other => panic!("expected Trade (no loss of its own), got {other:?}"),
         }
     }
     // Arrival order preserved, seq contiguous across the re-take (the states
-    // take none), no Gap.
+    // take none).
     assert_eq!(seqs, vec![(100, 0), (200, 1), (300, 2), (400, 3)]);
     let _ = session.close().await;
 }

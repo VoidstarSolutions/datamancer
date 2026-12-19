@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use datamancer_core::{
     CacheSnapshot, ConnectionState, Control, ControlKind, EventSink, HealthView, Instrument,
-    MarketEvent, Price, ProviderId, ProviderSnapshot, Quantity, Seq, SystemSnapshot, Timestamp,
-    Trade,
+    MarketEvent, Price, ProviderId, ProviderSnapshot, PublishOutcome, Quantity, Seq,
+    SystemSnapshot, Timestamp, Trade,
 };
 use datamancer_transport_iceoryx2::{
     DataServiceName, DataSubscriber, Iceoryx2DataSink, Iceoryx2DiagnosticsPublisher,
@@ -209,31 +209,35 @@ async fn a_full_subscriber_makes_publish_wait_until_it_reads() {
     assert_eq!(seqs, expected, "the dropped publish delivered nothing");
 }
 
-/// A subscriber that attaches between publishes gets each sample at most
-/// once: what it receives from the history and live is strictly increasing in
-/// `seq`.
+/// A subscriber that attaches between publishes gets only what is published
+/// after it: what was published before it was refused, not kept for it.
 #[tokio::test]
 #[ignore = "needs the iceoryx2 runtime"]
-async fn a_late_subscriber_receives_strictly_increasing_seqs() {
+async fn a_late_subscriber_receives_only_what_follows_its_attach() {
     let node = node();
     let sink = Iceoryx2DataSink::new(&node, name(unique_client_id())).expect("sink");
     for seq in 0..3 {
-        sink.publish(trade("BTC/USD", seq, 100)).await;
+        assert!(matches!(
+            sink.publish(trade("BTC/USD", seq, 100)).await,
+            PublishOutcome::Rejected(_)
+        ));
     }
     let mut sub = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
     for seq in 3..6 {
-        sink.publish(trade("BTC/USD", seq, 100)).await;
+        assert!(matches!(
+            sink.publish(trade("BTC/USD", seq, 100)).await,
+            PublishOutcome::Delivered
+        ));
     }
-    sink.flush().await.expect("flush");
 
-    let seqs: Vec<u64> = drain_until(&mut sub, 6)
+    let seqs: Vec<u64> = drain_until(&mut sub, 3)
         .iter()
         .filter_map(|e| match e {
             MarketEvent::Trade(t) => Some(t.seq.0),
             _ => None,
         })
         .collect();
-    assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(seqs, vec![3, 4, 5]);
 }
 
 /// A client data service takes one subscriber: a second is refused while
@@ -283,18 +287,23 @@ async fn late_joiner_resolves_all_symbols() {
     let client = unique_client_id();
     let sink = Iceoryx2DataSink::new(&node, name(client)).expect("sink");
 
-    // Publish before any subscriber attaches; history retains the samples.
-    for ev in [trade("BTC/USD", 0, 100), trade("ETH/USD", 0, 200)] {
-        sink.publish(ev).await;
+    // Published before any subscriber attaches: refused, the symbols'
+    // announcements sent to nobody.
+    let held = [trade("BTC/USD", 0, 100), trade("ETH/USD", 0, 200)];
+    for ev in held.clone() {
+        assert!(matches!(
+            sink.publish(ev).await,
+            PublishOutcome::Rejected(_)
+        ));
     }
 
-    // Late joiner attaches after the fact. iceoryx2 delivers retained history to
-    // a new subscriber on the publisher's next send (mirrors a live stream that
-    // keeps ticking), so publish one more sample + flush to trigger delivery and
-    // republish the full symbol table for resolution.
+    // The late joiner attaches and the caller sends what it held again: each
+    // symbol is announced again with it, with no flush.
     let mut sub = DataSubscriber::open(&node, sink.data_service_name()).expect("late subscriber");
+    for ev in held {
+        sink.publish(ev).await;
+    }
     sink.publish(trade("BTC/USD", 1, 101)).await;
-    sink.flush().await.expect("flush");
 
     let received = drain_until(&mut sub, 3);
     for symbol in ["BTC/USD", "ETH/USD"] {
@@ -367,7 +376,7 @@ async fn a_sink_does_not_count_a_subscriber_that_left() {
 
 #[tokio::test]
 #[ignore = "needs the iceoryx2 runtime"]
-async fn a_sample_whose_symbol_was_announced_before_the_attach_stays_held_at_close() {
+async fn a_symbol_announced_before_the_attach_is_announced_again() {
     let client = unique_client_id();
     let node = node();
     let sink = Iceoryx2DataSink::new(&node, name(client)).expect("sink");
@@ -377,8 +386,18 @@ async fn a_sample_whose_symbol_was_announced_before_the_attach_stays_held_at_clo
     sink.publish(trade("AAPL", 1, 100)).await;
     drop(sink);
 
-    while sub.poll().expect("poll") != Polled::Closed {}
-    assert_eq!(sub.held_len(), 2);
+    let mut received = Vec::new();
+    while let Polled::Events(events) = sub.poll().expect("poll") {
+        received.extend(events);
+    }
+    assert_eq!(sub.held_len(), 0, "the symbol resolves");
+    assert_eq!(
+        received
+            .iter()
+            .filter_map(MarketEvent::seq)
+            .collect::<Vec<_>>(),
+        [Seq(1)]
+    );
 }
 
 #[tokio::test]

@@ -40,8 +40,10 @@ use crate::{ControlTag, Instrument, Price, ProviderId, Quantity};
 ///   [`ControlKind::Gap`] between them, naming the subscription. A joiner's
 ///   stream starts at the session's current `seq`, which is no jump. Data
 ///   still unread in a stream's channel when its consumer drops the stream is
-///   gone, and the next stream goes on past it; a transport that carries the
-///   stream on may lose data of its own (see its docs).
+///   gone: the next stream opens with a `Gap` of unknown span for each
+///   subscription the dropped one had been sent anything for. A transport
+///   that carries the stream on tells its own loss the same way (see its
+///   docs).
 ///
 /// In a live session `seq` is assigned in arrival order; for historical fetch
 /// it is assigned in source-timestamp order during fetch, so `seq` order

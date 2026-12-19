@@ -47,7 +47,7 @@ owns the listener and the per-connection orchestrator glue
   its `Gap`s, and the terminal `SessionClosing`, are carried.
   `WsDataSink::publish` distinguishes "legitimately suppressed control" (acks
   `Delivered`, puts nothing on the wire) from "unencodable data variant"
-  (acks `Rejected`, hands the event back) by checking `matches!(ev,
+  (`Failed`, handing the event back) by checking `matches!(ev,
   MarketEvent::Control(_))` when `to_wire` returns `None` — do not collapse
   that branch, it is what keeps a future non-`Control` `MarketEvent` variant
   (the enum is `#[non_exhaustive]`) from being silently swallowed.
