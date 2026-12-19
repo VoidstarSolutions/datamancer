@@ -61,4 +61,4 @@ pub use traits::{
     LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome, ReplayRequest,
     ReplaySource, TapLog,
 };
-pub use wire::ControlTag;
+pub use wire::{ControlTag, StateCode};

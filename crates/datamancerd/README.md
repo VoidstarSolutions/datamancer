@@ -534,7 +534,7 @@ One JSON object per line; one reply line per request.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v5/data/0"}
+  -> {"ok":true,"service":"datamancerd/1729600000-4321/v6/data/0"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
@@ -546,7 +546,7 @@ One JSON object per line; one reply line per request.
 {"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
 {"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v5/data/0"}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v6/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}
@@ -575,7 +575,7 @@ One JSON object per line; one reply line per request.
 {"op":"shutdown"}
   -> {"ok":true}
 {"op":"health"}
-  -> {"ok":true,"health":{ /* HealthView, schema_version 4, daemon-stamped */ }}
+  -> {"ok":true,"health":{ /* HealthView, schema_version 5, daemon-stamped */ }}
 {"op":"set-mode","mode":"live"}
   -> {"ok":true,"switch":{"state":"standalone","mode":"live","from":"chosen"}}
 {"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
@@ -1281,7 +1281,7 @@ It is one of two worked client-transport examples alongside the iceoryx2 data
 plane; see `crates/datamancer-transport-ws/README.md` for the wire format.
 
 Clients must offer the event-frame wire version as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v3`); the handshake is rejected with 400
+(`Sec-WebSocket-Protocol: datamancer.v4`); the handshake is rejected with 400
 otherwise, and the daemon echoes the token on acceptance. This is what keeps a
 client built against a different wire version from silently misreading the
 raw fixed-point size/volume fields (see the transport README for the version
@@ -1370,7 +1370,7 @@ counterpart to `datamancer`'s in-process `crypto_ticker`.
 
    The consumer prints the subscribe ack, then live `trade`/`quote` frames
    (prices/sizes unscaled from the `1e9` fixed-point) interleaved with the
-   in-band `subscription_changed` control. On Windows, run at Medium integrity
+   in-band `stream` control that carries each subscription's state. On Windows, run at Medium integrity
    (not elevated) so the control-pipe gate is satisfied without
    `allow_any_integrity`.
 
@@ -1415,40 +1415,31 @@ silently deserializing as "supports nothing." `datamancer-client` and
 
 Errors reuse the **same stable codes and verdicts** as the UDS control surface
 (`{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}`). Event
-frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/
-`subscription_changed`/`market_data_state`/`session_closing`) and control replies share the one
+frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/`stream`/
+`session_closing`) and control replies share the one
 outbound socket, ordered by a single per-connection writer task — a client
 distinguishes them by the presence of `type` vs. `id`/`ok`. Connection-scoped
-controls (provider connect/disconnect/error) are **not** carried on the event
+controls (provider errors) are **not** carried on the event
 stream; read connectivity via the `snapshot` reply instead.
 
-A `gap` or `subscription_changed` frame names its provider only inside its
+A control frame carries its `at` and no `seq`. A `gap` or `stream` frame names
+its subscription by `instrument` and `kind`, and its provider only inside its
 `instrument`:
-`{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"seq":…,"source_ts":…,"rx_ts":…,"from_source_ts":…,"to_source_ts":…}`,
-`{"type":"subscription_changed","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","active":true,"seq":…,"source_ts":…,"rx_ts":…}`.
-A pair gets `subscription_changed` with `active: true` when its subscribe is
-accepted and again each time the provider reconnects and the re-subscribe is
-accepted; every provider (Alpaca, Yahoo, scripted) acknowledges each live
-subscription after every connect.
+`{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"span":{"from_source_ts":…,"to_source_ts":…}}`
+(`"span":null` when the lost span is not known),
+`{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"state":{"up":{"data":"delayed"}}}`.
 
-A `market_data_state` frame says whether the data the instrument's provider
-sends for one pair is `Realtime`, `Delayed` (lagging, still updating), `Frozen`
-(not lagging by design, no longer updating), `DelayedFrozen` (lagging and no
-longer updating, for example a delayed feed after the close) or `Unknown`, and names
-the pair by `instrument` and `kind` (in the same form as
-`subscription_changed`'s `kind`):
-`{"type":"market_data_state","instrument":{…},"kind":"trade","seq":…,"source_ts":…,"rx_ts":…,"state":"Delayed"}`.
-Each subscribed pair gets its own, sent when the pair's state is first known on
-a connection and whenever it changes, including after the provider reconnects
-and re-subscribes; hold the last one per pair. A state holds for the provider
-connection it was reported on and ends with it: when the provider disconnects,
-each pair told a state other than `Unknown` gets a `market_data_state` of
-`Unknown`, so holding the last one per pair is enough. A client must not rely on
-its position relative to the pair's `subscription_changed`. A pair that has
-received no `market_data_state` has an unknown state; it is not to be read as
-real-time, and `Unknown` is the explicit form of the same thing.
-`datamancer-client` reads a `state` string it does not know as `Unknown`. A
-client that joins a pair another client already holds is replayed the last one.
+A `stream` frame carries the subscription's whole state, in snake case:
+`"pending"` (asked for, not yet acknowledged on the current connection),
+`{"up":{"data":…}}` (acknowledged, or data has arrived; `data` is `"realtime"`,
+`"delayed"`, `"frozen"`, `"delayed_frozen"` or `"unknown"`),
+`{"down":{"cause":…}}` (not served for now; the cause is
+`{"provider":"error"}`, `{"provider":"unauthenticated"}`,
+`{"provider":"companion_unreachable"}`, `{"provider":"disabled"}`, `"link"`
+or `"refused"`) or `"ended"` (over for good). It is the first event of every
+subscription, a joiner's included, and is sent again whenever the state
+changes, and only then; hold the last one per subscription.
+`datamancer-client` reads a `data` string it does not know as `"unknown"`.
 
 A full outbound channel (`channel_depth`) holds the stream for up to 30 s. A
 remote consumer that has still not read is disconnected. One that keeps reading

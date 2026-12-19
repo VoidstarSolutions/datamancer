@@ -30,7 +30,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    event::{DisconnectCause, EventKind, GapSpan, Timestamp},
+    event::{DisconnectCause, EventKind, GapSpan, SubscriptionState, Timestamp},
     instrument::{Instrument, ProviderId},
     snapshot::{
         AuthoritativeSessionSnapshot, ConnectionState, ProviderSnapshot, ProviderSurfaces,
@@ -223,6 +223,9 @@ pub enum ProviderState {
 pub struct StreamHealth {
     pub instrument: Instrument,
     pub kind: EventKind,
+    /// The subscription's state as its session holds it: the same state its
+    /// `Stream` controls carry, read here without a stream.
+    pub state: SubscriptionState,
     pub liveness: Liveness,
     /// Provider-reported market time of the last live data event (a
     /// latest-value seed is not one).
@@ -298,7 +301,7 @@ pub struct LatencySummary {
 
 impl HealthView {
     /// Shape version of the current reduction.
-    pub const SCHEMA_VERSION: u32 = 4;
+    pub const SCHEMA_VERSION: u32 = 5;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
     /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
     /// does not affect `Stale`, which is judged on fault evidence alone.
@@ -325,6 +328,7 @@ impl HealthView {
             .map(|s| StreamHealth {
                 instrument: s.instrument.clone(),
                 kind: s.kind,
+                state: s.state,
                 liveness: liveness(s, snapshot.captured_at, quiet_after_ns),
                 last_event_source_ts: s.last_source_ts,
                 gap_count: s.gap_count,
@@ -484,7 +488,7 @@ mod tests {
 
         #[test]
         fn a_health_view_without_switch_reads_none() {
-            let json = r#"{"schema_version":4,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
+            let json = r#"{"schema_version":5,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
             let view: HealthView = serde_json::from_str(json).expect("view");
             assert_eq!(view.daemon.switch, None);
             let written = serde_json::to_value(&view).unwrap();
@@ -698,10 +702,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_4() {
+    fn schema_version_is_5() {
         let snap = snapshot(vec![], vec![], 0);
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        assert_eq!(view.schema_version, 4);
+        assert_eq!(view.schema_version, 5);
     }
 
     #[test]
@@ -761,6 +765,34 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         let back: HealthView = serde_json::from_str(&json).unwrap();
         assert_eq!(view, back);
+    }
+
+    /// A stream's health carries its subscription's state as its session
+    /// holds it, and a view's JSON spells it in snake case.
+    #[test]
+    fn a_stream_carries_its_subscription_state() {
+        use crate::{DownCause, SubscriptionState};
+
+        let down = SubscriptionState::Down {
+            cause: DownCause::Provider(DisconnectCause::Unauthenticated),
+        };
+        let snap = snapshot(
+            vec![provider_snapshot(ConnectionState::Connected, None)],
+            vec![
+                stream_snapshot(Some(50)),
+                stream_snapshot(Some(50)).with_state(down),
+            ],
+            1_000,
+        );
+        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+        let states: Vec<_> = view.streams.iter().map(|s| s.state).collect();
+        assert_eq!(states, [SubscriptionState::Pending, down]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["streams"][0]["state"], serde_json::json!("pending"));
+        assert_eq!(
+            json["streams"][1]["state"],
+            serde_json::json!({ "down": { "cause": { "provider": "unauthenticated" } } })
+        );
     }
 
     const NOW: i64 = 100_000_000_000; // 100s in ns

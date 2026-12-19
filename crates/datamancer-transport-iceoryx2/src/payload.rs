@@ -5,15 +5,27 @@
 //! break the crate's `#![forbid(unsafe_code)]`. The wasted bytes are acceptable
 //! at this payload size.
 //!
-//! `ProviderError` controls are **suppressed** here — the provider's state
-//! rides the diagnostics plane only — so [`to_pod`] returns `None` for them.
-//! `SessionClosing` is a bare tag routed to [`SymbolId::CONNECTION`]; a
-//! subscription's `Gap` and `Stream` carry their real [`SymbolId`], whose
-//! resolved [`Instrument`] names the provider, and the subscription's kind.
+//! A control's tag in [`DataPayload::control_tag`] is core's [`ControlTag`]
+//! code, from [`ControlKind::tag`]: this crate keeps no table of its own, and
+//! a tag core does not know (the retired tag 3 among them) is refused on
+//! decode. A control with no tag, a `ProviderError`, is **suppressed** here
+//! — the provider's state rides the diagnostics plane only — so [`to_pod`]
+//! returns `None` for it. `SessionClosing` is a bare tag routed to
+//! [`SymbolId::CONNECTION`]; a subscription's `Gap` and `Stream` carry their
+//! real [`SymbolId`], whose resolved [`Instrument`] names the provider, and
+//! the subscription's kind in `sub_kind` and `interval`, as a bar's interval
+//! rides `interval`.
+//!
+//! A `Stream` carries its state's [`StateCode`]: the tag in `active` and the
+//! payload code (a market-data state or a down cause) in `a`, as core's
+//! [`SubscriptionState::to_wire`] gives them; `sub_kind` and `interval` are
+//! taken by the kind, so `a`, unused by a state, holds the code. A `Gap`
+//! carries its span in `a` and `b`, and `active` says whether it has one.
 
 use datamancer_core::{
-    Bar, BarInterval, Control, ControlKind, EventKind, GapSpan, Instrument, MarketEvent, Price,
-    Quantity, Quote, Seq, SubscriptionRef, SubscriptionState, Timestamp, Trade,
+    Bar, BarInterval, Control, ControlKind, ControlTag, EventKind, GapSpan, Instrument,
+    MarketEvent, Price, Quantity, Quote, Seq, StateCode, SubscriptionRef, SubscriptionState,
+    Timestamp, Trade,
 };
 use iceoryx2::prelude::ZeroCopySend;
 
@@ -27,21 +39,6 @@ pub enum PayloadKind {
     Quote = 1,
     Bar = 2,
     Control = 3,
-}
-
-/// Sub-discriminant for [`PayloadKind::Control`] payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ControlTag {
-    /// A subscription's lost data: its span in fields `a` and `b` when
-    /// `active` is 1, none when it is 0.
-    Gap = 0,
-    /// A subscription's state: its tag in `active` and its payload code in
-    /// field `a`, as core's [`SubscriptionState::to_wire`] gives them. A
-    /// consumer decodes a payload through [`from_pod`], which yields the typed
-    /// state.
-    Stream = 1,
-    SessionClosing = 2,
 }
 
 const BAR_TAG_TRADE: u8 = 0;
@@ -93,13 +90,15 @@ fn tags_to_event_kind(kind_tag: u8, interval_tag: u8) -> Option<EventKind> {
 /// `Control`) are populated. A data event's timestamp/order fields
 /// (`source_ts`, `rx_ts`, `seq`) are preserved end-to-end. A control takes
 /// no `seq`: its time rides `source_ts` and `rx_ts` alike, and `seq` is 0
-/// and read by no one.
+/// and read by no one. The slot stays because the layout is one for every
+/// kind: a data event needs it, and a record per kind would be a union,
+/// which this crate's `forbid(unsafe_code)` rules out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ZeroCopySend)]
 #[repr(C)]
 pub struct DataPayload {
     /// [`PayloadKind`] discriminant.
     pub kind: u8,
-    /// [`ControlTag`] discriminant (only when `kind == Control`).
+    /// Core's [`ControlTag`] code (only when `kind == Control`).
     pub control_tag: u8,
     /// Bar interval tag (Bar variant), or the bar interval of a
     /// [`ControlKind::Stream`]'s or [`ControlKind::Gap`]'s subscription.
@@ -115,7 +114,7 @@ pub struct DataPayload {
     pub source_ts: i64,
     pub rx_ts: i64,
     /// Trade price / Quote bid / Bar open / Gap `from_source_ts` /
-    /// a [`ControlKind::Stream`]'s state payload (see [`ControlTag::Stream`]).
+    /// a [`ControlKind::Stream`]'s state payload code.
     pub a: i64,
     /// Quote ask / Bar high / Gap `to_source_ts`.
     pub b: i64,
@@ -134,6 +133,10 @@ pub struct DataPayload {
     /// Quote `ask_size`, in raw `Quantity` units (1e-9 of a base unit).
     pub size1: u64,
 }
+
+/// The payload's size, fixed by the wire version: a change to it is a change
+/// of layout, which needs a new [`WIRE_VERSION`](crate::WIRE_VERSION).
+const _: () = assert!(size_of::<DataPayload>() == 88);
 
 impl DataPayload {
     fn blank(kind: PayloadKind, symbol: SymbolId, source_ts: i64, rx_ts: i64, seq: u64) -> Self {
@@ -214,17 +217,20 @@ pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> 
 }
 
 fn control_to_pod(c: &Control, table: &mut SymbolTable) -> Option<DataPayload> {
-    let blank = |tag: ControlTag, symbol: SymbolId| {
+    // No tag: free text, suppressed on the data plane.
+    let tag = c.kind.tag()?;
+    let blank = |symbol: SymbolId| {
         let mut p = DataPayload::blank(PayloadKind::Control, symbol, c.at.0, c.at.0, 0);
-        p.control_tag = tag as u8;
+        p.control_tag = tag.to_wire();
         p
     };
     let payload = match &c.kind {
-        // Free text: suppressed on the data plane.
+        // Unreachable: `tag()` above returned `None` for it. The arm is here
+        // so the match stays exhaustive.
         ControlKind::ProviderError { .. } => return None,
-        ControlKind::SessionClosing => blank(ControlTag::SessionClosing, SymbolId::CONNECTION),
+        ControlKind::SessionClosing => blank(SymbolId::CONNECTION),
         ControlKind::Gap { subscription, span } => {
-            let mut p = blank(ControlTag::Gap, table.intern(&subscription.instrument));
+            let mut p = blank(table.intern(&subscription.instrument));
             (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
             if let Some(span) = span {
                 p.active = 1;
@@ -237,11 +243,11 @@ fn control_to_pod(c: &Control, table: &mut SymbolTable) -> Option<DataPayload> {
             subscription,
             state,
         } => {
-            let mut p = blank(ControlTag::Stream, table.intern(&subscription.instrument));
+            let mut p = blank(table.intern(&subscription.instrument));
             (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
-            let (tag, code) = state.to_wire();
-            p.active = tag;
-            p.a = i64::from(code);
+            let code = state.to_wire();
+            p.active = code.tag;
+            p.a = i64::from(code.payload);
             p
         }
     };
@@ -348,9 +354,10 @@ fn control_from_pod(
     resolver: &SymbolResolver,
     at: Timestamp,
 ) -> Result<MarketEvent, FromPodError> {
-    let kind = match p.control_tag {
-        x if x == ControlTag::SessionClosing as u8 => ControlKind::SessionClosing,
-        x if x == ControlTag::Gap as u8 => {
+    let tag = ControlTag::from_wire(p.control_tag).ok_or(FromPodError::BadDiscriminant)?;
+    let kind = match tag {
+        ControlTag::SessionClosing => ControlKind::SessionClosing,
+        ControlTag::Gap => {
             let subscription = subscription_of(p, resolver)?;
             let span = match p.active {
                 0 => None,
@@ -359,17 +366,19 @@ fn control_from_pod(
             };
             ControlKind::Gap { subscription, span }
         }
-        x if x == ControlTag::Stream as u8 => {
+        ControlTag::Stream => {
             let subscription = subscription_of(p, resolver)?;
-            let code = u8::try_from(p.a).map_err(|_| FromPodError::BadDiscriminant)?;
-            let state = SubscriptionState::from_wire(p.active, code)
-                .ok_or(FromPodError::BadDiscriminant)?;
+            let payload = u8::try_from(p.a).map_err(|_| FromPodError::BadDiscriminant)?;
+            let state = SubscriptionState::from_wire(StateCode {
+                tag: p.active,
+                payload,
+            })
+            .ok_or(FromPodError::BadDiscriminant)?;
             ControlKind::Stream {
                 subscription,
                 state,
             }
         }
-        _ => return Err(FromPodError::BadDiscriminant),
     };
     Ok(MarketEvent::Control(Control { at, kind }))
 }
@@ -379,8 +388,8 @@ mod tests {
     use super::{DataPayload, FromPodError, PayloadKind, from_pod, to_pod};
     use crate::symbol_table::{SymbolId, SymbolResolver, SymbolTable};
     use datamancer_core::{
-        Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan,
-        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
+        Bar, BarInterval, Control, ControlKind, ControlTag, DisconnectCause, DownCause, EventKind,
+        GapSpan, Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
         SubscriptionRef, SubscriptionState, Timestamp, Trade,
     };
 
@@ -592,6 +601,56 @@ mod tests {
                 Err(FromPodError::BadDiscriminant)
             );
         }
+    }
+
+    /// Every control a transport carries takes its tag from core's table,
+    /// and round-trips.
+    #[test]
+    fn every_control_kind_takes_cores_tag_and_round_trips() {
+        let kinds = [
+            ControlKind::Gap {
+                subscription: btc_bars(),
+                span: None,
+            },
+            ControlKind::Stream {
+                subscription: btc_bars(),
+                state: SubscriptionState::Pending,
+            },
+            ControlKind::SessionClosing,
+        ];
+        for kind in kinds {
+            let tag = kind.tag().expect("a carried control has a tag");
+            let ev = control(kind);
+            let (pod, _) = encoded(&ev);
+            assert_eq!(pod.kind, PayloadKind::Control as u8);
+            assert_eq!(pod.control_tag, tag.to_wire(), "{ev:?}");
+            assert_eq!(round_trip(&ev), ev);
+        }
+    }
+
+    /// Tag 3, which once carried a market-data state, is retired: a sample
+    /// that bears it, or any tag past core's table, is refused.
+    #[test]
+    fn a_retired_or_unknown_control_tag_is_refused() {
+        let (pod, resolver) = encoded(&control(ControlKind::Stream {
+            subscription: btc_bars(),
+            state: SubscriptionState::Pending,
+        }));
+        assert_eq!(ControlTag::from_wire(3), None);
+        for tag in [3, u8::MAX] {
+            let mut bad = pod;
+            bad.control_tag = tag;
+            assert_eq!(
+                from_pod(&bad, &resolver),
+                Err(FromPodError::BadDiscriminant),
+                "tag {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wire_version_is_6() {
+        assert_eq!(crate::WIRE_VERSION, 6);
     }
 
     #[test]

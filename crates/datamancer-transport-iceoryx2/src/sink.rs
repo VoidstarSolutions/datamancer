@@ -96,6 +96,9 @@ pub struct Iceoryx2DataSink {
     /// Data-send counter driving the periodic announcement-table republish (see
     /// [`REANNOUNCE_INTERVAL`]).
     sends: std::sync::atomic::AtomicU64,
+    /// Test seam: fail every announcement send while set.
+    #[cfg(test)]
+    fail_announcements: std::sync::atomic::AtomicBool,
 }
 
 impl Iceoryx2DataSink {
@@ -159,6 +162,8 @@ impl Iceoryx2DataSink {
                 announced: std::collections::HashSet::new(),
             }),
             sends: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fail_announcements: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -195,6 +200,13 @@ impl Iceoryx2DataSink {
 
     /// Publish one announcement sample.
     fn send_announcement(&self, announcement: SymbolAnnouncement) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_announcements
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(TransportError::Send("announcement failure injected".into()));
+        }
         let sample = self
             .announcements
             .loan_uninit()
@@ -306,8 +318,17 @@ impl Iceoryx2DataSink {
         let n = self
             .sends
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if (n + 1).is_multiple_of(REANNOUNCE_INTERVAL) {
-            self.republish_all_announcements()?;
+        // The sample is already sent: a failed refresh does not make it a
+        // failed publish. It is logged, and the next refresh or flush tries
+        // again.
+        if (n + 1).is_multiple_of(REANNOUNCE_INTERVAL)
+            && let Err(e) = self.republish_all_announcements()
+        {
+            tracing::warn!(
+                service = %self.name,
+                error = %e,
+                "periodic symbol re-announce failed after a sent sample"
+            );
         }
         if received == 0 {
             // No subscriber took it, so none may have taken an announcement
@@ -451,6 +472,41 @@ mod tests {
             "{failed:?}"
         );
         assert_eq!(trade_seqs(&mut subscriber), vec![0]);
+    }
+
+    /// A sample a subscriber received is delivered even when the periodic
+    /// re-announce that follows it fails: the failure is logged, not
+    /// reported as a failure of a sample that was not lost.
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_failed_reannounce_after_a_received_sample_is_still_delivered() {
+        use datamancer_core::PublishOutcome;
+
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-reannounce-test");
+        assert!(matches!(
+            sink.publish(trade(0)).await,
+            PublishOutcome::Delivered
+        ));
+        sink.fail_announcements
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut seqs = trade_seqs(&mut subscriber);
+        for seq in 1..super::REANNOUNCE_INTERVAL {
+            let outcome = sink.publish(trade(seq)).await;
+            assert!(
+                matches!(outcome, PublishOutcome::Delivered),
+                "sample {seq}: {outcome:?}"
+            );
+            seqs.extend(trade_seqs(&mut subscriber));
+        }
+        seqs.extend(trade_seqs(&mut subscriber));
+        assert_eq!(
+            seqs.last().copied(),
+            Some(super::REANNOUNCE_INTERVAL - 1),
+            "the sample that triggered the re-announce was received"
+        );
     }
 
     /// A sample published with no subscriber attached is refused, not
