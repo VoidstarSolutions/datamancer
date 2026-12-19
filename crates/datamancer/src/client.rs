@@ -582,7 +582,7 @@ impl LiveStats {
     }
 
     /// Record one fan-out event: advance the last-`seq`/timestamps and bump the
-    /// gap counter on a `Control::Gap`.
+    /// gap counter on a `ControlKind::Gap`.
     pub(crate) fn record_event(&self, ev: &MarketEvent) {
         self.record_seq(ev);
         match ev {
@@ -666,7 +666,7 @@ impl LiveStats {
             .then(|| Timestamp(self.last_rx_ts.load(Ordering::Relaxed)))
     }
 
-    /// Cumulative `Control::Gap` count for this symbol.
+    /// Cumulative `ControlKind::Gap` count for this symbol.
     pub(crate) fn gap_count(&self) -> u64 {
         self.gap_count.load(Ordering::Relaxed)
     }
@@ -1023,9 +1023,9 @@ impl Lifetime {
 /// told, except one a retaken stream is owed again for the dropped one
 /// ([`SentTo::owed_again`]): it is owed its `Gap`, then its state, then
 /// its `Ended`. Once anything of a lifetime is sent, it is told; a
-/// rejoined one, once its state is. A lifetime that lost no data and ended is owed only its end, which
-/// folds into the end before it: the consumer is never told `Ended` twice
-/// in a row.
+/// rejoined one, once its state is. A lifetime that lost no data and ended
+/// is owed only its end, which folds into the end before it: the consumer
+/// is never told `Ended` twice in a row.
 #[derive(Default)]
 struct Owed {
     lifetimes: VecDeque<Lifetime>,
@@ -1735,7 +1735,7 @@ fn is_end(control: &Control) -> bool {
 ///
 /// A single per-client ring backs the multiplexed stream, but overflow must not
 /// conflate losses across subscriptions: what it evicts is owed to its own
-/// subscription ([`Owed`]). Evicted data, or an evicted `Control::Gap`,
+/// subscription ([`Owed`]). Evicted data, or an evicted `ControlKind::Gap`,
 /// extends the subscription's pending `Gap`, which records the first-evicted
 /// `seq` (the hole start). An evicted `Stream` state is not lost: the ring
 /// keeps, per lifetime of the subscription, its last state and its `Ended`.
@@ -1862,10 +1862,9 @@ impl ClientRing {
     /// ahead of it is closed by it (see [`Owed::close_before_end`]): a kept
     /// state that lost no data opens nothing and is not handed over, nor is
     /// a kept end with nothing owed between it and that one. A kept state
-    /// with its subscription's
-    /// events surviving ahead of the end is that data's state, so it is
-    /// handed over. Returns, beside the events, how many forgotten states
-    /// the client has missed.
+    /// with its subscription's events surviving ahead of the end is that
+    /// data's state, so it is handed over. Returns, beside the events, how
+    /// many forgotten states the client has missed.
     fn drain(mut self) -> (VecDeque<MarketEvent>, u64) {
         let mut forgotten = 0;
         let mut seen = HashSet::new();
@@ -1976,7 +1975,7 @@ enum ClientSink {
 type SubStream = std::pin::Pin<Box<dyn futures::Stream<Item = SubMsg> + Send>>;
 
 /// The multiplex task. Owns the subscription set, the interleave, the
-/// per-client resume buffer, and the connection-scoped control coalescer.
+/// per-client resume buffer, and what each subscription is owed.
 struct ClientController {
     dm: Datamancer,
     cmd_rx: mpsc::Receiver<ClientCommand>,
@@ -4601,7 +4600,7 @@ mod fanout_tests {
                 }
                 other => panic!("expected Gap, got {other:?}"),
             },
-            other => panic!("expected a Control::Gap, got {other:?}"),
+            other => panic!("expected a ControlKind::Gap, got {other:?}"),
         }
     }
 

@@ -241,7 +241,7 @@ pub struct StreamHealth {
     /// Provider-reported market time of the last live data event (a
     /// latest-value seed is not one).
     pub last_event_source_ts: Option<Timestamp>,
-    /// Cumulative per-pair `Control::Gap` count.
+    /// Cumulative per-pair `ControlKind::Gap` count.
     pub gap_count: u64,
     /// `rx_ts`-derived; observability only, never engine logic.
     pub latency: Option<LatencySummary>,

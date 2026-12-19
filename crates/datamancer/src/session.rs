@@ -1304,7 +1304,7 @@ impl DatamancerBuilder {
 
     /// Bound (in events) for a live session's detached resume buffer and the
     /// stitched backfill's pending-live buffer. Overflow evicts the oldest
-    /// events and reports them as one in-band `Control::Gap` on the next
+    /// events and reports them as one in-band `ControlKind::Gap` on the next
     /// attach. Defaults to 65 536.
     #[must_use]
     pub fn resume_buffer_events(mut self, events: usize) -> Self {
@@ -1457,9 +1457,11 @@ impl Session {
     /// the buffered events flow, then live continues. Events still sitting
     /// undelivered in a dropped stream's channel are lost (bounded by the
     /// channel buffer), so the next stream opens with a [`ControlKind::Gap`]
-    /// of unknown span when the dropped one had been sent anything, and goes
-    /// on past their `seq` slots. Drain before dropping if you need every
-    /// event, or record via the tap log.
+    /// of unknown span when the dropped one had been sent anything and the
+    /// subscription is still live, and goes on past their `seq` slots. That
+    /// `Gap` is owed even when the dropped stream was fully drained, so it
+    /// may report a loss that did not happen. Drain before dropping if you
+    /// need every event, or record via the tap log.
     ///
     /// **Historical scope — single-shot.** The first call returns the
     /// stream; subsequent calls error.
@@ -1745,7 +1747,7 @@ struct Controller {
     /// "stamped once at the source." Initialized to `0` at construction;
     /// [`Controller::stamp`] reads and increments it for data only. Evicted
     /// data consumes its slot, so a resume-buffer overflow is a real `seq`
-    /// hole reported as `Control::Gap`.
+    /// hole reported as `ControlKind::Gap`.
     next_seq: u64,
     /// `Some` for a live authoritative session: events fan out to every
     /// referrer's bounded channel. `None` for a historical session, which
@@ -2795,7 +2797,7 @@ impl Controller {
     /// its stream) or while detached, buffer into the resume ring. Does **not**
     /// stamp — callers stamp (or not) first. Because the stamp happens before
     /// the ring push, an evicted event is already numbered, so a ring overflow
-    /// is a real `seq` hole reported as `Control::Gap`. While detached there is
+    /// is a real `seq` hole reported as `ControlKind::Gap`. While detached there is
     /// no other producer into the outbound order, so push order == canonical
     /// delivery order. The event's [`Arrival`] chooses what the per-pair
     /// stats record.
@@ -3555,7 +3557,7 @@ impl<E: Buffered> EventRing<E> {
     }
 
     /// Extend the pending loss over an evicted event. Data events count via
-    /// their `source_ts`; an evicted `Control::Gap` contributes its embedded
+    /// their `source_ts`; an evicted `ControlKind::Gap` contributes its embedded
     /// span (it carries real loss accounting — eviction must not erase it),
     /// and one of unknown span makes the whole pending span unknown. Other
     /// controls are skipped: their wall-clock `source_ts` would skew the
@@ -4243,7 +4245,7 @@ mod event_ring_tests {
 
     #[test]
     fn evicted_gap_control_preserves_its_span() {
-        // A buffered Control::Gap carries real loss accounting (e.g. it was
+        // A buffered ControlKind::Gap carries real loss accounting (e.g. it was
         // re-buffered after a failed flush). Evicting it must not erase that
         // record: its embedded span survives as the ring's dropped span.
         let mut ring = EventRing::new(1);
@@ -4517,6 +4519,10 @@ mod event_ring_tests {
     /// provider controls, `Gap`s and data interleave with its overflows and a
     /// flush that pops as data arrives: the ring keeps data in arrival order,
     /// and the states and loss it owes go ahead of it, taking no `seq`.
+    ///
+    /// The trades are pushed already numbered, in arrival order, so the test
+    /// pins that the ring keeps arrival order; production pushes them
+    /// unnumbered and stamps each at the flush.
     #[test]
     fn data_seq_never_falls_through_a_seam_ring() {
         use datamancer_core::{MarketDataState, SubscriptionState};

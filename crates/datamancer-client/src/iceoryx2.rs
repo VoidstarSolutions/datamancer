@@ -519,7 +519,7 @@ impl Drop for QueryStream {
 
 /// A connected same-host client. See [`Client`] for the transport-agnostic
 /// contract; iceoryx2-specific behavior: loss surfaces **in-band** as
-/// `Control::Gap` (the daemon's resume buffer numbers evictions), and the
+/// `ControlKind::Gap` (the daemon's resume buffer numbers evictions), and the
 /// event stream ends when the daemon drops the per-client services, or, with
 /// no item saying why, on a receive failure or a malformed announcement. It
 /// also ends, again with no item saying why, once the control connection has

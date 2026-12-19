@@ -324,14 +324,14 @@ pub struct AuthoritativeSessionSnapshot {
     /// (clock skew). It is not a pure network latency and must never feed engine
     /// logic.
     pub latency_ns: Option<i64>,
-    /// Per-pair provider/source `Control::Gap` count. Per-client resume-buffer
+    /// Per-pair provider/source `ControlKind::Gap` count. Per-client resume-buffer
     /// drops live on [`ClientSessionSnapshot`] instead.
     pub gap_count: u64,
-    /// Most recent per-pair `Control::Gap` spans (bounded ring; oldest
+    /// Most recent per-pair `ControlKind::Gap` spans (bounded ring; oldest
     /// evicted). Detail behind `gap_count`.
     #[serde(default)]
     pub recent_gaps: Vec<GapSpan>,
-    /// Wall-clock receipt of the most recent `Control::Gap` (observability).
+    /// Wall-clock receipt of the most recent `ControlKind::Gap` (observability).
     pub last_gap_rx_ts: Option<Timestamp>,
     /// Whether a historical→live backfill is currently in progress.
     #[serde(default)]
