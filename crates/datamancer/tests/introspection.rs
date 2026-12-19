@@ -16,7 +16,7 @@ use datamancer::{
     HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
     ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
-    SubscribeError, SubscriptionRef, SurfaceOutcome, Timestamp,
+    SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome, Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -486,6 +486,24 @@ async fn next_ev(stream: &mut datamancer::EventStream) -> MarketEvent {
 /// Drain the stream until a `Trade` with `source_ts == marker` arrives. Any
 /// events pushed before it have, by FIFO through the authoritative controller,
 /// already been recorded into the stats/accounting.
+/// Drain the stream until its subscription is told a state `is` accepts. A
+/// marker trade would not do here: data brings a subscription `Up`.
+async fn drain_until_state(
+    stream: &mut datamancer::EventStream,
+    is: impl Fn(SubscriptionState) -> bool,
+) {
+    loop {
+        if let MarketEvent::Control(Control {
+            kind: ControlKind::Stream { state, .. },
+            ..
+        }) = next_ev(stream).await
+            && is(state)
+        {
+            return;
+        }
+    }
+}
+
 async fn drain_until_marker(stream: &mut datamancer::EventStream, marker: i64) {
     loop {
         if let MarketEvent::Trade(t) = next_ev(stream).await
@@ -946,12 +964,92 @@ async fn disabled_drop_leaves_the_stream_quiet_not_stale() {
     // The same drop with cause Error is the fault it looks like.
     ctrl.push("AAPL", connected()).await;
     ctrl.push("AAPL", disconnected()).await;
-    ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
-    drain_until_marker(&mut stream, 3).await;
+    drain_until_state(&mut stream, |s| s == down_on(DisconnectCause::Error)).await;
     let snap = dm.snapshot().await.unwrap();
     let faulted = down_since(auth_snap(&snap, "AAPL").connection, DisconnectCause::Error);
+    assert_eq!(auth_snap(&snap, "AAPL").state_since, faulted);
     let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
     assert_eq!(view.streams[0].liveness, Liveness::Stale { since: faulted });
+}
+
+fn down_on(cause: DisconnectCause) -> SubscriptionState {
+    SubscriptionState::Down {
+        cause: datamancer::DownCause::Provider(cause),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_subscription_on_a_live_connection_reads_stale_since_it_went_down() {
+    // The provider fails the subscription while its connection stays up and
+    // its data is fresh: the state is Down, so the stream reads Stale, never
+    // Live beside it, since the failure's receipt.
+    let (provider, ctrl) = LiveProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let before_open = wall_now();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    // A fresh stream is Pending since it opened.
+    let snap = dm.snapshot().await.unwrap();
+    let opened_at = auth_snap(&snap, "AAPL").state_since;
+    assert_eq!(auth_snap(&snap, "AAPL").state, SubscriptionState::Pending);
+    assert!(opened_at >= before_open);
+
+    let mut stream = session.take_events().await.unwrap();
+    ctrl.push("AAPL", connected()).await;
+    ctrl.push_data("AAPL", trade("AAPL", 1, wall_now().0)).await;
+    drain_until_marker(&mut stream, 1).await;
+    let snap = dm.snapshot().await.unwrap();
+    let up_at = auth_snap(&snap, "AAPL").state_since;
+    assert!(up_at >= opened_at);
+    assert!(matches!(
+        auth_snap(&snap, "AAPL").state,
+        SubscriptionState::Up { .. }
+    ));
+    assert_eq!(health_of(&snap).streams[0].liveness, Liveness::Live);
+
+    let before = wall_now();
+    ctrl.push("AAPL", provider_error("refused")).await;
+    drain_until_state(&mut stream, |s| s == down_on(DisconnectCause::Error)).await;
+    let snap = dm.snapshot().await.unwrap();
+    let a = auth_snap(&snap, "AAPL");
+    assert!(matches!(a.connection, StreamConnection::Up { .. }));
+    let went_down = a.state_since;
+    assert!(went_down >= before && went_down > up_at);
+    assert_eq!(
+        health_of(&snap).streams[0].liveness,
+        Liveness::Stale { since: went_down }
+    );
+
+    // A later failure while still down keeps when the outage began.
+    ctrl.push(
+        "AAPL",
+        disconnected_with(DisconnectCause::Unauthenticated, "auth"),
+    )
+    .await;
+    drain_until_state(&mut stream, |s| {
+        s == down_on(DisconnectCause::Unauthenticated)
+    })
+    .await;
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(auth_snap(&snap, "AAPL").state_since, went_down);
+    assert_eq!(
+        health_of(&snap).streams[0].liveness,
+        Liveness::Stale { since: went_down }
+    );
+}
+
+fn health_of(snap: &datamancer::SystemSnapshot) -> HealthView {
+    HealthView::from_snapshot(snap, HealthView::DEFAULT_QUIET_AFTER_NS)
 }
 
 /// A provider whose live handle refuses every subscribe with `error()`, the
@@ -1279,8 +1377,7 @@ async fn snapshot_carries_stream_connection_evidence_and_active_subscriptions() 
     // The substream's own connection drops: Stale since the drop.
     let before_drop = wall_now();
     ctrl.push("AAPL", disconnected()).await;
-    ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
-    drain_until_marker(&mut stream, 3).await;
+    drain_until_state(&mut stream, |s| s == down_on(DisconnectCause::Error)).await;
     let snap = dm.snapshot().await.unwrap();
     let dropped = down_since(auth_snap(&snap, "AAPL").connection, DisconnectCause::Error);
     assert!(dropped >= before_drop);
@@ -1657,12 +1754,16 @@ async fn history_surface_story(
         "stamped before the snapshot"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown, "live has no evidence");
-    // The provider-wide detail still carries it, as before (both in the
-    // in-band `ProviderError` form: message only, no provider prefix).
+    // The provider-wide detail and its notice carry it too (message only, no
+    // provider prefix).
     assert_eq!(
         provider_snap(&snap, "fake").last_error.as_deref(),
         Some("HTTP 401 from the history endpoint")
     );
+    let notices = &provider_snap(&snap, "fake").notices;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].text, "HTTP 401 from the history endpoint");
+    assert!(notices[0].at >= *failed_at && notices[0].at <= snap.captured_at);
     assert_eq!(provider_snap(&snap, "fake").surfaces, s);
     let failed_at = *failed_at;
 
@@ -1670,12 +1771,16 @@ async fn history_surface_story(
     // fetches again rather than replaying.
     fail.store(false, Ordering::SeqCst);
     run_history(dm, p, 10_000).await;
-    let s = surfaces_of(&dm.snapshot().await.unwrap());
+    let snap = dm.snapshot().await.unwrap();
+    let s = surfaces_of(&snap);
     assert!(
         matches!(s.history, SurfaceOutcome::Ok { at, .. } if at >= failed_at),
         "{s:?}"
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown);
+    // The detail clears with the success; the notice keeps the past error.
+    assert_eq!(provider_snap(&snap, "fake").last_error, None);
+    assert_eq!(provider_snap(&snap, "fake").notices.len(), 1);
 }
 
 #[tokio::test]

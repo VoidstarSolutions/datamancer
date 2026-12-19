@@ -142,12 +142,11 @@ pub trait Client: Sized + Send {
     /// published.
     ///
     /// The terminal `SessionClosing` does NOT distinguish success from provider
-    /// failure: the iceoryx2 data plane suppresses connection controls and
-    /// every `ProviderError`, a failed fetch's own included, so one is delivered
-    /// as an empty or truncated stream ending in a clean `SessionClosing`.
-    /// Consult the diagnostics plane or daemon log to distinguish a failure
-    /// from a legitimately empty range; per-query error surfacing is a
-    /// follow-up.
+    /// failure: a provider's error, a failed fetch's own included, is a
+    /// notice of its health and never on the stream, so a failed fetch is
+    /// delivered as a `Gap` over what it did not confirm and a clean
+    /// `SessionClosing`. Consult the health view's provider `notices` (or the
+    /// daemon log) for the error; per-query error surfacing is a follow-up.
     type Query: Stream<Item = Result<MarketEvent, ClientError<Self::Error>>>
         + Send
         + Unpin

@@ -78,6 +78,10 @@ pub struct SystemSnapshot {
     pub captured_at: Timestamp,
     pub providers: Vec<ProviderSnapshot>,
     pub cache: CacheSnapshot,
+    /// The live sessions at assembly: each pair's current session, and any
+    /// session whose provider ended its subscription (reading
+    /// [`SubscriptionState::Ended`]) for as long as clients still hold it.
+    /// A pair may so appear twice, once ended and once afresh.
     pub authoritative_sessions: Vec<AuthoritativeSessionSnapshot>,
     pub client_sessions: Vec<ClientSessionSnapshot>,
 }
@@ -117,6 +121,8 @@ pub struct ProviderSnapshot {
     pub messages: u64,
     pub bytes: Option<u64>,
     pub gaps_emitted: u64,
+    /// The provider's last error, until a newer success on the surface it
+    /// came from clears it.
     pub last_error: Option<String>,
     /// Whether the provider is enabled (a daemon `Watch(None)` settings
     /// source parks a compiled-in provider disabled; `Static` embedder
@@ -125,15 +131,60 @@ pub struct ProviderSnapshot {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Live `(instrument, kind)` substreams currently requested from this
-    /// provider: its authoritative sessions in the registry at assembly. An
-    /// active count, unlike the `subscribes`/`unsubscribes` call counts. `0`
-    /// on frames that predate the field.
+    /// provider: its pairs' current authoritative sessions at assembly, not
+    /// one whose subscription the provider ended, even while clients hold
+    /// it. An active count, unlike the `subscribes`/`unsubscribes` call
+    /// counts. `0` on frames that predate the field.
     #[serde(default)]
     pub active_subscriptions: u32,
     /// The newest concluded attempt on each of this provider's surfaces;
     /// [`SurfaceOutcome::Unknown`] on frames that predate the field.
     #[serde(default)]
     pub surfaces: ProviderSurfaces,
+    /// The provider's recent errors, oldest first, at most
+    /// [`ProviderNotice::KEPT`]; none on frames that predate the field.
+    #[serde(default)]
+    pub notices: Vec<ProviderNotice>,
+}
+
+/// One error a provider reported, for a person to read: a venue's error, a
+/// refused subscribe, an auth rejection, a failed live open or history fetch.
+/// An error is reported here, never on a subscription's stream. A repeat of
+/// a kept notice's text folds into it, at the later of the two times and in
+/// that time's place, so one venue error that reached every subscription is
+/// one notice.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderNotice {
+    /// When the error was last reported (wall clock, observability only).
+    pub at: Timestamp,
+    /// The error's text. Free text, non-contractual.
+    pub text: String,
+}
+
+impl ProviderNotice {
+    /// How many notices a provider keeps: the newest, the oldest dropped
+    /// first.
+    pub const KEPT: usize = 16;
+
+    /// A notice of `text`, reported at `at`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_core::{ProviderNotice, Timestamp};
+    ///
+    /// let notice = ProviderNotice::new(Timestamp(5), "HTTP 403");
+    /// assert_eq!(notice.at, Timestamp(5));
+    /// assert_eq!(notice.text, "HTTP 403");
+    /// ```
+    #[must_use]
+    pub fn new(at: Timestamp, text: impl Into<String>) -> Self {
+        Self {
+            at,
+            text: text.into(),
+        }
+    }
 }
 
 /// Old-frame default for [`ProviderSnapshot::enabled`]: pre-cycle-4 frames
@@ -287,12 +338,24 @@ pub struct AuthoritativeSessionSnapshot {
     pub backfilling: bool,
     /// This substream's own upstream connection phase, from the in-band
     /// connect/disconnect controls it received. `Pending` on frames that
-    /// predate the field.
+    /// predate the field. It feeds the provider's [`ConnectionState`]; a
+    /// stream's health reads [`state`](Self::state) instead, since a provider
+    /// can refuse a subscription on a connection that stays up.
     #[serde(default)]
     pub connection: StreamConnection,
     /// The subscription's state as the session holds it, folded from what
     /// its provider sent, at receipt.
     pub state: SubscriptionState,
+    /// Since when the subscription has been in its current state: the
+    /// wall clock when the session opened, while it is still in its first
+    /// `Pending`; after that, the receipt (`rx_ts`) of the provider event
+    /// that moved it into the state it is in (went `Down`, came `Up`, went
+    /// back to `Pending` or `Ended`), or that turned a `Down`'s cause from a
+    /// deliberate disable (`Provider(Disabled)`) to a fault or back. Any
+    /// other change within a state (a new fault while `Down`, a new data
+    /// state while `Up`) keeps it, so while `Down` on a fault it is when the
+    /// outage began.
+    pub state_since: Timestamp,
 }
 
 /// One substream's upstream connection phase, judged from the provider's
@@ -414,6 +477,7 @@ impl ProviderSnapshot {
             enabled: true,
             active_subscriptions: 0,
             surfaces: ProviderSurfaces::default(),
+            notices: Vec::new(),
         }
     }
 
@@ -429,6 +493,13 @@ impl ProviderSnapshot {
     #[must_use]
     pub fn with_surfaces(mut self, surfaces: ProviderSurfaces) -> Self {
         self.surfaces = surfaces;
+        self
+    }
+
+    /// Set the provider's recent errors, oldest first.
+    #[must_use]
+    pub fn with_notices(mut self, notices: Vec<ProviderNotice>) -> Self {
+        self.notices = notices;
         self
     }
 
@@ -465,7 +536,9 @@ impl CacheSnapshot {
 }
 
 impl AuthoritativeSessionSnapshot {
-    /// Construct from required identity + refcount + gap count. The sampled
+    /// Construct from required identity + refcount + gap count and the
+    /// subscription's `state` with the time it began (`state_since`; see
+    /// [`state_since`](Self::state_since) for what the time means). The sampled
     /// `LiveStats` fields (`seq_position`, timestamps, `latency_ns`) default to
     /// `None`; set them with the `with_*` builders.
     #[must_use]
@@ -474,6 +547,8 @@ impl AuthoritativeSessionSnapshot {
         kind: EventKind,
         subscriber_refcount: u32,
         gap_count: u64,
+        state: SubscriptionState,
+        state_since: Timestamp,
     ) -> Self {
         Self {
             instrument,
@@ -488,14 +563,18 @@ impl AuthoritativeSessionSnapshot {
             last_gap_rx_ts: None,
             backfilling: false,
             connection: StreamConnection::Pending,
-            state: SubscriptionState::Pending,
+            state,
+            state_since,
         }
     }
 
-    /// Set the subscription's state.
+    /// Move the subscription's state and the time it has held it later: one
+    /// pair, set together (see [`state_since`](Self::state_since) for what the
+    /// time means). [`new`](Self::new) takes the first pair.
     #[must_use]
-    pub fn with_state(mut self, state: SubscriptionState) -> Self {
+    pub fn with_state(mut self, state: SubscriptionState, since: Timestamp) -> Self {
         self.state = state;
+        self.state_since = since;
         self
     }
 
@@ -579,7 +658,7 @@ impl ClientSessionSnapshot {
 mod tests {
     use super::{
         AuthoritativeSessionSnapshot, CacheSnapshot, ClientSessionId, ClientSessionSnapshot,
-        ConnectionState, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
+        ConnectionState, ProviderNotice, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
         StreamConnection, SubscriptionRef, SurfaceOutcome, SystemSnapshot,
     };
     use crate::{
@@ -598,7 +677,16 @@ mod tests {
     #[test]
     fn snapshot_enrichment_defaults_and_builders() {
         let inst = Instrument::from_static(ProviderId::from_static("p"), "AAPL");
-        let s = AuthoritativeSessionSnapshot::new(inst.clone(), EventKind::Trade, 1, 0);
+        let s = AuthoritativeSessionSnapshot::new(
+            inst.clone(),
+            EventKind::Trade,
+            1,
+            0,
+            SubscriptionState::Pending,
+            Timestamp(0),
+        );
+        assert_eq!(s.state, SubscriptionState::Pending);
+        assert_eq!(s.state_since, Timestamp(0));
         assert!(s.recent_gaps.is_empty());
         assert_eq!(s.last_gap_rx_ts, None);
         assert!(!s.backfilling);
@@ -612,6 +700,9 @@ mod tests {
         assert_eq!(s.recent_gaps, vec![span]);
         assert_eq!(s.last_gap_rx_ts, Some(Timestamp(3)));
         assert!(s.backfilling);
+        let s = s.with_state(SubscriptionState::Ended, Timestamp(5));
+        assert_eq!(s.state, SubscriptionState::Ended);
+        assert_eq!(s.state_since, Timestamp(5));
 
         let p = ProviderSnapshot::new(
             ProviderId::from_static("p"),
@@ -686,6 +777,7 @@ mod tests {
                     },
                     live: SurfaceOutcome::Ok { at: Timestamp(41) },
                 },
+                notices: vec![ProviderNotice::new(Timestamp(39), "boom")],
             }],
             cache: CacheSnapshot {
                 entries: vec![
@@ -725,6 +817,7 @@ mod tests {
                 state: SubscriptionState::Down {
                     cause: crate::DownCause::Provider(DisconnectCause::Unauthenticated),
                 },
+                state_since: Timestamp(11),
             }],
             client_sessions: vec![ClientSessionSnapshot {
                 id: ClientSessionId(42),
@@ -768,6 +861,7 @@ mod tests {
         assert!(p.enabled);
         // Likewise `surfaces`: absent means no evidence on either.
         assert_eq!(p.surfaces, ProviderSurfaces::default());
+        assert!(p.notices.is_empty());
     }
 
     #[test]
@@ -780,6 +874,8 @@ mod tests {
             EventKind::Trade,
             1,
             0,
+            SubscriptionState::Pending,
+            Timestamp(0),
         ))
         .unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();

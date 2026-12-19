@@ -2294,8 +2294,8 @@ where
                     }
                     ev = refused;
                 }
-                PublishOutcome::Failed { error, .. } => {
-                    tracing::warn!(%error, "sink failed; stopping pump");
+                PublishOutcome::Failed { cause, .. } => {
+                    tracing::warn!(%cause, "sink failed; stopping pump");
                     break 'events;
                 }
             }
@@ -2442,8 +2442,8 @@ async fn pump_query(
                 outcome = QueryOutcome::Rejected;
                 break;
             }
-            PublishOutcome::Failed { error, .. } => {
-                tracing::warn!(query, %error, "query sink failed; stopping pump");
+            PublishOutcome::Failed { cause, .. } => {
+                tracing::warn!(query, %cause, "query sink failed; stopping pump");
                 outcome = QueryOutcome::Failed;
                 break;
             }
@@ -3494,7 +3494,7 @@ mod tests {
             self.publishes.fetch_add(1, Ordering::SeqCst);
             datamancer::traits::PublishOutcome::Failed {
                 event: ev,
-                error: datamancer::Error::Io(std::io::Error::other("transport broke")),
+                cause: datamancer::traits::SinkFailure::Closed,
             }
         }
 

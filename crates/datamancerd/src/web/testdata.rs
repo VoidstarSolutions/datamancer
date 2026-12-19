@@ -6,8 +6,8 @@
 use datamancer::{
     Adjustment, AuthoritativeSessionSnapshot, BarInterval, CacheCatalogEntry, CacheSnapshot,
     ClientSessionId, ClientSessionSnapshot, ConnectionState, EventKind, GapSpan, Instrument,
-    ProviderId, ProviderSnapshot, ResumeBufferSnapshot, Seq, SubscriptionRef, SystemSnapshot,
-    Timestamp,
+    MarketDataState, ProviderId, ProviderSnapshot, ResumeBufferSnapshot, Seq, SubscriptionRef,
+    SubscriptionState, SystemSnapshot, Timestamp,
 };
 
 /// Two distinct instruments under one provider.
@@ -58,12 +58,30 @@ pub(crate) fn snapshot() -> SystemSnapshot {
     );
 
     let authoritative = vec![
-        AuthoritativeSessionSnapshot::new(aapl(), EventKind::Trade, 2, 0)
-            .with_seq_position(Some(Seq(7)))
-            .with_timestamps(Some(Timestamp(100)), Some(Timestamp(130))),
-        AuthoritativeSessionSnapshot::new(msft(), EventKind::Trade, 1, 0)
-            .with_seq_position(Some(Seq(12)))
-            .with_timestamps(Some(Timestamp(200)), Some(Timestamp(205))),
+        AuthoritativeSessionSnapshot::new(
+            aapl(),
+            EventKind::Trade,
+            2,
+            0,
+            SubscriptionState::Up {
+                data: MarketDataState::Realtime,
+            },
+            Timestamp(90),
+        )
+        .with_seq_position(Some(Seq(7)))
+        .with_timestamps(Some(Timestamp(100)), Some(Timestamp(130))),
+        AuthoritativeSessionSnapshot::new(
+            msft(),
+            EventKind::Trade,
+            1,
+            0,
+            SubscriptionState::Up {
+                data: MarketDataState::Realtime,
+            },
+            Timestamp(190),
+        )
+        .with_seq_position(Some(Seq(12)))
+        .with_timestamps(Some(Timestamp(200)), Some(Timestamp(205))),
     ];
 
     let clients = vec![ClientSessionSnapshot::new(

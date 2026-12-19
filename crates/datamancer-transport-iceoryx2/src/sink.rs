@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult};
+use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult, SinkFailure};
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::prelude::{BackpressureStrategy, Node, ipc_threadsafe};
 use iceoryx2::service::port_factory::{PortFactory as _, publish_subscribe::PortFactory};
@@ -236,9 +236,8 @@ impl Iceoryx2DataSink {
     }
 
     /// Convert to POD (interning + announce-if-new), then publish on the data
-    /// plane. Returns `Ok(true)` if delivered or deliberately suppressed (a
-    /// connection-scoped control), `Ok(false)` if no subscriber received it
-    /// (the caller keeps it, to send again).
+    /// plane. Returns `Ok(true)` if delivered, `Ok(false)` if no subscriber
+    /// received it (the caller keeps it, to send again).
     ///
     /// While a subscriber is connected and refuses the sample because its
     /// queue is full, the same sample is sent again after a sleep that starts
@@ -259,19 +258,11 @@ impl Iceoryx2DataSink {
         let (pod, pending_announcement) = {
             let mut state = self.state.lock().expect("sink state poisoned");
             let Some(pod) = to_pod(ev, &mut state.table) else {
-                // `to_pod` returns `None` for two reasons, which must not be
-                // conflated. A `Control` is *intentional* suppression
-                // (connection-scoped controls ride the diagnostics plane) —
-                // legitimately "delivered". Any non-`Control` `None` is an
-                // unknown future `MarketEvent` data variant this transport build
-                // cannot encode (`control_to_pod` is exhaustive, so a Control is
-                // never the unknown case); surface it rather than silently
-                // acking it as delivered. (It becomes `Failed` upstream; a
-                // build whose core outpaces its transport is the signal to
-                // update this crate.)
-                if matches!(ev, MarketEvent::Control(_)) {
-                    return Ok(true);
-                }
+                // Every control encodes, so `None` is an unknown future
+                // `MarketEvent` data variant this transport build cannot
+                // encode: surface it rather than acking it as delivered. (It
+                // becomes `Failed` upstream; a build whose core outpaces its
+                // transport is the signal to update this crate.)
                 return Err(TransportError::Unsupported(format!(
                     "MarketEvent variant not encodable by this transport build: {ev:?}"
                 )));
@@ -357,6 +348,18 @@ impl Iceoryx2DataSink {
     }
 }
 
+/// The [`SinkFailure`] a transport error amounts to.
+fn sink_failure(e: &TransportError) -> SinkFailure {
+    match e {
+        TransportError::Unsupported(detail) => SinkFailure::Unsupported {
+            detail: detail.clone(),
+        },
+        other => SinkFailure::Send {
+            detail: other.to_string(),
+        },
+    }
+}
+
 #[async_trait]
 impl EventSink for Iceoryx2DataSink {
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
@@ -365,7 +368,7 @@ impl EventSink for Iceoryx2DataSink {
             Ok(false) => PublishOutcome::Rejected(ev),
             Err(e) => PublishOutcome::Failed {
                 event: ev,
-                error: e.into(),
+                cause: sink_failure(&e),
             },
         }
     }
@@ -376,7 +379,7 @@ impl EventSink for Iceoryx2DataSink {
             Ok(false) => PublishOutcome::Rejected(ev.clone()),
             Err(e) => PublishOutcome::Failed {
                 event: ev.clone(),
-                error: e.into(),
+                cause: sink_failure(&e),
             },
         }
     }
@@ -401,9 +404,24 @@ mod tests {
     };
     use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
-    use super::Iceoryx2DataSink;
+    use super::{Iceoryx2DataSink, sink_failure};
     use crate::symbol_table::{SymbolAnnouncement, SymbolDecodeError, SymbolId};
     use crate::{DataServiceName, DataSubscriber, Polled, ServicePrefix, TransportError};
+
+    #[test]
+    fn a_transport_error_maps_to_its_sink_failure() {
+        use datamancer_core::SinkFailure;
+        assert_eq!(
+            sink_failure(&TransportError::Unsupported("new variant".into())),
+            SinkFailure::Unsupported {
+                detail: "new variant".into()
+            }
+        );
+        assert!(matches!(
+            sink_failure(&TransportError::Send("boom".into())),
+            SinkFailure::Send { .. }
+        ));
+    }
 
     /// The `seq` of each trade one poll of an open service returned.
     fn trade_seqs(subscriber: &mut DataSubscriber) -> Vec<u64> {

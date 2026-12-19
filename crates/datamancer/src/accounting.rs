@@ -9,7 +9,8 @@
 //!   `Datamancer`/controller holds the handle directly.
 //! - **The single-flight re-tile**: a coalesced (deduplicated) historical fetch.
 //! - **The stream (`forward`)**: live-data throughput and the connection /
-//!   reconnect / gap / error state derived from in-band `Control` events.
+//!   reconnect / gap state, and the provider's errors (its last error and its
+//!   notices), folded from what the provider sends at receipt.
 //!
 //! Byte throughput and rate-limit hits are invisible at all three points (they
 //! live inside the provider's monomorphic loop), so they are folded in from
@@ -20,11 +21,12 @@
 //! snapshot is diagnostic, and determinism is per pair, so a few-nanosecond
 //! skew across counters is acceptable.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datamancer_core::{
     ConnectionState, Control, ControlKind, DisconnectCause, Error, MarketEvent, ProviderEvent,
-    ProviderSurfaces, StreamConnection, SurfaceOutcome, Timestamp,
+    ProviderNotice, ProviderSurfaces, StreamConnection, Surface, SurfaceOutcome, Timestamp,
 };
 
 use crate::client_session::ConnectionChange;
@@ -47,13 +49,13 @@ pub(crate) struct ProviderAccounting {
     /// them. This flag only decides how a provider with no active substream
     /// reads (`Disconnected`, not `Unknown`).
     ever_connected: std::sync::atomic::AtomicBool,
-    /// Last `ProviderError` message, behind a mutex (cold, set rarely).
-    last_error: std::sync::Mutex<Option<String>>,
+    /// The provider's errors and its surfaces' outcomes, behind one mutex
+    /// (cold, set rarely) so one read sees them together.
+    outcomes: std::sync::Mutex<Outcomes>,
     /// Set when a disconnect carried `DisconnectCause::Unauthenticated`;
     /// cleared on the next successful connect. Sticky so a provider whose last
     /// substream has gone keeps reporting the rejection.
     auth_failed: std::sync::atomic::AtomicBool,
-    surfaces: std::sync::Mutex<ProviderSurfaces>,
 }
 
 impl Default for ProviderAccounting {
@@ -68,9 +70,8 @@ impl Default for ProviderAccounting {
             messages: AtomicU64::new(0),
             gaps_emitted: AtomicU64::new(0),
             ever_connected: std::sync::atomic::AtomicBool::new(false),
-            last_error: std::sync::Mutex::new(None),
+            outcomes: std::sync::Mutex::new(Outcomes::default()),
             auth_failed: std::sync::atomic::AtomicBool::new(false),
-            surfaces: std::sync::Mutex::new(ProviderSurfaces::default()),
         }
     }
 }
@@ -156,14 +157,14 @@ impl ProviderAccounting {
             ProviderEvent::Disconnected { reason, cause } => {
                 if *cause == DisconnectCause::Unauthenticated {
                     self.auth_failed.store(true, Ordering::Relaxed);
-                    self.record_error(reason);
+                    self.record_error(Surface::Live, at, reason);
                 }
                 if *cause != DisconnectCause::Disabled {
                     self.record_live_outcome(SurfaceOutcome::failing(at, reason.clone()));
                 }
             }
             ProviderEvent::Error { message } | ProviderEvent::SubscribeFailed { message } => {
-                self.record_error(message);
+                self.record_error(Surface::Live, at, message);
             }
             ProviderEvent::Data(_)
             | ProviderEvent::Subscription { .. }
@@ -173,22 +174,29 @@ impl ProviderAccounting {
     }
 
     pub(crate) fn record_history_outcome(&self, outcome: SurfaceOutcome) {
-        if let Ok(mut surfaces) = self.surfaces.lock() {
-            replace_unless_older(&mut surfaces.history, outcome);
-        }
+        self.record_outcome(Surface::History, outcome);
     }
 
     pub(crate) fn record_live_outcome(&self, outcome: SurfaceOutcome) {
-        if let Ok(mut surfaces) = self.surfaces.lock() {
-            replace_unless_older(&mut surfaces.live, outcome);
+        self.record_outcome(Surface::Live, outcome);
+    }
+
+    /// Record `outcome` on `surface`; a success hides the last error when it
+    /// came from that surface no later than the success.
+    fn record_outcome(&self, surface: Surface, outcome: SurfaceOutcome) {
+        if let Ok(mut outcomes) = self.outcomes.lock() {
+            outcomes.record_outcome(surface, outcome);
         }
     }
 
-    /// Record the provider's last error text (a `ProviderError`, an auth
-    /// rejection's reason, or a failed fetch the controller surfaced itself).
-    pub(crate) fn record_error(&self, message: &str) {
-        if let Ok(mut slot) = self.last_error.lock() {
-            *slot = Some(message.to_string());
+    /// Record an error on `surface` at `at`: the provider's last error unless
+    /// a newer error or a newer success on `surface` is already recorded, and
+    /// a notice placed by `at`. A venue error, a refused subscribe, an auth
+    /// rejection and a failed live open are the live surface's; a failed
+    /// history fetch is the history surface's.
+    pub(crate) fn record_error(&self, surface: Surface, at: Timestamp, message: &str) {
+        if let Ok(mut outcomes) = self.outcomes.lock() {
+            outcomes.record_error(surface, at, message);
         }
     }
 
@@ -206,9 +214,112 @@ impl ProviderAccounting {
             _ => {}
         }
         let message = error.to_string();
-        self.record_error(&message);
+        self.record_error(Surface::Live, at, &message);
         self.record_live_outcome(SurfaceOutcome::failing(at, message));
     }
+}
+
+/// A provider's errors and its surfaces' outcomes: the newest error, the
+/// newest success on each surface, each surface's newest outcome, and the
+/// newest [`ProviderNotice::KEPT`] notices, oldest first. A provider's
+/// sessions record at their own pace, so an error or an outcome can arrive
+/// after a newer one: each is placed by time, not by arrival.
+#[derive(Debug, Default)]
+struct Outcomes {
+    /// The newest error recorded; the last error unless a success on its
+    /// surface at or after it is recorded ([`Self::last_error`]).
+    newest_error: Option<NewestError>,
+    /// The time of the newest success on the history surface.
+    history_ok: Option<Timestamp>,
+    /// The time of the newest success on the live surface.
+    live_ok: Option<Timestamp>,
+    surfaces: ProviderSurfaces,
+    notices: VecDeque<ProviderNotice>,
+}
+
+/// The provider's newest error, with the surface it came from and when.
+#[derive(Debug)]
+struct NewestError {
+    surface: Surface,
+    at: Timestamp,
+    text: String,
+}
+
+impl Outcomes {
+    fn newest_success(&self, surface: Surface) -> Option<Timestamp> {
+        match surface {
+            Surface::History => self.history_ok,
+            Surface::Live => self.live_ok,
+        }
+    }
+
+    /// Record `outcome` on `surface`: a success is its surface's newest
+    /// success unless a newer one is recorded, and the outcome is the
+    /// surface's unless it is older than the one held.
+    fn record_outcome(&mut self, surface: Surface, outcome: SurfaceOutcome) {
+        let (newest_success, held) = match surface {
+            Surface::History => (&mut self.history_ok, &mut self.surfaces.history),
+            Surface::Live => (&mut self.live_ok, &mut self.surfaces.live),
+        };
+        if let SurfaceOutcome::Ok { at, .. } = outcome {
+            *newest_success = (*newest_success).max(Some(at));
+        }
+        replace_unless_older(held, outcome);
+    }
+
+    /// Record `text` on `surface` at `at`. It is the newest error unless an
+    /// error newer than it is already recorded. Its notice goes in by time;
+    /// a notice of a kept notice's text folds into it, at the later of the
+    /// two times and in that time's place, so the copies of one venue
+    /// error, which every subscription's session records at its own pace,
+    /// are one notice however they interleave with another error's copies.
+    fn record_error(&mut self, surface: Surface, at: Timestamp, text: &str) {
+        if self
+            .newest_error
+            .as_ref()
+            .is_none_or(|newest| newest.at <= at)
+        {
+            self.newest_error = Some(NewestError {
+                surface,
+                at,
+                text: text.to_string(),
+            });
+        }
+        let kept = self.notices.iter().position(|kept| kept.text == text);
+        let notice = match kept.and_then(|i| self.notices.remove(i)) {
+            Some(mut notice) => {
+                notice.at = notice.at.max(at);
+                notice
+            }
+            None => ProviderNotice::new(at, text),
+        };
+        let place = self.notices.partition_point(|kept| kept.at <= notice.at);
+        self.notices.insert(place, notice);
+        if self.notices.len() > ProviderNotice::KEPT {
+            self.notices.pop_front();
+        }
+    }
+
+    /// The provider's last error: the newest error, unless a success on its
+    /// surface at or after it is recorded.
+    fn last_error(&self) -> Option<String> {
+        self.newest_error
+            .as_ref()
+            .filter(|newest| {
+                self.newest_success(newest.surface)
+                    .is_none_or(|ok| ok < newest.at)
+            })
+            .map(|newest| newest.text.clone())
+    }
+}
+
+/// A provider's last error, its surfaces and its notices, read together.
+#[derive(Debug, Default)]
+pub(crate) struct ErrorsAndSurfaces {
+    pub(crate) last_error: Option<String>,
+    pub(crate) surfaces: ProviderSurfaces,
+    /// The recent notices, oldest first.
+    pub(crate) notices: Vec<ProviderNotice>,
 }
 
 /// A provider's sessions fold its controls at their own pace, so an outcome
@@ -298,12 +409,32 @@ impl ProviderAccounting {
         }
     }
 
-    pub(crate) fn last_error(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|s| s.clone())
+    /// The provider's last error, its surfaces and its notices, read under
+    /// one lock so they never disagree within one snapshot.
+    pub(crate) fn errors_and_surfaces(&self) -> ErrorsAndSurfaces {
+        self.outcomes
+            .lock()
+            .map(|o| ErrorsAndSurfaces {
+                last_error: o.last_error(),
+                surfaces: o.surfaces.clone(),
+                notices: o.notices.iter().cloned().collect(),
+            })
+            .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.errors_and_surfaces().last_error
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notices(&self) -> Vec<ProviderNotice> {
+        self.errors_and_surfaces().notices
+    }
+
+    #[cfg(test)]
     pub(crate) fn surfaces(&self) -> ProviderSurfaces {
-        self.surfaces.lock().map(|s| s.clone()).unwrap_or_default()
+        self.errors_and_surfaces().surfaces
     }
 }
 
@@ -312,8 +443,8 @@ mod tests {
     use super::{ConnectionChange, ProviderAccounting};
     use datamancer_core::{
         ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument, MarketEvent,
-        Price, ProviderEvent, ProviderId, ProviderSurfaces, Seq, StreamConnection, SurfaceOutcome,
-        Timestamp, Trade,
+        Price, ProviderEvent, ProviderId, ProviderNotice, ProviderSurfaces, Seq, StreamConnection,
+        Surface, SurfaceOutcome, Timestamp, Trade,
     };
 
     fn trade() -> MarketEvent {
@@ -600,5 +731,236 @@ mod tests {
             Timestamp(1),
         );
         assert_eq!(a.last_error(), Some("boom".to_string()));
+    }
+
+    fn venue_error(message: &str) -> ProviderEvent {
+        ProviderEvent::Error {
+            message: message.to_string(),
+        }
+    }
+
+    fn texts(a: &ProviderAccounting) -> Vec<(i64, String)> {
+        a.notices().into_iter().map(|n| (n.at.0, n.text)).collect()
+    }
+
+    #[test]
+    fn a_providers_error_is_a_notice_with_its_time() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &venue_error("HTTP 403"),
+            ConnectionChange::None,
+            Timestamp(7),
+        );
+        assert_eq!(
+            a.notices(),
+            vec![ProviderNotice::new(Timestamp(7), "HTTP 403")]
+        );
+        assert_eq!(a.last_error(), Some("HTTP 403".to_string()));
+    }
+
+    #[test]
+    fn notices_keep_the_newest_sixteen() {
+        assert_eq!(ProviderNotice::KEPT, 16);
+        let a = ProviderAccounting::default();
+        for i in 0..20 {
+            a.record_error(Surface::Live, Timestamp(i), &format!("error {i}"));
+        }
+        let kept: Vec<(i64, String)> = (4..20).map(|i| (i, format!("error {i}"))).collect();
+        assert_eq!(texts(&a), kept, "the oldest go first");
+    }
+
+    /// A venue error reaches every subscription's sink, and each session
+    /// records its copy: the copies are one notice, at the newest copy's
+    /// time. A real repeat folds the same way, an older notice's included,
+    /// and the folded notice becomes the newest.
+    #[test]
+    fn a_repeat_of_a_kept_notice_folds_into_it() {
+        let a = ProviderAccounting::default();
+        for (at, text) in [
+            (5, "HTTP 403"),
+            (6, "HTTP 403"),
+            (7, "other"),
+            (8, "HTTP 403"),
+        ] {
+            a.record_provider_control(&venue_error(text), ConnectionChange::None, Timestamp(at));
+        }
+        assert_eq!(
+            texts(&a),
+            vec![(7, "other".to_string()), (8, "HTTP 403".to_string())]
+        );
+    }
+
+    /// Two sessions each record copies of two venue errors, A then B, at
+    /// their own pace, so the copies interleave: they are still two notices.
+    #[test]
+    fn interleaved_copies_of_two_venue_errors_are_two_notices() {
+        let a = ProviderAccounting::default();
+        for (at, text) in [(5, "A"), (6, "B"), (7, "A"), (8, "B")] {
+            a.record_provider_control(&venue_error(text), ConnectionChange::None, Timestamp(at));
+        }
+        assert_eq!(texts(&a), vec![(7, "A".to_string()), (8, "B".to_string())]);
+    }
+
+    /// After a recovery the detail no longer shows a past error; the notice
+    /// keeps it, with when it happened.
+    #[test]
+    fn a_newer_success_on_its_surface_clears_the_detail() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &ProviderEvent::SubscribeFailed {
+                message: "refused".to_string(),
+            },
+            ConnectionChange::None,
+            Timestamp(5),
+        );
+        a.record_history_outcome(ok(9));
+        assert_eq!(a.last_error(), Some("refused".to_string()), "other surface");
+        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(4));
+        assert_eq!(a.last_error(), Some("refused".to_string()), "older success");
+        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(6));
+        assert_eq!(a.last_error(), None, "a connect after it");
+        assert_eq!(texts(&a), vec![(5, "refused".to_string())]);
+
+        a.record_error(Surface::History, Timestamp(10), "HTTP 401");
+        a.record_live_outcome(ok(11));
+        assert_eq!(
+            a.last_error(),
+            Some("HTTP 401".to_string()),
+            "other surface"
+        );
+        a.record_history_outcome(ok(12));
+        assert_eq!(a.last_error(), None, "a fetch after it");
+    }
+
+    /// A rejection is recovered from by the next connect (the auth flag and
+    /// the detail both clear), and a failed open by the next connect too.
+    #[test]
+    fn a_connect_after_a_rejection_or_failed_open_clears_the_detail() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &disconnected("auth rejected", DisconnectCause::Unauthenticated),
+            ConnectionChange::Disconnected,
+            Timestamp(1),
+        );
+        a.record_provider_control(
+            &connected(),
+            ConnectionChange::Connected { reconnect: true },
+            Timestamp(2),
+        );
+        assert_eq!(a.last_error(), None);
+        a.record_open_failure(
+            &datamancer_core::Error::Provider {
+                provider: ProviderId::from_static("p"),
+                message: "HTTP 500".to_string(),
+            },
+            Timestamp(3),
+        );
+        assert!(a.last_error().is_some());
+        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(4));
+        assert_eq!(a.last_error(), None);
+        assert_eq!(a.notices().len(), 2);
+    }
+
+    /// Two sessions of one provider record at their own pace: one's history
+    /// fetch fails and is recorded at 5, another's succeeds at 6, and the
+    /// success reaches the accounting first. The success is newer than the
+    /// error on the error's own surface, so the detail must not show it.
+    #[test]
+    fn an_error_older_than_a_success_already_recorded_on_its_surface_is_not_the_detail() {
+        let a = ProviderAccounting::default();
+        a.record_history_outcome(ok(6));
+        a.record_history_outcome(SurfaceOutcome::failing(
+            Timestamp(5),
+            "HTTP 500".to_string(),
+        ));
+        a.record_error(Surface::History, Timestamp(5), "HTTP 500");
+        assert!(
+            matches!(a.surfaces().history, SurfaceOutcome::Ok { .. }),
+            "the newer success stays the history surface's outcome"
+        );
+        assert_eq!(
+            a.last_error(),
+            None,
+            "a success at 6 on the history surface is newer than the error at 5"
+        );
+    }
+
+    /// Two sessions record their errors at their own pace: B received at 8
+    /// reaches the accounting before A received at 7. The notices are still
+    /// oldest first, and the last error is the newer one.
+    #[test]
+    fn errors_recorded_out_of_order_keep_the_notices_oldest_first() {
+        let a = ProviderAccounting::default();
+        a.record_error(Surface::Live, Timestamp(8), "B");
+        a.record_error(Surface::Live, Timestamp(7), "A");
+        assert_eq!(
+            texts(&a),
+            vec![(7, "A".to_string()), (8, "B".to_string())],
+            "notices are oldest first"
+        );
+        assert_eq!(a.last_error(), Some("B".to_string()), "the last error is B");
+    }
+
+    /// One snapshot reads the provider's `last_error`, `surfaces` and
+    /// `notices` in one call, as `Datamancer::snapshot` does. Its `last_error`
+    /// is never an error that a success shown on its surface in the same
+    /// snapshot is newer than, and never older than an uncleared error its
+    /// notices show.
+    #[test]
+    fn one_snapshot_never_shows_a_cleared_error_as_the_detail() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let a = Arc::new(ProviderAccounting::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (a, done) = (a.clone(), done.clone());
+            std::thread::spawn(move || {
+                for i in 0..200_000_i64 {
+                    a.record_error(Surface::Live, Timestamp(2 * i), &format!("e{}", 2 * i));
+                    a.record_live_outcome(SurfaceOutcome::ok(Timestamp(2 * i + 1)));
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut beside_ok = Vec::new();
+        let mut behind = Vec::new();
+        while !done.load(Ordering::SeqCst) {
+            let super::ErrorsAndSurfaces {
+                last_error: detail,
+                surfaces,
+                notices,
+            } = a.errors_and_surfaces();
+            let detail_at = detail
+                .as_deref()
+                .map(|d| d.trim_start_matches('e').parse::<i64>().unwrap());
+            if let (Some(err_at), SurfaceOutcome::Ok { at, .. }) = (detail_at, &surfaces.live)
+                && at.0 >= err_at
+            {
+                beside_ok.push(format!("detail e{err_at} beside live Ok at {}", at.0));
+            }
+            let newest_notice = notices.last().map(|n| n.at.0);
+            let live_ok = match &surfaces.live {
+                SurfaceOutcome::Ok { at, .. } => Some(at.0),
+                _ => None,
+            };
+            if let Some(n) = newest_notice
+                && live_ok.is_none_or(|ok| ok < n)
+                && detail_at != Some(n)
+            {
+                behind.push(format!(
+                    "detail {detail:?} while notice e{n} is uncleared (live {live_ok:?})"
+                ));
+            }
+        }
+        writer.join().unwrap();
+        assert!(
+            beside_ok.is_empty() && behind.is_empty(),
+            "{} beside a newer Ok (first {:?}); {} behind an uncleared notice (first {:?})",
+            beside_ok.len(),
+            beside_ok.first(),
+            behind.len(),
+            behind.first()
+        );
     }
 }

@@ -33,10 +33,9 @@ pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use decimal::ParseDecimalError;
 pub use error::{CloseError, Error, Result, StartError, SubscribeError};
 pub use event::{
-    Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, ErrorOrigin, EventKind,
-    FanoutId, GapSpan, MarketDataState, MarketEvent, Quote, Seq, SubscriptionRef,
-    SubscriptionState, Surface, Timestamp, Trade, UnknownBarInterval, UnknownEventKind,
-    UnknownSurface,
+    Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan,
+    MarketDataState, MarketEvent, Quote, Seq, SubscriptionRef, SubscriptionState, Surface,
+    Timestamp, Trade, UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ModeFrom, ProviderHealth, ProviderState,
@@ -52,13 +51,13 @@ pub use provider_event::{ProviderBar, ProviderData, ProviderEvent, ProviderQuote
 pub use quantity::Quantity;
 pub use snapshot::{
     AuthoritativeSessionSnapshot, CacheSnapshot, ClientSessionId, ClientSessionSnapshot,
-    ConnectionState, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot, StreamConnection,
-    SurfaceOutcome, SystemSnapshot,
+    ConnectionState, ProviderNotice, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
+    StreamConnection, SurfaceOutcome, SystemSnapshot,
 };
 pub use subscription::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use traits::{
     CacheCatalogEntry, CacheCoverage, CacheKey, EventSink, HistoricalCache, HistoryRequest,
     LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome, ReplayRequest,
-    ReplaySource, TapLog,
+    ReplaySource, SinkFailure, TapLog,
 };
 pub use wire::{ControlTag, StateCode};

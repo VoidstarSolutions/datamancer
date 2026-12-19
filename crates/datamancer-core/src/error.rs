@@ -63,10 +63,8 @@ pub enum Error {
         kind: crate::EventKind,
     },
     /// The pair's shared session tore down each time this subscribe went to
-    /// join it, or the session behind a subscription the client held has
-    /// ended and the client's stream has not yet delivered its end. Nothing
-    /// was subscribed and the client's own session is unaffected; the same
-    /// subscribe can be retried.
+    /// join it. Nothing was subscribed and the client's own session is unaffected;
+    /// the same subscribe can be retried.
     #[error("the shared session for {kind} on {instrument} has closed")]
     PairClosed {
         /// The instrument of the pair asked for.
@@ -126,9 +124,9 @@ pub enum Error {
     /// refusal from a fault reports the refusal as
     /// [`ProviderRefused`](Self::ProviderRefused); one that cannot reports
     /// both as this, so a retry should be bounded. The embedded message is
-    /// provider-defined; structured provider errors should
-    /// arrive as in-band [`ControlKind::ProviderError`](crate::ControlKind)
-    /// entries instead.
+    /// provider-defined; an error a live provider reports on its own is a
+    /// [`ProviderNotice`](crate::ProviderNotice) of the provider's health
+    /// instead.
     #[error("provider {provider}: {message}")]
     Provider {
         /// The provider id.

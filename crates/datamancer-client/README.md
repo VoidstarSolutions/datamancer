@@ -310,10 +310,14 @@ wall-clock observability, never engine-decision inputs. It judges
 health on evidence, not silence: a provider enabled with nothing requested is
 `Idle` (not an error), except that a known fault — `Unauthenticated` — wins
 over it, because the next request would hit it too; `Connecting` means a
-requested substream has not connected yet; a stream is `Stale` only on its
-own fault evidence (its substream is down on a disconnect that is not a
-deliberate disable), with `since` set to when that disconnect arrived —
-provider errors are connection-scoped and show on the provider's `detail`; a
+requested substream has not connected yet; a stream's liveness is judged
+from its subscription's `state` — `Live` and `Gapped` only while it is `Up`,
+`Stale` only while it is `Down` on a fault (any cause but a deliberate
+disable), with `since` set to when it went down; a disabled or `ended`
+stream reads `Quiet` or `AwaitingData`, and a `pending` one `AwaitingData` —
+a provider's errors show on its `detail` (the last one) and `notices` (the
+recent ones, at most 16, oldest dropped first, a repeat folded into the
+newest), never on a stream; a
 subscribed stream with no first event yet is `AwaitingData`; a healthy stream
 with nothing arriving past the threshold is `Quiet`. Each stream also carries
 `state`, its subscription's `SubscriptionState` as the daemon holds it, in the

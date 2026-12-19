@@ -101,14 +101,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             entry.quote_ts = Some(q.source_ts);
                         }
                         MarketEvent::Control(c) => {
-                            // Surface provider-level state changes to stderr so the
+                            // Surface subscription state changes to stderr so the
                             // table itself stays clean; useful when debugging with
-                            // `RUST_LOG=…` since the table redraws over stdout.
-                            if let ControlKind::ProviderError {
-                                provider, message, ..
+                            // `RUST_LOG=…` since the table redraws over stdout. A
+                            // provider's errors are its health's notices.
+                            if let ControlKind::Stream {
+                                subscription,
+                                state,
                             } = &c.kind
                             {
-                                eprintln!("provider {provider} error: {message}");
+                                eprintln!(
+                                    "{} {:?}: {state:?}",
+                                    subscription.instrument.symbol(),
+                                    subscription.kind
+                                );
                             }
                         }
                         _ => {}

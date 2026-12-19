@@ -419,17 +419,18 @@ async fn failed_gap_fetch_claims_only_prefix_emits_gap_and_re_request_resumes() 
     let (bars, gaps) = drain(&session).await;
     // Only 100 and 200 were forwarded before the failure at 300.
     assert_eq!(bars.iter().map(|b| b.0).collect::<Vec<_>>(), vec![100, 200]);
-    // A Gap was emitted for the unfetched remainder [201, 1000).
-    assert_eq!(gaps, vec![(201, 1000)]);
+    // A Gap was emitted for the unconfirmed remainder [200, 1000): the
+    // failure may have cut the last instant received short.
+    assert_eq!(gaps, vec![(200, 1000)]);
     assert_eq!(*fetched1.lock().unwrap(), vec![(0, 1000)]);
-    // Coverage claims only the confirmed prefix [0, 201).
+    // Coverage claims only the confirmed prefix [0, 200).
     let remaining = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
         remaining
             .iter()
             .map(|g| (g.from_source_ts.0, g.to_source_ts.0))
             .collect::<Vec<_>>(),
-        vec![(201, 1000)]
+        vec![(200, 1000)]
     );
     drop(session);
 
@@ -460,14 +461,27 @@ async fn failed_gap_fetch_claims_only_prefix_emits_gap_and_re_request_resumes() 
     );
     assert!(gaps2.is_empty());
     // Provider only asked for the previously-missing span.
-    assert_eq!(*fetched2.lock().unwrap(), vec![(201, 1000)]);
+    assert_eq!(*fetched2.lock().unwrap(), vec![(200, 1000)]);
+}
+
+/// The fake provider `id`'s notices, as their texts.
+async fn notices(dm: &Datamancer, id: &str) -> Vec<String> {
+    dm.snapshot()
+        .await
+        .unwrap()
+        .providers
+        .into_iter()
+        .filter(|p| p.provider.as_str() == id)
+        .flat_map(|p| p.notices.into_iter().map(|n| n.text))
+        .collect()
 }
 
 #[tokio::test]
-async fn failed_gap_fetch_emits_provider_error_control() {
-    // The Gap control records *coverage*; a failed fetch must additionally
-    // surface its *cause* as a ProviderError so a consumer can tell a failed
-    // fetch from a legitimately empty range. (The Gap-only assertions live in
+async fn failed_gap_fetch_is_a_notice_of_its_provider() {
+    // The Gap control records *coverage*; a failed fetch's *cause* is the
+    // provider's notice, so its health tells a failed fetch from a
+    // legitimately empty range, and the stream carries no error. (The
+    // Gap-only assertions live in
     // `failed_gap_fetch_claims_only_prefix_emits_gap_and_re_request_resumes`.)
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     let data = vec![bar(100, 1.0), bar(200, 2.0), bar(300, 3.0)];
@@ -493,20 +507,17 @@ async fn failed_gap_fetch_emits_provider_error_control() {
         .unwrap();
 
     let mut stream = session.take_events().await.unwrap();
-    let mut provider_errors = Vec::new();
     while let Some(ev) = stream.next().await {
-        if let MarketEvent::Control(c) = ev {
-            match c.kind {
-                ControlKind::ProviderError { message, .. } => provider_errors.push(message),
-                ControlKind::SessionClosing => break,
-                _ => {}
-            }
+        if let MarketEvent::Control(c) = ev
+            && matches!(c.kind, ControlKind::SessionClosing)
+        {
+            break;
         }
     }
     assert_eq!(
-        provider_errors,
-        vec!["synthetic mid-fetch failure".to_string()],
-        "a failed gap fetch must emit exactly one ProviderError control"
+        notices(&dm, "rec").await,
+        ["synthetic mid-fetch failure"],
+        "a failed gap fetch is exactly one notice"
     );
 }
 
@@ -567,17 +578,14 @@ async fn disabled_provider_reports_an_uncached_range_as_a_failed_fetch() {
         .expect("the open is not refused");
 
     let mut stream = session.take_events().await.unwrap();
-    let mut provider_errors = Vec::new();
     while let Some(ev) = stream.next().await {
-        if let MarketEvent::Control(c) = ev {
-            match c.kind {
-                ControlKind::ProviderError { message, .. } => provider_errors.push(message),
-                ControlKind::SessionClosing => break,
-                _ => {}
-            }
+        if let MarketEvent::Control(c) = ev
+            && matches!(c.kind, ControlKind::SessionClosing)
+        {
+            break;
         }
     }
-    assert_eq!(provider_errors, vec!["provider disabled".to_string()]);
+    assert_eq!(notices(&dm, "rec").await, ["provider disabled"]);
     assert!(fetched.lock().unwrap().is_empty());
 }
 
@@ -679,7 +687,6 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
 
     let mut stream = session.take_events().await.unwrap();
     let mut seen = Vec::new();
-    let mut provider_errors = 0;
     while let Some(ev) = stream.next().await {
         match ev {
             MarketEvent::Bar(b) => seen.push(format!("bar {}", b.source_ts.0)),
@@ -690,7 +697,6 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
                     "gap {}..{}",
                     span.from_source_ts.0, span.to_source_ts.0
                 )),
-                ControlKind::ProviderError { .. } => provider_errors += 1,
                 ControlKind::SessionClosing => break,
                 _ => {}
             },
@@ -698,7 +704,7 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
         }
     }
     assert_eq!(seen, vec!["gap 0..200", "bar 300", "gap 400..1000"]);
-    assert_eq!(provider_errors, 1);
+    assert_eq!(notices(&dm, "rec").await.len(), 1, "the failure's notice");
     assert_eq!(*fetched.lock().unwrap(), vec![(0, 200)]);
     let unclaimed = cache.gaps(&key(0, 1000)).await.unwrap();
     assert_eq!(
@@ -781,7 +787,6 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
     let parked = open().await.expect("a cached open is not refused");
     let mut stream = parked.take_events().await.unwrap();
     let mut gaps = Vec::new();
-    let mut provider_errors = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(ev) = stream.next().await {
             if let MarketEvent::Control(c) = ev {
@@ -791,7 +796,6 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
                     } => {
                         gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                     }
-                    ControlKind::ProviderError { message, .. } => provider_errors.push(message),
                     ControlKind::SessionClosing => break,
                     _ => {}
                 }
@@ -802,7 +806,11 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
     .expect("the parked session takes no fetch slot");
 
     assert_eq!(gaps, vec![(0, 1000)]);
-    assert_eq!(provider_errors, vec!["provider disabled".to_string()]);
+    assert!(
+        notices(&dm, "rec")
+            .await
+            .contains(&"provider disabled".to_string())
+    );
     assert_eq!(
         *fetched.lock().unwrap(),
         vec![(0, 1000)],
@@ -1400,7 +1408,7 @@ async fn same_registry_failed_fetch_releases_slot_for_waiter() {
         vec![100],
         "the failed winner delivers only the prefix"
     );
-    assert_eq!(*winner_gaps, vec![(101, 1000)]);
+    assert_eq!(*winner_gaps, vec![(100, 1000)]);
 
     // The waiter saw the full range with no gap: it woke after the failed
     // winner RELEASED the slot, re-tiled against the stored prefix, and fetched
@@ -1425,7 +1433,7 @@ async fn same_registry_failed_fetch_releases_slot_for_waiter() {
     );
     assert_eq!(
         *fetched.lock().unwrap(),
-        vec![(0, 1000), (101, 1000)],
+        vec![(0, 1000), (100, 1000)],
         "winner fetched the whole range (failed); waiter fetched only the remainder"
     );
 }
@@ -1479,4 +1487,110 @@ async fn a_fetched_bar_of_another_pair_is_neither_streamed_nor_cached() {
         }
     }
     assert_eq!(cached, vec![100, 200], "another pair's bar was cached");
+}
+
+/// Sends the first `sent` in-range events of `data`, then fails; with
+/// `sent = None` it sends them all.
+struct CutProvider {
+    data: Vec<ProviderData>,
+    sent: Option<usize>,
+}
+
+#[async_trait]
+impl Provider for CutProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("rec")
+    }
+    fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
+        true
+    }
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> std::result::Result<Box<dyn LiveHandle>, StartError> {
+        unimplemented!("history only")
+    }
+    async fn fetch_history(
+        &self,
+        request: HistoryRequest,
+        sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        let in_range = self.data.iter().filter(|ev| {
+            let ts = ev.source_ts();
+            request.from <= ts && ts < request.to
+        });
+        for (n, ev) in in_range.enumerate() {
+            if self.sent == Some(n) {
+                return Err(datamancer::Error::Provider {
+                    provider: self.id(),
+                    message: "cut".into(),
+                });
+            }
+            let _ = sink.send(ev.clone()).await;
+        }
+        Ok(())
+    }
+}
+
+/// Two bars share one instant and the fetch fails between them: the instant
+/// stays unconfirmed, so the first run tells its loss with a `Gap` and the
+/// next run fetches it again rather than serving half of it from the cache.
+#[tokio::test]
+async fn a_fetch_cut_inside_one_instant_leaves_that_instant_unconfirmed() {
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    let data = vec![bar(100, 1.0), bar(200, 2.0), bar(200, 2.5), bar(300, 3.0)];
+    let run = |sent: Option<usize>| {
+        let cache = cache.clone();
+        let data = data.clone();
+        async move {
+            let dm = Datamancer::builder()
+                .provider_arc(Arc::new(CutProvider { data, sent }))
+                .historical_cache_arc(cache)
+                .build()
+                .unwrap();
+            let session = dm
+                .session(
+                    inst(),
+                    EventKind::Bar(BarInterval::OneMinute),
+                    Scope::Historical {
+                        from: Timestamp(0),
+                        to: Timestamp(1000),
+                    },
+                    PersistenceOptions::cached(),
+                )
+                .await
+                .unwrap();
+            drain(&session).await
+        }
+    };
+
+    // The fetch fails after the first bar at 200.
+    let (bars, gaps) = run(Some(2)).await;
+    let delivered: Vec<i64> = bars.iter().map(|b| b.0).collect();
+    assert_eq!(delivered, vec![100, 200], "first run delivered");
+    assert!(
+        gaps.iter().any(|&(from, to)| from <= 200 && 200 < to),
+        "the second bar at 200 is neither delivered nor inside a Gap: gaps {gaps:?}"
+    );
+
+    // A healthy provider on the same cache: every bar once.
+    let (bars, gaps) = run(None).await;
+    let delivered: Vec<i64> = bars.iter().map(|b| b.0).collect();
+    assert_eq!(
+        delivered,
+        vec![100, 200, 200, 300],
+        "second run delivered (gaps {gaps:?})"
+    );
+    assert!(gaps.is_empty(), "second run gaps {gaps:?}");
+
+    // A provider that fails every fetch: the whole range is served from the
+    // cache, which kept both bars of the shared instant.
+    let (bars, gaps) = run(Some(0)).await;
+    let delivered: Vec<i64> = bars.iter().map(|b| b.0).collect();
+    assert_eq!(
+        delivered,
+        vec![100, 200, 200, 300],
+        "third run, from the cache (gaps {gaps:?})"
+    );
+    assert!(gaps.is_empty(), "third run gaps {gaps:?}");
 }

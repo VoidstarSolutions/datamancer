@@ -14,7 +14,7 @@ pub mod sink;
 pub mod storage;
 
 pub use provider::{HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics};
-pub use sink::{EventSink, PublishOutcome};
+pub use sink::{EventSink, PublishOutcome, SinkFailure};
 pub use storage::{
     CacheCatalogEntry, CacheCoverage, CacheKey, HistoricalCache, ReplayRequest, ReplaySource,
     TapLog,

@@ -361,8 +361,8 @@ fn spawn_pump(
                     cancel.notify_one();
                     break;
                 }
-                PublishOutcome::Failed { error, .. } => {
-                    tracing::warn!(%error, "ws sink failed; stopping pump");
+                PublishOutcome::Failed { cause, .. } => {
+                    tracing::warn!(%cause, "ws sink failed; stopping pump");
                     cancel.notify_one();
                     break;
                 }
