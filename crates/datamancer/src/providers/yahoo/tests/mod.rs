@@ -5,9 +5,9 @@
 use std::time::Duration;
 
 use datamancer_core::{
-    Adjustment, AssetClass, Bar, BarInterval, Control, ControlKind, DisconnectCause, Error,
-    EventKind, HistoryRequest, Instrument, MarketDataState, MarketEvent, Provider, Quantity,
-    Surface, Timestamp,
+    Adjustment, AssetClass, BarInterval, CloseError, DisconnectCause, Error, EventKind,
+    HistoryRequest, Instrument, LiveHandle, LiveSubscription, MarketDataState, Provider,
+    ProviderBar, ProviderData, ProviderEvent, Quantity, Result, Surface, Timestamp,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -19,6 +19,7 @@ use super::test_support::{
 };
 use super::throttle::MIN_REQUEST_GAP;
 use super::*;
+use crate::providers::runtime::Spawned;
 
 mod direct_calls;
 mod polling;
@@ -67,6 +68,16 @@ fn watched_at(base: &str, settings: SettingsSource<YahooSettings>) -> YahooProvi
         Url::parse(base).unwrap(),
         pinned_clock,
     )
+}
+
+/// Give `provider` a poll slot that keeps every task it spawns, for a test
+/// to count them and await one's end; before the provider's first live
+/// session.
+fn record_poll_tasks(provider: &mut YahooProvider) -> Spawned {
+    let (slot, spawned) =
+        PollerSlot::recorded(Arc::clone(&provider.client), provider.settings.clone());
+    provider.poller = slot;
+    spawned
 }
 
 /// A provider asking `base` whose clock stands five minutes after the start
@@ -193,14 +204,57 @@ fn is_spelling_refusal(err: &Error, asked: &str, answered: &str) -> bool {
     )
 }
 
-/// A session's handle and the receiving end of its sink.
-type Session = (Box<dyn LiveHandle>, mpsc::Receiver<MarketEvent>);
+/// A session's live handle, then the subscription it became, and the
+/// receiving end of its sink.
+type Session = (Live, mpsc::Receiver<ProviderEvent>);
 
 /// A live handle on `provider` and the receiving end of its sink, which
 /// holds `capacity` events.
 async fn live(provider: &YahooProvider, capacity: usize) -> Session {
     let (tx, rx) = mpsc::channel(capacity);
-    (provider.start_live(tx).await.unwrap(), rx)
+    (Live::new(provider.start_live(tx).await.unwrap()), rx)
+}
+
+/// A session's live handle until it subscribes, then the subscription it
+/// became: what a session holds, in one place a test can name.
+struct Live(std::sync::Mutex<Held>);
+
+/// What a [`Live`] holds.
+enum Held {
+    Handle(Box<dyn LiveHandle>),
+    Subscription(Box<dyn LiveSubscription>),
+    /// A refused subscribe consumed the handle.
+    Spent,
+}
+
+impl Live {
+    fn new(handle: Box<dyn LiveHandle>) -> Self {
+        Self(std::sync::Mutex::new(Held::Handle(handle)))
+    }
+
+    /// Subscribe the handle, as [`LiveHandle::subscribe`] does; a refusal
+    /// spends it. A handle subscribes once.
+    async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
+        let held = std::mem::replace(&mut *self.0.lock().unwrap(), Held::Spent);
+        let Held::Handle(handle) = held else {
+            panic!("a live handle subscribes once");
+        };
+        let subscription = handle
+            .subscribe(instrument.clone(), kind)
+            .await
+            .map_err(|refusal| refusal.into_error(&instrument, kind))?;
+        *self.0.lock().unwrap() = Held::Subscription(subscription);
+        Ok(())
+    }
+
+    /// Close the subscription, as [`LiveSubscription::close`] does; a
+    /// handle never subscribed is dropped.
+    async fn close(self) -> Result<(), CloseError> {
+        match self.0.into_inner().unwrap() {
+            Held::Subscription(subscription) => subscription.close().await,
+            Held::Handle(_) | Held::Spent => Ok(()),
+        }
+    }
 }
 
 /// The fixture's market time.
@@ -221,89 +275,87 @@ async fn next_turn() {
     tokio::time::advance(MIN_REQUEST_GAP).await;
 }
 
+/// An event on a sink: a live handle's event, or the data a fetch sent.
+trait OnSink {
+    /// The event as a live handle's sink takes it.
+    fn into_event(self) -> ProviderEvent;
+}
+
+impl OnSink for ProviderEvent {
+    fn into_event(self) -> ProviderEvent {
+        self
+    }
+}
+
+impl OnSink for ProviderData {
+    fn into_event(self) -> ProviderEvent {
+        ProviderEvent::Data(self)
+    }
+}
+
 /// Everything already on the sink.
-fn drain(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<MarketEvent> {
+fn drain<T: OnSink>(rx: &mut mpsc::Receiver<T>) -> Vec<ProviderEvent> {
     let mut events = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        events.push(ev);
+        events.push(ev.into_event());
     }
     events
 }
 
-fn control(ev: &MarketEvent) -> Option<&ControlKind> {
-    match ev {
-        MarketEvent::Control(Control { kind, .. }) => Some(kind),
-        _ => None,
-    }
-}
-
-fn bars(events: &[MarketEvent]) -> Vec<&Bar> {
+fn bars(events: &[ProviderEvent]) -> Vec<&ProviderBar> {
     events
         .iter()
         .filter_map(|ev| match ev {
-            MarketEvent::Bar(bar) => Some(bar),
+            ProviderEvent::Data(ProviderData::Bar(bar)) => Some(bar),
             _ => None,
         })
         .collect()
 }
 
-fn disconnects(events: &[MarketEvent]) -> Vec<DisconnectCause> {
+fn disconnects(events: &[ProviderEvent]) -> Vec<DisconnectCause> {
     events
         .iter()
-        .filter_map(|ev| match control(ev) {
-            Some(ControlKind::ProviderDisconnected { cause, .. }) => Some(*cause),
+        .filter_map(|ev| match ev {
+            ProviderEvent::Disconnected { cause, .. } => Some(*cause),
             _ => None,
         })
         .collect()
 }
 
-fn connects(events: &[MarketEvent]) -> usize {
+fn connects(events: &[ProviderEvent]) -> usize {
     events
         .iter()
-        .filter(|ev| matches!(control(ev), Some(ControlKind::ProviderConnected { .. })))
+        .filter(|ev| matches!(ev, ProviderEvent::Connected))
         .count()
 }
 
-fn states(events: &[MarketEvent]) -> Vec<MarketDataState> {
+fn states(events: &[ProviderEvent]) -> Vec<MarketDataState> {
     events
         .iter()
-        .filter_map(|ev| match control(ev) {
-            Some(ControlKind::MarketDataState { state, .. }) => Some(*state),
+        .filter_map(|ev| match ev {
+            ProviderEvent::DataState { state } => Some(*state),
             _ => None,
         })
         .collect()
 }
 
-/// The states `events` tell `instrument`, in order.
-fn states_of(events: &[MarketEvent], instrument: &Instrument) -> Vec<MarketDataState> {
+/// The subscription changes in `events`, as whether each said active.
+fn subscription_changes(events: &[ProviderEvent]) -> Vec<bool> {
     events
         .iter()
-        .filter_map(|ev| match control(ev) {
-            Some(ControlKind::MarketDataState {
-                instrument: told,
-                state,
-                ..
-            }) if told == instrument => Some(*state),
+        .filter_map(|ev| match ev {
+            ProviderEvent::Subscription { active } => Some(*active),
             _ => None,
         })
         .collect()
 }
 
-/// The subscription errors in `events`, as `(symbol, message)`.
-fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
+/// The messages of the failed subscribes in `events`.
+fn subscribe_failures(events: &[ProviderEvent]) -> Vec<String> {
     events
         .iter()
-        .filter_map(|ev| match control(ev) {
-            Some(ControlKind::ProviderError {
-                provider,
-                message,
-                subscription: Some(sub),
-                ..
-            }) => {
-                assert_eq!(provider, &PROVIDER_ID);
-                assert_eq!(sub.kind, DAILY);
-                Some((sub.instrument.symbol().to_string(), message.clone()))
-            }
+        .filter_map(|ev| match ev {
+            ProviderEvent::SubscribeFailed { message } => Some(message.clone()),
             _ => None,
         })
         .collect()
@@ -323,21 +375,58 @@ fn provider_message(err: Error) -> String {
 /// How long, in real time, a test waits for a request it expects.
 const REAL_WAIT: Duration = Duration::from_secs(5);
 
-/// The next request the script server answers, waited for in real time: the
-/// paused clock cannot time the wait out while the script holds its
+/// What `poll` finds, polled until it finds something, waited for in real
+/// time: the paused clock cannot time the wait out while a script holds its
 /// auto-advance off, so a provider that stops asking fails the test here
-/// instead of hanging it. Panics naming `expected` when none comes.
-async fn served_as(script: &mut Script, expected: &str) -> Served {
+/// instead of hanging it. Panics naming `expected` when nothing comes.
+async fn in_real_time<T>(
+    expected: &str,
+    mut poll: impl FnMut() -> std::result::Result<T, String>,
+) -> T {
     let deadline = std::time::Instant::now() + REAL_WAIT;
     loop {
-        match script.served.try_recv() {
-            Ok(served) => return served,
-            Err(mpsc::error::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
-                tokio::task::yield_now().await;
-            }
+        match poll() {
+            Ok(found) => return found,
+            Err(_) if std::time::Instant::now() < deadline => tokio::task::yield_now().await,
             Err(why) => panic!("expected {expected} within {REAL_WAIT:?} of real time: {why}"),
         }
     }
+}
+
+/// The next request the script server answers, waited for in real time
+/// (see [`in_real_time`]). Panics naming `expected` when none comes, or at
+/// once if the server has gone.
+async fn served_as(script: &mut Script, expected: &str) -> Served {
+    in_real_time(expected, || match script.served.try_recv() {
+        Ok(served) => Ok(served),
+        Err(mpsc::error::TryRecvError::Empty) => Err("no request answered".to_string()),
+        Err(why) => panic!("expected {expected}: {why}"),
+    })
+    .await
+}
+
+/// When the request the script server now holds was asked, waited for in
+/// real time (see [`in_real_time`]): the request has reached the server, so
+/// its answer's delay runs from then on the paused clock. A test advancing
+/// the clock past an answer's delay waits here first, or the request could
+/// still be on its way and its delay start only after the advance.
+async fn in_flight_as(script: &Script, expected: &str) -> Instant {
+    in_real_time(expected, || {
+        script
+            .in_flight
+            .borrow()
+            .ok_or_else(|| "no request held".to_string())
+    })
+    .await
+}
+
+/// Advance the paused clock to `at` and wait for the request the provider
+/// makes there to reach the script server, which holds it for its answer's
+/// delay. Panics if the request was made at another time, or not at all.
+async fn held_from(script: &Script, at: Instant) {
+    tokio::time::advance(at.saturating_duration_since(Instant::now())).await;
+    let asked = in_flight_as(script, &format!("a request held from {at:?}")).await;
+    assert_eq!(asked, at, "request held from another time");
 }
 
 /// The next request the script server answers; see [`served_as`].
@@ -390,22 +479,6 @@ fn history(instrument: Instrument, kind: EventKind, adjustment: Adjustment) -> H
         to: Timestamp(1_797_000_000_000_000_000),
         adjustment,
     }
-}
-
-/// AAPL and then SPY subscribed on `handle`, with the subscribes' requests
-/// served and their events drained from `rx`.
-async fn subscribe_aapl_and_spy(
-    handle: &dyn LiveHandle,
-    script: &mut Script,
-    rx: &mut mpsc::Receiver<MarketEvent>,
-) {
-    handle.subscribe(aapl(), DAILY).await.unwrap();
-    next_turn().await;
-    handle.subscribe(spy(), DAILY).await.unwrap();
-    for _ in 0..2 {
-        served(script).await;
-    }
-    drain(rx);
 }
 
 /// Two handles on `provider`, AAPL subscribed on the first and SPY on the

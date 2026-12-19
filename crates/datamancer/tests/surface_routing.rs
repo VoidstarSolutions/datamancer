@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use common::joined_as;
 use datamancer::{
-    Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, MarketEvent,
-    PersistenceOptions, Provider, ProviderId, Result, Scope, Subscribed, Surface, Timestamp,
+    CloseError, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription,
+    PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId, Result, Scope,
+    StartError, SubscribeError, Subscribed, Surface, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -30,18 +31,23 @@ struct SurfaceFake {
 /// A live handle that emits nothing but keeps the session's sink open, so
 /// the controller stays up (a dropped sink reads as a closed upstream).
 struct NoopHandle {
-    _sink: mpsc::Sender<MarketEvent>,
+    _sink: mpsc::Sender<ProviderEvent>,
 }
 
 #[async_trait]
 impl LiveHandle for NoopHandle {
-    async fn subscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _instrument: Instrument,
+        _kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for NoopHandle {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         Ok(())
     }
 }
@@ -60,14 +66,17 @@ impl Provider for SurfaceFake {
         self.surfaces.contains(&surface)
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopHandle { _sink: sink }))
     }
 
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -291,7 +300,10 @@ impl Provider for RecordingFake {
         surface == Surface::Live
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(NoopHandle { _sink: sink }))
@@ -300,7 +312,7 @@ impl Provider for RecordingFake {
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
@@ -661,14 +673,17 @@ impl Provider for GatedFake {
         true
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopHandle { _sink: sink }))
     }
 
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }

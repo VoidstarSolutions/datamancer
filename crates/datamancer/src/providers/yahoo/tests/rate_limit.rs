@@ -139,49 +139,53 @@ async fn no_symbol_is_starved_by_rate_limits_and_each_rate_limited_symbol_is_tol
     ])
     .await;
     let provider = provider_at(&script.base, 10);
-    let (handle, mut rx) = live(&provider, 256).await;
     let t0 = Instant::now();
-    subscribe_aapl_and_spy(&*handle, &mut script, &mut rx).await;
+    let ((a, mut a_rx), (b, mut b_rx)) = aapl_and_spy_apart(&provider, &mut script).await;
 
     // Each of two rounds is ended by a rate limit on its first request.
     let first = asked(&request_at(&mut script, t0 + 10 * SECOND).await).to_string();
     let second = asked(&request_at(&mut script, t0 + 30 * SECOND).await).to_string();
-    let mut asked_in_two_rounds = [first, second];
+    let mut asked_in_two_rounds = [first.clone(), second];
     asked_in_two_rounds.sort();
     assert_eq!(asked_in_two_rounds, ["AAPL", "SPY"]);
     // Each is told as its round ends, with the hold its rate limit began
-    // still whole: twenty seconds, then forty.
-    let events = drain(&mut rx);
-    let (mut told_symbols, told): (Vec<String>, Vec<String>) =
-        subscription_errors(&events).into_iter().unzip();
+    // still whole: twenty seconds for the first asked, then forty.
+    let aapl_events = drain(&mut a_rx);
+    let spy_events = drain(&mut b_rx);
+    let (first_told, second_told) = if first == "AAPL" {
+        (&aapl_events, &spy_events)
+    } else {
+        (&spy_events, &aapl_events)
+    };
     assert_eq!(
-        told,
-        [
-            "yahoo rate limit reached; requests are held for 20s more",
-            "yahoo rate limit reached; requests are held for 40s more"
-        ]
+        subscribe_failures(first_told),
+        ["yahoo rate limit reached; requests are held for 20s more"]
     );
-    told_symbols.sort();
-    assert_eq!(told_symbols, ["AAPL", "SPY"]);
-    assert!(disconnects(&events).is_empty());
+    assert_eq!(
+        subscribe_failures(second_told),
+        ["yahoo rate limit reached; requests are held for 40s more"]
+    );
+    assert!(disconnects(&aapl_events).is_empty() && disconnects(&spy_events).is_empty());
 
     // Yahoo answers one symbol of the next round and rate limits the other.
     request_at(&mut script, t0 + 70 * SECOND).await;
     let limited_symbol = asked(&request_at(&mut script, t0 + 90 * SECOND).await).to_string();
-    let limited_instrument = if limited_symbol == "AAPL" {
-        aapl()
+    let aapl_events = drain(&mut a_rx);
+    let spy_events = drain(&mut b_rx);
+    let limited_events = if limited_symbol == "AAPL" {
+        &aapl_events
     } else {
-        spy()
+        &spy_events
     };
-    let events = drain(&mut rx);
     assert!(
-        subscription_errors(&events).is_empty(),
-        "{limited_symbol} was already told: {events:?}"
+        subscribe_failures(&aapl_events).is_empty() && subscribe_failures(&spy_events).is_empty(),
+        "{limited_symbol} was already told: {limited_events:?}"
     );
-    let told_unknown = states_of(&events, &limited_instrument).contains(&MarketDataState::Unknown);
-    assert!(!told_unknown, "{events:?}");
-    assert!(disconnects(&events).is_empty());
-    assert!(handle.close().await.is_ok());
+    let told_unknown = states(limited_events).contains(&MarketDataState::Unknown);
+    assert!(!told_unknown, "{limited_events:?}");
+    assert!(disconnects(&aapl_events).is_empty() && disconnects(&spy_events).is_empty());
+    assert!(a.close().await.is_ok());
+    assert!(b.close().await.is_ok());
 }
 
 /// Whether `err` is the rate-limit refusal.
@@ -212,6 +216,7 @@ async fn latest_capabilities_and_subscribe_fail_fast_while_rate_limited() {
     quiet_until(&mut script, t0 + 20 * SECOND - Duration::from_millis(1)).await;
 
     tokio::time::advance(t0 + 20 * SECOND - Instant::now()).await;
+    let (handle, _rx) = live(&provider, 64).await;
     handle.subscribe(aapl(), DAILY).await.unwrap();
     assert_eq!(served(&mut script).await.asked, t0 + 20 * SECOND);
     assert!(handle.close().await.is_ok());
@@ -252,7 +257,7 @@ fn history_call(
     provider: &std::sync::Arc<YahooProvider>,
 ) -> (
     tokio::task::JoinHandle<datamancer_core::Result<()>>,
-    mpsc::Receiver<MarketEvent>,
+    mpsc::Receiver<ProviderData>,
 ) {
     let (tx, rx) = mpsc::channel(64);
     let caller = std::sync::Arc::clone(provider);
@@ -407,7 +412,7 @@ async fn a_poll_fetch_waiting_at_the_gate_when_a_rate_limit_lands_does_not_doubl
     tokio::time::advance(t0 + 10 * SECOND - ms(50) - Instant::now()).await;
     let caller = std::sync::Arc::clone(&provider);
     let call = tokio::spawn(async move { caller.latest(&aapl(), DAILY).await });
-    settle().await;
+    held_from(&script, t0 + 10 * SECOND - ms(50)).await;
     tokio::time::advance(ms(50)).await;
     settle().await;
     tokio::time::advance(ms(20)).await;
@@ -628,11 +633,8 @@ async fn rounds_yahoo_answers_only_with_rate_limits_tell_the_pair_once_and_never
         "a rate limit is an answer: {events:?}"
     );
     assert_eq!(
-        subscription_errors(&events),
-        [(
-            "AAPL".to_string(),
-            "yahoo rate limit reached; requests are held for 20s more".to_string()
-        )]
+        subscribe_failures(&events),
+        ["yahoo rate limit reached; requests are held for 20s more"]
     );
     assert_eq!(states(&events), [MarketDataState::Unknown]);
 
@@ -669,7 +671,7 @@ async fn a_round_the_gate_refused_without_asking_is_not_a_failed_round() {
     tokio::time::advance(t0 + 30 * SECOND - ms(50) - Instant::now()).await;
     let caller = std::sync::Arc::clone(&provider);
     let call = tokio::spawn(async move { caller.latest(&aapl(), DAILY).await });
-    settle().await;
+    held_from(&script, t0 + 30 * SECOND - ms(50)).await;
     tokio::time::advance(ms(50)).await;
     settle().await;
     tokio::time::advance(ms(20)).await;
@@ -682,7 +684,7 @@ async fn a_round_the_gate_refused_without_asking_is_not_a_failed_round() {
         disconnects(&events).is_empty(),
         "Yahoo was not asked this round: {events:?}"
     );
-    assert!(subscription_errors(&events).is_empty(), "{events:?}");
+    assert!(subscribe_failures(&events).is_empty(), "{events:?}");
 
     // It did not clear the count either: the next unanswered round is the third.
     request_at(&mut script, t0 + 50 * SECOND + ms(20)).await;

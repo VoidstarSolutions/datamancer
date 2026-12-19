@@ -8,9 +8,9 @@
 //! # Hot-path discipline
 //!
 //! Dynamic dispatch lives at the **cold** boundary — start, subscribe,
-//! unsubscribe, and history fetch. Inside a provider's running task, the
+//! close, and history fetch. Inside a provider's running task, the
 //! per-message decode loop is monomorphized: the provider owns its own
-//! concrete `mpsc::Sender<MarketEvent>` and yields fully-formed events into
+//! concrete `mpsc::Sender<ProviderEvent>` and yields decoded events into
 //! it. Consumers only see the dyn vtable when calling these cold methods or
 //! when polling the merged session stream — never per websocket frame.
 
@@ -22,17 +22,23 @@ use tokio::sync::mpsc;
 use crate::{
     DataNote, InstrumentMetadata,
     adjustment::Adjustment,
-    error::Result,
-    event::{EventKind, MarketEvent, Surface, Timestamp},
+    error::{CloseError, Result, StartError, SubscribeError},
+    event::{EventKind, Surface, Timestamp},
     instrument::{Instrument, ProviderId},
+    provider_event::{ProviderData, ProviderEvent},
 };
 
 /// One configured upstream source of market data.
 ///
-/// A provider reports an error it sends to every subscription with one
-/// [`ControlKind::fanout_error`](crate::ControlKind::fanout_error), built once
-/// and cloned to each route. An error about one subscription is a
-/// [`ControlKind::subscription_error`](crate::ControlKind::subscription_error).
+/// A provider sends [`ProviderEvent`]s and [`ProviderData`], never a
+/// [`MarketEvent`](crate::MarketEvent): the session controller stamps each
+/// event's `seq` and builds every event a consumer sees. A venue error that
+/// names no subscription is a [`ProviderEvent::Error`], sent to each
+/// subscription's sink; a failed subscribe is that subscription's
+/// [`ProviderEvent::SubscribeFailed`].
+///
+/// After every connect a provider acknowledges, fails or ends each live
+/// subscription it carries; [`LiveHandle::subscribe`] has the contract.
 ///
 /// A provider drops an event whose time a [`Timestamp`] cannot hold, and logs
 /// the drop; it never clamps the time or stamps 0. When it cannot decode the
@@ -55,7 +61,9 @@ pub trait Provider: Send + Sync + 'static {
     /// Answer each [`Surface`] independently — they are not required to agree,
     /// and neither contains the other. A `true` for [`Surface::History`] is a
     /// promise that [`Self::fetch_history`] will serve that kind, and a `true`
-    /// for [`Surface::Live`] the same promise for [`Self::start_live`]. Do not
+    /// for [`Surface::Live`] a promise that [`LiveHandle::subscribe`] will
+    /// subscribe the pair, which refuses any kind answered `false` with
+    /// [`SubscribeError::UnsupportedEventKind`]. Do not
     /// answer for a surface you have not wired: an over-promise routes a
     /// request here that then fails at network time, and an under-promise makes
     /// datamancer reject a request you could have served.
@@ -66,23 +74,44 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Open a live session against this provider.
     ///
-    /// `sink` is the channel the provider's internal task pushes
-    /// fully-formed `MarketEvent`s into; the channel is concrete (not dyn),
-    /// keeping the per-message path monomorphized inside the provider crate.
-    /// Datamancer assigns final `seq` values downstream — the provider's job
-    /// is to surface ordered, decoded events.
+    /// # Arguments
+    ///
+    /// * `sink` — the channel the provider's internal task pushes decoded
+    ///   [`ProviderEvent`]s into. It is concrete (not dyn), keeping the
+    ///   per-message path monomorphized inside the provider crate. It carries
+    ///   the events of one pair only: the one the returned [`LiveHandle`] is
+    ///   [subscribed](LiveHandle::subscribe) to, once, until its
+    ///   [`LiveSubscription`] closes, under [`LiveHandle`]'s rule for its
+    ///   data. Datamancer stamps `seq` downstream — the provider's job is to
+    ///   surface ordered, decoded events.
     ///
     /// # Errors
     ///
-    /// [`Error::Provider`](crate::Error::Provider),
-    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
-    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
-    /// variant says what its caller may do, so which one is returned matters.
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>>;
+    /// A [`StartError`], whose variants say what a caller may do:
+    ///
+    /// - [`ProviderRefused`](StartError::ProviderRefused) when the provider
+    ///   refuses to start for good: as it is now, it will refuse again;
+    /// - [`Provider`](StartError::Provider) for a fault a retry may clear;
+    /// - [`Unauthenticated`](StartError::Unauthenticated) when the provider
+    ///   has no usable credentials;
+    /// - [`ProviderDisabled`](StartError::ProviderDisabled) when the provider
+    ///   is disabled.
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError>;
 
-    /// Fetch a bounded historical range, pushing events into `sink` in
+    /// Fetch a bounded historical range, pushing its data into `sink` in
     /// source-timestamp order. Returns once the range is exhausted; pagination
     /// and rate-limit handling are the provider's responsibility.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` — the pair, the range and the adjustment to fetch under.
+    /// * `sink` — where the range's [`ProviderData`] goes, every item of the
+    ///   request's instrument and kind, in source-timestamp order. The
+    ///   session stamps each one's `seq`; a provider never builds a
+    ///   [`MarketEvent`](crate::MarketEvent).
     ///
     /// Datamancer does not call this while the provider is not
     /// [`Self::enabled`]; it reports that range as a failed fetch. A provider
@@ -98,7 +127,7 @@ pub trait Provider: Send + Sync + 'static {
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()>;
 
     /// Enumerate the instruments this provider can serve, as one row per
@@ -175,13 +204,13 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Optional accounting sink for metrics datamancer cannot observe at the
-    /// cold boundary or from in-band [`crate::Control`] events — namely byte
+    /// cold boundary or from the [`ProviderEvent`]s on a live sink — namely byte
     /// throughput and rate-limit hits, which live inside the provider's
     /// monomorphic decode loop / REST pagination.
     ///
     /// Default `None`: the provider reports nothing beyond what datamancer
     /// counts at the cold boundary (start/subscribe/fetch call counts) and
-    /// derives from `Control` events (connection state, reconnects, gaps,
+    /// derives from [`ProviderEvent`]s (connection state, reconnects, gaps,
     /// errors). The diagnostics snapshot folds a returned sink's counters in,
     /// surfacing them as `Some` and leaving them `None` for providers that do
     /// not override this. Implementations should record off the hot per-message
@@ -205,14 +234,15 @@ pub trait Provider: Send + Sync + 'static {
 
     /// One-shot most-recent value for a symbol, for immediate consumer feedback
     /// when a live subscription opens. Cold-boundary, off the per-message hot
-    /// path — datamancer calls this at most once per authoritative live session
-    /// and never per websocket frame.
+    /// path: it is asked when a live session opens, never per message.
     ///
-    /// Returns the most recent [`MarketEvent`] of `kind` for `instrument`, or
-    /// `None` when the provider has no snapshot surface or nothing is available.
-    /// `seq` on the returned event is a placeholder (`Seq(0)`); the authoritative
-    /// controller re-stamps it in canonical delivery order, exactly as for live
-    /// and backfill data.
+    /// # Returns
+    ///
+    /// The most recent [`ProviderData`] of `kind` for `instrument`, or `None`
+    /// when the provider has no snapshot surface or nothing is available. It
+    /// is the pair's own data, never a [`MarketEvent`](crate::MarketEvent):
+    /// the authoritative controller stamps its `seq` in canonical delivery
+    /// order, exactly as for live and backfill data.
     ///
     /// Default returns `None` — providers without a snapshot/latest endpoint
     /// (test fakes, replay-only sources) leave this alone and the live-seed step
@@ -228,7 +258,7 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         instrument: &Instrument,
         kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         let _ = (instrument, kind);
         Ok(None)
     }
@@ -255,62 +285,236 @@ pub trait ProviderMetrics: Send + Sync {
     fn rate_limit_hits(&self) -> u64;
 }
 
-/// A handle to a running live provider session. Subscription mutation and
-/// shutdown go through this handle.
+/// A live provider session started by [`Provider::start_live`], not yet
+/// subscribed.
 ///
-/// In datamancer's session model each session is scoped to a single
-/// `(instrument, kind)` pair, so the subscription primitives operate on one
-/// pair at a time. Provider implementations may multiplex multiple pairs over
-/// a single underlying connection.
+/// Each live session is scoped to a single `(instrument, kind)` pair, and
+/// the type binds it: [`Self::subscribe`]
+/// consumes the handle and returns the [`LiveSubscription`] that carries the
+/// pair, so a handle is given one pair, once. The sink it was started with
+/// receives that pair's events and no other's, which is why a
+/// [`ProviderEvent`] names none. A caller wanting another pair starts
+/// another handle. Provider implementations may multiplex many handles'
+/// pairs over a single underlying connection.
+///
+/// A handle dropped unsubscribed holds nothing upstream: dropping it
+/// releases whatever starting it took.
+///
+/// One subscription's sink that is not being read must not hold up another
+/// subscription's events, whether the provider serves them from one task or
+/// many. Data a provider drops for want of room in a sink is told on that
+/// sink with a [`ProviderEvent::Gap`] over it, and the subscription's end
+/// still comes after its last data.
+///
+/// # Examples
+///
+/// A handle that meets the contract: its subscribe acknowledges the pair
+/// before any data, its data is the subscribed pair's only, and its close
+/// stops the data, then sends the end, then drops the sink. Dropped without
+/// a close, it lets the sink go once nobody reads it.
+///
+/// ```
+/// use async_trait::async_trait;
+/// use datamancer_core::{
+///     CloseError, EventKind, Instrument, LiveHandle, LiveSubscription, Price, ProviderData,
+///     ProviderEvent, ProviderId, ProviderTrade, Quantity, SubscribeError, Timestamp,
+/// };
+/// use tokio::sync::mpsc;
+/// use tokio::task::JoinHandle;
+///
+/// /// What `Provider::start_live` returns: the sink, not yet subscribed.
+/// struct Handle {
+///     sink: mpsc::Sender<ProviderEvent>,
+/// }
+///
+/// struct Subscription {
+///     sink: mpsc::Sender<ProviderEvent>,
+///     emitter: JoinHandle<()>,
+/// }
+///
+/// #[async_trait]
+/// impl LiveHandle for Handle {
+///     async fn subscribe(
+///         self: Box<Self>,
+///         instrument: Instrument,
+///         kind: EventKind,
+///     ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+///         if kind != EventKind::Trade {
+///             return Err(SubscribeError::UnsupportedEventKind);
+///         }
+///         // Acknowledge first: data only follows an active subscription.
+///         let _ = self.sink.send(ProviderEvent::Connected).await;
+///         let _ = self.sink.send(ProviderEvent::Subscription { active: true }).await;
+///         let sink = self.sink.clone();
+///         let emitter = tokio::spawn(async move {
+///             let trade = ProviderTrade {
+///                 instrument,
+///                 source_ts: Timestamp(1),
+///                 rx_ts: Timestamp(1),
+///                 price: Price::from_units(100),
+///                 size: Quantity::from_units(1),
+///             };
+///             let _ = sink.send(ProviderEvent::Data(ProviderData::Trade(trade))).await;
+///             // Hold the pair until nobody reads the sink.
+///             sink.closed().await;
+///         });
+///         Ok(Box::new(Subscription { sink: self.sink, emitter }))
+///     }
+/// }
+///
+/// #[async_trait]
+/// impl LiveSubscription for Subscription {
+///     async fn close(self: Box<Self>) -> Result<(), CloseError> {
+///         // Stop the data before the end, so nothing follows it.
+///         self.emitter.abort();
+///         let _ = self.emitter.await;
+///         let _ = self.sink.send(ProviderEvent::Subscription { active: false }).await;
+///         Ok(()) // `self.sink` drops here: the session sees its stream end.
+///     }
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (sink, mut events) = mpsc::channel(8);
+/// let acme = Instrument::from_static(ProviderId::from_static("example"), "ACME");
+/// let live = Box::new(Handle { sink }).subscribe(acme, EventKind::Trade).await.unwrap();
+/// assert!(matches!(events.recv().await, Some(ProviderEvent::Connected)));
+/// assert!(matches!(events.recv().await, Some(ProviderEvent::Subscription { active: true })));
+/// assert!(matches!(events.recv().await, Some(ProviderEvent::Data(_))));
+/// live.close().await.unwrap();
+/// assert!(matches!(events.recv().await, Some(ProviderEvent::Subscription { active: false })));
+/// assert!(events.recv().await.is_none());
+/// # // Dropped without a close, its receiver gone, a subscription lets its
+/// # // sink go.
+/// # let (sink, events) = mpsc::channel(8);
+/// # let watched = sink.downgrade();
+/// # let acme = Instrument::from_static(ProviderId::from_static("example"), "ACME");
+/// # let live = Box::new(Handle { sink }).subscribe(acme, EventKind::Trade).await.unwrap();
+/// # drop((live, events));
+/// # tokio::time::timeout(std::time::Duration::from_secs(2), async {
+/// #     while watched.upgrade().is_some() {
+/// #         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+/// #     }
+/// # })
+/// # .await
+/// # .expect("the emitter let the sink go");
+/// # }
+/// ```
 #[async_trait]
-pub trait LiveHandle: Send + Sync {
-    /// Activate `(instrument, kind)` against the live session. Return `Ok`
-    /// only once the subscription is active upstream, that is, once every
-    /// event the venue produces for the pair from now on reaches the sink:
-    /// a provider that opens its connection lazily on the first subscribe
-    /// connects, authenticates and has the server acknowledge the pair
-    /// before returning. A `ControlKind::SubscriptionChanged` entry on the
-    /// sink is the in-band notification of the same change, not a substitute
-    /// for returning after it.
+pub trait LiveHandle: Send {
+    /// Activate `(instrument, kind)` against the live session and return the
+    /// subscription that carries it. Return only once the subscription is
+    /// active upstream, that is, once every event the venue produces for the
+    /// pair from now on reaches the sink: a provider that opens its
+    /// connection lazily on the first subscribe connects, authenticates and
+    /// has the server acknowledge the pair before returning. A
+    /// [`ProviderEvent::Subscription`] on the sink is the in-band
+    /// notification of the same change, not a substitute for returning after
+    /// it.
+    ///
+    /// After every connect, the first and each reconnect, the provider tells
+    /// the sink what became of the subscription: [`ProviderEvent::Subscription`]
+    /// with `active: true` when the venue accepted it,
+    /// [`ProviderEvent::SubscribeFailed`] when it refused, or
+    /// [`ProviderEvent::Subscription`] with `active: false` when the
+    /// subscription has ended. A subscription left unacknowledged after a
+    /// connect is a contract breach: its consumer cannot tell a quiet
+    /// instrument from a dead subscription. After a
+    /// [`ProviderEvent::SubscribeFailed`] the provider keeps trying, with no
+    /// new subscribe from the caller, and sends
+    /// [`ProviderEvent::Subscription`] with `active: true` once the venue
+    /// accepts the subscription.
+    ///
+    /// A caller must not hold two live subscriptions of one pair from one
+    /// provider at once: a pair's next subscribe waits until the
+    /// subscription carrying it has [closed](LiveSubscription::close).
+    /// A subscription dropped
+    /// without a close releases its pair, but that release is not ordered
+    /// against a later subscribe of the same pair, so a caller that reopens
+    /// the pair closes first. What a provider does when
+    /// a caller breaks it is unspecified, except that it does not panic.
+    ///
+    /// Every data event on the sink is the subscription's instrument
+    /// ([`ProviderData::instrument`]) and kind ([`ProviderData::kind`]); the
+    /// session drops any other.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrument` — the instrument of the pair the subscription carries,
+    ///   which every data event on the sink names, as above.
+    /// * `kind` — that pair's kind, which every data event on the sink is.
     ///
     /// # Errors
     ///
-    /// [`Error::Provider`](crate::Error::Provider),
-    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
-    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
-    /// variant says what its caller may do, so which one is returned matters.
-    /// A handle that carries one pair and is asked for another reports
-    /// [`Error::HandleInUse`](crate::Error::HandleInUse).
-    async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()>;
+    /// A [`SubscribeError`], whose variants say what a caller may do:
+    ///
+    /// - [`ProviderRefused`](SubscribeError::ProviderRefused) when the
+    ///   provider refuses the pair for good: the answer for a symbol it does
+    ///   not list or accept;
+    /// - [`Provider`](SubscribeError::Provider) for a fault a retry may
+    ///   clear, the provider behind the handle having already gone among
+    ///   them;
+    /// - [`Unauthenticated`](SubscribeError::Unauthenticated) when the
+    ///   provider has no usable credentials;
+    /// - [`ProviderDisabled`](SubscribeError::ProviderDisabled) when the
+    ///   provider is disabled;
+    /// - [`UnsupportedEventKind`](SubscribeError::UnsupportedEventKind) only
+    ///   for a kind [`supports`](Provider::supports) answered `false` for
+    ///   [`Surface::Live`].
+    ///
+    /// A refused subscribe consumes the handle all the same, and leaves
+    /// nothing active upstream: a caller that tries again starts another
+    /// handle.
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError>;
+}
 
-    /// Deactivate `(instrument, kind)`.
+/// The one pair a [`LiveHandle`] was subscribed to, active from
+/// [`LiveHandle::subscribe`]'s return until [`Self::close`].
+///
+/// A subscription dropped without [`Self::close`], as when the open that
+/// held it is cancelled, releases its pair upstream once its sink's receiver
+/// is gone. No end is owed: nobody reads the sink.
+#[async_trait]
+pub trait LiveSubscription: Send {
+    /// End the pair upstream and tear the live session down.
     ///
-    /// Whoever drives a provider's handles must not let them overlap on a
-    /// pair: a pair's next `subscribe`, on this handle or another, is issued
-    /// only after this call has returned. datamancer's sessions do so, and an
-    /// implementation that keeps one route per pair then has no other
-    /// handle's subscription to protect.
+    /// The end is announced on the sink: after the subscription's last data
+    /// event, close sends [`ProviderEvent::Subscription`] with
+    /// `active: false`, and nothing after it; then the sink drops, after
+    /// final teardown, so the consuming session sees a clean EOF. A provider
+    /// may give up delivering the end to a sink still full after a bounded
+    /// wait, after which the sink closes without it.
+    ///
+    /// A pair's next subscribe waits until this call has returned, as
+    /// [`LiveHandle::subscribe`] requires of its caller.
     ///
     /// # Errors
     ///
-    /// [`Error::SessionClosed`](crate::Error::SessionClosed) when the handle
-    /// or its provider has already closed and holds no subscription to
-    /// release. Any other error is a refusal: the pair may still be active
-    /// upstream. datamancer's sessions log a refusal as a warning and
-    /// `SessionClosed` at debug.
-    async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()>;
+    /// A [`CloseError`]: the subscription had already closed, or the
+    /// provider refused to end the pair. A close is a release, so the error
+    /// is informational: a refused close leaves the pair's release with the
+    /// provider, which lets the pair go upstream once the sink's receiver is
+    /// gone, as for a subscription dropped without a close, and the caller
+    /// owes nothing more.
+    async fn close(self: Box<Self>) -> Result<(), CloseError>;
+}
 
-    /// Tear down the live connection. Implementations should drop the event
-    /// sink after final teardown so the consuming session sees a clean EOF.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::SessionClosed`](crate::Error::SessionClosed) when the handle
-    /// or its provider has already closed and holds nothing to release. Any
-    /// other error is a refusal: what the handle held may still be active
-    /// upstream. datamancer's sessions log a refusal as a warning and
-    /// `SessionClosed` at debug.
-    async fn close(self: Box<Self>) -> Result<()>;
+/// Names the trait only: a handle's state is its provider's own.
+impl std::fmt::Debug for dyn LiveHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveHandle")
+    }
+}
+
+/// Names the trait only: a subscription's state is its provider's own.
+impl std::fmt::Debug for dyn LiveSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveSubscription")
+    }
 }
 
 /// Bounded request used by [`Provider::fetch_history`].
@@ -328,11 +532,12 @@ pub struct HistoryRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveHandle, Provider};
+    use super::{LiveHandle, LiveSubscription, Provider};
     use crate::{
-        error::Result,
-        event::{EventKind, MarketEvent, Surface},
+        error::{Result, StartError, SubscribeError},
+        event::{EventKind, Surface},
         instrument::{Instrument, ProviderId},
+        provider_event::{ProviderData, ProviderEvent},
     };
     use async_trait::async_trait;
     use tokio::sync::mpsc;
@@ -349,14 +554,14 @@ mod tests {
         }
         async fn start_live(
             &self,
-            _sink: mpsc::Sender<MarketEvent>,
-        ) -> Result<Box<dyn LiveHandle>> {
+            _sink: mpsc::Sender<ProviderEvent>,
+        ) -> Result<Box<dyn LiveHandle>, StartError> {
             unreachable!("not used in this test")
         }
         async fn fetch_history(
             &self,
             _request: super::HistoryRequest,
-            _sink: mpsc::Sender<MarketEvent>,
+            _sink: mpsc::Sender<ProviderData>,
         ) -> Result<()> {
             Ok(())
         }
@@ -366,6 +571,25 @@ mod tests {
     fn default_provider_metrics_is_none() {
         let p = BareProvider;
         assert!(p.metrics().is_none());
+    }
+
+    /// A live handle's `Debug` names the trait only, as a subscription's
+    /// does.
+    #[test]
+    fn a_live_handle_debugs_as_its_trait() {
+        struct Bare;
+        #[async_trait]
+        impl LiveHandle for Bare {
+            async fn subscribe(
+                self: Box<Self>,
+                _instrument: Instrument,
+                _kind: EventKind,
+            ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+                unreachable!("not used in this test")
+            }
+        }
+        let handle: Box<dyn LiveHandle> = Box::new(Bare);
+        assert_eq!(format!("{handle:?}"), "LiveHandle");
     }
 
     #[tokio::test]

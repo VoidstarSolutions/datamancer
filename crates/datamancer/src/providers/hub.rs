@@ -7,9 +7,27 @@
 //! that owns its `(instrument, kind)`, and handles parking, backoff and
 //! reconnects. The upstream reports each pair's data state as an event; the
 //! hub forwards it to that pair's route once per change per connection.
-//! Everything provider-specific sits behind [`Connector`],
-//! [`Upstream`] and [`SubscriptionSet`]; the loop itself is generic, so the
-//! per-message path stays monomorphic.
+//! The hub records the pairs the venue may hold on its connection, and after
+//! every command, every session's sink that closes, every retry and every
+//! connect it reconciles them with its routes: a pair no route still wants
+//! is removed upstream, however its route went, and a removal the venue
+//! refuses is tried again on the backoff schedule while the link is up.
+//! Each route hears its subscription go active once per connection, when a
+//! re-subscribe or a later subscribe applies the set with it in; a refused
+//! re-subscribe is each route's failed subscribe, and the hub keeps
+//! re-applying the set on its backoff schedule while the link is up.
+//! The hub never waits on a route: each route sends through an [`Outlet`],
+//! so a route whose sink is full stalls no other, and is owed what the
+//! [delivery module](super::delivery#what-a-full-sink-is-owed) says, sent
+//! before its next event once it has room, or sooner, as the hub tries again
+//! while anything is owed; a route that ends owing its sink something leaves
+//! that behind as a tail, sent the same way (see [`Route`]), and still sent
+//! once the hub has exited, for up to
+//! [`TAIL_AT_EXIT_WAIT`](super::delivery::TAIL_AT_EXIT_WAIT).
+//! The hub takes Alpaca's parsed symbols and streamed kinds as they are;
+//! what differs between the providers sits behind [`Connector`],
+//! [`Upstream`] and [`SubscriptionSet`], and the loop is generic over them,
+//! so the per-message path stays monomorphic.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -17,17 +35,25 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use datamancer_core::{
-    Control, ControlKind, DisconnectCause, Error, EventKind, Instrument, LiveHandle,
-    MarketDataState, MarketEvent, ProviderId, Result,
+    CloseError, DisconnectCause, EventKind, Instrument, MarketDataState, ProviderData,
+    ProviderEvent, ProviderId, Result, SubscribeError,
 };
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::alpaca_common::{AlpacaInstrument, StreamedKind};
+use super::answer::Answer;
 use super::credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials};
-use super::runtime::{SettingsSource, WatchRead, Watched, control_event};
+#[cfg(test)]
+use super::delivery::{Backlog, TAIL_AT_EXIT_WAIT};
+use super::delivery::{
+    Outlet, Tails, catch_up_interval, catch_up_tails, leave_tails, sink_closed_before_subscribe,
+};
+#[cfg(test)]
+use super::runtime::Spawned;
+use super::runtime::{SettingsSource, Strong, TaskSlot, WatchRead, Watched};
 use crate::session::ReconnectPolicy;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
@@ -36,8 +62,9 @@ use crate::session::ReconnectPolicy;
 /// help, provisioning can; [`Disconnected`] says what ends a park); one
 /// from a static source, and everything transient, backs off. A session's
 /// subscribe the upstream refuses is only answered by its class and never
-/// parks the hub; the hub's own re-subscribe on a fresh connection, refused
-/// as a rejected credential, ends that connection like a failed stream.
+/// parks the hub; the hub's own re-subscribe, on a fresh connection or a
+/// retry of it, refused as a rejected credential, ends that connection like
+/// a failed stream.
 /// Which of an upstream's failures are which is the failure type's to say,
 /// in its [`Classify`] impl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +75,11 @@ pub(super) enum StreamFailure {
 
 /// Why the hub has no connection, which says what ends the wait besides a
 /// settings change, and what a subscribe arriving meanwhile is refused
-/// with: a credential park is `Error::Unauthenticated`, a disable is
-/// `Error::ProviderDisabled`, a backoff is `Error::Provider`. An unsubscribe
-/// arriving meanwhile is applied and succeeds.
+/// with: a credential park, and a backoff after a rejected credential, are
+/// `SubscribeError::Unauthenticated`, a disable is
+/// `SubscribeError::ProviderDisabled`, any other backoff is
+/// `SubscribeError::Provider`. An unsubscribe arriving meanwhile is
+/// applied and succeeds.
 #[derive(Debug, Clone, Copy)]
 enum Disconnected {
     /// Parked until the settings re-enable the provider.
@@ -60,25 +89,32 @@ enum Disconnected {
     /// Parked until a watched credential source rotates a rejected key pair,
     /// or can rotate no more.
     RejectedCredentials,
-    /// Sleeping out a backoff until this instant before the next connect.
-    Reconnecting(Instant),
+    /// Sleeping out a backoff until `until` before the next connect, after
+    /// a failure the routes heard as `cause`.
+    Reconnecting {
+        until: Instant,
+        cause: DisconnectCause,
+    },
 }
 
 impl Disconnected {
-    /// The error `provider` refuses a subscribe with while in this state.
-    fn refusal(self, provider: ProviderId) -> Error {
+    /// The error a subscribe is refused with while in this state.
+    fn refusal(self) -> SubscribeError {
         match self {
-            Self::Disabled => Error::ProviderDisabled { provider },
-            Self::MissingCredentials => Error::Unauthenticated {
-                provider,
+            Self::Disabled => SubscribeError::ProviderDisabled,
+            Self::MissingCredentials => SubscribeError::Unauthenticated {
                 message: "waiting for credentials".to_string(),
             },
-            Self::RejectedCredentials => Error::Unauthenticated {
-                provider,
+            Self::RejectedCredentials => SubscribeError::Unauthenticated {
                 message: "waiting for new credentials after auth rejection".to_string(),
             },
-            Self::Reconnecting(_) => Error::Provider {
-                provider,
+            Self::Reconnecting {
+                cause: DisconnectCause::Unauthenticated,
+                ..
+            } => SubscribeError::Unauthenticated {
+                message: "credentials rejected; retrying after a backoff".to_string(),
+            },
+            Self::Reconnecting { .. } => SubscribeError::Provider {
                 message: "provider is reconnecting".to_string(),
             },
         }
@@ -101,8 +137,8 @@ impl Disconnected {
                 Some(_) => Next::Reconnect,
                 None => Next::BackOff,
             },
-            Self::Reconnecting(deadline) => {
-                tokio::time::sleep_until(deadline).await;
+            Self::Reconnecting { until, .. } => {
+                tokio::time::sleep_until(until).await;
                 Next::Reconnect
             }
         }
@@ -117,19 +153,23 @@ impl Disconnected {
             Self::MissingCredentials => {
                 Some((DisconnectCause::Unauthenticated, "credentials missing"))
             }
-            Self::RejectedCredentials | Self::Reconnecting(_) => None,
+            Self::RejectedCredentials | Self::Reconnecting { .. } => None,
         }
     }
 }
 
-/// A provider's aggregate subscription set, as its upstream takes it.
+/// A provider's aggregate subscription set, as its upstream takes it. It
+/// holds only parsed [`AlpacaInstrument`]s, each with a [`StreamedKind`]: a
+/// handle parses the instrument and the kind before the hub hears of them,
+/// so no route, and no set, holds a symbol that did not parse or a kind the
+/// stream does not carry.
 pub(super) trait SubscriptionSet: Clone + Send + Sync + 'static {
     /// The set holding no pair.
     fn empty() -> Self;
     /// Whether the set holds no pair.
     fn is_empty(&self) -> bool;
-    /// Add one `(instrument, kind)` pair; one already held stays as it is.
-    fn insert(&mut self, instrument: &Instrument, kind: EventKind);
+    /// Add one `(symbol, kind)` pair; one already held stays as it is.
+    fn insert(&mut self, symbol: &AlpacaInstrument, kind: StreamedKind);
 }
 
 /// How a failure reads, as a [`StreamFailure`], which says what the hub
@@ -138,6 +178,25 @@ pub(super) trait SubscriptionSet: Clone + Send + Sync + 'static {
 pub(super) trait Classify {
     /// Whether this failure is a rejected credential or transient.
     fn classify(&self) -> StreamFailure;
+}
+
+/// One event an upstream yields, with where the hub sends it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum UpstreamEvent {
+    /// Data, for the route of the pair its instrument and kind name.
+    Data(ProviderData),
+    /// The data state of `pair`, for that pair's route.
+    State {
+        /// The pair whose data the state is of.
+        pair: (Instrument, EventKind),
+        /// The data's state.
+        state: MarketDataState,
+    },
+    /// A venue error that names no pair, for every route.
+    VenueError {
+        /// The venue's text for the error.
+        message: String,
+    },
 }
 
 /// One connected upstream: the calls the hub makes on it.
@@ -160,9 +219,9 @@ pub(super) trait Upstream: Send {
     ///
     /// Once applied, the upstream reports the state of every pair in `subs`
     /// whose state it knows, pairs it already held included. The hub keeps
-    /// no state of its own, so a route newly installed on a pair already
-    /// live learns its state only from that report; the hub does not tell a
-    /// route the same state twice.
+    /// no pair's state of its own, so a route newly installed on a pair
+    /// already live learns its state only from that report; the hub does not
+    /// tell a route the same state twice.
     fn add(
         &mut self,
         subs: &Self::Subs,
@@ -174,11 +233,9 @@ pub(super) trait Upstream: Send {
     ) -> impl Future<Output = std::result::Result<(), Self::Failure>> + Send;
     /// The next message, translated into 0..N events.
     ///
-    /// Among them may be a pair's state, as a [`MarketEvent::Control`] whose
-    /// kind is [`ControlKind::MarketDataState`] for that `(instrument,
-    /// kind)`, stamped `Seq(0)` like the hub's other controls (the session
-    /// stamps the real `seq`), reported as the trait's doc says.
-    /// The hub sends it to that pair's route only, once per change per
+    /// Among them may be a pair's state, as an [`UpstreamEvent::State`],
+    /// reported as the trait's doc says. The hub sends it to that pair's
+    /// route only, as a [`ProviderEvent::DataState`], once per change per
     /// connection, and drops it when no route holds the pair.
     ///
     /// The hub races this future against its other work and drops it
@@ -186,7 +243,7 @@ pub(super) trait Upstream: Send {
     /// a message or a state report.
     fn next_events(
         &mut self,
-    ) -> impl Future<Output = std::result::Result<Vec<MarketEvent>, Self::Failure>> + Send;
+    ) -> impl Future<Output = std::result::Result<Vec<UpstreamEvent>, Self::Failure>> + Send;
     /// Close the connection.
     fn shut_down(self) -> impl Future<Output = ()> + Send;
 }
@@ -195,7 +252,8 @@ pub(super) trait Upstream: Send {
 /// the hub reads are data, not behaviour, and come with the slot as
 /// [`HubSources`]; how a failure reads is the failure type's own.
 pub(super) trait Connector: Send + Sync + 'static {
-    /// The provider id stamped on every control and error the hub emits.
+    /// The provider id the hub names in the errors it answers a session's
+    /// command with and in its log lines.
     const PROVIDER_ID: ProviderId;
     /// The runtime settings a connect reads.
     type Settings: Clone + Send + Sync + 'static;
@@ -229,105 +287,55 @@ pub(super) struct HubSources<S> {
 // Hub slot
 // ---------------------------------------------------------------------------
 
-/// A provider's hub task: none until the first live session, then one that
-/// takes commands. The slot guards its own state, so a provider holds it
-/// plainly and every session's `start_live` shares it; a hub whose task has
-/// ended is replaced by the next session that attaches.
-pub(super) struct HubSlot<C: Connector> {
-    connector: Arc<C>,
+/// A provider's hub task slot, holding its sender [`Strong`]ly, so the hub
+/// lives as long as the provider. Its commands carry a parsed
+/// [`AlpacaInstrument`] and its [`StreamedKind`].
+pub(super) type HubSlot = TaskSlot<HubCommand, Strong>;
+
+/// A slot with no hub running, shared by the provider and each of its live
+/// handles; a hub it spawns connects through `connector` and reads
+/// `sources`.
+pub(super) fn hub_slot<C: Connector>(
+    connector: C,
     sources: HubSources<C::Settings>,
-    state: std::sync::Mutex<SlotState>,
+) -> Arc<HubSlot> {
+    // Detached: the hub ends when its command channel closes.
+    spawning_hub_slot(connector, sources, drop)
 }
 
-struct SlotState {
-    active: Option<ActiveHub>,
-    #[cfg(test)]
-    spawns: usize,
+/// As [`hub_slot`], with every hub it spawns kept in the returned
+/// [`Spawned`], for a test to count them and await one's end.
+#[cfg(test)]
+pub(super) fn recorded_hub_slot<C: Connector>(
+    connector: C,
+    sources: HubSources<C::Settings>,
+) -> (Arc<HubSlot>, Spawned) {
+    let spawned = Spawned::default();
+    let slot = spawning_hub_slot(connector, sources, spawned.recorder());
+    (slot, spawned)
 }
 
-struct ActiveHub {
-    /// Closed once the hub task has ended, however it ended: that is how
-    /// the slot tells a live hub from a dead one.
-    cmd_tx: mpsc::Sender<HubCommand>,
-    /// The hub exits on its own once the provider and every handle are
-    /// gone (its command channel closes); the join handle is kept so a
-    /// test can observe that.
-    #[allow(dead_code, reason = "observed by the lifecycle test only")]
-    task: JoinHandle<()>,
+/// As [`hub_slot`], handing each hub's task to `keep` as it is spawned.
+fn spawning_hub_slot<C: Connector>(
+    connector: C,
+    sources: HubSources<C::Settings>,
+    keep: impl Fn(JoinHandle<()>) + Send + Sync + 'static,
+) -> Arc<HubSlot> {
+    let connector = Arc::new(connector);
+    Arc::new(TaskSlot::new(move |cmd_rx| {
+        keep(tokio::spawn(run_hub(
+            Arc::clone(&connector),
+            sources.clone(),
+            cmd_rx,
+        )));
+    }))
 }
 
-impl<C: Connector> HubSlot<C> {
-    /// A slot with no hub running; a hub it spawns connects through
-    /// `connector` and reads `sources`.
-    pub(super) fn new(connector: C, sources: HubSources<C::Settings>) -> Self {
-        Self {
-            connector: Arc::new(connector),
-            sources,
-            state: std::sync::Mutex::new(SlotState {
-                active: None,
-                #[cfg(test)]
-                spawns: 0,
-            }),
-        }
-    }
-
+impl HubSlot {
     /// A session's handle onto the hub, with its events routed to `sink`;
     /// spawns the hub if none runs or the last one has ended.
-    pub(super) fn attach(&self, sink: mpsc::Sender<MarketEvent>) -> SharedLiveHandle {
+    pub(super) fn attach(&self, sink: mpsc::Sender<ProviderEvent>) -> SharedLiveHandle {
         SharedLiveHandle::new(self.ensure(), sink)
-    }
-
-    /// The slot's state. The lock is never held across an await, and
-    /// [`ensure`](Self::ensure) writes the state only after its spawn has
-    /// returned, so a lock poisoned by a spawn that panicked still guards a
-    /// consistent state, which is taken as it is.
-    fn state(&self) -> std::sync::MutexGuard<'_, SlotState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The hub's command sender, spawning the hub if none runs. A hub whose
-    /// task has ended (a defensive exit, a panic in its connector) has
-    /// dropped its receiver, so its sender is closed and it is replaced like
-    /// an idle slot, rather than handed out to answer every later command
-    /// with `SessionClosed`.
-    fn ensure(&self) -> mpsc::Sender<HubCommand> {
-        let mut state = self.state();
-        if let Some(active) = &state.active
-            && !active.cmd_tx.is_closed()
-        {
-            return active.cmd_tx.clone();
-        }
-        let (cmd_tx, cmd_rx) = mpsc::channel::<HubCommand>(64);
-        let task = tokio::spawn(run_hub(
-            Arc::clone(&self.connector),
-            self.sources.clone(),
-            cmd_rx,
-        ));
-        #[cfg(test)]
-        {
-            state.spawns += 1;
-        }
-        state.active = Some(ActiveHub {
-            cmd_tx: cmd_tx.clone(),
-            task,
-        });
-        cmd_tx
-    }
-
-    /// How many hub tasks this slot has spawned (test observability).
-    #[cfg(test)]
-    pub(super) fn spawns(&self) -> usize {
-        self.state().spawns
-    }
-
-    /// Take the hub task out of the slot, dropping the slot's own command
-    /// sender: once every handle is gone too, the task exits and the
-    /// returned join handle resolves (test observability).
-    #[cfg(test)]
-    pub(super) fn take_task(&self) -> Option<JoinHandle<()>> {
-        self.state().active.take().map(|active| active.task)
     }
 }
 
@@ -336,21 +344,29 @@ impl<C: Connector> HubSlot<C> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum HubCommand {
+pub(super) enum HubCommand {
     Subscribe {
-        instrument: Instrument,
-        kind: EventKind,
+        symbol: AlpacaInstrument,
+        kind: StreamedKind,
         owner: HandleId,
-        sink: mpsc::Sender<MarketEvent>,
-        ack: oneshot::Sender<Result<()>>,
+        sink: mpsc::Sender<ProviderEvent>,
+        ack: oneshot::Sender<Result<(), SubscribeError>>,
     },
-    /// Answered with the route's sink when the hub drops `owner`'s route,
-    /// and `None` when `owner` has no route for the pair.
+    /// Answered once the hub has dropped `owner`'s route, or found it has
+    /// none for the pair.
     Unsubscribe {
-        instrument: Instrument,
-        kind: EventKind,
+        symbol: AlpacaInstrument,
+        kind: StreamedKind,
         owner: HandleId,
-        ack: oneshot::Sender<Result<Option<mpsc::Sender<MarketEvent>>>>,
+        ack: oneshot::Sender<Result<(), CloseError>>,
+    },
+    /// `owner`'s subscription was dropped without a close: remove its pair
+    /// as a close would, answering nobody. Ignored when `owner` has no
+    /// route for the pair.
+    Release {
+        symbol: AlpacaInstrument,
+        kind: StreamedKind,
+        owner: HandleId,
     },
 }
 
@@ -367,129 +383,180 @@ impl HandleId {
     }
 }
 
-/// One session's handle onto the shared hub: it carries the session's sink
-/// to the hub on subscribe and cleans its route up on close. The socket
-/// itself belongs to the hub, never to a handle.
+/// One session's handle onto the shared hub, not yet subscribed: it holds
+/// the session's sink until [`Self::subscribe`] carries it to the hub. The
+/// socket itself belongs to the hub, never to a handle. It takes a parsed
+/// [`AlpacaInstrument`], never a bare instrument, so whoever holds one has
+/// parsed the instrument it subscribes.
 pub(super) struct SharedLiveHandle {
     cmd_tx: mpsc::Sender<HubCommand>,
-    id: HandleId,
-    state: Mutex<HandleState>,
-}
-
-/// Where a handle's session sink is. The sink moves to the hub with a
-/// subscribe and comes back with the unsubscribe's answer, so while a pair
-/// is routed the hub's route is its only strong sender: the sink closes
-/// when the hub drops the route, however the hub ends, a panic included,
-/// and the session sees its stream end rather than going silent.
-enum HandleState {
-    /// Not routed: the handle holds the sink for its next subscribe.
-    Idle(mpsc::Sender<MarketEvent>),
-    /// The hub routes `pair` to the sink.
-    Routed {
-        pair: (Instrument, EventKind),
-        sink: mpsc::WeakSender<MarketEvent>,
-    },
-    /// The sink has closed with the hub that held it.
-    Closed,
+    sink: mpsc::Sender<ProviderEvent>,
 }
 
 impl SharedLiveHandle {
-    /// A handle that commands the hub over `cmd_tx` and has its events
-    /// routed to `sink`.
-    fn new(cmd_tx: mpsc::Sender<HubCommand>, sink: mpsc::Sender<MarketEvent>) -> Self {
-        Self {
-            cmd_tx,
-            id: HandleId::next(),
-            state: Mutex::new(HandleState::Idle(sink)),
-        }
+    /// A handle onto a hub that commands it over `cmd_tx` and has its
+    /// events routed to `sink`.
+    fn new(cmd_tx: mpsc::Sender<HubCommand>, sink: mpsc::Sender<ProviderEvent>) -> Self {
+        Self { cmd_tx, sink }
     }
 
-    /// Ask the hub to drop this handle's route for `pair`: its sink when it
-    /// did, `None` when the handle had no route there.
-    async fn send_unsubscribe(
-        &self,
-        (instrument, kind): (Instrument, EventKind),
-    ) -> Result<Option<mpsc::Sender<MarketEvent>>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(HubCommand::Unsubscribe {
-                instrument,
-                kind,
-                owner: self.id,
-                ack: tx,
-            })
-            .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)?
-    }
-}
-
-#[async_trait]
-impl LiveHandle for SharedLiveHandle {
-    async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let pair = (instrument, kind);
-        // A refused subscribe leaves the handle as it was, so it keeps a
-        // sender until the hub answers.
-        let sink = match &*state {
-            HandleState::Idle(sink) => sink.clone(),
-            HandleState::Routed { pair: routed, sink } if *routed == pair => {
-                sink.upgrade().ok_or(Error::SessionClosed)?
-            }
-            HandleState::Routed {
-                pair: (instrument, kind),
-                ..
-            } => {
-                return Err(Error::HandleInUse {
-                    instrument: instrument.clone(),
-                    kind: *kind,
-                });
-            }
-            HandleState::Closed => return Err(Error::SessionClosed),
-        };
-        let weak = sink.downgrade();
+    /// Subscribe `(symbol, kind)`, routing its events to the session's
+    /// sink, as [`LiveHandle::subscribe`](datamancer_core::LiveHandle::subscribe) says.
+    ///
+    /// The sink moves to the hub, so while the pair is routed the hub's
+    /// route is its only strong sender: the sink closes when the hub drops
+    /// the route, however the hub ends, a panic included, and the session
+    /// sees its stream end rather than going silent.
+    pub(super) async fn subscribe(
+        self,
+        symbol: AlpacaInstrument,
+        kind: StreamedKind,
+    ) -> Result<HubSubscription, SubscribeError> {
+        let owner = HandleId::next();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(HubCommand::Subscribe {
-                instrument: pair.0.clone(),
+                symbol: symbol.clone(),
                 kind,
-                owner: self.id,
-                sink,
+                owner,
+                sink: self.sink,
                 ack: tx,
             })
             .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)??;
-        *state = HandleState::Routed { pair, sink: weak };
-        Ok(())
+            .map_err(|_| hub_gone())?;
+        let release = Release::arm(self.cmd_tx, owner, (symbol, kind));
+        match rx.await.unwrap_or_else(|_| Err(hub_gone())) {
+            Ok(()) => Ok(HubSubscription { release }),
+            Err(refusal) => {
+                release.disarm();
+                Err(refusal)
+            }
+        }
+    }
+}
+
+/// What a subscribe is refused with when the provider's hub has gone: a
+/// fault of the provider, as [`LiveHandle::subscribe`](datamancer_core::LiveHandle::subscribe)
+/// says, which a retry on a fresh handle, and so a fresh hub, may clear.
+fn hub_gone() -> SubscribeError {
+    SubscribeError::Provider {
+        message: "the provider's stream task has gone".to_string(),
+    }
+}
+
+/// The pair a [`SharedLiveHandle`] subscribed, routed by the hub to its
+/// session's sink until [`Self::close`], or until it is dropped, which has
+/// the hub release the pair.
+#[derive(Debug)]
+pub(super) struct HubSubscription {
+    release: Release,
+}
+
+impl HubSubscription {
+    /// Have the hub remove the pair upstream and drop its route, as
+    /// [`LiveSubscription::close`](datamancer_core::LiveSubscription::close)
+    /// says. The hub itself is shared; its lifetime is tied to the provider,
+    /// not any one session.
+    pub(super) async fn close(self) -> Result<(), CloseError> {
+        let (tx, rx) = oneshot::channel();
+        self.release.unsubscribe(tx).await?;
+        rx.await.map_err(|_| CloseError::SessionClosed)?
+    }
+}
+
+/// The release a subscription owes the hub for its pair, from the moment
+/// its subscribe is in the hub's channel: a [`HubCommand::Release`] sent
+/// when the guard drops, so a subscribe or close dropped part-way, as when
+/// the open running it is cancelled, still releases the pair. The hub
+/// ignores a release for a pair it no longer routes to its owner.
+/// [`Self::disarm`] and [`Self::unsubscribe`] consume the guard, so a
+/// release once disarmed is never sent and is never armed again.
+///
+/// A drop sends at once when the channel has room, else from a task spawned
+/// on the current runtime. With the channel full and no runtime to spawn
+/// on, nothing can send it: the hub then lets the pair go once it sees the
+/// session's sink close.
+#[derive(Debug)]
+struct Release(Option<Owed>);
+
+/// Whom a [`Release`] is owed to, and for what.
+#[derive(Debug)]
+struct Owed {
+    cmd_tx: mpsc::Sender<HubCommand>,
+    owner: HandleId,
+    pair: (AlpacaInstrument, StreamedKind),
+}
+
+impl Release {
+    /// The release `owner` owes the hub behind `cmd_tx` for `pair`.
+    fn arm(
+        cmd_tx: mpsc::Sender<HubCommand>,
+        owner: HandleId,
+        pair: (AlpacaInstrument, StreamedKind),
+    ) -> Self {
+        Self(Some(Owed {
+            cmd_tx,
+            owner,
+            pair,
+        }))
     }
 
-    async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let pair = (instrument, kind);
-        let returned = self.send_unsubscribe(pair.clone()).await?;
-        if let HandleState::Routed { pair: routed, sink } = &*state
-            && *routed == pair
+    /// Owe nothing: the subscribe was refused, or the hub has the pair's
+    /// unsubscribe.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+
+    /// Hand the hub the pair's unsubscribe, answered on `ack`, in place of
+    /// the release, which stays owed until the unsubscribe is in the
+    /// channel.
+    async fn unsubscribe(
+        self,
+        ack: oneshot::Sender<Result<(), CloseError>>,
+    ) -> Result<(), CloseError> {
+        if let Some(Owed {
+            cmd_tx,
+            owner,
+            pair: (symbol, kind),
+        }) = &self.0
         {
-            *state = match returned.or_else(|| sink.upgrade()) {
-                Some(sink) => HandleState::Idle(sink),
-                None => HandleState::Closed,
-            };
+            cmd_tx
+                .send(HubCommand::Unsubscribe {
+                    symbol: symbol.clone(),
+                    kind: *kind,
+                    owner: *owner,
+                    ack,
+                })
+                .await
+                .map_err(|_| CloseError::SessionClosed)?;
         }
+        self.disarm();
         Ok(())
     }
+}
 
-    async fn close(self: Box<Self>) -> Result<()> {
-        // If the session never explicitly unsubscribed, do it now so the hub
-        // drops the route. The hub itself is shared; its lifetime is tied to
-        // the provider, not any one session.
-        let state = std::mem::replace(&mut *self.state.lock().await, HandleState::Closed);
-        if let HandleState::Routed { pair, .. } = state {
-            self.send_unsubscribe(pair).await?;
-        } else if self.cmd_tx.is_closed() {
-            return Err(Error::SessionClosed);
+impl Drop for Release {
+    fn drop(&mut self) {
+        let Some(Owed {
+            cmd_tx,
+            owner,
+            pair: (symbol, kind),
+        }) = self.0.take()
+        else {
+            return;
+        };
+        let release = HubCommand::Release {
+            symbol,
+            kind,
+            owner,
+        };
+        if let Err(mpsc::error::TrySendError::Full(release)) = cmd_tx.try_send(release)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = cmd_tx.send(release).await;
+            });
         }
-        Ok(())
     }
 }
 
@@ -497,19 +564,116 @@ impl LiveHandle for SharedLiveHandle {
 // Hub task
 // ---------------------------------------------------------------------------
 
-/// A live session's route: the handle it belongs to, the sink its events
-/// go to, and the state it was last told on the current connection.
+/// A live session's route: the handle it belongs to, its pair as the
+/// upstream takes it, the outlet onto the sink its events go to, and what
+/// that sink was [`Told`] on the current connection.
+///
+/// The hub never waits on a sink: every event is [`deliver`](Self::deliver)ed
+/// through the route's [`Outlet`], so one session that stops draining its
+/// sink stalls no other route, no command and no read of the upstream.
 pub(super) struct Route {
     owner: HandleId,
-    sink: mpsc::Sender<MarketEvent>,
-    /// The last state the upstream reported and this route was told on the
-    /// current connection. Ended and cleared on each disconnect, so a state
-    /// reported on a new connection is told again.
-    state_told: Option<MarketDataState>,
+    symbol: AlpacaInstrument,
+    kind: StreamedKind,
+    outlet: Outlet,
+    told: Told,
+}
+
+impl Route {
+    /// A route of `owner`'s for `(symbol, kind)` to `sink`, not yet told
+    /// anything.
+    fn new(
+        owner: HandleId,
+        (symbol, kind): (AlpacaInstrument, StreamedKind),
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Self {
+        Self {
+            owner,
+            symbol,
+            kind,
+            outlet: Outlet::new(sink),
+            told: Told::default(),
+        }
+    }
+
+    /// Send `ev` to the sink without waiting (see [`Outlet::deliver`]). A
+    /// closed sink takes nothing; [`reconcile`] drops its route.
+    fn deliver(&mut self, ev: ProviderEvent) {
+        self.outlet.deliver(ev);
+    }
+
+    /// The route's last word as it goes: what it owes, then that its
+    /// subscription ended. What the sink has no room for is kept in `tails`
+    /// until it has, so a session that lost data before its route ended
+    /// still hears the gap, and the end.
+    fn end(mut self, tails: &mut Tails) {
+        self.deliver(ProviderEvent::Subscription { active: false });
+        self.outlet.end(tails);
+    }
+}
+
+/// What a route's sink was told on the current connection: whether the link
+/// is up, what its subscription was answered, and the last state the
+/// upstream reported for its pair. A disconnect replaces it whole, so the
+/// next connection tells every route the link is up, answers it again and
+/// tells a state it reports again.
+#[derive(Debug, Default)]
+struct Told {
+    link: Link,
+    answer: Answer,
+    state: Option<MarketDataState>,
+}
+
+/// Whether a route's sink was told the link is up on the current
+/// connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// Told nothing of the link on this connection.
+    #[default]
+    Untold,
+    /// Told [`ProviderEvent::Connected`] on this connection.
+    Connected,
+}
+
+impl Told {
+    /// The link is up: `Connected`, unless the sink was told so already on
+    /// this connection.
+    fn connected(&mut self) -> Option<ProviderEvent> {
+        if self.link == Link::Connected {
+            return None;
+        }
+        self.link = Link::Connected;
+        Some(ProviderEvent::Connected)
+    }
 }
 
 /// The routes of the live sessions, keyed by the pair each owns.
 pub(super) type Routes = HashMap<(Instrument, EventKind), Route>;
+
+/// The pairs the venue may hold on one connection, keyed as their routes
+/// are: each pair of a set sent with an add, whether the venue accepted the
+/// add or refused it, since a refused add may still have been applied,
+/// until a removal of it succeeds.
+type Applied = HashMap<(Instrument, EventKind), (AlpacaInstrument, StreamedKind)>;
+
+/// One connected upstream and the pairs the venue may hold on it. A fresh
+/// connection holds nothing at the venue, so the record lives and ends with
+/// the connection.
+struct Connection<U> {
+    upstream: U,
+    applied: Applied,
+}
+
+impl<U> Connection<U> {
+    /// `upstream`, just connected, holding nothing at the venue.
+    fn new(upstream: U) -> Self {
+        Self {
+            upstream,
+            applied: HashMap::new(),
+        }
+    }
+}
+
 /// The credentials watch of one connect cycle.
 type CredentialsRx = Watched<Option<AlpacaCredentials>>;
 /// The settings watch of one connect cycle.
@@ -547,8 +711,8 @@ impl FailurePoint {
         }
     }
 
-    /// The reason the `ProviderDisconnected` control carries for a failure
-    /// here, with the error's `chain`.
+    /// The reason the [`ProviderEvent::Disconnected`] the routes are sent
+    /// carries for a failure here, with the error's `chain`.
     fn reason(self, chain: &str) -> String {
         match self {
             Self::Connect => format!("connect failed: {chain}"),
@@ -624,16 +788,17 @@ struct Hub<C: Connector> {
     cmd_rx: mpsc::Receiver<HubCommand>,
     /// The live sessions' routes, keyed by the pair each owns; the session
     /// registry's at-most-one-live-session-per-pair rule keeps this a
-    /// function. The pairs whose sinks are still open are the aggregate
-    /// subscription set (see [`open_set`]).
+    /// function. Their pairs are the aggregate subscription set, the pairs
+    /// the hub wants at the venue (see [`reconcile`]).
     routes: Routes,
-    /// The next backoff, doubled after each failed connect up to the
-    /// policy's maximum and reset once a fresh connection has the
-    /// subscription set applied.
+    /// The next backoff, doubled after each failed connect and each refused
+    /// retry of the subscription set, up to the policy's maximum, and reset
+    /// once a connection has the set applied.
     backoff_ms: u64,
     /// The cause the routes last heard a disconnect for, until the next
     /// connect, so a park's cause (a disable, missing credentials) is told
-    /// once however the hub comes to it.
+    /// once however the hub comes to it, and a backoff after a rejected
+    /// credential refuses a subscribe as one.
     routes_heard: Option<DisconnectCause>,
     /// The credentials watch of the current cycle, taken at its read.
     cred_rx: CredentialsRx,
@@ -644,10 +809,17 @@ struct Hub<C: Connector> {
     connecting_with: Option<KeyIdentity>,
     /// The settings watch of the current cycle, taken at its read.
     settings_rx: SettingsRx<C::Settings>,
+    /// What the routes that ended with their sinks full still owe them.
+    tails: Tails,
+    /// Paces the sends of what full sinks are owed while nothing else
+    /// reaches them: armed only while something is owed.
+    catch_up: tokio::time::Interval,
 }
 
 /// Run a provider's hub: connect, serve, and connect again, until the
-/// provider and every handle are gone.
+/// provider and every handle are gone. A tail still owed then is handed to
+/// a task of its own, so the hub's exit waits on no sink and the sink still
+/// hears its end.
 async fn run_hub<C: Connector>(
     connector: Arc<C>,
     sources: HubSources<C::Settings>,
@@ -663,13 +835,18 @@ async fn run_hub<C: Connector>(
         cred_rx: Watched(None),
         connecting_with: None,
         settings_rx: Watched(None),
+        tails: Tails::new(),
+        catch_up: catch_up_interval(),
     };
     let mut next = Next::Reconnect;
     loop {
         next = match next {
             Next::Reconnect => hub.cycle().await,
             Next::BackOff => hub.back_off().await,
-            Next::Exit => return,
+            Next::Exit => {
+                leave_tails(std::mem::take(&mut hub.tails));
+                return;
+            }
         };
     }
 }
@@ -707,17 +884,11 @@ impl<C: Connector> Hub<C> {
             }
         };
 
-        let mut upstream = match self.connector.connect(&settings, credentials).await {
+        let mut conn = match self.connector.connect(&settings, credentials).await {
             Ok(upstream) => {
                 self.routes_heard = None;
-                broadcast_control(
-                    &self.routes,
-                    ControlKind::ProviderConnected {
-                        provider: C::PROVIDER_ID,
-                    },
-                )
-                .await;
-                upstream
+                tell_connected(&mut self.routes);
+                Connection::new(upstream)
             }
             Err(err) => {
                 let ending = Ending::failed(FailurePoint::Connect, &err);
@@ -725,85 +896,136 @@ impl<C: Connector> Hub<C> {
             }
         };
 
-        // Re-apply the aggregate subscription set on a fresh socket. A
-        // refusal that reads as a rejected credential is one, wherever the
-        // server says so, and ends this connection like a failed stream; any
-        // other refusal is broadcast and the stream stays up, since a
-        // reconnect would only be refused again.
-        let subs = open_set::<C>(&mut self.routes);
-        let applied = if subs.is_empty() {
-            Ok(())
-        } else {
-            upstream.add(&subs).await
-        };
-        match applied {
-            Ok(()) => self.reset_backoff(),
-            Err(err) => match err.classify() {
-                StreamFailure::Unauthenticated => {
-                    let ending = Ending::failed(FailurePoint::Resubscribe, &err);
-                    return self.end_connection(Some(upstream), ending).await;
-                }
-                StreamFailure::Transient => {
-                    broadcast_error::<C>(
-                        &self.routes,
-                        format!("re-subscribe failed: {}", error_chain(&err)),
-                    )
-                    .await;
-                }
-            },
+        // Re-apply the subscription set on the fresh socket. A refusal that
+        // is not a rejected credential keeps the stream up, since a
+        // reconnect would only be refused again, and `serve` re-applies the
+        // set on the backoff schedule until it applies.
+        if let Err(ending) = self.reapply(&mut conn).await {
+            return self.end_connection(Some(conn.upstream), ending).await;
         }
 
-        self.serve(upstream).await
+        self.serve(conn).await
     }
 
-    /// Route one event the upstream yielded: a pair's state to that pair's
-    /// route as [`tell_state`] decides, anything else as [`dispatch_event`]
-    /// does.
-    async fn route_event(&mut self, ev: MarketEvent) {
-        if let MarketEvent::Control(Control {
-            kind:
-                ControlKind::MarketDataState {
-                    instrument,
-                    kind,
-                    state,
-                },
-            ..
-        }) = &ev
-        {
-            tell_state(&mut self.routes, (instrument.clone(), *kind), *state, ev).await;
-        } else {
-            dispatch_event(&self.routes, ev).await;
+    /// Reconcile the venue with the routes and apply the aggregate
+    /// subscription set on `conn`. Applied, the backoff ladder starts over
+    /// and every route not yet acknowledged on this connection is told it
+    /// is active. Refused, every route not yet told so is told its
+    /// subscribe failed; a refusal as a rejected credential is returned as
+    /// the connection's ending, and any other leaves the link up, `Ok`, for
+    /// a later re-apply to retry.
+    async fn reapply(&mut self, conn: &mut Connection<C::Upstream>) -> Result<(), Ending> {
+        reconcile::<C>(&mut self.routes, conn).await;
+        match add_set::<C>(&self.routes, conn).await {
+            Ok(()) => {
+                self.reset_backoff();
+                announce_routes(&mut self.routes);
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("re-subscribe failed: {}", error_chain(&err));
+                for route in self.routes.values_mut() {
+                    if let Some(failed) = route.told.answer.refused(&message) {
+                        route.deliver(failed);
+                    }
+                }
+                if err.classify() == StreamFailure::Unauthenticated {
+                    return Err(Ending::failed(FailurePoint::Resubscribe, &err));
+                }
+                tracing::warn!(
+                    provider = %C::PROVIDER_ID,
+                    error = %error_chain(&err),
+                    "{}; retrying after a backoff",
+                    FailurePoint::Resubscribe.log_message()
+                );
+                Ok(())
+            }
         }
+    }
+
+    /// Whether any route's last answer on this connection is a failed
+    /// subscribe, which the hub keeps re-applying the set for.
+    fn any_failed(&self) -> bool {
+        self.routes
+            .values()
+            .any(|route| route.told.answer == Answer::Failed)
+    }
+
+    /// Whether the venue may hold on `conn` a pair no route wants, its
+    /// removal refused, which the hub keeps reconciling for.
+    fn any_unwanted(&self, conn: &Connection<C::Upstream>) -> bool {
+        conn.applied
+            .keys()
+            .any(|key| !self.routes.contains_key(key))
     }
 
     /// Serve the connected `upstream`: its messages, the handles' commands
     /// and the credential and settings watches, until the connection ends.
-    async fn serve(&mut self, mut upstream: C::Upstream) -> Next {
+    ///
+    /// While any route's last answer is a failed subscribe, or the venue
+    /// may hold a pair no route wants, its removal refused, the hub retries
+    /// after each backoff: it reconciles the venue, and re-applies the set
+    /// (see [`Self::reapply`]) if a subscribe is failing. The ladder climbs
+    /// with each retry and starts over once nothing is left to retry.
+    /// Every route's sink is watched: once one closes, its session gone,
+    /// the venue is reconciled, so its pair leaves the venue whether or not
+    /// the session's release reached the hub.
+    async fn serve(&mut self, mut conn: Connection<C::Upstream>) -> Next {
+        let mut retry_at: Option<Instant> = None;
         loop {
+            let owed = self.owes();
+            let routed = !self.routes.is_empty();
+            retry_at = (self.any_failed() || self.any_unwanted(&conn))
+                .then(|| retry_at.unwrap_or_else(|| Instant::now() + self.backoff_delay()));
             tokio::select! {
+                _ = self.catch_up.tick(), if owed => self.catch_up_all(),
+                () = a_sink_closes(&self.routes), if routed => {
+                    reconcile::<C>(&mut self.routes, &mut conn).await;
+                }
+                () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
+                    if retry_at.is_some() =>
+                {
+                    retry_at = None;
+                    self.climb_backoff();
+                    if self.any_failed() {
+                        if let Err(ending) = self.reapply(&mut conn).await {
+                            return self.end_connection(Some(conn.upstream), ending).await;
+                        }
+                    } else {
+                        reconcile::<C>(&mut self.routes, &mut conn).await;
+                    }
+                    if !self.any_failed() && !self.any_unwanted(&conn) {
+                        self.reset_backoff();
+                    }
+                }
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         // The provider and every handle are gone; no command
                         // can ever arrive again. Close the websocket and exit.
-                        upstream.shut_down().await;
+                        conn.upstream.shut_down().await;
                         return Next::Exit;
                     };
-                    let applied =
-                        handle_route_command::<C>(&mut self.routes, &mut upstream, cmd).await;
+                    let applied = handle_route_command::<C>(
+                        &mut self.routes,
+                        &mut self.tails,
+                        &mut conn,
+                        cmd,
+                    )
+                    .await;
                     if applied {
                         self.reset_backoff();
                     }
                 }
-                next = upstream.next_events() => {
+                next = conn.upstream.next_events() => {
                     match next {
                         Ok(events) => {
                             for ev in events {
-                                self.route_event(ev).await;
+                                route_event(&mut self.routes, ev);
                             }
                         }
                         Err(err) => {
                             let ending = Ending::failed(FailurePoint::Stream, &err);
-                            return self.end_connection(Some(upstream), ending).await;
+                            return self.end_connection(Some(conn.upstream), ending).await;
                         }
                     }
                 }
@@ -813,7 +1035,7 @@ impl<C: Connector> Hub<C> {
                     } else {
                         Ending::CredentialsCleared
                     };
-                    return self.end_connection(Some(upstream), ending).await;
+                    return self.end_connection(Some(conn.upstream), ending).await;
                 }
                 settings = self.settings_rx.changed() => {
                     let ending = if settings.is_some() {
@@ -821,7 +1043,7 @@ impl<C: Connector> Hub<C> {
                     } else {
                         Ending::Disabled
                     };
-                    return self.end_connection(Some(upstream), ending).await;
+                    return self.end_connection(Some(conn.upstream), ending).await;
                 }
             }
         }
@@ -863,7 +1085,7 @@ impl<C: Connector> Hub<C> {
         {
             self.sources.credentials.refused(identity);
         }
-        self.broadcast_disconnected(cause, reason).await;
+        self.broadcast_disconnected(cause, reason);
         if let Some(upstream) = upstream {
             match ending {
                 // The stream has already failed: nothing to close cleanly.
@@ -884,6 +1106,21 @@ impl<C: Connector> Hub<C> {
         }
     }
 
+    /// Whether any sink, a live route's or an ended one's, is owed what it
+    /// had no room for.
+    fn owes(&self) -> bool {
+        !self.tails.is_empty() || self.routes.values().any(|route| route.outlet.owes())
+    }
+
+    /// Send every sink what it is owed, as far as each has room, without
+    /// waiting on any; drop the tails that have gone.
+    fn catch_up_all(&mut self) {
+        for route in self.routes.values_mut() {
+            route.outlet.catch_up();
+        }
+        catch_up_tails(&mut self.tails);
+    }
+
     /// Start the backoff ladder over: a fresh connection has its
     /// subscription set applied, so the next failure is a new one.
     fn reset_backoff(&mut self) {
@@ -891,33 +1128,26 @@ impl<C: Connector> Hub<C> {
     }
 
     /// Tell every route the provider disconnected with `cause`, for
-    /// `reason`, then end the state each route was told on the connection:
-    /// a route told a state other than `Unknown` is told `Unknown`, in the
+    /// `reason`, then end what each route was told on the connection: a
+    /// route told a state other than `Unknown` is told `Unknown`, in the
     /// pair's own control, so the end reaches every consumer that holds the
-    /// last state per pair, whether or not it hears connection controls.
-    async fn broadcast_disconnected(&mut self, cause: DisconnectCause, reason: String) {
+    /// last state per pair, whether or not it hears connection controls. The
+    /// next connection starts from a fresh [`Told`].
+    fn broadcast_disconnected(&mut self, cause: DisconnectCause, reason: String) {
         self.routes_heard = Some(cause);
-        broadcast_control(
-            &self.routes,
-            ControlKind::ProviderDisconnected {
-                provider: C::PROVIDER_ID,
-                reason,
-                cause,
-            },
-        )
-        .await;
-        for ((instrument, kind), route) in &mut self.routes {
-            if route
-                .state_told
-                .take()
+        broadcast(
+            &mut self.routes,
+            &ProviderEvent::Disconnected { reason, cause },
+        );
+        for route in self.routes.values_mut() {
+            let ended = std::mem::take(&mut route.told);
+            if ended
+                .state
                 .is_some_and(|told| told != MarketDataState::Unknown)
             {
-                let ended = control_event(ControlKind::MarketDataState {
-                    instrument: instrument.clone(),
-                    kind: *kind,
+                route.deliver(ProviderEvent::DataState {
                     state: MarketDataState::Unknown,
                 });
-                let _ = route.sink.send(ended).await;
             }
         }
     }
@@ -932,20 +1162,44 @@ impl<C: Connector> Hub<C> {
             && self.routes_heard != Some(cause)
         {
             tracing::info!(provider = %C::PROVIDER_ID, "{reason}");
-            self.broadcast_disconnected(cause, reason.to_string()).await;
+            self.broadcast_disconnected(cause, reason.to_string());
         }
         loop {
+            let owed = self.owes();
             tokio::select! {
+                _ = self.catch_up.tick(), if owed => self.catch_up_all(),
                 next = why.ended(&mut self.cred_rx) => return next,
                 _ = self.settings_rx.changed() => return Next::Reconnect,
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         return Next::Exit;
                     };
-                    self.handle_disconnected_command(cmd, why).await;
+                    self.handle_disconnected_command(cmd, why);
                 }
             }
         }
+    }
+
+    /// The sleep the current backoff calls for: the whole of it, or with
+    /// the policy's jitter a uniform pick in `[0, backoff_ms]`.
+    fn backoff_delay(&self) -> Duration {
+        // Full jitter: with many providers reconnecting after a shared
+        // upstream blip this avoids synchronized retry storms; without it
+        // every one retries on the same exponential ladder.
+        let delay_ms = if self.sources.reconnect.jitter {
+            fastrand::u64(0..=self.backoff_ms)
+        } else {
+            self.backoff_ms
+        };
+        Duration::from_millis(delay_ms)
+    }
+
+    /// Double the backoff for the next time, up to the policy's maximum.
+    fn climb_backoff(&mut self) {
+        self.backoff_ms = self
+            .backoff_ms
+            .saturating_mul(2)
+            .min(self.sources.reconnect.max_backoff_ms);
     }
 
     /// Sleep out the current backoff, doubling it for the next time, and
@@ -954,19 +1208,11 @@ impl<C: Connector> Hub<C> {
     /// being a reconfiguration rather than a retry: it ends the sleep and
     /// the next cycle connects with the new settings, or parks disabled.
     async fn back_off(&mut self) -> Next {
-        // Full jitter: pick a sleep uniformly in [0, backoff_ms]. With many
-        // providers reconnecting after a shared upstream blip this avoids
-        // synchronized retry storms; without it every one retries on the same
-        // exponential ladder.
-        let policy = &self.sources.reconnect;
-        let delay_ms = if policy.jitter {
-            fastrand::u64(0..=self.backoff_ms)
-        } else {
-            self.backoff_ms
-        };
-        self.backoff_ms = self.backoff_ms.saturating_mul(2).min(policy.max_backoff_ms);
-        let deadline = Instant::now() + Duration::from_millis(delay_ms);
-        self.idle(Disconnected::Reconnecting(deadline)).await
+        let until = Instant::now() + self.backoff_delay();
+        self.climb_backoff();
+        // Every way into a backoff tells the routes its failure first.
+        let cause = self.routes_heard.unwrap_or(DisconnectCause::Error);
+        self.idle(Disconnected::Reconnecting { until, cause }).await
     }
 
     /// Answer a command that arrives while there is no connection. A
@@ -977,263 +1223,347 @@ impl<C: Connector> Hub<C> {
     /// with it, rather than leaving it for the next connect to subscribe
     /// for nobody, against the account's symbol limit, until another
     /// session takes the pair.
-    async fn handle_disconnected_command(&mut self, cmd: HubCommand, why: Disconnected) {
+    fn handle_disconnected_command(&mut self, cmd: HubCommand, why: Disconnected) {
         match cmd {
             HubCommand::Subscribe { ack, .. } => {
-                let _ = ack.send(Err(why.refusal(C::PROVIDER_ID)));
+                let _ = ack.send(Err(why.refusal()));
             }
             HubCommand::Unsubscribe {
-                instrument,
+                symbol,
                 kind,
                 owner,
                 ack,
             } => {
-                let sink = end_route::<C>(&mut self.routes, owner, (instrument, kind)).await;
-                let _ = ack.send(Ok(sink));
+                end_route(
+                    &mut self.routes,
+                    &mut self.tails,
+                    owner,
+                    route_key(&symbol, kind),
+                );
+                let _ = ack.send(Ok(()));
+            }
+            HubCommand::Release {
+                symbol,
+                kind,
+                owner,
+            } => end_route(
+                &mut self.routes,
+                &mut self.tails,
+                owner,
+                route_key(&symbol, kind),
+            ),
+        }
+    }
+}
+
+/// Route one event the upstream yielded: data to the sink owning its
+/// `(instrument, kind)`, and nowhere when no route holds it; a pair's state
+/// to that pair's route as [`tell_state`] decides; a venue error to
+/// every active sink, so each session sees provider-level changes.
+pub(super) fn route_event(routes: &mut Routes, ev: UpstreamEvent) {
+    match ev {
+        UpstreamEvent::Data(data) => {
+            if let Some(route) = routes.get_mut(&data_route_key(&data)) {
+                route.deliver(ProviderEvent::Data(data));
             }
         }
-    }
-}
-
-/// Route one translated event to the sink owning its `(instrument, kind)`;
-/// a control (no pair) fans out to every active sink so each session sees
-/// provider-level state changes.
-pub(super) async fn dispatch_event(routes: &Routes, ev: MarketEvent) {
-    if let Some(key) = event_route_key(&ev) {
-        if let Some(route) = routes.get(&key) {
-            let _ = route.sink.send(ev).await;
+        UpstreamEvent::State { pair, state } => tell_state(routes, &pair, state),
+        UpstreamEvent::VenueError { message } => {
+            broadcast(routes, &ProviderEvent::Error { message });
         }
-        return;
-    }
-    for route in routes.values() {
-        let _ = route.sink.send(ev.clone()).await;
     }
 }
 
-/// Forward `report`, the upstream's report that `key`'s data is `state`, to
-/// the route of exactly that pair, unless that route was told the same
-/// state on this connection; record it as told. A report for a pair no route
-/// holds is dropped.
-async fn tell_state(
-    routes: &mut Routes,
-    key: (Instrument, EventKind),
-    state: MarketDataState,
-    report: MarketEvent,
-) {
-    let Some(route) = routes.get_mut(&key) else {
+/// Tell the route of exactly `key` that its data is `state`, unless that
+/// route was told the same state on this connection; record it as told. A
+/// report for a pair no route holds is dropped.
+fn tell_state(routes: &mut Routes, key: &(Instrument, EventKind), state: MarketDataState) {
+    let Some(route) = routes.get_mut(key) else {
         return;
     };
-    if route.state_told == Some(state) {
+    if route.told.state == Some(state) {
         return;
     }
-    route.state_told = Some(state);
-    let _ = route.sink.send(report).await;
+    route.told.state = Some(state);
+    route.deliver(ProviderEvent::DataState { state });
 }
 
-fn event_route_key(ev: &MarketEvent) -> Option<(Instrument, EventKind)> {
-    match ev {
-        MarketEvent::Trade(t) => Some((t.instrument.clone(), EventKind::Trade)),
-        MarketEvent::Quote(q) => Some((q.instrument.clone(), EventKind::Quote)),
-        MarketEvent::Bar(b) => Some((b.instrument.clone(), EventKind::Bar(b.interval))),
-        _ => None,
-    }
+/// The key of the route for `(symbol, kind)`.
+fn route_key(symbol: &AlpacaInstrument, kind: StreamedKind) -> (Instrument, EventKind) {
+    (symbol.instrument().clone(), kind.event_kind())
 }
 
-/// The error a subscribe or unsubscribe is answered with when the upstream
-/// refuses `what`.
-fn ack_error<C: Connector>(what: &str, failure: &FailureOf<C>) -> Error {
-    let provider = C::PROVIDER_ID;
-    let message = format!("{what}: {}", error_chain(failure));
+/// The `(instrument, kind)` pair `data` belongs to.
+fn data_route_key(data: &ProviderData) -> (Instrument, EventKind) {
+    (data.instrument().clone(), data.kind())
+}
+
+/// The error a subscribe is answered with when the upstream refuses to add
+/// it.
+fn subscribe_refused<C: Connector>(failure: &FailureOf<C>) -> SubscribeError {
+    let message = format!("add_subscriptions: {}", error_chain(failure));
     match failure.classify() {
-        StreamFailure::Unauthenticated => Error::Unauthenticated { provider, message },
-        StreamFailure::Transient => Error::Provider { provider, message },
+        StreamFailure::Unauthenticated => SubscribeError::Unauthenticated { message },
+        StreamFailure::Transient => SubscribeError::Provider { message },
     }
 }
 
-/// The aggregate subscription set: the pairs of the routes whose sinks are
-/// still open. A route whose session has gone is dropped here, so a pair
-/// nobody listens to leaves the set whether or not the upstream ever
-/// acknowledged its removal.
-fn open_set<C: Connector>(routes: &mut Routes) -> <C::Upstream as Upstream>::Subs {
-    routes.retain(|_, route| !route.sink.is_closed());
+/// The error an unsubscribe is answered with when the upstream refuses to
+/// remove it.
+fn close_refused<C: Connector>(failure: &FailureOf<C>) -> CloseError {
+    let message = format!("remove_subscriptions: {}", error_chain(failure));
+    CloseError::Refused { message }
+}
+
+/// The pairs of every route.
+fn routed_set<C: Connector>(routes: &Routes) -> <C::Upstream as Upstream>::Subs {
     let mut subs = <C::Upstream as Upstream>::Subs::empty();
-    for (instrument, kind) in routes.keys() {
-        subs.insert(instrument, *kind);
+    for route in routes.values() {
+        subs.insert(&route.symbol, route.kind);
     }
     subs
 }
 
-/// Apply one session's subscribe or unsubscribe on the connected socket and
-/// answer it. Returns whether a subscribe applied the aggregate set, since a
-/// subscribe sends the whole set and its success is the set applied.
+/// The set holding the one pair `(symbol, kind)`.
+fn pair_set<C: Connector>(
+    symbol: &AlpacaInstrument,
+    kind: StreamedKind,
+) -> <C::Upstream as Upstream>::Subs {
+    let mut subs = <C::Upstream as Upstream>::Subs::empty();
+    subs.insert(symbol, kind);
+    subs
+}
+
+/// Bring the venue in line with the routes: drop the routes whose sessions
+/// have gone, their sinks closed, then remove upstream every pair the venue
+/// may hold on `conn` that no route still wants. This is how every pair
+/// leaves the venue but a closed session's own (see [`unsubscribe_route`]),
+/// whichever way its route went: a release, a takeover, a refused
+/// subscribe, a sink found closed. A removal the upstream refuses is logged
+/// and its pairs kept, for the hub to try again on its backoff schedule
+/// while the link is up (see [`Hub::serve`]), or sooner at the next
+/// reconcile.
+async fn reconcile<C: Connector>(routes: &mut Routes, conn: &mut Connection<C::Upstream>) {
+    routes.retain(|_, route| !route.outlet.is_closed());
+    let mut removal = <C::Upstream as Upstream>::Subs::empty();
+    for (key, (symbol, kind)) in &conn.applied {
+        if !routes.contains_key(key) {
+            removal.insert(symbol, *kind);
+        }
+    }
+    if removal.is_empty() {
+        return;
+    }
+    match conn.upstream.remove(&removal).await {
+        Ok(()) => conn.applied.retain(|key, _| routes.contains_key(key)),
+        Err(failure) => tracing::warn!(
+            provider = %C::PROVIDER_ID,
+            error = %error_chain(&failure),
+            "removing the pairs no session wants failed; retrying after a backoff"
+        ),
+    }
+}
+
+/// Send the venue the aggregate set of `routes` with an add, recording each
+/// of its pairs as one the venue may hold, whether it accepts the add or
+/// not. An empty set is applied as it is, with no add.
+async fn add_set<C: Connector>(
+    routes: &Routes,
+    conn: &mut Connection<C::Upstream>,
+) -> std::result::Result<(), FailureOf<C>> {
+    let subs = routed_set::<C>(routes);
+    if subs.is_empty() {
+        return Ok(());
+    }
+    for (key, route) in routes {
+        conn.applied
+            .insert(key.clone(), (route.symbol.clone(), route.kind));
+    }
+    conn.upstream.add(&subs).await
+}
+
+/// Apply one session's subscribe, unsubscribe or release on the connected
+/// socket, answer it, and reconcile the venue with the routes. Returns
+/// whether a subscribe applied the aggregate set, since a subscribe sends
+/// the whole set and its success is the set applied.
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
-    upstream: &mut C::Upstream,
+    tails: &mut Tails,
+    conn: &mut Connection<C::Upstream>,
     cmd: HubCommand,
 ) -> bool {
     match cmd {
         HubCommand::Subscribe {
-            instrument,
+            symbol,
             kind,
             owner,
             sink,
             ack,
         } => {
-            let route = Route {
-                owner,
-                sink,
-                state_told: None,
-            };
-            let res = subscribe_route::<C>(routes, upstream, (instrument, kind), route).await;
+            let key = route_key(&symbol, kind);
+            let route = Route::new(owner, (symbol, kind), sink);
+            let res = subscribe_route::<C>(routes, tails, conn, key.clone(), route).await;
             let applied = res.is_ok();
-            let _ = ack.send(res);
+            if ack.send(res).is_err() && applied {
+                // No subscription reached the session, so the pair goes now;
+                // a release that follows for it finds no route.
+                end_route(routes, tails, owner, key);
+                reconcile::<C>(routes, conn).await;
+            }
             applied
         }
         HubCommand::Unsubscribe {
-            instrument,
+            symbol,
             kind,
             owner,
             ack,
         } => {
-            let res = unsubscribe_route::<C>(routes, upstream, owner, (instrument, kind)).await;
+            let res =
+                unsubscribe_route::<C>(routes, tails, conn, owner, route_key(&symbol, kind)).await;
             let _ = ack.send(res);
+            false
+        }
+        HubCommand::Release {
+            symbol,
+            kind,
+            owner,
+        } => {
+            end_route(routes, tails, owner, route_key(&symbol, kind));
+            reconcile::<C>(routes, conn).await;
             false
         }
     }
 }
 
 /// Route `key` as `route` says and subscribe the aggregate set upstream.
-/// If the upstream refuses, the route is dropped again, so a reconnect does
-/// not apply a subscription the server rejected. That also clears a route
-/// another handle left behind when its unsubscribe never arrived; the same
-/// handle's earlier route, kept by a refused unsubscribe, stays.
+/// A route another handle left behind on `key`, its close never having
+/// arrived, is told its subscription ended and goes: the hub's own defence
+/// against a caller that breaks
+/// [`LiveHandle::subscribe`](datamancer_core::LiveHandle::subscribe)'s
+/// one-subscription-per-pair precondition, not a contract any provider
+/// owes. The venue is reconciled first, so the pairs of sessions that have
+/// gone leave it. If the upstream refuses, the new route is dropped again,
+/// so a reconnect does not apply a subscription the server rejected, and the
+/// venue is reconciled again, so a pair the refused add may have applied
+/// leaves it.
 async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
-    upstream: &mut C::Upstream,
+    tails: &mut Tails,
+    conn: &mut Connection<C::Upstream>,
     key: (Instrument, EventKind),
-    mut route: Route,
-) -> Result<()> {
-    let owner = route.owner;
-    // A handle re-subscribing its own pair keeps the sink, so it keeps what
-    // that sink was told on this connection.
-    if let Some(previous) = routes.get(&key)
-        && previous.owner == owner
-    {
-        route.state_told = previous.state_told;
+    route: Route,
+) -> Result<(), SubscribeError> {
+    if let Some(left_behind) = routes.insert(key.clone(), route) {
+        left_behind.end(tails);
     }
-    let previous = routes.insert(key.clone(), route);
-    let subs = open_set::<C>(routes);
-    // `open_set` pruned the route if the session went before its subscribe
-    // was served; subscribe nothing for it.
+    reconcile::<C>(routes, conn).await;
+    // The route itself went if the session went before its subscribe was
+    // served; subscribe nothing for it.
     if !routes.contains_key(&key) {
-        return Err(Error::SessionClosed);
+        return Err(sink_closed_before_subscribe());
     }
-    if let Err(failure) = upstream.add(&subs).await {
-        match previous {
-            Some(previous) if previous.owner == owner => {
-                routes.insert(key, previous);
-            }
-            _ => {
-                routes.remove(&key);
-            }
-        }
-        return Err(ack_error::<C>("add_subscriptions", &failure));
+    if let Err(failure) = add_set::<C>(routes, conn).await {
+        // The new route has been told nothing yet, so it goes as it is.
+        routes.remove(&key);
+        reconcile::<C>(routes, conn).await;
+        return Err(subscribe_refused::<C>(&failure));
     }
-    // We are in the connected loop, so the provider is up.
-    // `ProviderConnected` is otherwise only broadcast on the connect *edge*,
-    // which a route that subscribes afterward misses — leaving its connection
-    // state Unknown even as data flows. Tell the freshly-subscribed route the
-    // provider is up.
-    let route = routes.get(&key).map(|route| &route.sink);
-    broadcast_control_to(
-        route,
-        ControlKind::ProviderConnected {
-            provider: C::PROVIDER_ID,
-        },
-    )
-    .await;
-    broadcast_control_to(
-        route,
-        ControlKind::SubscriptionChanged {
-            instrument: key.0.clone(),
-            kind: key.1,
-            active: true,
-        },
-    )
-    .await;
+    // The set it applied holds every route, so each one not yet told the
+    // link is up and its subscription active, this one among them, is told.
+    tell_connected(routes);
+    announce_routes(routes);
     Ok(())
 }
 
-/// Remove `owner`'s pair upstream, then drop its route, tell its sink the
-/// subscription ended and hand the sink back. A pair routed to another
-/// handle is left alone. A pair with no route, its session's closed sink
-/// pruned, is still removed upstream, where it stays live until then. A
-/// refused removal keeps the route, so a reconnect applies the pair again
-/// while its session listens; once the session has gone, its closed sink
-/// takes the pair out of the set.
+/// Remove `owner`'s pair upstream, then drop its route and tell its sink the
+/// subscription ended, and reconcile the venue. A pair routed to another
+/// handle is left to its route; a pair with no route, its session's closed
+/// sink having taken the route out, is left to the reconcile, which removed
+/// it then or removes it now. A refused removal keeps the route, so a
+/// reconnect applies the pair again while its session listens; once the
+/// session has gone, its closed sink takes the route out, and the reconcile
+/// then removes the pair, tried again on the backoff schedule if refused.
 async fn unsubscribe_route<C: Connector>(
     routes: &mut Routes,
-    upstream: &mut C::Upstream,
+    tails: &mut Tails,
+    conn: &mut Connection<C::Upstream>,
     owner: HandleId,
     key: (Instrument, EventKind),
-) -> Result<Option<mpsc::Sender<MarketEvent>>> {
-    if routes.get(&key).is_some_and(|route| route.owner != owner) {
-        return Ok(None);
-    }
-    let mut removal = <C::Upstream as Upstream>::Subs::empty();
-    removal.insert(&key.0, key.1);
-    match upstream.remove(&removal).await {
-        // Drop the route after the upstream ack so any tail events still in
-        // flight are routable.
-        Ok(()) => Ok(end_route::<C>(routes, owner, key).await),
-        Err(failure) => Err(ack_error::<C>("remove_subscriptions", &failure)),
-    }
-}
-
-/// Drop `owner`'s route for `key`, tell its sink that the subscription
-/// ended, and return the sink. A route another handle owns stays.
-async fn end_route<C: Connector>(
-    routes: &mut Routes,
-    owner: HandleId,
-    key: (Instrument, EventKind),
-) -> Option<mpsc::Sender<MarketEvent>> {
-    let Entry::Occupied(entry) = routes.entry(key) else {
-        return None;
+) -> Result<(), CloseError> {
+    let res = match routes.get(&key) {
+        Some(route) if route.owner == owner => {
+            let removal = pair_set::<C>(&route.symbol, route.kind);
+            match conn.upstream.remove(&removal).await {
+                // Drop the route after the upstream ack so any tail events
+                // still in flight are routable.
+                Ok(()) => {
+                    conn.applied.remove(&key);
+                    end_route(routes, tails, owner, key);
+                    Ok(())
+                }
+                Err(failure) => Err(close_refused::<C>(&failure)),
+            }
+        }
+        _ => Ok(()),
     };
-    if entry.get().owner != owner {
-        return None;
+    reconcile::<C>(routes, conn).await;
+    res
+}
+
+/// Resolves once the sink of any route has closed, its session gone; pends
+/// while there is no route.
+async fn a_sink_closes(routes: &Routes) {
+    let closing: Vec<_> = routes
+        .values()
+        .map(|route| Box::pin(route.outlet.closed()))
+        .collect();
+    if closing.is_empty() {
+        std::future::pending::<()>().await;
     }
-    let ((instrument, kind), Route { sink, .. }) = entry.remove_entry();
-    broadcast_control_to(
-        Some(&sink),
-        ControlKind::SubscriptionChanged {
-            instrument,
-            kind,
-            active: false,
-        },
-    )
-    .await;
-    Some(sink)
+    futures::future::select_all(closing).await;
 }
 
-/// Fan a control out to every active sink.
-async fn broadcast_control(routes: &Routes, kind: ControlKind) {
-    let ev = control_event(kind);
-    for route in routes.values() {
-        let _ = route.sink.send(ev.clone()).await;
+/// Drop `owner`'s route for `key` and tell its sink that the subscription
+/// ended. A route another handle owns stays.
+fn end_route(
+    routes: &mut Routes,
+    tails: &mut Tails,
+    owner: HandleId,
+    key: (Instrument, EventKind),
+) {
+    if let Entry::Occupied(entry) = routes.entry(key)
+        && entry.get().owner == owner
+    {
+        entry.remove().end(tails);
     }
 }
 
-/// Fan one provider error out to every active sink, every copy carrying the
-/// same fresh fan-out id.
-async fn broadcast_error<C: Connector>(routes: &Routes, message: String) {
-    broadcast_control(routes, ControlKind::fanout_error(C::PROVIDER_ID, message)).await;
+/// Deliver `ev` to every route.
+fn broadcast(routes: &mut Routes, ev: &ProviderEvent) {
+    for route in routes.values_mut() {
+        route.deliver(ev.clone());
+    }
 }
 
-/// Send a control to one sink, if present.
-async fn broadcast_control_to(sink: Option<&mpsc::Sender<MarketEvent>>, kind: ControlKind) {
-    if let Some(s) = sink {
-        let _ = s.send(control_event(kind)).await;
+/// The link is up: every route not yet told so on this connection is told
+/// `Connected`, on the connect and for a route subscribed after it.
+fn tell_connected(routes: &mut Routes) {
+    for route in routes.values_mut() {
+        if let Some(connected) = route.told.connected() {
+            route.deliver(connected);
+        }
+    }
+}
+
+/// The aggregate set is applied, so every route's subscription is accepted:
+/// each not yet acknowledged on this connection is told it is active (a new
+/// subscribe's route, every route after a reconnect's re-apply, and each one
+/// a refused re-apply failed).
+fn announce_routes(routes: &mut Routes) {
+    for route in routes.values_mut() {
+        if let Some(active) = route.told.answer.accepted() {
+            route.deliver(active);
+        }
     }
 }
 
@@ -1257,8 +1587,8 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use datamancer_core::{
-        Bar, BarInterval, ErrorOrigin, FanoutId, MarketDataState, Price, ProviderId, Quantity, Seq,
-        Timestamp, Trade,
+        BarInterval, MarketDataState, Price, ProviderBar, ProviderData, ProviderId, ProviderTrade,
+        Quantity, Timestamp,
     };
     use tokio::sync::watch;
 
@@ -1296,8 +1626,8 @@ pub(super) mod tests {
             self.0.is_empty()
         }
 
-        fn insert(&mut self, instrument: &Instrument, kind: EventKind) {
-            self.0.insert((instrument.clone(), kind));
+        fn insert(&mut self, symbol: &AlpacaInstrument, kind: StreamedKind) {
+            self.0.insert(route_key(symbol, kind));
         }
     }
 
@@ -1309,7 +1639,12 @@ pub(super) mod tests {
         /// How many times `add` was called, readable after the upstream
         /// moves into the hub.
         adds: Arc<AtomicUsize>,
-        removals: Vec<PairSet>,
+        /// How many times `remove` was called, readable after the upstream
+        /// moves into the hub.
+        removes: Arc<AtomicUsize>,
+        /// Every removal the hub asked for, in order, readable after the
+        /// upstream moves into the hub.
+        removals: Arc<std::sync::Mutex<Vec<PairSet>>>,
         refuse_add: Option<Refused>,
         /// Refuse every `remove` with this.
         refuse_remove: Option<Refused>,
@@ -1317,16 +1652,26 @@ pub(super) mod tests {
         panics_on_shut_down: bool,
         /// Refuse the first `add` only, with this.
         refuse_first_add: Option<Refused>,
-        events: VecDeque<std::result::Result<Vec<MarketEvent>, Refused>>,
+        /// Refuse the first `remove` only, with this.
+        refuse_first_remove: Option<Refused>,
+        /// Refuse the second `remove` only, with this, the first refused by
+        /// `refuse_first_remove`.
+        refuse_second_remove: Option<Refused>,
+        events: VecDeque<std::result::Result<Vec<UpstreamEvent>, Refused>>,
         /// Once `events` runs out, what the test sends here, in order: the
         /// upstream's reports, a pair's state among them, at a moment the
         /// test picks. Without it the upstream reports nothing.
-        reports: Option<mpsc::UnboundedReceiver<MarketEvent>>,
+        reports: Option<mpsc::UnboundedReceiver<UpstreamEvent>>,
         /// Whether `shut_down` yields once before returning, as a real
         /// websocket close, network I/O, does.
         yields_on_shut_down: bool,
         /// Whether `shut_down` never returns, as a close the network holds.
         hangs_on_shut_down: bool,
+        /// The most pairs the venue holds at once, as an account's symbol
+        /// limit: an add that would exceed it is refused whole.
+        limit: Option<usize>,
+        /// The pairs the venue holds.
+        held: BTreeSet<(Instrument, EventKind)>,
     }
 
     impl FakeUpstream {
@@ -1353,7 +1698,7 @@ pub(super) mod tests {
 
         /// An idle upstream that yields what the returned sender sends, as
         /// it is sent.
-        fn reporting() -> (Self, mpsc::UnboundedSender<MarketEvent>) {
+        fn reporting() -> (Self, mpsc::UnboundedSender<UpstreamEvent>) {
             let (tx, rx) = mpsc::unbounded_channel();
             let upstream = Self {
                 reports: Some(rx),
@@ -1372,8 +1717,15 @@ pub(super) mod tests {
         type Subs = PairSet;
         type Failure = Refused;
 
-        async fn add(&mut self, _subs: &PairSet) -> std::result::Result<(), Refused> {
+        async fn add(&mut self, subs: &PairSet) -> std::result::Result<(), Refused> {
             self.adds.fetch_add(1, Ordering::SeqCst);
+            if let Some(limit) = self.limit {
+                let after: BTreeSet<_> = self.held.union(&subs.0).cloned().collect();
+                if after.len() > limit {
+                    return Err(Refused(StreamFailure::Transient));
+                }
+                self.held = after;
+            }
             match self.refuse_first_add.take().or(self.refuse_add) {
                 Some(refused) => Err(refused),
                 None => Ok(()),
@@ -1381,11 +1733,30 @@ pub(super) mod tests {
         }
 
         async fn remove(&mut self, removal: &PairSet) -> std::result::Result<(), Refused> {
-            self.removals.push(removal.clone());
-            self.refuse_remove.map_or(Ok(()), Err)
+            self.removes.fetch_add(1, Ordering::SeqCst);
+            self.removals
+                .lock()
+                .expect("removals poisoned")
+                .push(removal.clone());
+            if self.refuse_first_remove.is_none()
+                && self.refuse_second_remove.is_none()
+                && self.refuse_remove.is_none()
+            {
+                for pair in &removal.0 {
+                    self.held.remove(pair);
+                }
+            }
+            let once = self
+                .refuse_first_remove
+                .take()
+                .or_else(|| self.refuse_second_remove.take());
+            match once.or(self.refuse_remove) {
+                Some(refused) => Err(refused),
+                None => Ok(()),
+            }
         }
 
-        async fn next_events(&mut self) -> std::result::Result<Vec<MarketEvent>, Refused> {
+        async fn next_events(&mut self) -> std::result::Result<Vec<UpstreamEvent>, Refused> {
             if let Some(next) = self.events.pop_front() {
                 return next;
             }
@@ -1529,10 +1900,21 @@ pub(super) mod tests {
         connector: FakeConnector,
         sources: HubSources<()>,
     ) -> (JoinHandle<()>, mpsc::Sender<HubCommand>) {
-        let slot = HubSlot::new(connector, sources);
+        let (slot, spawned) = recorded_hub_slot(connector, sources);
         let cmd_tx = slot.ensure();
-        let task = slot.take_task().expect("the hub was spawned");
+        // The test holds the hub's only sender: the hub ends once it drops it.
+        drop(slot);
+        let task = spawned.take_last().expect("the hub was spawned");
         (task, cmd_tx)
+    }
+
+    /// A session's handle onto the fake provider's hub at `cmd_tx`, with its
+    /// events routed to `sink`.
+    fn fake_handle(
+        cmd_tx: mpsc::Sender<HubCommand>,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> SharedLiveHandle {
+        SharedLiveHandle::new(cmd_tx, sink)
     }
 
     fn test_credentials() -> AlpacaCredentials {
@@ -1550,26 +1932,32 @@ pub(super) mod tests {
         instrument("AAPL")
     }
 
-    /// The kinds of every control queued on `rx`, in order; a data event
-    /// there is a test error.
-    fn control_kinds(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<ControlKind> {
+    /// `symbol`'s instrument, parsed as an Alpaca stock symbol, as a handle
+    /// takes it.
+    fn parsed(symbol: &str) -> AlpacaInstrument {
+        AlpacaInstrument::stock(&instrument(symbol)).expect("a stock symbol")
+    }
+
+    /// Every non-data event queued on `rx`, in order; a data event there is
+    /// a test error.
+    fn control_kinds(rx: &mut mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
         let mut kinds = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                MarketEvent::Control(Control { kind, .. }) => kinds.push(kind),
-                other => panic!("expected a control, got {other:?}"),
+                ProviderEvent::Data(data) => panic!("expected a control, got {data:?}"),
+                other => kinds.push(other),
             }
         }
         kinds
     }
 
-    /// The causes of the `ProviderDisconnected` controls queued on `rx`, in
-    /// order, dropping every other control.
-    fn disconnect_causes(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<DisconnectCause> {
+    /// The causes of the `Disconnected` events queued on `rx`, in order,
+    /// dropping every other event.
+    fn disconnect_causes(rx: &mut mpsc::Receiver<ProviderEvent>) -> Vec<DisconnectCause> {
         control_kinds(rx)
             .into_iter()
-            .filter_map(|kind| match kind {
-                ControlKind::ProviderDisconnected { cause, .. } => Some(cause),
+            .filter_map(|ev| match ev {
+                ProviderEvent::Disconnected { cause, .. } => Some(cause),
                 _ => None,
             })
             .collect()
@@ -1583,8 +1971,8 @@ pub(super) mod tests {
         creds_tx: watch::Sender<Option<AlpacaCredentials>>,
         connects: Arc<AtomicUsize>,
         cmd_tx: mpsc::Sender<HubCommand>,
-        handle: Box<SharedLiveHandle>,
-        rx: mpsc::Receiver<MarketEvent>,
+        subscription: HubSubscription,
+        rx: mpsc::Receiver<ProviderEvent>,
     }
 
     impl ConnectedHub {
@@ -1610,9 +1998,9 @@ pub(super) mod tests {
             let connect_count = connector.connect_count();
             let (hub, cmd_tx) = spawn_hub(connector, sources);
             let (sink, mut rx) = mpsc::channel(8);
-            let handle = Box::new(SharedLiveHandle::new(cmd_tx.clone(), sink));
-            handle
-                .subscribe(aapl(), EventKind::Trade)
+            let handle = fake_handle(cmd_tx.clone(), sink);
+            let subscription = handle
+                .subscribe(parsed("AAPL"), StreamedKind::Trades)
                 .await
                 .expect("subscribes on the first connection");
             assert_eq!(connect_count.load(Ordering::SeqCst), 1);
@@ -1622,7 +2010,7 @@ pub(super) mod tests {
                 creds_tx,
                 connects: connect_count,
                 cmd_tx,
-                handle,
+                subscription,
                 rx,
             };
             (hub, connected)
@@ -1648,10 +2036,13 @@ pub(super) mod tests {
 
         /// A second session's subscribe, to SPY trades, as the hub answers it
         /// now.
-        async fn another_subscribe(&self) -> Result<()> {
+        async fn another_subscribe(&self) -> Result<(), SubscribeError> {
             let (sink, _rx) = mpsc::channel(8);
-            let other = SharedLiveHandle::new(self.cmd_tx.clone(), sink);
-            other.subscribe(instrument("SPY"), EventKind::Trade).await
+            let other = fake_handle(self.cmd_tx.clone(), sink);
+            other
+                .subscribe(parsed("SPY"), StreamedKind::Trades)
+                .await
+                .map(drop)
         }
     }
 
@@ -1664,17 +2055,66 @@ pub(super) mod tests {
             static_sources(),
         );
         let (sink, _rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
+        let handle = fake_handle(cmd_tx, sink);
         tokio::task::yield_now().await; // the hub reaches its backoff sleep
         let err = handle
-            .subscribe(aapl(), EventKind::Trade)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .unwrap_err();
         assert!(matches!(
             err,
-            Error::Provider { ref message, .. } if message == "provider is reconnecting"
+            SubscribeError::Provider { ref message, .. } if message == "provider is reconnecting"
         ));
         drop(hub);
+    }
+
+    /// A key pair from a static source that the upstream rejects backs the
+    /// hub off, and a subscribe meanwhile is refused as unauthenticated,
+    /// naming the provider, rather than told to wait for a reconnect.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_after_a_rejected_static_key_is_unauthenticated() {
+        let (_hub, cmd_tx) = spawn_hub(
+            FakeConnector::scripted(vec![Err(Refused(StreamFailure::Unauthenticated))]),
+            static_sources(),
+        );
+        let (sink, _rx) = mpsc::channel(8);
+        let handle = fake_handle(cmd_tx, sink);
+        tokio::task::yield_now().await; // the hub reaches its backoff sleep
+        let err = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SubscribeError::Unauthenticated { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The refusal follows the last failure: a transient one after a
+    /// rejected key is refused as reconnecting again.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_failure_after_a_rejected_key_reads_as_reconnecting() {
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::Unauthenticated)),
+            Err(Refused(StreamFailure::Transient)),
+        ]);
+        let connects = connector.connect_count();
+        let (_hub, cmd_tx) = spawn_hub(connector, static_sources());
+        let (sink, _rx) = mpsc::channel(8);
+        let handle = fake_handle(cmd_tx, sink);
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry failed too");
+        let err = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SubscribeError::Provider { ref message, .. } if message == "provider is reconnecting"
+            ),
+            "{err:?}"
+        );
     }
 
     /// A watched source with `refusals` to read what the hub records in it.
@@ -1733,9 +2173,9 @@ pub(super) mod tests {
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(held_open)]);
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, mut rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
         control_kinds(&mut rx);
@@ -1817,9 +2257,9 @@ pub(super) mod tests {
         let connects = connector.connect_count();
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, mut rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
 
@@ -1870,7 +2310,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 hub.another_subscribe().await,
-                Err(Error::Unauthenticated { ref message, .. })
+                Err(SubscribeError::Unauthenticated { ref message, .. })
                     if message == "waiting for new credentials after auth rejection"
             ),
             "the park refuses the subscribe, not the upstream"
@@ -1898,9 +2338,9 @@ pub(super) mod tests {
         let count = connector.connect_count();
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, _rx) = mpsc::channel(1024);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
 
@@ -1934,9 +2374,9 @@ pub(super) mod tests {
         let count = connector.connect_count();
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, _rx) = mpsc::channel(2048);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
 
@@ -1985,8 +2425,9 @@ pub(super) mod tests {
         );
     }
 
-    /// A re-subscribe refused for any other reason is broadcast as a provider
-    /// error and leaves the stream up: a reconnect would only be refused again.
+    /// A re-subscribe refused for any other reason is each route's failed
+    /// subscribe and leaves the stream up: a reconnect would only be refused
+    /// again.
     #[tokio::test(start_paused = true)]
     async fn a_re_subscribe_refused_otherwise_leaves_the_stream_up() {
         let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![Ok(
@@ -1996,7 +2437,7 @@ pub(super) mod tests {
         hub.change_settings().await;
         tokio::time::sleep(Duration::from_hours(1)).await;
         assert_eq!(hub.connects(), 2, "no reconnect");
-        let Err(Error::Provider { message, .. }) = hub.another_subscribe().await else {
+        let Err(SubscribeError::Provider { message, .. }) = hub.another_subscribe().await else {
             panic!("a connected hub answers a refused subscribe as a provider error");
         };
         assert!(
@@ -2008,13 +2449,78 @@ pub(super) mod tests {
             matches!(
                 kinds.as_slice(),
                 [
-                    ControlKind::ProviderDisconnected { cause: DisconnectCause::Error, .. },
-                    ControlKind::ProviderConnected { .. },
-                    ControlKind::ProviderError { message, .. },
+                    ProviderEvent::Disconnected { cause: DisconnectCause::Error, .. },
+                    ProviderEvent::Connected,
+                    ProviderEvent::SubscribeFailed { message },
                 ] if message.starts_with("re-subscribe failed:")
             ),
             "{kinds:?}"
         );
+    }
+
+    /// A re-subscribe refused for a reason other than a rejected credential
+    /// is retried on the backoff schedule while the link stays up: once the
+    /// venue accepts the set, each failed route is told it is active and its
+    /// data flows, with no session subscribing again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_re_subscribe_is_retried_while_the_link_is_up() {
+        let (reporting, reports) = FakeUpstream::reporting();
+        let second = FakeUpstream {
+            refuse_first_add: Some(Refused(StreamFailure::Transient)),
+            ..reporting
+        };
+        let adds = second.add_count();
+        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![Ok(second)]).await;
+        hub.change_settings().await;
+        let kinds = control_kinds(&mut hub.rx);
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    ProviderEvent::Disconnected { .. },
+                    ProviderEvent::Connected,
+                    ProviderEvent::SubscribeFailed { .. },
+                ]
+            ),
+            "{kinds:?}"
+        );
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(hub.connects(), 2, "the link stayed up");
+        assert_eq!(adds.load(Ordering::SeqCst), 2, "retried once, applied");
+        let kinds = control_kinds(&mut hub.rx);
+        assert_eq!(kinds, [ProviderEvent::Subscription { active: true }]);
+        reports.send(UpstreamEvent::Data(trade_of("AAPL"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            matches!(
+                hub.rx.try_recv(),
+                Ok(ProviderEvent::Data(ProviderData::Trade(t))) if t.instrument == aapl()
+            ),
+            "the route's data flows"
+        );
+    }
+
+    /// A retry of the set refused as a rejected credential ends the link and
+    /// parks until the credentials rotate, as a re-subscribe refused so on
+    /// the connect does.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_refused_as_unauthenticated_parks_until_credentials_rotate() {
+        let second = FakeUpstream {
+            refuse_first_add: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::refusing_adds(Refused(StreamFailure::Unauthenticated))
+        };
+        let (_hub, mut hub) =
+            ConnectedHub::with_later_connects(vec![Ok(second), Ok(FakeUpstream::idle())]).await;
+        hub.change_settings().await;
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(hub.connects(), 2, "parked, not reconnecting");
+        assert_eq!(
+            disconnect_causes(&mut hub.rx),
+            [DisconnectCause::Error, DisconnectCause::Unauthenticated]
+        );
+        hub.rotate_credentials().await;
+        assert_eq!(hub.connects(), 3, "a rotation reconnects it");
     }
 
     /// A hub parked on rejected credentials still hears a disable: the routes
@@ -2045,7 +2551,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 hub.another_subscribe().await,
-                Err(Error::ProviderDisabled { .. })
+                Err(SubscribeError::ProviderDisabled)
             ),
             "a subscribe answers disabled, not rejected credentials"
         );
@@ -2076,9 +2582,9 @@ pub(super) mod tests {
             "no rotation can come: the hub backed off and retried"
         );
         let (sink, _rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("the retry connected");
     }
@@ -2098,9 +2604,9 @@ pub(super) mod tests {
         let connects = connector.connect_count();
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, mut rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
         control_kinds(&mut rx);
@@ -2117,11 +2623,12 @@ pub(super) mod tests {
             matches!(
                 kinds.as_slice(),
                 [
-                    ControlKind::ProviderDisconnected {
+                    ProviderEvent::Disconnected {
                         cause: DisconnectCause::Disabled,
                         ..
                     },
-                    ControlKind::ProviderConnected { .. },
+                    ProviderEvent::Connected,
+                    ProviderEvent::Subscription { active: true },
                 ]
             ),
             "the first connection's end is told before the second's start: {kinds:?}"
@@ -2154,9 +2661,9 @@ pub(super) mod tests {
             "no rotation can come: the hub backed off and retried"
         );
         let (sink, _rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("the retry connected");
     }
@@ -2187,9 +2694,9 @@ pub(super) mod tests {
             "no rotation can come: the hub backed off and retried"
         );
         let (sink, _rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("the retry connected");
     }
@@ -2211,12 +2718,12 @@ pub(super) mod tests {
         // reconnecting.
         tokio::time::sleep(Duration::from_millis(10)).await;
         let (sink, _rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        let refused = handle.subscribe(aapl(), EventKind::Trade).await;
+        let handle = fake_handle(cmd_tx, sink);
+        let refused = handle.subscribe(parsed("AAPL"), StreamedKind::Trades).await;
         assert!(
             matches!(
                 refused,
-                Err(Error::Unauthenticated { ref message, .. }) if message == "waiting for credentials"
+                Err(SubscribeError::Unauthenticated { ref message, .. }) if message == "waiting for credentials"
             ),
             "{refused:?}"
         );
@@ -2312,7 +2819,7 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     hub.another_subscribe().await,
-                    Err(Error::ProviderDisabled { .. })
+                    Err(SubscribeError::ProviderDisabled)
                 ),
                 "the hub parked disabled"
             );
@@ -2348,7 +2855,7 @@ pub(super) mod tests {
         assert!(
             matches!(
                 hub.another_subscribe().await,
-                Err(Error::ProviderDisabled { .. })
+                Err(SubscribeError::ProviderDisabled)
             ),
             "a subscribe answers disabled, not reconnecting"
         );
@@ -2363,7 +2870,7 @@ pub(super) mod tests {
     /// the route is dropped and told, the next connect does not subscribe the
     /// pair for nobody, and the backoff runs out as it would have.
     #[tokio::test(start_paused = true)]
-    async fn an_unsubscribe_during_backoff_drops_the_pair_and_keeps_the_backoff() {
+    async fn a_close_during_backoff_drops_the_pair_and_keeps_the_backoff() {
         let third = FakeUpstream::idle();
         let adds = third.add_count();
         let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![
@@ -2376,7 +2883,7 @@ pub(super) mod tests {
         control_kinds(&mut hub.rx);
 
         let ConnectedHub {
-            handle,
+            subscription,
             mut rx,
             connects,
             ..
@@ -2384,14 +2891,14 @@ pub(super) mod tests {
         // Well into the one-second backoff, so a sleep the command cut short
         // or restarted would end outside the window checked below.
         tokio::time::sleep(Duration::from_millis(600)).await;
-        handle
+        subscription
             .close()
             .await
-            .expect("an unsubscribe while backing off is applied");
+            .expect("a close while backing off is applied");
         assert!(
             matches!(
                 control_kinds(&mut rx).as_slice(),
-                [ControlKind::SubscriptionChanged { active: false, .. }]
+                [ProviderEvent::Subscription { active: false }]
             ),
             "the route is told its subscription ended"
         );
@@ -2417,7 +2924,7 @@ pub(super) mod tests {
     /// A session that closes while the hub is parked takes its pair with it
     /// too, so the connect after a rotation subscribes nothing for it.
     #[tokio::test(start_paused = true)]
-    async fn an_unsubscribe_during_a_park_drops_the_pair() {
+    async fn a_close_during_a_park_drops_the_pair() {
         let third = FakeUpstream::idle();
         let adds = third.add_count();
         let (_hub, hub) = ConnectedHub::with_later_connects(vec![
@@ -2429,21 +2936,21 @@ pub(super) mod tests {
         assert_eq!(hub.connects(), 2, "the reconnect was refused; parked");
 
         let ConnectedHub {
-            handle,
+            subscription,
             mut rx,
             creds_tx,
             connects,
             ..
         } = hub;
         control_kinds(&mut rx);
-        handle
+        subscription
             .close()
             .await
-            .expect("an unsubscribe while parked is applied");
+            .expect("a close while parked is applied");
         assert!(
             matches!(
                 control_kinds(&mut rx).as_slice(),
-                [ControlKind::SubscriptionChanged { active: false, .. }]
+                [ProviderEvent::Subscription { active: false }]
             ),
             "the route is told its subscription ended"
         );
@@ -2461,26 +2968,21 @@ pub(super) mod tests {
         );
     }
 
-    /// A close after a refused unsubscribe sends the removal again, and a
-    /// second refusal is the close's answer.
-    #[tokio::test(start_paused = true)]
-    async fn a_close_after_a_refused_unsubscribe_answers_the_second_refusal() {
-        let (_hub, hub) = ConnectedHub::on(
-            FakeUpstream {
-                refuse_remove: Some(Refused(StreamFailure::Transient)),
-                ..FakeUpstream::idle()
-            },
-            vec![],
-        )
-        .await;
-        assert!(matches!(
-            hub.handle.unsubscribe(aapl(), EventKind::Trade).await,
-            Err(Error::Provider { .. })
-        ));
-        assert!(matches!(
-            hub.handle.close().await,
-            Err(Error::Provider { .. })
-        ));
+    /// An unsubscribe the upstream refuses is answered with a refusal,
+    /// whatever the failure's class: its caller handles every refusal alike.
+    #[test]
+    fn a_refused_unsubscribe_is_a_refusal_of_either_class() {
+        for class in [StreamFailure::Transient, StreamFailure::Unauthenticated] {
+            let refused = close_refused::<FakeConnector>(&Refused(class));
+            assert!(
+                matches!(
+                    &refused,
+                    CloseError::Refused { message }
+                        if message.starts_with("remove_subscriptions: ")
+                ),
+                "{class:?}: {refused:?}"
+            );
+        }
     }
 
     /// A session that closes while the connected upstream refuses its
@@ -2499,13 +3001,16 @@ pub(super) mod tests {
         )
         .await;
         let ConnectedHub {
-            handle,
+            subscription,
             rx,
             settings_tx,
             connects,
             ..
         } = hub;
-        assert!(matches!(handle.close().await, Err(Error::Provider { .. })));
+        assert!(matches!(
+            subscription.close().await,
+            Err(CloseError::Refused { .. })
+        ));
         drop(rx);
 
         settings_tx.send(Some(())).unwrap();
@@ -2518,11 +3023,11 @@ pub(super) mod tests {
         );
     }
 
-    /// An unsubscribe the connected upstream refuses, from a session that
+    /// A close the connected upstream refuses, from a session whose stream
     /// lives on, is answered with the refusal and leaves the pair applied:
-    /// the session still holds it, so the next connect subscribes it.
+    /// the session still listens, so the next connect subscribes it.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_unsubscribe_from_a_live_session_keeps_the_pair() {
+    async fn a_refused_close_from_a_live_session_keeps_the_pair() {
         let next = FakeUpstream::idle();
         let adds = next.add_count();
         let (_hub, hub) = ConnectedHub::on(
@@ -2533,37 +3038,200 @@ pub(super) mod tests {
             vec![Ok(next)],
         )
         .await;
+        let ConnectedHub {
+            subscription,
+            rx: _rx,
+            cmd_tx: _cmd_tx,
+            settings_tx,
+            connects,
+            ..
+        } = hub;
         assert!(matches!(
-            hub.handle.unsubscribe(aapl(), EventKind::Trade).await,
-            Err(Error::Provider { .. })
+            subscription.close().await,
+            Err(CloseError::Refused { .. })
         ));
-        hub.change_settings().await;
-        assert_eq!(hub.connects(), 2, "the hub reconnected");
+        settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the hub reconnected");
         assert_eq!(adds.load(Ordering::SeqCst), 1, "the pair is applied again");
     }
 
-    /// A handle that unsubscribes keeps its stream and can subscribe again.
+    /// A close the connected upstream refuses leaves the pair's release with
+    /// the hub: once the session's sink closes, the hub removes the pair
+    /// upstream and drops its route, with no other command or reconnect to
+    /// prompt it.
     #[tokio::test(start_paused = true)]
-    async fn a_handle_subscribes_again_after_unsubscribing() {
-        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![]).await;
-        hub.handle
-            .unsubscribe(aapl(), EventKind::Trade)
-            .await
-            .expect("unsubscribes");
-        hub.handle
-            .subscribe(aapl(), EventKind::Trade)
-            .await
-            .expect("subscribes again on the same handle");
+    async fn a_refused_close_is_released_once_its_session_goes() {
+        let first = FakeUpstream {
+            refuse_remove: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let removes = Arc::clone(&first.removes);
+        let (_hub, hub) = ConnectedHub::on(first, vec![]).await;
+        let ConnectedHub {
+            subscription,
+            rx,
+            cmd_tx: _cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        assert!(matches!(
+            subscription.close().await,
+            Err(CloseError::Refused { .. })
+        ));
+        assert_eq!(removes.load(Ordering::SeqCst), 1, "the close's removal");
+        drop(rx);
+
+        // Short of the hub's first retry, a second after the refusal.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
+        assert_eq!(
+            removes.load(Ordering::SeqCst),
+            2,
+            "the hub removed the pair once its session went"
+        );
+    }
+
+    /// Every pair the hub asked `removals` to remove, in order.
+    fn removed_pairs(removals: &std::sync::Mutex<Vec<PairSet>>) -> Vec<(Instrument, EventKind)> {
+        removals
+            .lock()
+            .expect("removals poisoned")
+            .iter()
+            .flat_map(|removal| removal.0.iter().cloned())
+            .collect()
+    }
+
+    /// A session whose release never reached the hub, as when its command
+    /// channel was full with no runtime to send the release from, still
+    /// leaves the venue: once its sink's receiver is gone, the hub removes
+    /// the pair upstream, with no command or reconnect to prompt it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_whose_release_was_lost_leaves_the_venue_once_it_goes() {
+        let first = FakeUpstream::idle();
+        let removals = Arc::clone(&first.removals);
+        let (_hub, hub) = ConnectedHub::on(first, vec![]).await;
+        let ConnectedHub {
+            subscription,
+            rx,
+            cmd_tx: _cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        // The release is lost: the guard goes and nothing reaches the hub.
+        subscription.release.disarm();
+        drop(rx);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
+        assert_eq!(
+            removed_pairs(&removals),
+            [(aapl(), EventKind::Trade)],
+            "the hub removed the pair once its session went"
+        );
+    }
+
+    /// A removal the venue refuses of a gone session's pair is tried again
+    /// on the backoff schedule while nothing else happens on the
+    /// connection, so the pair does not stay subscribed upstream for the
+    /// life of the connection once the session's sink receiver is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_removal_is_tried_again_on_a_quiet_connection() {
+        let first = FakeUpstream {
+            refuse_first_remove: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let removes = Arc::clone(&first.removes);
+        let (_hub, hub) = ConnectedHub::on(first, vec![]).await;
+        let ConnectedHub {
+            subscription,
+            rx,
+            cmd_tx: _cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        subscription.release.disarm();
+        drop(rx);
+
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
         assert!(
-            matches!(
-                control_kinds(&mut hub.rx).as_slice(),
-                [
-                    ControlKind::SubscriptionChanged { active: false, .. },
-                    ControlKind::ProviderConnected { .. },
-                    ControlKind::SubscriptionChanged { active: true, .. },
-                ]
-            ),
-            "the stream stayed open across the two"
+            removes.load(Ordering::SeqCst) >= 2,
+            "the refused removal was tried again: {} remove call(s) in an hour",
+            removes.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A refused close whose later removal, once its session goes, is
+    /// refused too, has the pair leave the venue on the hub's retry, with
+    /// nothing else happening on the connection, and the retries stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_close_whose_removal_is_refused_leaves_on_retry() {
+        let first = FakeUpstream {
+            refuse_first_remove: Some(Refused(StreamFailure::Transient)),
+            refuse_second_remove: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let removals = Arc::clone(&first.removals);
+        let (_hub, hub) = ConnectedHub::on(first, vec![]).await;
+        let ConnectedHub {
+            subscription,
+            rx,
+            cmd_tx: _cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        assert!(matches!(
+            subscription.close().await,
+            Err(CloseError::Refused { .. })
+        ));
+        drop(rx);
+
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
+        assert_eq!(
+            removed_pairs(&removals),
+            vec![(aapl(), EventKind::Trade); 3],
+            "the close, the refused removal once its session went, the retry"
+        );
+    }
+
+    /// A session that goes, its release lost, while the hub retries a set
+    /// the venue refused has its pair removed upstream, not dropped from the
+    /// retried set unremoved: a refused add may still have applied it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_gone_while_its_set_is_retried_leaves_the_venue() {
+        let second = FakeUpstream {
+            refuse_first_add: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let removals = Arc::clone(&second.removals);
+        let adds = second.add_count();
+        let (_hub, hub) = ConnectedHub::with_later_connects(vec![Ok(second)]).await;
+        let (sink, spy_rx) = mpsc::channel(8);
+        let spy = fake_handle(hub.cmd_tx.clone(), sink)
+            .subscribe(parsed("SPY"), StreamedKind::Trades)
+            .await
+            .expect("SPY subscribes on the first connection");
+        // The re-subscribe of AAPL and SPY is refused, though the venue
+        // applied it all the same.
+        hub.change_settings().await;
+        assert_eq!(adds.load(Ordering::SeqCst), 1, "the refused re-subscribe");
+        // SPY's session goes, its release lost.
+        spy.release.disarm();
+        drop(spy_rx);
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(hub.connects(), 2, "the link stayed up");
+        assert_eq!(adds.load(Ordering::SeqCst), 2, "retried once, applied");
+        assert_eq!(
+            removed_pairs(&removals),
+            [(instrument("SPY"), EventKind::Trade)],
+            "SPY left the venue, AAPL stayed"
         );
     }
 
@@ -2578,9 +3246,9 @@ pub(super) mod tests {
         })]);
         let (hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, mut rx) = mpsc::channel(8);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
-        handle
-            .subscribe(aapl(), EventKind::Trade)
+        let handle = fake_handle(cmd_tx, sink);
+        let subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
 
@@ -2591,14 +3259,15 @@ pub(super) mod tests {
         })
         .await;
         assert!(ended.is_ok(), "the session's stream ended");
-        drop(handle);
+        drop(subscription);
     }
 
-    /// A hub that panicked has closed every handle it had: a handle that
-    /// was routed and one that held nothing both answer a close with
-    /// `SessionClosed`, as the `LiveHandle::close` contract says.
+    /// A hub that panicked has closed every handle it had: a subscription
+    /// answers its close with `SessionClosed`, as the `LiveSubscription::close`
+    /// contract says, and a handle not yet subscribed is refused as a fault
+    /// of the provider, as `LiveHandle::subscribe`'s contract says.
     #[tokio::test(start_paused = true)]
-    async fn a_close_after_the_hub_panicked_answers_session_closed() {
+    async fn after_the_hub_panicked_a_close_is_closed_and_a_subscribe_a_provider_fault() {
         let (settings_tx, sources) = with_watched_settings(static_sources());
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream {
             panics_on_shut_down: true,
@@ -2606,20 +3275,25 @@ pub(super) mod tests {
         })]);
         let (hub, cmd_tx) = spawn_hub(connector, sources);
         let (sink, _rx) = mpsc::channel(8);
-        let routed = Box::new(SharedLiveHandle::new(cmd_tx.clone(), sink));
-        routed
-            .subscribe(aapl(), EventKind::Trade)
+        let routed = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("subscribes on the first connection");
         let (idle_sink, _idle_rx) = mpsc::channel(8);
-        let idle = Box::new(SharedLiveHandle::new(cmd_tx, idle_sink));
+        let idle = fake_handle(cmd_tx, idle_sink);
 
         settings_tx.send(Some(())).unwrap();
         assert!(hub.await.expect_err("the hub panicked").is_panic());
         let routed = routed.close().await;
-        assert!(matches!(routed, Err(Error::SessionClosed)), "{routed:?}");
-        let idle = idle.close().await;
-        assert!(matches!(idle, Err(Error::SessionClosed)), "{idle:?}");
+        assert!(
+            matches!(routed, Err(CloseError::SessionClosed)),
+            "{routed:?}"
+        );
+        let idle = idle.subscribe(parsed("SPY"), StreamedKind::Trades).await;
+        assert!(
+            matches!(idle, Err(SubscribeError::Provider { .. })),
+            "{idle:?}"
+        );
     }
 
     /// Credentials cleared while connected end the connection as
@@ -2636,7 +3310,7 @@ pub(super) mod tests {
         assert_eq!(hub.connects(), 1, "parked until credentials arrive");
         assert!(matches!(
             hub.another_subscribe().await,
-            Err(Error::Unauthenticated { ref message, .. }) if message == "waiting for credentials"
+            Err(SubscribeError::Unauthenticated { ref message, .. }) if message == "waiting for credentials"
         ));
     }
 
@@ -2666,8 +3340,8 @@ pub(super) mod tests {
     }
 
     /// A subscribe from a session whose stream is already gone subscribes
-    /// nothing upstream and is answered as closed, never `Ok` for a pair no
-    /// add carried.
+    /// nothing upstream and is answered as a fault of the provider, never
+    /// `Ok` for a pair no add carried.
     #[tokio::test(start_paused = true)]
     async fn a_subscribe_whose_sink_is_closed_sends_nothing_upstream() {
         let first = FakeUpstream::idle();
@@ -2675,82 +3349,33 @@ pub(super) mod tests {
         let (_hub, cmd_tx) = spawn_hub(FakeConnector::scripted(vec![Ok(first)]), static_sources());
         let (sink, rx) = mpsc::channel(8);
         drop(rx);
-        let handle = SharedLiveHandle::new(cmd_tx, sink);
+        let handle = fake_handle(cmd_tx, sink);
         assert!(matches!(
-            handle.subscribe(aapl(), EventKind::Trade).await,
-            Err(Error::SessionClosed)
+            handle.subscribe(parsed("AAPL"), StreamedKind::Trades).await,
+            Err(SubscribeError::Provider { .. })
         ));
         assert_eq!(adds.load(Ordering::SeqCst), 0, "no add for nobody");
     }
 
-    /// After a refused unsubscribe the session may subscribe its pair again;
-    /// a refusal of that keeps the route it still has, so its stream stays
-    /// open and the handle can subscribe later.
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_resubscribe_after_a_refused_unsubscribe_keeps_the_route() {
-        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![Ok(FakeUpstream {
-            refuse_add: Some(Refused(StreamFailure::Transient)),
-            refuse_remove: Some(Refused(StreamFailure::Transient)),
-            ..FakeUpstream::idle()
-        })])
-        .await;
-        hub.change_settings().await;
-        assert_eq!(hub.connects(), 2);
-        assert!(
-            hub.handle
-                .unsubscribe(aapl(), EventKind::Trade)
-                .await
-                .is_err()
-        );
-        assert!(
-            hub.handle
-                .subscribe(aapl(), EventKind::Trade)
-                .await
-                .is_err()
-        );
-        control_kinds(&mut hub.rx);
-        assert!(
-            matches!(hub.rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-            "the stream is still open"
-        );
-        assert!(matches!(
-            hub.handle.subscribe(aapl(), EventKind::Trade).await,
-            Err(Error::Provider { .. })
-        ));
-    }
-
-    /// A session whose unsubscribe was refused, closing after a successor
-    /// took its pair, removes nothing of the successor's: the route is the
-    /// successor's, and so is the pair the next connect applies.
+    /// A session closing after a successor took its pair, its close not
+    /// having arrived before, removes nothing of the successor's: the route
+    /// is the successor's, and so is the pair the next connect applies.
     #[tokio::test(start_paused = true)]
     async fn a_predecessors_late_close_leaves_its_successors_route() {
         let next = FakeUpstream::idle();
         let adds = next.add_count();
-        let (_hub, hub) = ConnectedHub::on(
-            FakeUpstream {
-                refuse_remove: Some(Refused(StreamFailure::Transient)),
-                ..FakeUpstream::idle()
-            },
-            vec![Ok(next)],
-        )
-        .await;
+        let (_hub, hub) = ConnectedHub::with_later_connects(vec![Ok(next)]).await;
         let ConnectedHub {
-            handle: predecessor,
+            subscription: predecessor,
             cmd_tx,
             settings_tx,
             connects,
             ..
         } = hub;
-        assert!(
-            predecessor
-                .unsubscribe(aapl(), EventKind::Trade)
-                .await
-                .is_err()
-        );
         let (sink, mut rx) = mpsc::channel(8);
-        let successor = SharedLiveHandle::new(cmd_tx, sink);
-        successor
-            .subscribe(aapl(), EventKind::Trade)
+        let successor = fake_handle(cmd_tx, sink);
+        let _subscription = successor
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
             .await
             .expect("the successor takes the pair");
         control_kinds(&mut rx);
@@ -2771,26 +3396,6 @@ pub(super) mod tests {
             1,
             "the successor's pair is applied"
         );
-    }
-
-    /// A handle carries one pair: a subscribe to a second while the first
-    /// is routed is refused, and the first stays routed.
-    #[tokio::test(start_paused = true)]
-    async fn a_routed_handle_refuses_a_second_pair() {
-        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![]).await;
-        assert!(matches!(
-            hub.handle.subscribe(instrument("SPY"), EventKind::Trade).await,
-            Err(Error::HandleInUse { ref instrument, kind: EventKind::Trade })
-                if instrument.symbol() == "AAPL"
-        ));
-        assert!(
-            control_kinds(&mut hub.rx).is_empty(),
-            "nothing reached the hub"
-        );
-        hub.handle
-            .unsubscribe(aapl(), EventKind::Trade)
-            .await
-            .expect("the first pair is still routed");
     }
 
     /// A backoff near the top of `u64` stops at the policy's maximum
@@ -2819,7 +3424,7 @@ pub(super) mod tests {
     #[test]
     fn a_panicking_spawn_does_not_poison_the_slot() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        let slot = HubSlot::new(FakeConnector::never_connects(), static_sources());
+        let (slot, spawned) = recorded_hub_slot(FakeConnector::never_connects(), static_sources());
         let outside = catch_unwind(AssertUnwindSafe(|| slot.ensure()));
         assert!(outside.is_err(), "a spawn outside a runtime panics");
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2829,7 +3434,7 @@ pub(super) mod tests {
         rt.block_on(async {
             let cmd_tx = slot.ensure();
             assert!(!cmd_tx.is_closed());
-            assert_eq!(slot.spawns(), 1);
+            assert_eq!(spawned.count(), 1);
         });
     }
 
@@ -2838,7 +3443,7 @@ pub(super) mod tests {
     /// is either idle or holds a hub that takes commands.
     #[tokio::test]
     async fn a_dead_hub_is_respawned_by_the_next_ensure() {
-        let slot = HubSlot::new(FakeConnector::panicking_once(), static_sources());
+        let (slot, spawned) = recorded_hub_slot(FakeConnector::panicking_once(), static_sources());
         let dead = slot.ensure();
         while !dead.is_closed() {
             tokio::task::yield_now().await;
@@ -2846,7 +3451,7 @@ pub(super) mod tests {
         let live = slot.ensure();
         assert!(!live.same_channel(&dead), "a fresh hub, not the dead one");
         assert!(!live.is_closed());
-        assert_eq!(slot.spawns(), 2);
+        assert_eq!(spawned.count(), 2);
     }
 
     #[test]
@@ -2856,40 +3461,38 @@ pub(super) mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let slot = HubSlot::new(FakeConnector::never_connects(), static_sources());
+            let (slot, spawned) =
+                recorded_hub_slot(FakeConnector::never_connects(), static_sources());
             let a = slot.ensure();
             let b = slot.ensure();
             assert!(a.same_channel(&b), "a running hub is reused");
-            assert_eq!(slot.spawns(), 1);
+            assert_eq!(spawned.count(), 1);
         });
     }
 
     /// Data routes to the one sink owning its pair and nowhere else; a pair
-    /// nobody subscribed to is dropped rather than misrouted; controls fan
-    /// out to every sink.
+    /// nobody subscribed to is dropped rather than misrouted; a connection
+    /// event fans out to every sink, and the link coming up is told to each
+    /// once per connection.
     #[tokio::test]
-    async fn dispatch_routes_data_by_pair_and_fans_out_controls() {
-        let now = Timestamp(1);
-        let trade = |symbol: &str| {
-            MarketEvent::Trade(Trade {
-                instrument: instrument(symbol),
-                source_ts: now,
-                rx_ts: now,
-                seq: Seq(0),
-                price: Price::from_f64_round(1.0),
-                size: Quantity::from_units(1),
-            })
-        };
+    async fn routing_sends_data_by_pair_and_fans_out_connection_events() {
+        let trade = |symbol: &str| UpstreamEvent::Data(trade_of(symbol));
         let mut routes = HashMap::new();
         let (aapl_tx, mut aapl_rx) = mpsc::channel(8);
         let (spy_tx, mut spy_rx) = mpsc::channel(8);
-        routes.insert((instrument("AAPL"), EventKind::Trade), route(aapl_tx));
-        routes.insert((instrument("SPY"), EventKind::Quote), route(spy_tx));
+        routes.insert(
+            (instrument("AAPL"), EventKind::Trade),
+            route((parsed("AAPL"), StreamedKind::Trades), aapl_tx),
+        );
+        routes.insert(
+            (instrument("SPY"), EventKind::Quote),
+            route((parsed("SPY"), StreamedKind::Quotes), spy_tx),
+        );
 
-        dispatch_event(&routes, trade("AAPL")).await;
+        route_event(&mut routes, trade("AAPL"));
         assert!(matches!(
             aapl_rx.try_recv(),
-            Ok(MarketEvent::Trade(t)) if t.instrument.symbol() == "AAPL"
+            Ok(ProviderEvent::Data(ProviderData::Trade(t))) if t.instrument.symbol() == "AAPL"
         ));
         assert!(
             spy_rx.try_recv().is_err(),
@@ -2897,90 +3500,83 @@ pub(super) mod tests {
         );
 
         // SPY trades have no subscriber (only SPY quotes do): dropped.
-        dispatch_event(&routes, trade("SPY")).await;
+        route_event(&mut routes, trade("SPY"));
         assert!(aapl_rx.try_recv().is_err());
         assert!(spy_rx.try_recv().is_err());
 
-        broadcast_control(
-            &routes,
-            ControlKind::ProviderConnected {
-                provider: FakeConnector::PROVIDER_ID,
+        route_event(
+            &mut routes,
+            UpstreamEvent::VenueError {
+                message: "venue".to_string(),
             },
-        )
-        .await;
+        );
         for rx in [&mut aapl_rx, &mut spy_rx] {
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(MarketEvent::Control(Control {
-                    kind: ControlKind::ProviderConnected { .. },
-                    ..
-                }))
-            ));
+            assert!(
+                matches!(rx.try_recv(), Ok(ProviderEvent::Error { message }) if message == "venue")
+            );
+        }
+
+        tell_connected(&mut routes);
+        tell_connected(&mut routes);
+        for rx in [&mut aapl_rx, &mut spy_rx] {
+            assert!(matches!(rx.try_recv(), Ok(ProviderEvent::Connected)));
+            assert!(rx.try_recv().is_err(), "told the link is up once");
         }
     }
 
-    /// The fan-out ids of the `ProviderError` controls queued on `rx`.
-    pub(in crate::providers) fn fanout_ids(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<FanoutId> {
-        let mut ids = Vec::new();
+    /// The messages of the `Error` events queued on `rx`.
+    pub(in crate::providers) fn error_messages(
+        rx: &mut mpsc::Receiver<ProviderEvent>,
+    ) -> Vec<String> {
+        let mut messages = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                MarketEvent::Control(Control {
-                    kind:
-                        ControlKind::ProviderError {
-                            origin: ErrorOrigin::Fanout(id),
-                            ..
-                        },
-                    ..
-                }) => ids.push(id),
-                other => panic!("expected a fan-out ProviderError, got {other:?}"),
+                ProviderEvent::Error { message } => messages.push(message),
+                other => panic!("expected an Error, got {other:?}"),
             }
         }
-        ids
+        messages
     }
 
-    /// A route to `sink`, owned by a handle of its own.
-    fn route(sink: mpsc::Sender<MarketEvent>) -> Route {
+    /// A route of `pair` to `sink`, owned by a handle of its own.
+    fn route(pair: (AlpacaInstrument, StreamedKind), sink: mpsc::Sender<ProviderEvent>) -> Route {
         Route {
-            owner: HandleId::next(),
-            sink,
-            state_told: None,
+            told: Told {
+                answer: Answer::Acknowledged,
+                ..Told::default()
+            },
+            ..Route::new(HandleId::next(), pair, sink)
         }
     }
 
     /// Two routes on distinct pairs, and the receivers of their sinks.
     pub(in crate::providers) fn two_routes() -> (
         Routes,
-        mpsc::Receiver<MarketEvent>,
-        mpsc::Receiver<MarketEvent>,
+        mpsc::Receiver<ProviderEvent>,
+        mpsc::Receiver<ProviderEvent>,
     ) {
         let (a_tx, a_rx) = mpsc::channel(8);
         let (b_tx, b_rx) = mpsc::channel(8);
         let mut routes = HashMap::new();
-        routes.insert((instrument("AAPL"), EventKind::Trade), route(a_tx));
-        routes.insert((instrument("SPY"), EventKind::Quote), route(b_tx));
+        routes.insert(
+            (instrument("AAPL"), EventKind::Trade),
+            route((parsed("AAPL"), StreamedKind::Trades), a_tx),
+        );
+        routes.insert(
+            (instrument("SPY"), EventKind::Quote),
+            route((parsed("SPY"), StreamedKind::Quotes), b_tx),
+        );
         (routes, a_rx, b_rx)
     }
 
-    #[tokio::test]
-    async fn every_copy_of_a_broadcast_error_shares_one_distinct_id() {
-        let (routes, mut a_rx, mut b_rx) = two_routes();
-        broadcast_error::<FakeConnector>(&routes, "first".to_string()).await;
-        broadcast_error::<FakeConnector>(&routes, "second".to_string()).await;
-        let a = fanout_ids(&mut a_rx);
-        assert_eq!(a, fanout_ids(&mut b_rx));
-        assert_eq!(a.len(), 2);
-        assert_ne!(a[0], a[1]);
-    }
-
     #[test]
-    fn event_route_key_matches_pair() {
+    fn data_route_key_matches_pair() {
         let now = Timestamp(1);
-        let bar = MarketEvent::Bar(Bar {
+        let bar = ProviderData::Bar(ProviderBar {
             instrument: instrument("AAPL"),
             interval: BarInterval::OneDay,
             source_ts: now,
             rx_ts: now,
-            seq: Seq(0),
             open: Price::ZERO,
             high: Price::ZERO,
             low: Price::ZERO,
@@ -2988,14 +3584,12 @@ pub(super) mod tests {
             volume: Quantity::ZERO,
         });
         assert_eq!(
-            event_route_key(&bar),
-            Some((instrument("AAPL"), EventKind::Bar(BarInterval::OneDay)))
+            data_route_key(&bar),
+            (instrument("AAPL"), EventKind::Bar(BarInterval::OneDay))
         );
         assert_eq!(
-            event_route_key(&control_event(ControlKind::ProviderConnected {
-                provider: FakeConnector::PROVIDER_ID,
-            })),
-            None
+            data_route_key(&trade_of("SPY")),
+            (instrument("SPY"), EventKind::Trade)
         );
     }
 
@@ -3004,7 +3598,8 @@ pub(super) mod tests {
         cmd_tx: mpsc::Sender<HubCommand>,
         cmd_rx: mpsc::Receiver<HubCommand>,
         routes: Routes,
-        upstream: FakeUpstream,
+        tails: Tails,
+        conn: Connection<FakeUpstream>,
     }
 
     impl FakeHub {
@@ -3014,84 +3609,152 @@ pub(super) mod tests {
                 cmd_tx,
                 cmd_rx,
                 routes: HashMap::new(),
-                upstream: FakeUpstream::idle(),
+                tails: Tails::new(),
+                conn: Connection::new(FakeUpstream::idle()),
             }
         }
 
         /// A session's handle onto this hub and the receiver of its sink.
-        fn handle(&self) -> (Box<SharedLiveHandle>, mpsc::Receiver<MarketEvent>) {
+        fn handle(&self) -> (SharedLiveHandle, mpsc::Receiver<ProviderEvent>) {
             let (sink, rx) = mpsc::channel(8);
-            let handle = SharedLiveHandle::new(self.cmd_tx.clone(), sink);
-            (Box::new(handle), rx)
+            (fake_handle(self.cmd_tx.clone(), sink), rx)
         }
 
         async fn serve_one(&mut self) {
             let cmd = self.cmd_rx.recv().await.expect("a command");
-            handle_route_command::<FakeConnector>(&mut self.routes, &mut self.upstream, cmd).await;
+            handle_route_command::<FakeConnector>(
+                &mut self.routes,
+                &mut self.tails,
+                &mut self.conn,
+                cmd,
+            )
+            .await;
         }
     }
 
-    /// A session whose stream went before its unsubscribe, its route pruned
+    /// A session whose stream went before its close, its route pruned
     /// meanwhile by another session's subscribe, still has its pair taken
-    /// off the live socket when it unsubscribes.
+    /// off the live socket when it closes.
     #[tokio::test]
-    async fn an_unsubscribe_after_its_route_was_pruned_still_removes_the_pair() {
+    async fn a_close_after_its_route_was_pruned_still_removes_the_pair() {
         let mut hub = FakeHub::new();
         let (a, a_rx) = hub.handle();
         let (b, _b_rx) = hub.handle();
-        let (res, ()) = tokio::join!(a.subscribe(aapl(), EventKind::Trade), hub.serve_one());
-        res.expect("a subscribes");
-        drop(a_rx);
         let (res, ()) = tokio::join!(
-            b.subscribe(instrument("SPY"), EventKind::Trade),
+            a.subscribe(parsed("AAPL"), StreamedKind::Trades),
             hub.serve_one()
         );
-        res.expect("b subscribes, pruning a's route");
-        let (res, ()) = tokio::join!(a.unsubscribe(aapl(), EventKind::Trade), hub.serve_one());
-        res.expect("a's unsubscribe answers Ok");
-        assert!(
-            hub.upstream
-                .removals
-                .iter()
-                .any(|removal| removal.0.contains(&(aapl(), EventKind::Trade))),
-            "AAPL trades were removed upstream: {:?}",
-            hub.upstream.removals
+        let a = res.expect("a subscribes");
+        drop(a_rx);
+        let (res, ()) = tokio::join!(
+            b.subscribe(parsed("SPY"), StreamedKind::Trades),
+            hub.serve_one()
         );
+        let _b = res.expect("b subscribes, pruning a's route");
+        let (res, ()) = tokio::join!(a.close(), hub.serve_one());
+        res.expect("a's close answers Ok");
+        let removed = removed_pairs(&hub.conn.upstream.removals);
+        assert!(
+            removed.contains(&(aapl(), EventKind::Trade)),
+            "AAPL trades were removed upstream: {removed:?}"
+        );
+    }
+
+    /// A subscribe at the account's symbol limit, once a gone session's
+    /// pair is the one holding the slot, is served: the gone session's pair
+    /// leaves the venue before the add needs its room.
+    #[tokio::test]
+    async fn a_gone_sessions_pair_frees_its_slot_before_the_next_add() {
+        let mut hub = FakeHub::new();
+        hub.conn.upstream.limit = Some(1);
+        let (a, a_rx) = hub.handle();
+        let (b, _b_rx) = hub.handle();
+        let (res, ()) = tokio::join!(
+            a.subscribe(parsed("AAPL"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        let a = res.expect("a subscribes");
+        // a's session goes; its release has not reached the hub.
+        drop(a_rx);
+        let (res, ()) = tokio::join!(
+            b.subscribe(parsed("SPY"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        assert!(
+            res.is_ok(),
+            "b's subscribe was refused though a's slot was free: {:?}; venue now holds {:?}",
+            res.err(),
+            hub.conn.upstream.held
+        );
+        drop(a);
     }
 
     /// A subscribe the upstream refuses also clears a route an earlier
     /// session left behind, so nothing re-applies the pair on a reconnect.
     #[tokio::test]
     async fn a_refused_subscribe_clears_a_route_left_behind() {
-        let instrument = aapl();
+        let symbol = parsed("AAPL");
         let mut hub = FakeHub::new();
         let (left_behind, _left_rx) = hub.handle();
         let (successor, _successor_rx) = hub.handle();
         let (subscribed, ()) = tokio::join!(
-            left_behind.subscribe(instrument.clone(), EventKind::Trade),
+            left_behind.subscribe(symbol.clone(), StreamedKind::Trades),
             hub.serve_one()
         );
-        subscribed.expect("the first session subscribes");
+        // Held, never closed: a caller breaking the one-subscription rule.
+        let _held = subscribed.expect("the first session subscribes");
 
-        hub.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
+        hub.conn.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
         let (refused, ()) = tokio::join!(
-            successor.subscribe(instrument, EventKind::Trade),
+            successor.subscribe(symbol, StreamedKind::Trades),
             hub.serve_one()
         );
         assert!(refused.is_err(), "the upstream refused the successor");
         assert!(hub.routes.is_empty());
     }
 
+    /// A subscribe that takes over a pair another handle still routes tells
+    /// that route its subscription ended before it goes, rather than
+    /// dropping it silently.
+    #[tokio::test]
+    async fn a_route_taken_over_hears_its_subscription_end() {
+        let mut hub = FakeHub::new();
+        let (left_behind, mut left_rx) = hub.handle();
+        let (successor, mut successor_rx) = hub.handle();
+        let (res, ()) = tokio::join!(
+            left_behind.subscribe(parsed("AAPL"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        // Held, never closed: a caller breaking the one-subscription rule.
+        let _held = res.expect("the first session subscribes");
+        control_kinds(&mut left_rx);
+
+        let (res, ()) = tokio::join!(
+            successor.subscribe(parsed("AAPL"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        res.expect("the successor takes the pair");
+        assert_eq!(
+            control_kinds(&mut left_rx),
+            [ProviderEvent::Subscription { active: false }]
+        );
+        assert!(
+            !control_kinds(&mut successor_rx)
+                .contains(&ProviderEvent::Subscription { active: false }),
+            "the successor's own route is active"
+        );
+    }
+
     /// A first subscribe the upstream refuses leaves no route, and no pair to
     /// re-apply on the next connect.
     #[tokio::test]
     async fn a_refused_first_subscribe_leaves_nothing_behind() {
-        let instrument = aapl();
+        let symbol = parsed("AAPL");
         let mut hub = FakeHub::new();
         let (session, _rx) = hub.handle();
-        hub.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
+        hub.conn.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
         let (refused, ()) = tokio::join!(
-            session.subscribe(instrument.clone(), EventKind::Trade),
+            session.subscribe(symbol.clone(), StreamedKind::Trades),
             hub.serve_one()
         );
         assert!(refused.is_err(), "the upstream refused the subscribe");
@@ -3103,13 +3766,15 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_subscribe_the_upstream_rejects_as_unauthenticated_says_so() {
         let mut hub = FakeHub::new();
-        hub.upstream.refuse_add = Some(Refused(StreamFailure::Unauthenticated));
+        hub.conn.upstream.refuse_add = Some(Refused(StreamFailure::Unauthenticated));
         let (handle, _rx) = hub.handle();
-        let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
+        let (res, ()) = tokio::join!(
+            handle.subscribe(parsed("AAPL"), StreamedKind::Trades),
+            hub.serve_one()
+        );
         assert!(
-            matches!(res, Err(Error::Unauthenticated { ref provider, ref message })
-                if provider == &FakeConnector::PROVIDER_ID
-                    && message.starts_with("add_subscriptions:")),
+            matches!(res, Err(SubscribeError::Unauthenticated { ref message })
+                if message.starts_with("add_subscriptions:")),
             "{res:?}"
         );
     }
@@ -3118,46 +3783,302 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_subscribe_the_upstream_refuses_otherwise_is_a_provider_error() {
         let mut hub = FakeHub::new();
-        hub.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
+        hub.conn.upstream.refuse_add = Some(Refused(StreamFailure::Transient));
         let (handle, _rx) = hub.handle();
-        let (res, ()) = tokio::join!(handle.subscribe(aapl(), EventKind::Trade), hub.serve_one());
-        assert!(matches!(res, Err(Error::Provider { .. })));
+        let (res, ()) = tokio::join!(
+            handle.subscribe(parsed("AAPL"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        assert!(matches!(res, Err(SubscribeError::Provider { .. })));
     }
 
     /// How long a test waits to show that nothing more arrives.
     const QUIET_WAIT: Duration = Duration::from_secs(30);
 
-    /// A trade of AAPL.
-    fn aapl_trade() -> MarketEvent {
-        MarketEvent::Trade(Trade {
-            instrument: instrument("AAPL"),
-            source_ts: Timestamp(1),
+    /// A trade of `symbol`.
+    fn trade_of(symbol: &str) -> ProviderData {
+        trade_data_at(symbol, 1)
+    }
+
+    /// A trade of `symbol` at source time `ts`.
+    fn trade_data_at(symbol: &str, ts: i64) -> ProviderData {
+        ProviderData::Trade(ProviderTrade {
+            instrument: instrument(symbol),
+            source_ts: Timestamp(ts),
             rx_ts: Timestamp(1),
-            seq: Seq(0),
             price: Price::from_f64_round(1.0),
             size: Quantity::from_units(1),
         })
     }
 
-    /// What `rx` holds, in order: a control as a short label, the state
-    /// control with its pair and state, a data event as `data`.
-    fn labels(rx: &mut mpsc::Receiver<MarketEvent>) -> Vec<String> {
+    /// The upstream's trade of `symbol` at source time `ts`.
+    fn trade_at(symbol: &str, ts: i64) -> UpstreamEvent {
+        UpstreamEvent::Data(trade_data_at(symbol, ts))
+    }
+
+    /// The source time of each data event in `events`, and the label of
+    /// every other.
+    fn by_time(events: Vec<ProviderEvent>) -> Vec<String> {
+        events
+            .into_iter()
+            .map(|ev| match ev {
+                ProviderEvent::Data(data) => format!("data {}", data.source_ts().0),
+                ProviderEvent::Gap { span } => {
+                    format!("gap {}..{}", span.from_source_ts.0, span.to_source_ts.0)
+                }
+                ProviderEvent::DataState { state } => format!("state {state:?}"),
+                ProviderEvent::Error { message } => format!("error {message}"),
+                ProviderEvent::Connected => "connected".to_string(),
+                ProviderEvent::Disconnected { .. } => "disconnected".to_string(),
+                ProviderEvent::Subscription { active } => format!("active {active}"),
+                ProviderEvent::SubscribeFailed { message } => format!("failed {message}"),
+            })
+            .collect()
+    }
+
+    /// Everything queued on `rx`, in order.
+    fn drain(rx: &mut mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    /// A route whose sink is full drops its data into a gap, kept where the
+    /// loss began and widened by each later loss, and owes its controls, the
+    /// newest of each class replacing an older one at the back; once the sink
+    /// has room, what it is owed goes in that order, then the next event.
+    #[test]
+    fn a_full_route_owes_its_controls_and_a_gap_then_catches_up() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut routes = HashMap::new();
+        routes.insert(
+            (aapl(), EventKind::Trade),
+            route((parsed("AAPL"), StreamedKind::Trades), tx),
+        );
+        let state = |state| state_report("AAPL", EventKind::Trade, state);
+        let error = |message: &str| UpstreamEvent::VenueError {
+            message: message.to_string(),
+        };
+        for ev in [
+            trade_at("AAPL", 1),
+            trade_at("AAPL", 2),
+            // The sink is full from here.
+            trade_at("AAPL", 5),
+            state(MarketDataState::Delayed),
+            error("first"),
+            trade_at("AAPL", 3),
+            state(MarketDataState::Realtime),
+        ] {
+            route_event(&mut routes, ev);
+        }
+        assert_eq!(by_time(drain(&mut rx)), ["data 1", "data 2"]);
+
+        route_event(&mut routes, trade_at("AAPL", 9));
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["gap 3..6", "error first"],
+            "the gap spans both trades lost before the controls; the rest waits"
+        );
+
+        route_event(&mut routes, trade_at("AAPL", 10));
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["state Realtime", "gap 9..10"],
+            "the newest state, then the trade lost after it"
+        );
+
+        route_event(&mut routes, trade_at("AAPL", 11));
+        assert_eq!(by_time(drain(&mut rx)), ["gap 10..11", "data 11"]);
+    }
+
+    /// A full route owes a subscription one answer, the latest: an
+    /// acknowledgement replaces an owed subscribe failure, and a failure an
+    /// owed acknowledgement, at the back.
+    #[test]
+    fn a_full_route_owes_its_subscription_only_the_latest_answer() {
+        let failed = || ProviderEvent::SubscribeFailed {
+            message: "refused".to_string(),
+        };
+        let active = || ProviderEvent::Subscription { active: true };
+        for (first, latest, expected) in [
+            (failed(), active(), "active true"),
+            (active(), failed(), "failed refused"),
+        ] {
+            let mut backlog = Backlog::default();
+            backlog.keep(first);
+            backlog.keep(ProviderEvent::Connected);
+            backlog.keep(latest);
+            assert_eq!(by_time(backlog.owed()), ["connected", expected]);
+        }
+    }
+
+    /// A full route owed a disconnect, a connect and a disconnect hears
+    /// connect, disconnect, as [`Backlog`] says; one owed a disconnect and
+    /// then a connect hears both, so its session still counts the
+    /// down-to-up transition among its reconnects.
+    #[test]
+    fn a_full_route_owed_a_reconnect_hears_its_disconnect() {
+        let down = || ProviderEvent::Disconnected {
+            reason: "websocket: reset".to_string(),
+            cause: DisconnectCause::Error,
+        };
+        let mut backlog = Backlog::default();
+        backlog.keep(down());
+        backlog.keep(ProviderEvent::Connected);
+        backlog.keep(down());
+        assert_eq!(by_time(backlog.owed()), ["connected", "disconnected"]);
+
+        let mut backlog = Backlog::default();
+        backlog.keep(down());
+        backlog.keep(ProviderEvent::Connected);
+        assert_eq!(by_time(backlog.owed()), ["disconnected", "connected"]);
+    }
+
+    /// A session on AAPL trades of the hub `cmd_tx` commands, with a sink of
+    /// three that holds `connected`, `active` and the trade at 1, the
+    /// upstream `reports` having sent the trade at 2 too, which it lost.
+    async fn a_full_session(
+        cmd_tx: &mpsc::Sender<HubCommand>,
+        reports: &mpsc::UnboundedSender<UpstreamEvent>,
+    ) -> (HubSubscription, mpsc::Receiver<ProviderEvent>) {
+        let (sink, rx) = mpsc::channel(3);
+        let subscription = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect("subscribes");
+        reports.send(trade_at("AAPL", 1)).unwrap();
+        reports.send(trade_at("AAPL", 2)).unwrap();
+        settle().await;
+        (subscription, rx)
+    }
+
+    /// A disconnect that finds a sink full reaches it once the sink drains,
+    /// though the hub then sits parked and the route hears nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_owed_to_a_full_route_arrives_while_the_hub_is_parked() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (sink, mut rx) = mpsc::channel(3);
+        let handle = fake_handle(cmd_tx.clone(), sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect("subscribes");
+        reports
+            .send(state_report(
+                "AAPL",
+                EventKind::Trade,
+                MarketDataState::Realtime,
+            ))
+            .unwrap();
+        reports.send(trade_at("AAPL", 1)).unwrap();
+        reports.send(trade_at("AAPL", 2)).unwrap();
+        settle().await;
+
+        settings_tx.send(None).unwrap();
+        settle().await;
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["connected", "active true", "state Realtime"]
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["gap 1..3", "disconnected", "state Unknown"],
+            "the parked hub still delivers what the route is owed"
+        );
+    }
+
+    /// A route taken over while its sink is full still tells its session,
+    /// once the sink drains, of the data it lost and that it ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_route_taken_over_still_hears_its_tail() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (_left_behind, mut rx) = a_full_session(&cmd_tx, &reports).await;
+        let (_successor, _successor_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["connected", "active true", "data 1"]
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(by_time(drain(&mut rx)), ["gap 2..3", "active false"]);
+    }
+
+    /// A close of a full route still tells its session, once the sink
+    /// drains, of the data it lost and that it ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_route_closed_still_hears_its_tail() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
+        subscription.close().await.expect("closes");
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["connected", "active true", "data 1"]
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(by_time(drain(&mut rx)), ["gap 2..3", "active false"]);
+    }
+
+    /// One route whose sink is never read stalls nothing: the hub still
+    /// subscribes it, still routes every event of another route, and still
+    /// answers either route's close.
+    #[tokio::test(start_paused = true)]
+    async fn one_full_route_does_not_stall_the_hub() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (stuck_sink, _stuck_rx) = mpsc::channel(1);
+        let stuck = fake_handle(cmd_tx.clone(), stuck_sink);
+        let stuck = tokio::time::timeout(
+            Duration::from_secs(5),
+            stuck.subscribe(parsed("AAPL"), StreamedKind::Trades),
+        )
+        .await
+        .expect("a route with a full sink is still subscribed")
+        .expect("subscribes");
+        let (other, mut other_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Trades)).await;
+        drain(&mut other_rx);
+
+        for ts in 1..=10 {
+            reports.send(trade_at("AAPL", ts)).unwrap();
+            reports.send(trade_at("SPY", ts)).unwrap();
+        }
+        settle().await;
+        assert_eq!(
+            by_time(drain(&mut other_rx)),
+            (1..=10).map(|ts| format!("data {ts}")).collect::<Vec<_>>(),
+            "the other route hears every trade"
+        );
+        tokio::time::timeout(Duration::from_secs(5), other.close())
+            .await
+            .expect("the hub answers")
+            .expect("the close succeeds");
+        tokio::time::timeout(Duration::from_secs(5), stuck.close())
+            .await
+            .expect("the hub ends a full route without waiting on it")
+            .expect("the full route's close succeeds");
+    }
+
+    /// The upstream's trade of AAPL.
+    fn aapl_trade() -> UpstreamEvent {
+        UpstreamEvent::Data(trade_of("AAPL"))
+    }
+
+    /// What `rx` holds, in order: an event as a short label, a data state
+    /// with its state, a data event as `data`.
+    fn labels(rx: &mut mpsc::Receiver<ProviderEvent>) -> Vec<String> {
         let mut labels = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             labels.push(match ev {
-                MarketEvent::Control(Control { kind, .. }) => match kind {
-                    ControlKind::MarketDataState {
-                        instrument,
-                        kind,
-                        state,
-                        ..
-                    } => format!("state {} {kind:?} {state:?}", instrument.symbol()),
-                    ControlKind::SubscriptionChanged { active: true, .. } => "active".to_string(),
-                    ControlKind::ProviderConnected { .. } => "connected".to_string(),
-                    ControlKind::ProviderDisconnected { .. } => "disconnected".to_string(),
-                    other => format!("{other:?}"),
-                },
-                _ => "data".to_string(),
+                ProviderEvent::DataState { state } => format!("state {state:?}"),
+                ProviderEvent::Subscription { active: true } => "active".to_string(),
+                ProviderEvent::Connected => "connected".to_string(),
+                ProviderEvent::Disconnected { .. } => "disconnected".to_string(),
+                ProviderEvent::Data(_) => "data".to_string(),
+                other => format!("{other:?}"),
             });
         }
         labels
@@ -3182,27 +4103,25 @@ pub(super) mod tests {
     }
 
     /// The upstream's report that the data of `symbol`'s `kind` is `state`.
-    fn state_report(symbol: &str, kind: EventKind, state: MarketDataState) -> MarketEvent {
-        control_event(ControlKind::MarketDataState {
-            instrument: instrument(symbol),
-            kind,
+    fn state_report(symbol: &str, kind: EventKind, state: MarketDataState) -> UpstreamEvent {
+        UpstreamEvent::State {
+            pair: (instrument(symbol), kind),
             state,
-        })
+        }
     }
 
     /// A session on `pair` of the hub `cmd_tx` commands, subscribed: its
-    /// handle and the receiver of its sink.
+    /// subscription and the receiver of its sink.
     async fn subscribed(
         cmd_tx: &mpsc::Sender<HubCommand>,
-        (symbol, kind): (&str, EventKind),
-    ) -> (SharedLiveHandle, mpsc::Receiver<MarketEvent>) {
+        (symbol, kind): (&str, StreamedKind),
+    ) -> (HubSubscription, mpsc::Receiver<ProviderEvent>) {
         let (sink, rx) = mpsc::channel(16);
-        let handle = SharedLiveHandle::new(cmd_tx.clone(), sink);
-        handle
-            .subscribe(instrument(symbol), kind)
+        let subscription = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed(symbol), kind)
             .await
             .expect("subscribes");
-        (handle, rx)
+        (subscription, rx)
     }
 
     /// Let the hub serve what the test just sent.
@@ -3217,7 +4136,7 @@ pub(super) mod tests {
     async fn a_reported_state_reaches_its_pair_once_per_change() {
         let (first, reports) = FakeUpstream::reporting();
         let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
         reports
             .send(state_report(
                 "AAPL",
@@ -3226,10 +4145,7 @@ pub(super) mod tests {
             ))
             .unwrap();
         settle().await;
-        assert_eq!(
-            labels(&mut rx),
-            ["connected", "active", "state AAPL Trade Delayed"]
-        );
+        assert_eq!(labels(&mut rx), ["connected", "active", "state Delayed"]);
 
         reports
             .send(state_report(
@@ -3250,7 +4166,7 @@ pub(super) mod tests {
             ))
             .unwrap();
         settle().await;
-        assert_eq!(labels(&mut rx), ["state AAPL Trade DelayedFrozen"]);
+        assert_eq!(labels(&mut rx), ["state DelayedFrozen"]);
     }
 
     /// A report for a pair nobody subscribed, or for a subscribed
@@ -3259,8 +4175,8 @@ pub(super) mod tests {
     async fn a_state_for_an_unrouted_pair_reaches_no_route() {
         let (first, reports) = FakeUpstream::reporting();
         let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
-        let (_spy, mut spy_rx) = subscribed(&cmd_tx, ("SPY", EventKind::Quote)).await;
+        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (_spy, mut spy_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Quotes)).await;
         control_kinds(&mut aapl_rx);
         control_kinds(&mut spy_rx);
         for report in [
@@ -3282,14 +4198,11 @@ pub(super) mod tests {
         let (first, first_reports) = FakeUpstream::reporting();
         let (second, second_reports) = FakeUpstream::reporting();
         let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, second);
-        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
         let delayed = || state_report("AAPL", EventKind::Trade, MarketDataState::Delayed);
         first_reports.send(delayed()).unwrap();
         settle().await;
-        assert_eq!(
-            labels(&mut rx),
-            ["connected", "active", "state AAPL Trade Delayed"]
-        );
+        assert_eq!(labels(&mut rx), ["connected", "active", "state Delayed"]);
 
         settings_tx.send(Some(())).unwrap();
         settle().await;
@@ -3300,9 +4213,10 @@ pub(super) mod tests {
             labels(&mut rx),
             [
                 "disconnected",
-                "state AAPL Trade Unknown",
+                "state Unknown",
                 "connected",
-                "state AAPL Trade Delayed"
+                "active",
+                "state Delayed"
             ]
         );
     }
@@ -3314,9 +4228,9 @@ pub(super) mod tests {
     async fn a_disconnect_ends_each_told_state_with_unknown() {
         let (first, reports) = FakeUpstream::reporting();
         let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (_told, mut told_rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
-        let (_untold, mut untold_rx) = subscribed(&cmd_tx, ("SPY", EventKind::Trade)).await;
-        let (_unknown, mut unknown_rx) = subscribed(&cmd_tx, ("MSFT", EventKind::Trade)).await;
+        let (_told, mut told_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (_untold, mut untold_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Trades)).await;
+        let (_unknown, mut unknown_rx) = subscribed(&cmd_tx, ("MSFT", StreamedKind::Trades)).await;
         reports
             .send(state_report(
                 "AAPL",
@@ -3340,10 +4254,16 @@ pub(super) mod tests {
         tokio::time::sleep(QUIET_WAIT).await;
         assert_eq!(
             labels(&mut told_rx),
-            ["disconnected", "state AAPL Trade Unknown", "connected"]
+            ["disconnected", "state Unknown", "connected", "active"]
         );
-        assert_eq!(labels(&mut untold_rx), ["disconnected", "connected"]);
-        assert_eq!(labels(&mut unknown_rx), ["disconnected", "connected"]);
+        assert_eq!(
+            labels(&mut untold_rx),
+            ["disconnected", "connected", "active"]
+        );
+        assert_eq!(
+            labels(&mut unknown_rx),
+            ["disconnected", "connected", "active"]
+        );
     }
 
     /// A pair whose upstream reports no state hears none, on the first
@@ -3352,13 +4272,13 @@ pub(super) mod tests {
     async fn a_pair_whose_upstream_reports_nothing_hears_no_state() {
         let (_hub, settings_tx, cmd_tx) =
             reconnectable_hub(FakeUpstream::idle(), FakeUpstream::idle());
-        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
+        let (_handle, mut rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
         tokio::time::sleep(QUIET_WAIT).await;
         assert_eq!(labels(&mut rx), ["connected", "active"]);
 
         settings_tx.send(Some(())).unwrap();
         tokio::time::sleep(QUIET_WAIT).await;
-        assert_eq!(labels(&mut rx), ["disconnected", "connected"]);
+        assert_eq!(labels(&mut rx), ["disconnected", "connected", "active"]);
     }
 
     /// Two kinds of one instrument each hear only their own pair's report.
@@ -3366,8 +4286,10 @@ pub(super) mod tests {
     async fn every_pair_of_an_instrument_hears_only_its_own_state() {
         let (first, reports) = FakeUpstream::reporting();
         let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (_trades_handle, mut trades) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
-        let (_quotes_handle, mut quotes) = subscribed(&cmd_tx, ("AAPL", EventKind::Quote)).await;
+        let (_trades_handle, mut trades) =
+            subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (_quotes_handle, mut quotes) =
+            subscribed(&cmd_tx, ("AAPL", StreamedKind::Quotes)).await;
         control_kinds(&mut trades);
         control_kinds(&mut quotes);
         reports
@@ -3385,60 +4307,600 @@ pub(super) mod tests {
             ))
             .unwrap();
         settle().await;
-        assert_eq!(labels(&mut trades), ["state AAPL Trade Delayed"]);
-        assert_eq!(labels(&mut quotes), ["state AAPL Quote Realtime"]);
+        assert_eq!(labels(&mut trades), ["state Delayed"]);
+        assert_eq!(labels(&mut quotes), ["state Realtime"]);
     }
 
-    /// The same handle subscribing its routed pair again keeps the state it
-    /// told that sink: a disconnect still ends it with `Unknown`.
+    /// A reconnect that has the set applied again tells every live route its
+    /// subscription is active again, once, after the connect.
     #[tokio::test(start_paused = true)]
-    async fn a_resubscribe_keeps_the_told_state_for_the_disconnect() {
-        let (first, reports) = FakeUpstream::reporting();
-        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
-        reports
-            .send(state_report(
-                "AAPL",
-                EventKind::Trade,
-                MarketDataState::Realtime,
-            ))
-            .unwrap();
-        settle().await;
-        assert_eq!(
-            labels(&mut rx),
-            ["connected", "active", "state AAPL Trade Realtime"]
-        );
-        handle
-            .subscribe(instrument("AAPL"), EventKind::Trade)
-            .await
-            .expect("re-subscribes");
-        settle().await;
-        labels(&mut rx);
+    async fn a_reconnect_tells_every_route_its_subscription_is_active_again() {
+        let (_hub, settings_tx, cmd_tx) =
+            reconnectable_hub(FakeUpstream::idle(), FakeUpstream::idle());
+        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (_spy, mut spy_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Quotes)).await;
+        labels(&mut aapl_rx);
+        labels(&mut spy_rx);
+
         settings_tx.send(Some(())).unwrap();
         tokio::time::sleep(QUIET_WAIT).await;
-        assert_eq!(
-            labels(&mut rx),
-            ["disconnected", "state AAPL Trade Unknown", "connected"]
+        for rx in [&mut aapl_rx, &mut spy_rx] {
+            assert_eq!(labels(rx), ["disconnected", "connected", "active"]);
+        }
+    }
+
+    /// A reconnect whose re-applied set the upstream refuses tells every
+    /// route its subscribe failed; a subscribe that applies the set before
+    /// the hub's own retry does tells each of them its subscription is
+    /// active, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_re_apply_fails_each_route_until_a_subscribe_applies_the_set() {
+        let second = FakeUpstream {
+            refuse_first_add: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(FakeUpstream::idle(), second);
+        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (_spy, mut spy_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Quotes)).await;
+        labels(&mut aapl_rx);
+        labels(&mut spy_rx);
+
+        settings_tx.send(Some(())).unwrap();
+        // Inside the one-second backoff the hub's retry waits out.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for rx in [&mut aapl_rx, &mut spy_rx] {
+            let events = control_kinds(rx);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        ProviderEvent::Disconnected { .. },
+                        ProviderEvent::Connected,
+                        ProviderEvent::SubscribeFailed { message },
+                    ] if message.starts_with("re-subscribe failed:")
+                ),
+                "{events:?}"
+            );
+        }
+
+        let (_msft, mut msft_rx) = subscribed(&cmd_tx, ("MSFT", StreamedKind::Trades)).await;
+        settle().await;
+        assert_eq!(labels(&mut msft_rx), ["connected", "active"]);
+        for rx in [&mut aapl_rx, &mut spy_rx] {
+            assert_eq!(labels(rx), ["active"]);
+        }
+        let (_qqq, _qqq_rx) = subscribed(&cmd_tx, ("QQQ", StreamedKind::Trades)).await;
+        settle().await;
+        for rx in [&mut aapl_rx, &mut spy_rx, &mut msft_rx] {
+            assert_eq!(labels(rx), Vec::<String>::new(), "told once");
+        }
+    }
+
+    /// A reconnect whose re-applied set the venue refuses as a rejected
+    /// credential still tells each route what became of its subscription
+    /// after that connect, as `LiveHandle::subscribe` promises.
+    #[tokio::test(start_paused = true)]
+    async fn an_unauthenticated_re_apply_tells_each_route_its_subscribe_failed() {
+        let second = FakeUpstream::refusing_adds(Refused(StreamFailure::Unauthenticated));
+        let (_hub, settings_tx, cmd_tx) = reconnectable_hub(FakeUpstream::idle(), second);
+        let (_aapl, mut aapl_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        labels(&mut aapl_rx);
+
+        settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep(QUIET_WAIT).await;
+        let got = labels(&mut aapl_rx);
+        let after_connect = got.iter().skip_while(|l| *l != "connected").nth(1);
+        assert!(
+            after_connect.is_some_and(|l| *l == "active"
+                || l.starts_with("SubscribeFailed")
+                || l.starts_with("Subscription { active: false")),
+            "after the second connect the route is owed an ack, a failure or an end; got {got:?}"
         );
     }
 
-    /// A state reaches a pair's route once per change per connection, a
-    /// re-subscribe by the same handle included.
-    #[tokio::test(start_paused = true)]
-    async fn a_resubscribe_does_not_tell_the_same_state_twice() {
-        let (first, reports) = FakeUpstream::reporting();
-        let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
-        let (handle, mut rx) = subscribed(&cmd_tx, ("AAPL", EventKind::Trade)).await;
-        let realtime = || state_report("AAPL", EventKind::Trade, MarketDataState::Realtime);
-        reports.send(realtime()).unwrap();
-        settle().await;
-        labels(&mut rx);
-        handle
-            .subscribe(instrument("AAPL"), EventKind::Trade)
+    /// A shaped handle refuses a symbol not of its feed's shape before the
+    /// hub hears of it: no hub is spawned and nothing connects. A
+    /// well-shaped subscribe on another handle of the same provider
+    /// afterwards connects and is served.
+    #[tokio::test]
+    async fn a_refused_shape_opens_no_connection() {
+        use datamancer_core::LiveHandle;
+
+        use crate::providers::alpaca_common::ShapedHandle;
+
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let connects = connector.connect_count();
+        let (slot, spawned) = recorded_hub_slot(connector, static_sources());
+        let shaped = |sink| {
+            Box::new(ShapedHandle::new(
+                Arc::clone(&slot),
+                sink,
+                AlpacaInstrument::stock,
+            ))
+        };
+        let (sink, _rx) = mpsc::channel(8);
+
+        let err = shaped(sink)
+            .subscribe(instrument("*"), EventKind::Trade)
             .await
-            .expect("re-subscribes");
-        reports.send(realtime()).unwrap();
+            .expect_err("refused");
+        assert!(
+            matches!(err, SubscribeError::ProviderRefused { .. }),
+            "{err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 0, "nothing connected");
+        assert_eq!(spawned.count(), 0, "no hub spawned");
+
+        let (sink, mut rx) = mpsc::channel(8);
+        let _subscription = shaped(sink)
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("a well-shaped symbol is served");
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert!(
+            control_kinds(&mut rx).contains(&ProviderEvent::Connected),
+            "the route hears the connect"
+        );
+    }
+
+    /// The pairs a [`VenueUpstream`] holds subscribed.
+    type VenueHeld = Arc<std::sync::Mutex<BTreeSet<(Instrument, EventKind)>>>;
+
+    /// The pairs an upstream holds subscribed, as the venue sees them:
+    /// `add` subscribes every pair of the set it is given, adding to what
+    /// it holds, and `remove` takes pairs out. The first `add` waits until
+    /// the test opens `gate`, and tells `entered` it has begun; the first
+    /// `remove` waits likewise on `remove_gate`, telling `removing`. With
+    /// `refuse_later_adds`, every `add` after the first is refused.
+    #[derive(Default)]
+    struct VenueUpstream {
+        held: VenueHeld,
+        entered: Option<oneshot::Sender<()>>,
+        gate: Option<oneshot::Receiver<()>>,
+        removing: Option<oneshot::Sender<()>>,
+        remove_gate: Option<oneshot::Receiver<()>>,
+        refuse_later_adds: bool,
+        added: bool,
+    }
+
+    impl Upstream for VenueUpstream {
+        type Subs = PairSet;
+        type Failure = Refused;
+
+        async fn add(&mut self, subs: &PairSet) -> std::result::Result<(), Refused> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(gate) = self.gate.take() {
+                let _ = gate.await;
+            }
+            if self.refuse_later_adds && self.added {
+                return Err(Refused(StreamFailure::Transient));
+            }
+            self.added = true;
+            self.held.lock().unwrap().extend(subs.0.iter().cloned());
+            Ok(())
+        }
+
+        async fn remove(&mut self, removal: &PairSet) -> std::result::Result<(), Refused> {
+            if let Some(removing) = self.removing.take() {
+                let _ = removing.send(());
+            }
+            if let Some(gate) = self.remove_gate.take() {
+                let _ = gate.await;
+            }
+            let mut held = self.held.lock().unwrap();
+            for pair in &removal.0 {
+                held.remove(pair);
+            }
+            Ok(())
+        }
+
+        async fn next_events(&mut self) -> std::result::Result<Vec<UpstreamEvent>, Refused> {
+            std::future::pending().await
+        }
+
+        async fn shut_down(self) {}
+    }
+
+    /// Connects once, to the one [`VenueUpstream`] it holds.
+    struct VenueConnector(std::sync::Mutex<Option<VenueUpstream>>);
+
+    impl Connector for VenueConnector {
+        const PROVIDER_ID: ProviderId = ProviderId::from_static("fake");
+        type Settings = ();
+        type Upstream = VenueUpstream;
+
+        fn connect(
+            &self,
+            _settings: &(),
+            _credentials: PresentCredentials,
+        ) -> impl Future<Output = std::result::Result<VenueUpstream, Refused>> + Send {
+            let next = self.0.lock().unwrap().take();
+            async move {
+                match next {
+                    Some(upstream) => Ok(upstream),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    /// A hub that connects once, to a [`VenueUpstream`] given `entered` and
+    /// `gate`: the hub's command sender and the pairs the venue holds.
+    fn venue_hub(
+        entered: Option<oneshot::Sender<()>>,
+        gate: Option<oneshot::Receiver<()>>,
+    ) -> (mpsc::Sender<HubCommand>, VenueHeld) {
+        venue_hub_on(VenueUpstream {
+            entered,
+            gate,
+            ..VenueUpstream::default()
+        })
+    }
+
+    /// A hub that connects once, to `venue`: the hub's command sender and
+    /// the pairs the venue holds.
+    fn venue_hub_on(venue: VenueUpstream) -> (mpsc::Sender<HubCommand>, VenueHeld) {
+        let held = Arc::clone(&venue.held);
+        let connector = VenueConnector(std::sync::Mutex::new(Some(venue)));
+        (hub_slot(connector, static_sources()).ensure(), held)
+    }
+
+    /// Run another session's subscribe and close through the hub after
+    /// what came before, then check the venue no longer holds AAPL.
+    async fn assert_aapl_left_the_venue(cmd_tx: &mpsc::Sender<HubCommand>, held: &VenueHeld) {
+        let (spy, _spy_rx) = subscribed(cmd_tx, ("SPY", StreamedKind::Trades)).await;
+        spy.close().await.expect("SPY closes");
+        assert_aapl_left_once_settled(held).await;
+    }
+
+    /// Send the hub `cmd_tx` commands a subscribe to AAPL trades from a new
+    /// handle, without waiting for its answer: the receiver of its sink and
+    /// the answer.
+    async fn send_aapl_subscribe(
+        cmd_tx: &mpsc::Sender<HubCommand>,
+    ) -> (
+        mpsc::Receiver<ProviderEvent>,
+        oneshot::Receiver<Result<(), SubscribeError>>,
+    ) {
+        let (sink, sink_rx) = mpsc::channel(8);
+        let (ack, answer) = oneshot::channel();
+        cmd_tx
+            .send(HubCommand::Subscribe {
+                symbol: parsed("AAPL"),
+                kind: StreamedKind::Trades,
+                owner: HandleId::next(),
+                sink,
+                ack,
+            })
+            .await
+            .unwrap();
+        (sink_rx, answer)
+    }
+
+    /// Let the hub settle what came before, then check the venue no longer
+    /// holds AAPL.
+    async fn assert_aapl_left_once_settled(held: &VenueHeld) {
+        tokio::time::sleep(Duration::from_mins(1)).await;
+
+        let held = held.lock().unwrap().clone();
+        assert!(
+            !held.contains(&(aapl(), EventKind::Trade)),
+            "AAPL is still subscribed upstream with no session: {held:?}"
+        );
+    }
+
+    /// A subscribe whose session goes away while the venue is still
+    /// applying it leaves nothing subscribed upstream: its handle was
+    /// dropped before the subscribe returned, so, as a handle dropped
+    /// unsubscribed, it holds nothing there, and no session will ever close
+    /// the pair.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_whose_session_goes_mid_apply_leaves_nothing_upstream() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let (cmd_tx, held) = venue_hub(Some(entered_tx), Some(gate_rx));
+
+        // The session opening AAPL goes away (its open was cancelled) while
+        // the venue applies the subscribe.
+        let opening = tokio::spawn({
+            let cmd_tx = cmd_tx.clone();
+            async move {
+                let (sink, _rx) = mpsc::channel(8);
+                fake_handle(cmd_tx, sink)
+                    .subscribe(parsed("AAPL"), StreamedKind::Trades)
+                    .await
+                    .map(drop)
+            }
+        });
+        entered_rx
+            .await
+            .expect("the venue began applying the subscribe");
+        opening.abort();
+        let _ = opening.await;
+        gate_tx.send(()).unwrap();
+
+        assert_aapl_left_the_venue(&cmd_tx, &held).await;
+    }
+
+    /// A subscribe answered after its session has gone, the answer never
+    /// taken, leaves nothing subscribed upstream once the hub finds the
+    /// session's sink closed: no subscription was ever handed out, so no
+    /// close will come for the pair.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_answered_after_its_session_went_leaves_nothing_upstream() {
+        let (cmd_tx, held) = venue_hub(None, None);
+
+        // The session opening AAPL goes after the hub has answered its
+        // subscribe, before it took the answer.
+        let (sink_rx, answer) = send_aapl_subscribe(&cmd_tx).await;
+        while held.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop((sink_rx, answer));
+
+        assert_aapl_left_the_venue(&cmd_tx, &held).await;
+    }
+
+    /// A subscription dropped without a close, its sink's receiver gone,
+    /// releases its pair upstream with nothing else reaching the hub, as
+    /// [`LiveSubscription`](datamancer_core::LiveSubscription) says.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_dropped_without_close_leaves_the_venue() {
+        let (cmd_tx, held) = venue_hub(None, None);
+        let (subscription, rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        assert!(held.lock().unwrap().contains(&(aapl(), EventKind::Trade)));
+
+        drop((subscription, rx));
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// Fill the hub's command channel without letting the hub run, as a
+    /// hub busy with other sessions' commands leaves it.
+    fn fill_commands(cmd_tx: &mpsc::Sender<HubCommand>) {
+        while cmd_tx
+            .try_send(HubCommand::Release {
+                symbol: parsed("SPY"),
+                kind: StreamedKind::Trades,
+                owner: HandleId::next(),
+            })
+            .is_ok()
+        {}
+    }
+
+    /// A subscription whose close is cancelled before the close reached the
+    /// hub has gone without a close, and once its sink's receiver is gone
+    /// its pair leaves the venue, as
+    /// [`LiveSubscription`](datamancer_core::LiveSubscription) says of a
+    /// subscription dropped without one, with nothing else reaching the hub.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_whose_close_is_cancelled_leaves_the_venue() {
+        let (cmd_tx, held) = venue_hub(None, None);
+        let (subscription, rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        fill_commands(&cmd_tx);
+
+        // The close waits for room in the channel, and is cancelled there.
+        let cancelled = tokio::time::timeout(Duration::ZERO, subscription.close()).await;
+        assert!(cancelled.is_err(), "the close waited for room");
+        drop(rx);
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// A subscribe cancelled after the hub answered it, before the answer
+    /// was taken, as when the open that ran it is cancelled, leaves nothing
+    /// subscribed upstream once its sink's receiver is gone, with nothing
+    /// else reaching the hub: no subscription reached the session to be
+    /// closed or dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_cancelled_after_its_answer_leaves_the_venue() {
+        let (cmd_tx, held) = venue_hub(None, None);
+        let (sink, sink_rx) = mpsc::channel(16);
+        let mut opening = Box::pin(
+            fake_handle(cmd_tx.clone(), sink).subscribe(parsed("AAPL"), StreamedKind::Trades),
+        );
+        let pending = tokio::time::timeout(Duration::ZERO, &mut opening).await;
+        assert!(pending.is_err(), "the subscribe waits for its answer");
+        while held.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        drop((opening, sink_rx));
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// A release that reaches the hub after its pair's next subscribe, as
+    /// one from a cancelled subscribe that waited for room in the channel
+    /// can, leaves the newer subscription routed and upstream.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_release_leaves_its_pairs_newer_subscription() {
+        let (cmd_tx, held) = venue_hub(None, None);
+        let earlier = HandleId::next();
+        let (_newer, mut rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        control_kinds(&mut rx);
+
+        cmd_tx
+            .send(HubCommand::Release {
+                symbol: parsed("AAPL"),
+                kind: StreamedKind::Trades,
+                owner: earlier,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_mins(1)).await;
+
+        assert!(held.lock().unwrap().contains(&(aapl(), EventKind::Trade)));
+        assert!(
+            !control_kinds(&mut rx).contains(&ProviderEvent::Subscription { active: false }),
+            "the newer subscription is still active"
+        );
+    }
+
+    /// A subscription dropped without a close, its sink's receiver gone,
+    /// releases its pair upstream, as
+    /// [`LiveSubscription`](datamancer_core::LiveSubscription) says, even
+    /// when its release reaches the hub after the pair's next subscribe, as
+    /// one that waited for room in the channel can, and that subscribe's
+    /// session went before the hub served it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_release_behind_a_next_subscribe_that_went_leaves_the_venue() {
+        let (cmd_tx, held) = venue_hub(None, None);
+        let (earlier, earlier_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        assert!(held.lock().unwrap().contains(&(aapl(), EventKind::Trade)));
+
+        // The pair's next subscribe reaches the hub first; its session has
+        // gone by the time the hub serves it.
+        let (next_rx, answer) = send_aapl_subscribe(&cmd_tx).await;
+        drop(next_rx);
+        // Then the earlier subscription's release.
+        drop((earlier, earlier_rx));
+
+        assert!(
+            answer.await.unwrap().is_err(),
+            "the next subscribe was refused: its session had gone"
+        );
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// A subscription dropped without a close releases its pair upstream,
+    /// as [`LiveSubscription`](datamancer_core::LiveSubscription) says, even
+    /// when its release reaches the hub after the pair's next subscribe and
+    /// the upstream refused that subscribe.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_release_behind_a_next_subscribe_refused_leaves_the_venue() {
+        let (cmd_tx, held) = venue_hub_on(VenueUpstream {
+            refuse_later_adds: true,
+            ..VenueUpstream::default()
+        });
+        let (earlier, earlier_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        assert!(held.lock().unwrap().contains(&(aapl(), EventKind::Trade)));
+
+        // The pair's next subscribe reaches the hub first, and the upstream
+        // refuses it.
+        let (_next_rx, answer) = send_aapl_subscribe(&cmd_tx).await;
+        // Then the earlier subscription's release.
+        drop((earlier, earlier_rx));
+
+        assert!(
+            answer.await.unwrap().is_err(),
+            "the upstream refused the next subscribe"
+        );
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// As above, when the next subscribe's session goes while the hub is
+    /// removing the pair of another session that went: the release still
+    /// takes the pair off the venue.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_release_behind_a_next_subscribe_that_went_mid_removal_leaves_the_venue() {
+        let (removing_tx, removing_rx) = oneshot::channel();
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let (cmd_tx, held) = venue_hub_on(VenueUpstream {
+            removing: Some(removing_tx),
+            remove_gate: Some(gate_rx),
+            ..VenueUpstream::default()
+        });
+        let (earlier, earlier_rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
+        let (other, other_rx) = subscribed(&cmd_tx, ("SPY", StreamedKind::Trades)).await;
+
+        // The pair's next subscribe reaches the hub first, behind it the
+        // releases of the earlier subscription and of another session that
+        // went, whose pair the hub removes first.
+        let (next_rx, answer) = send_aapl_subscribe(&cmd_tx).await;
+        drop((other, other_rx));
+        drop((earlier, earlier_rx));
+
+        // The next subscribe's session goes during that removal.
+        removing_rx.await.expect("the hub removes SPY");
+        drop(next_rx);
+        gate_tx.send(()).unwrap();
+
+        let _ = answer.await.unwrap();
+        assert_aapl_left_once_settled(&held).await;
+    }
+
+    /// A close answered `Ok` while its sink was full still ends the
+    /// subscription on the sink: once the sink has room it hears the gap and
+    /// `Subscription { active: false }`, even when the provider and every
+    /// other handle go before then, and only then does the sink close.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_full_route_hears_its_end_though_the_hub_then_goes() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
+        subscription.close().await.expect("closes");
+        drop(cmd_tx);
+        tokio::time::timeout(Duration::from_secs(5), hub)
+            .await
+            .expect("the hub ends once nothing can command it")
+            .expect("the hub did not panic");
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            seen.push(ev);
+        }
+        assert_eq!(
+            by_time(seen),
+            [
+                "connected",
+                "active true",
+                "data 1",
+                "gap 2..3",
+                "active false"
+            ],
+            "the sink closed before its owed end reached it"
+        );
+    }
+
+    /// A tail left at the hub's exit waits for its sink to have room for
+    /// [`TAIL_AT_EXIT_WAIT`] and no longer: a sink nobody reads then closes
+    /// without what it was owed.
+    #[tokio::test(start_paused = true)]
+    async fn a_tail_left_at_exit_is_dropped_once_its_wait_runs_out() {
+        let (first, reports) = FakeUpstream::reporting();
+        let (hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
+        let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
+        subscription.close().await.expect("closes");
+        drop(cmd_tx);
+        hub.await.expect("the hub did not panic");
+
+        tokio::time::sleep(TAIL_AT_EXIT_WAIT.saturating_sub(Duration::from_millis(10))).await;
+        assert!(!rx.is_closed(), "the tail still waits for room");
         settle().await;
-        assert_eq!(labels(&mut rx), ["connected", "active"]);
+        settle().await;
+        assert!(rx.is_closed(), "the tail stopped waiting");
+        assert_eq!(
+            by_time(drain(&mut rx)),
+            ["connected", "active true", "data 1"],
+            "what the tail was owed is dropped"
+        );
+    }
+
+    /// A subscribe for a kind the stream does not carry is refused as
+    /// `UnsupportedEventKind`, as `LiveHandle::subscribe` says, rather than
+    /// acknowledged active with nothing subscribed upstream.
+    #[tokio::test]
+    async fn a_subscribe_for_a_kind_the_stream_does_not_carry_is_unsupported() {
+        use datamancer_core::{BarInterval, LiveHandle};
+
+        use crate::providers::alpaca_common::{ShapedHandle, SymbolLists};
+
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let slot = hub_slot(connector, static_sources());
+        let (sink, mut rx) = mpsc::channel(8);
+        let handle = Box::new(ShapedHandle::new(
+            Arc::clone(&slot),
+            sink,
+            AlpacaInstrument::stock,
+        ));
+        let kind = EventKind::Bar(BarInterval::OneHour);
+        assert!(!SymbolLists::carries(kind), "the stream does not carry it");
+        let answer = handle.subscribe(aapl(), kind).await;
+        let told = drain(&mut rx);
+        assert!(
+            matches!(answer, Err(SubscribeError::UnsupportedEventKind)),
+            "answered {answer:?}, the sink told {:?}",
+            by_time(told)
+        );
     }
 }

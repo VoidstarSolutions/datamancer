@@ -1,7 +1,7 @@
 //! Live tap-log demo (no credentials, no network).
 //!
-//! A synthetic provider pushes a few trades into a live session configured to
-//! tee to an embedded Turso tap log. We then reopen the log as a replay
+//! A synthetic provider forwards a few trades from its venue into a live
+//! session configured to tee to an embedded Turso tap log. We then reopen the log as a replay
 //! source and confirm the captured stream comes back in the exact arrival
 //! order the session emitted it.
 //!
@@ -17,16 +17,22 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderId, ReplayRequest, Result, Scope, Seq, TapLog, Timestamp, Trade,
+    CloseError, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, LiveSubscription,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
+    ProviderTrade, ReplayRequest, Result, Scope, StartError, SubscribeError, TapLog, Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 
 const PROVIDER: &str = "synthetic";
 
+/// The venue's feed: what the example pushes, the provider forwards to a
+/// subscribed pair.
+type Venue = Arc<Mutex<Option<mpsc::Receiver<ProviderData>>>>;
+
 struct SyntheticProvider {
-    sink: Arc<Mutex<Option<mpsc::Sender<MarketEvent>>>>,
+    venue: Venue,
 }
 
 #[async_trait]
@@ -43,33 +49,94 @@ impl Provider for SyntheticProvider {
         surface == Surface::Live && matches!(kind, EventKind::Trade)
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
-        *self.sink.lock().await = Some(sink);
-        Ok(Box::new(SyntheticLiveHandle))
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        // Nothing is sent until the handle is subscribed.
+        Ok(Box::new(SyntheticLiveHandle {
+            sink,
+            venue: self.venue.clone(),
+        }))
     }
 
     async fn fetch_history(
         &self,
         _request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         Ok(())
     }
 }
 
-struct SyntheticLiveHandle;
+/// A started live session, not yet subscribed.
+struct SyntheticLiveHandle {
+    sink: mpsc::Sender<ProviderEvent>,
+    venue: Venue,
+}
+
+/// The subscribed pair: the task forwarding its trades, and the sink.
+struct SyntheticSubscription {
+    sink: mpsc::Sender<ProviderEvent>,
+    emitter: JoinHandle<()>,
+}
 
 #[async_trait]
 impl LiveHandle for SyntheticLiveHandle {
-    async fn subscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        kind: EventKind,
+    ) -> std::result::Result<Box<dyn LiveSubscription>, SubscribeError> {
+        let Some(mut venue) = self.venue.lock().await.take() else {
+            return Err(SubscribeError::Provider {
+                message: "the venue serves one subscription".to_string(),
+            });
+        };
+        // Acknowledge the pair, then start its data: only the subscribed
+        // pair's trades, and only from now on.
+        let _ = self.sink.send(ProviderEvent::Connected).await;
+        let _ = self
+            .sink
+            .send(ProviderEvent::Subscription { active: true })
+            .await;
+        let sink = self.sink.clone();
+        // A quiet venue sends nothing to find the sink closed by, so the
+        // emitter also stops once nobody reads it.
+        let emitter = tokio::spawn(async move {
+            let forward = async {
+                while let Some(data) = venue.recv().await {
+                    if data.instrument() != &instrument || data.kind() != kind {
+                        continue;
+                    }
+                    if sink.send(ProviderEvent::Data(data)).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = sink.closed() => {}
+                () = forward => {}
+            }
+        });
+        Ok(Box::new(SyntheticSubscription {
+            sink: self.sink,
+            emitter,
+        }))
     }
+}
 
-    async fn unsubscribe(&self, _instrument: Instrument, _kind: EventKind) -> Result<()> {
-        Ok(())
-    }
-
-    async fn close(self: Box<Self>) -> Result<()> {
+#[async_trait]
+impl LiveSubscription for SyntheticSubscription {
+    async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+        // Stop forwarding before the end, so no trade follows it; the sink
+        // drops on return.
+        self.emitter.abort();
+        let _ = self.emitter.await;
+        let _ = self
+            .sink
+            .send(ProviderEvent::Subscription { active: false })
+            .await;
         Ok(())
     }
 }
@@ -78,15 +145,14 @@ fn instrument() -> Instrument {
     Instrument::from_static(ProviderId::from_static(PROVIDER), "ACME")
 }
 
-fn trade(source_ts: i64, price: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+/// A trade as the provider sends it: no seq. datamancer stamps the session's
+/// at receipt, and the tap log records that canonical seq.
+fn trade(source_ts: i64, price: i64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
         instrument: instrument(),
         source_ts: Timestamp(source_ts),
         // rx_ts is observability-only; the replay assertion never checks it.
         rx_ts: Timestamp(source_ts),
-        // Placeholder: datamancer assigns the real session seq at receipt, and
-        // the tap log records that canonical seq — Seq(0) here is never stored.
-        seq: Seq(0),
         price: Price::from_units(price),
         size: datamancer::Quantity::from_units(1),
     })
@@ -95,8 +161,10 @@ fn trade(source_ts: i64, price: i64) -> MarketEvent {
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = tempfile::tempdir().expect("temp dir");
-    let sink = Arc::new(Mutex::new(None));
-    let provider = SyntheticProvider { sink: sink.clone() };
+    let (venue, feed) = mpsc::channel(8);
+    let provider = SyntheticProvider {
+        venue: Arc::new(Mutex::new(Some(feed))),
+    };
     let log = Arc::new(
         TursoTapLog::open(TursoTapLogConfig::embedded(dir.path().join("taplog.db"))).await?,
     );
@@ -116,17 +184,12 @@ async fn main() -> Result<()> {
         .await?;
     let mut stream = session.take_events().await.expect("take events");
 
-    // Push three trades through the live handle, deliberately NOT in source_ts
-    // order, then consume them so we know forward() (and the tee) has run.
-    let tx = sink
-        .lock()
-        .await
-        .as_ref()
-        .cloned()
-        .expect("live sink should be set by start_live");
-    tx.send(trade(300, 30)).await.expect("send trade 1");
-    tx.send(trade(100, 10)).await.expect("send trade 2");
-    tx.send(trade(200, 20)).await.expect("send trade 3");
+    // Push three trades through the venue to the subscribed pair, deliberately
+    // NOT in source_ts order, then consume them so we know forward() (and the
+    // tee) has run.
+    venue.send(trade(300, 30)).await.expect("send trade 1");
+    venue.send(trade(100, 10)).await.expect("send trade 2");
+    venue.send(trade(200, 20)).await.expect("send trade 3");
 
     // Bound each poll so a missing event surfaces as a failure rather than an
     // indefinite hang.
@@ -153,8 +216,10 @@ async fn main() -> Result<()> {
         })
         .await?;
     let mut replayed = Vec::new();
-    while let Some(MarketEvent::Trade(t)) = replay.next().await {
-        replayed.push(t.source_ts.0);
+    while let Some(event) = replay.next().await {
+        if let MarketEvent::Trade(t) = event {
+            replayed.push(t.source_ts.0);
+        }
     }
     println!("tap log replayed (arrival order): {replayed:?}");
 
@@ -166,4 +231,31 @@ async fn main() -> Result<()> {
     );
     println!("\n\u{2713} the tap log replayed the live stream in arrival order.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A subscription dropped without a close, its receiver gone, lets its
+    /// sink go, as `LiveSubscription` says, while the venue stays quiet.
+    #[tokio::test]
+    async fn a_dropped_subscription_lets_its_sink_go_while_the_venue_is_quiet() {
+        let (_venue_tx, feed) = mpsc::channel(8);
+        let venue: Venue = Arc::new(Mutex::new(Some(feed)));
+        let (sink, events) = mpsc::channel(8);
+        let watched = sink.downgrade();
+        let live = Box::new(SyntheticLiveHandle { sink, venue })
+            .subscribe(instrument(), EventKind::Trade)
+            .await
+            .expect("subscribed");
+        drop((live, events));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while watched.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the emitter let the sink go");
+    }
 }

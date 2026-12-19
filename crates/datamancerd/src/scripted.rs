@@ -10,31 +10,44 @@
 //!   `from`), prices `1.0, 2.0, …`, or fails if the symbol is
 //!   `failing_symbol`.
 //! - `LiveHandle::subscribe` returns after `connect_delay_ms`, emitting
-//!   nothing before it; then it emits `ProviderConnected`, then one trade
+//!   nothing before it; then it connects the pair, then emits one trade
 //!   every `live_interval_ms`, stamped with the wall clock and priced
-//!   `100.0, 101.0, …`, until unsubscribe or close. The interval is re-read
-//!   from the settings source at every tick; when the source goes to `None`,
-//!   the pair gets `ProviderDisconnected` and its trades stop, and when it
-//!   comes back, `ProviderConnected` and its trades resume. A subscribe while
-//!   the source is `None` is refused with `ProviderDisabled`.
+//!   `100.0, 101.0, …`, until the subscription closes, which sends
+//!   `Subscription { active: false }`, or nobody reads the sink. The
+//!   interval is re-read from the settings source at every tick; when the
+//!   source goes to `None`, the pair gets `Disconnected` and its trades
+//!   stop, and when it comes back, the pair connects again and its trades
+//!   resume. A subscribe while the source is `None` is refused with
+//!   `ProviderDisabled`. A subscribe for anything [`serves`] does not is
+//!   refused with `UnsupportedEventKind` at once, sending nothing.
+//! - Each connect of a pair sends `Connected`, then `Error` with
+//!   `connect_error` if it is set, then the pair's acknowledgement
+//!   (`Subscription { active: true }`). A subscribe for
+//!   `failing_live_symbol` is refused with `ProviderRefused`, sending
+//!   nothing; a reconnect of a subscribed pair that has since become
+//!   `failing_live_symbol` sends `SubscribeFailed` in place of the
+//!   acknowledgement, and the pair gets no trades. While connected it
+//!   tries again on a short interval: once `failing_live_symbol` no longer
+//!   names it, the pair gets its acknowledgement and its trades resume,
+//!   with no new subscribe.
 //! - `latest` waits `latest_delay_ms`, then returns one trade priced
 //!   [`LATEST_PRICE`] at `source_ts` 1 when `latest` is set.
 //!
 //! Trades only, on both surfaces, for any symbol that names this provider
-//! (`supports` answers only for instruments carrying [`PROVIDER_ID`]); `enabled`
-//! follows the settings source like every other provider (a `Watch(None)`
-//! source parks it).
+//! ([`serves`], which `supports` answers from, holds only for instruments
+//! carrying [`PROVIDER_ID`]); `enabled` follows the settings source like
+//! every other provider (a `Watch(None)` source parks it).
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Control, ControlKind, DisconnectCause, Error, EventKind, HistoryRequest, Instrument,
-    LiveHandle, MarketEvent, Price, Provider, ProviderId, Quantity, Result, Seq, Surface,
-    Timestamp, Trade,
+    CloseError, DisconnectCause, Error, EventKind, HistoryRequest, Instrument, LiveHandle,
+    LiveSubscription, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
+    Quantity, Result, StartError, SubscribeError, Surface, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use datamancer::CredentialsSource;
@@ -72,6 +85,16 @@ pub struct ScriptedSettings {
     /// Milliseconds a live subscribe takes to return; nothing is emitted
     /// before then.
     pub connect_delay_ms: u64,
+    /// The symbol whose live subscription fails: a subscribe for it is
+    /// refused, and a subscribed pair reconnected while it is this symbol
+    /// gets `SubscribeFailed` in place of its acknowledgement, and no trades
+    /// while it stays this symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing_live_symbol: Option<String>,
+    /// A provider error every live pair gets after every connect, before its
+    /// acknowledgement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_error: Option<String>,
 }
 
 impl Default for ScriptedSettings {
@@ -84,6 +107,8 @@ impl Default for ScriptedSettings {
             latest_delay_ms: 0,
             failing_symbol: None,
             connect_delay_ms: 0,
+            failing_live_symbol: None,
+            connect_error: None,
         }
     }
 }
@@ -108,15 +133,20 @@ impl ScriptedProvider {
     }
 }
 
-fn trade(instrument: Instrument, source_ts: Timestamp, price: f64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
+fn trade(instrument: Instrument, source_ts: Timestamp, price: f64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
         instrument,
         source_ts,
         rx_ts: source_ts,
-        seq: Seq(0),
         price: Price::from_f64_round(price),
         size: Quantity::from_units(1),
     })
+}
+
+/// Whether the provider serves `kind` for `instrument`, on either surface:
+/// trades of an instrument that names this provider.
+fn serves(instrument: &Instrument, kind: EventKind) -> bool {
+    instrument.provider() == &PROVIDER_ID && kind == EventKind::Trade
 }
 
 fn wall_clock() -> Timestamp {
@@ -138,22 +168,26 @@ impl Provider for ScriptedProvider {
     }
 
     fn supports(&self, instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {
-        instrument.provider() == &PROVIDER_ID && kind == EventKind::Trade
+        serves(instrument, kind)
     }
 
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
-        self.settings()?;
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        if !self.enabled() {
+            return Err(StartError::ProviderDisabled);
+        }
         Ok(Box::new(ScriptedLiveHandle {
             sink,
             settings: self.settings.clone(),
-            tasks: Mutex::new(Vec::new()),
         }))
     }
 
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         let settings = self.settings()?;
         tokio::time::sleep(Duration::from_millis(settings.history_delay_ms)).await;
@@ -194,7 +228,7 @@ impl Provider for ScriptedProvider {
         &self,
         instrument: &Instrument,
         _kind: EventKind,
-    ) -> Result<Option<MarketEvent>> {
+    ) -> Result<Option<ProviderData>> {
         let settings = self.settings()?;
         tokio::time::sleep(Duration::from_millis(settings.latest_delay_ms)).await;
         Ok(settings
@@ -204,20 +238,14 @@ impl Provider for ScriptedProvider {
 }
 
 struct ScriptedLiveHandle {
-    sink: mpsc::Sender<MarketEvent>,
+    sink: mpsc::Sender<ProviderEvent>,
     settings: SettingsSource<ScriptedSettings>,
-    /// One emitter task per subscribed pair.
-    tasks: Mutex<Vec<(Instrument, EventKind, JoinHandle<()>)>>,
 }
 
-fn control(kind: ControlKind) -> MarketEvent {
-    let now = wall_clock();
-    MarketEvent::Control(Control {
-        source_ts: now,
-        rx_ts: now,
-        seq: Seq(0),
-        kind,
-    })
+/// The pair a [`ScriptedLiveHandle`] subscribed, and its emitter task.
+struct ScriptedSubscription {
+    sink: mpsc::Sender<ProviderEvent>,
+    emitter: JoinHandle<()>,
 }
 
 /// Resolves when `rx` sees a change; never, with no receiver. A closed
@@ -233,14 +261,70 @@ async fn settings_changed(rx: &mut Option<watch::Receiver<Option<ScriptedSetting
     }
 }
 
+/// What a [`connect`] left the pair as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connect {
+    /// The pair is live and streams.
+    Live,
+    /// The pair's subscription failed.
+    Failed,
+    /// The sink is closed.
+    SinkClosed,
+}
+
+/// Connect `instrument`'s pair under `settings`: `Connected`, then
+/// `connect_error` if set, then the pair's acknowledgement, or
+/// `SubscribeFailed` in its place for `failing_live_symbol`.
+async fn connect(
+    sink: &mpsc::Sender<ProviderEvent>,
+    settings: &ScriptedSettings,
+    instrument: &Instrument,
+) -> Connect {
+    let mut events = vec![ProviderEvent::Connected];
+    if let Some(message) = &settings.connect_error {
+        events.push(ProviderEvent::Error {
+            message: message.clone(),
+        });
+    }
+    let outcome = if let Some(message) = refusal(settings, instrument) {
+        events.push(ProviderEvent::SubscribeFailed { message });
+        Connect::Failed
+    } else {
+        events.push(ProviderEvent::Subscription { active: true });
+        Connect::Live
+    };
+    for event in events {
+        if sink.send(event).await.is_err() {
+            return Connect::SinkClosed;
+        }
+    }
+    outcome
+}
+
+/// Why the venue refuses `instrument`'s subscription under `settings`, if it
+/// does: it is `failing_live_symbol`.
+fn refusal(settings: &ScriptedSettings, instrument: &Instrument) -> Option<String> {
+    let symbol = instrument.symbol();
+    (settings.failing_live_symbol.as_deref() == Some(symbol))
+        .then(|| format!("scripted live subscription failure for {symbol}"))
+}
+
+/// How often a pair whose subscription failed tries it again while
+/// connected.
+const RESUBSCRIBE_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Emit one trade per `live_interval_ms`, re-read at each tick and on each
-/// settings change, until the sink closes. A disabled source sends
-/// `ProviderDisconnected` and parks the pair; re-enabled, it sends
-/// `ProviderConnected` and resumes.
+/// settings change, until the sink closes; a pair that failed its connect
+/// (`live` false) emits none, and tries again every
+/// [`RESUBSCRIBE_INTERVAL`] until the script stops refusing it, when it is
+/// acknowledged and streams. A disabled source sends
+/// `ProviderEvent::Disconnected` and parks the pair; re-enabled, it connects
+/// the pair again and resumes.
 async fn emit(
-    sink: mpsc::Sender<MarketEvent>,
+    sink: mpsc::Sender<ProviderEvent>,
     settings: SettingsSource<ScriptedSettings>,
     instrument: Instrument,
+    mut live: bool,
 ) {
     let mut rx = match &settings {
         SettingsSource::Watch(rx) => {
@@ -254,32 +338,51 @@ async fn emit(
     loop {
         let Some(current) = settings.current() else {
             if sink
-                .send(control(ControlKind::ProviderDisconnected {
-                    provider: PROVIDER_ID,
+                .send(ProviderEvent::Disconnected {
                     reason: "provider disabled".to_string(),
                     cause: DisconnectCause::Disabled,
-                }))
+                })
                 .await
                 .is_err()
             {
                 return;
             }
-            while settings.current().is_none() {
+            let current = loop {
+                if let Some(current) = settings.current() {
+                    break current;
+                }
                 settings_changed(&mut rx).await;
-            }
-            if sink
-                .send(control(ControlKind::ProviderConnected {
-                    provider: PROVIDER_ID,
-                }))
-                .await
-                .is_err()
-            {
-                return;
+            };
+            match connect(&sink, &current, &instrument).await {
+                Connect::SinkClosed => return,
+                connected => live = connected == Connect::Live,
             }
             continue;
         };
+        if !live {
+            // While connected, keep trying the refused subscription, and
+            // acknowledge it as soon as the script stops refusing it.
+            tokio::select! {
+                biased;
+                () = settings_changed(&mut rx) => {}
+                () = tokio::time::sleep(RESUBSCRIBE_INTERVAL) => {}
+            }
+            if let Some(current) = settings.current()
+                && refusal(&current, &instrument).is_none()
+            {
+                if sink
+                    .send(ProviderEvent::Subscription { active: true })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                live = true;
+            }
+            continue;
+        }
         // Settings first, so no trade goes out between a remove and its
-        // `ProviderDisconnected`.
+        // `Disconnected`.
         tokio::select! {
             biased;
             () = settings_changed(&mut rx) => continue,
@@ -292,7 +395,11 @@ async fn emit(
         let price = 100.0 + emitted as f64;
         emitted += 1;
         if sink
-            .send(trade(instrument.clone(), wall_clock(), price))
+            .send(ProviderEvent::Data(trade(
+                instrument.clone(),
+                wall_clock(),
+                price,
+            )))
             .await
             .is_err()
         {
@@ -303,44 +410,53 @@ async fn emit(
 
 #[async_trait]
 impl LiveHandle for ScriptedLiveHandle {
-    async fn subscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        kind: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        if !serves(&instrument, kind) {
+            return Err(SubscribeError::UnsupportedEventKind);
+        }
         let Some(settings) = self.settings.current() else {
-            return Err(Error::ProviderDisabled {
-                provider: PROVIDER_ID,
-            });
+            return Err(SubscribeError::ProviderDisabled);
         };
         tokio::time::sleep(Duration::from_millis(settings.connect_delay_ms)).await;
+        if let Some(message) = refusal(&settings, &instrument) {
+            return Err(SubscribeError::ProviderRefused { message });
+        }
+        let live = connect(&self.sink, &settings, &instrument).await == Connect::Live;
+        let emitter = tokio::spawn({
+            let sink = self.sink.clone();
+            let settings = self.settings;
+            async move {
+                // Stop once nobody reads the sink, rather than at the next
+                // send, which a long interval or a parked pair may put off
+                // for good.
+                tokio::select! {
+                    () = sink.closed() => {}
+                    () = emit(sink.clone(), settings, instrument, live) => {}
+                }
+            }
+        });
+        Ok(Box::new(ScriptedSubscription {
+            sink: self.sink,
+            emitter,
+        }))
+    }
+}
+
+#[async_trait]
+impl LiveSubscription for ScriptedSubscription {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+        // The end is told once the emitter has stopped: an emitter still
+        // running on another worker could otherwise send a trade after it.
+        self.emitter.abort();
+        let _ = self.emitter.await;
         let _ = self
             .sink
-            .send(control(ControlKind::ProviderConnected {
-                provider: PROVIDER_ID,
-            }))
+            .send(ProviderEvent::Subscription { active: false })
             .await;
-        let task = tokio::spawn(emit(
-            self.sink.clone(),
-            self.settings.clone(),
-            instrument.clone(),
-        ));
-        self.tasks.lock().await.push((instrument, kind, task));
-        Ok(())
-    }
-
-    async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
-        let mut tasks = self.tasks.lock().await;
-        tasks.retain(|(i, k, task)| {
-            let keep = !(*i == instrument && *k == kind);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-        Ok(())
-    }
-
-    async fn close(self: Box<Self>) -> Result<()> {
-        for (_, _, task) in self.tasks.lock().await.drain(..) {
-            task.abort();
-        }
         Ok(())
     }
 }
@@ -387,13 +503,275 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use datamancer::providers::SettingsSource;
-    use datamancer_core::{Error, EventKind, Instrument, Provider as _};
+    use datamancer_core::{
+        DisconnectCause, EventKind, Instrument, Provider as _, ProviderEvent, SubscribeError,
+    };
     use tokio::sync::{mpsc, watch};
 
     use super::{PROVIDER_ID, ScriptedProvider, ScriptedSettings};
 
     fn aapl() -> Instrument {
         Instrument::from_static(PROVIDER_ID, "AAPL")
+    }
+
+    fn msft() -> Instrument {
+        Instrument::from_static(PROVIDER_ID, "MSFT")
+    }
+
+    async fn next(events: &mut mpsc::Receiver<ProviderEvent>) -> ProviderEvent {
+        tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("an event within 2 s")
+            .expect("the sink is open")
+    }
+
+    /// The events up to and including the first trade, which is shown as
+    /// `"data"`.
+    async fn through_first_trade(events: &mut mpsc::Receiver<ProviderEvent>) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let ev = next(events).await;
+            if matches!(ev, ProviderEvent::Data(_)) {
+                seen.push("data".to_string());
+                return seen;
+            }
+            seen.push(format!("{ev:?}"));
+        }
+    }
+
+    fn ack() -> String {
+        format!("{:?}", ProviderEvent::Subscription { active: true })
+    }
+
+    fn connected() -> String {
+        format!("{:?}", ProviderEvent::Connected)
+    }
+
+    /// A subscribe connects the pair and acknowledges it before any trade.
+    #[tokio::test]
+    async fn a_subscribe_acknowledges_the_pair_after_it_connects() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings::default()));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [connected(), ack(), "data".to_string()]
+        );
+        live.close().await.expect("close");
+    }
+
+    /// Enabled again after it was disabled, the provider connects the pair
+    /// again and acknowledges it before its next trade.
+    #[tokio::test]
+    async fn a_reconnect_acknowledges_the_pair_again() {
+        let (tx, rx) = watch::channel(Some(ScriptedSettings::default()));
+        let provider = ScriptedProvider::new(SettingsSource::Watch(rx));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        through_first_trade(&mut events).await;
+
+        tx.send_replace(None);
+        loop {
+            if let ProviderEvent::Disconnected { cause, .. } = next(&mut events).await {
+                assert_eq!(cause, DisconnectCause::Disabled);
+                break;
+            }
+        }
+        tx.send_replace(Some(ScriptedSettings::default()));
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [connected(), ack(), "data".to_string()]
+        );
+        live.close().await.expect("close");
+    }
+
+    /// A subscribed pair that has become `failing_live_symbol` is failed
+    /// after each reconnect, in place of the acknowledgement, and gets no
+    /// trades while it stays refused; another pair is unaffected.
+    #[tokio::test]
+    async fn the_failing_live_symbol_is_failed_after_each_reconnect() {
+        let settings = ScriptedSettings {
+            live_interval_ms: 20,
+            ..ScriptedSettings::default()
+        };
+        let failing = ScriptedSettings {
+            failing_live_symbol: Some("AAPL".to_string()),
+            ..settings.clone()
+        };
+        let (tx, rx) = watch::channel(Some(settings.clone()));
+        let provider = ScriptedProvider::new(SettingsSource::Watch(rx));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [connected(), ack(), "data".to_string()]
+        );
+        let failed = format!(
+            "{:?}",
+            ProviderEvent::SubscribeFailed {
+                message: "scripted live subscription failure for AAPL".to_string()
+            }
+        );
+        for _ in 0..2 {
+            tx.send_replace(None);
+            loop {
+                if matches!(next(&mut events).await, ProviderEvent::Disconnected { .. }) {
+                    break;
+                }
+            }
+            tx.send_replace(Some(failing.clone()));
+            assert_eq!(format!("{:?}", next(&mut events).await), connected());
+            assert_eq!(format!("{:?}", next(&mut events).await), failed);
+            let quiet = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+            assert!(quiet.is_err(), "a failed pair sends no trades: {quiet:?}");
+        }
+
+        tx.send_replace(None);
+        assert!(matches!(
+            next(&mut events).await,
+            ProviderEvent::Disconnected { .. }
+        ));
+        tx.send_replace(Some(settings));
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [connected(), ack(), "data".to_string()],
+            "a later connect acknowledges it"
+        );
+        live.close().await.expect("close");
+
+        let provider = ScriptedProvider::new(SettingsSource::Static(failing));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(msft(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [connected(), ack(), "data".to_string()]
+        );
+        live.close().await.expect("close");
+    }
+
+    /// A failed pair keeps trying while connected: once the script stops
+    /// refusing, it is acknowledged and streams with no new subscribe and
+    /// no reconnect, even when no settings change is announced.
+    #[tokio::test]
+    async fn a_failed_pair_is_acknowledged_once_the_script_stops_refusing() {
+        let settings = ScriptedSettings {
+            live_interval_ms: 20,
+            ..ScriptedSettings::default()
+        };
+        let (tx, rx) = watch::channel(Some(settings.clone()));
+        let provider = ScriptedProvider::new(SettingsSource::Watch(rx));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        through_first_trade(&mut events).await;
+        tx.send_replace(None);
+        loop {
+            if matches!(next(&mut events).await, ProviderEvent::Disconnected { .. }) {
+                break;
+            }
+        }
+        tx.send_replace(Some(ScriptedSettings {
+            failing_live_symbol: Some("AAPL".to_string()),
+            ..settings.clone()
+        }));
+        assert_eq!(format!("{:?}", next(&mut events).await), connected());
+        assert!(matches!(
+            next(&mut events).await,
+            ProviderEvent::SubscribeFailed { .. }
+        ));
+
+        // The script stops refusing, unannounced: only a retry can see it.
+        tx.send_if_modified(|current| {
+            *current = Some(settings);
+            false
+        });
+        assert_eq!(
+            through_first_trade(&mut events).await,
+            [ack(), "data".to_string()]
+        );
+        live.close().await.expect("close");
+    }
+
+    /// A subscribe for `failing_live_symbol` is refused: it returns the
+    /// refusal, sends nothing for the pair, and the pair gets no trades.
+    #[tokio::test]
+    async fn a_subscribe_the_venue_refuses_returns_the_refusal() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings {
+            failing_live_symbol: Some("AAPL".to_string()),
+            live_interval_ms: 20,
+            ..ScriptedSettings::default()
+        }));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let result = live.subscribe(aapl(), EventKind::Trade).await;
+        assert!(
+            matches!(
+                &result,
+                Err(SubscribeError::ProviderRefused { message })
+                    if message == "scripted live subscription failure for AAPL"
+            ),
+            "expected the refusal, got {result:?}"
+        );
+        let quiet = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
+        assert!(
+            matches!(quiet, Ok(None)),
+            "nothing is sent for a refused pair, and the spent handle's sink closes: {quiet:?}"
+        );
+    }
+
+    /// `connect_error` reaches every pair after each connect, before its
+    /// acknowledgement.
+    #[tokio::test]
+    async fn the_connect_error_follows_each_connect() {
+        let settings = ScriptedSettings {
+            connect_error: Some("scripted venue notice".to_string()),
+            ..ScriptedSettings::default()
+        };
+        let (tx, rx) = watch::channel(Some(settings.clone()));
+        let provider = ScriptedProvider::new(SettingsSource::Watch(rx));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        let error = format!(
+            "{:?}",
+            ProviderEvent::Error {
+                message: "scripted venue notice".to_string()
+            }
+        );
+        let expected = [connected(), error, ack(), "data".to_string()];
+        assert_eq!(through_first_trade(&mut events).await, expected);
+
+        tx.send_replace(None);
+        loop {
+            if matches!(next(&mut events).await, ProviderEvent::Disconnected { .. }) {
+                break;
+            }
+        }
+        tx.send_replace(Some(settings));
+        assert_eq!(through_first_trade(&mut events).await, expected);
+        live.close().await.expect("close");
     }
 
     /// A `connect_delay_ms` change reaches the next subscribe on a live
@@ -411,7 +789,8 @@ mod tests {
 
         tx.send_replace(Some(settings(300)));
         let started = Instant::now();
-        live.subscribe(aapl(), EventKind::Trade)
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
             .await
             .expect("subscribe");
         assert!(
@@ -420,6 +799,68 @@ mod tests {
             started.elapsed()
         );
         live.close().await.expect("close");
+    }
+
+    /// A close tells the sink the subscription ended, then drops the sink:
+    /// no trade follows the end.
+    #[tokio::test]
+    async fn a_close_ends_the_subscription_and_the_stream() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings {
+            live_interval_ms: 60_000,
+            ..ScriptedSettings::default()
+        }));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        assert_eq!(
+            [
+                format!("{:?}", next(&mut events).await),
+                format!("{:?}", next(&mut events).await),
+            ],
+            [connected(), ack()]
+        );
+        live.close().await.expect("close");
+        assert_eq!(
+            next(&mut events).await,
+            ProviderEvent::Subscription { active: false }
+        );
+        let end = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+        assert!(
+            matches!(end, Ok(None)),
+            "the stream went on after the end: {end:?}"
+        );
+    }
+
+    /// A subscription dropped without a close, its sink's receiver gone,
+    /// releases its pair, as `LiveSubscription` says: its emitter stops at
+    /// once, not at its next trade, and lets the sink go.
+    #[tokio::test]
+    async fn a_subscription_dropped_without_close_stops_its_emitter() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings {
+            live_interval_ms: 60_000,
+            ..ScriptedSettings::default()
+        }));
+        let (sink, mut events) = mpsc::channel(16);
+        let watched = sink.downgrade();
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        assert_eq!(format!("{:?}", next(&mut events).await), connected());
+        assert_eq!(format!("{:?}", next(&mut events).await), ack());
+
+        drop((live, events));
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            while watched.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "the emitter still holds the sink");
     }
 
     /// A subscribe on a live handle whose settings source has gone to `None`
@@ -434,9 +875,73 @@ mod tests {
         tx.send_replace(None);
         let result = live.subscribe(aapl(), EventKind::Trade).await;
         assert!(
-            matches!(result, Err(Error::ProviderDisabled { ref provider }) if provider == &PROVIDER_ID),
+            matches!(result, Err(SubscribeError::ProviderDisabled)),
             "expected ProviderDisabled, got {result:?}"
         );
-        live.close().await.expect("close");
+    }
+
+    /// A close's end is the last event the pair's sink gets, however fast
+    /// its trades come: on a multi-thread runtime the emitter, running on
+    /// another worker as the close goes, sends nothing after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_follows_the_end_a_close_sends() {
+        let settings = ScriptedSettings {
+            live_interval_ms: 0,
+            ..ScriptedSettings::default()
+        };
+        let provider = ScriptedProvider::new(SettingsSource::Static(settings));
+        for round in 0..2000 {
+            let (sink, mut events) = mpsc::channel(64);
+            let live = provider.start_live(sink).await.expect("start_live");
+            let live = live
+                .subscribe(aapl(), EventKind::Trade)
+                .await
+                .expect("subscribe");
+            through_first_trade(&mut events).await;
+            // Read as the trades come, so the emitter never waits for room.
+            let reader = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(ev) = events.recv().await {
+                    seen.push(ev);
+                }
+                seen
+            });
+            tokio::task::yield_now().await;
+            live.close().await.expect("close");
+            let seen = tokio::time::timeout(Duration::from_secs(5), reader)
+                .await
+                .expect("the sink closes")
+                .expect("the reader ran");
+            let end = seen
+                .iter()
+                .position(|ev| matches!(ev, ProviderEvent::Subscription { active: false }))
+                .expect("the close sends the end");
+            assert_eq!(
+                end,
+                seen.len() - 1,
+                "round {round}: events followed the end: {:?}",
+                &seen[end..]
+            );
+        }
+    }
+
+    /// A subscribe for a kind the provider does not serve live is refused
+    /// as `UnsupportedEventKind`, as `LiveHandle::subscribe` says; it does
+    /// not stream trades under a quote subscription.
+    #[tokio::test]
+    async fn a_subscribe_for_a_kind_it_does_not_serve_is_unsupported() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings::default()));
+        assert!(!provider.supports(&aapl(), EventKind::Quote, datamancer_core::Surface::Live));
+        let (sink, mut events) = mpsc::channel(16);
+        let live = provider.start_live(sink).await.expect("start_live");
+        match live.subscribe(aapl(), EventKind::Quote).await {
+            Err(SubscribeError::UnsupportedEventKind) => {}
+            Err(other) => panic!("refused as {other:?}"),
+            Ok(subscription) => {
+                let seen = through_first_trade(&mut events).await;
+                subscription.close().await.expect("close");
+                panic!("a quote subscription was served, streaming {seen:?}");
+            }
+        }
     }
 }

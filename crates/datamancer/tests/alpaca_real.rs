@@ -18,7 +18,8 @@ use datamancer::providers::{
 };
 use datamancer::{
     Adjustment, AssetClass, BarInterval, Datamancer, DisconnectCause, EventKind, HistoryRequest,
-    Instrument, MarketEvent, PersistenceOptions, Provider, ProviderId, Scope, Timestamp,
+    Instrument, MarketEvent, PersistenceOptions, Provider, ProviderData, ProviderId, Scope,
+    Timestamp,
 };
 use futures::StreamExt;
 use oxidized_alpaca::AccountType;
@@ -165,9 +166,10 @@ async fn live_test_feed_delivers_a_trade() {
 /// ordinary paper keys with `402 auth failed`; the provider overrides the
 /// host choice. The `Test` feed never exposed this (it has no sandbox URL),
 /// so this test uses the real IEX endpoint. Outside market hours no data
-/// flows, but the connect/auth handshake still completes, so the assertion is
-/// on the first control: `ProviderConnected`, never an `Unauthenticated`
-/// disconnect. Drives `start_live` directly, as the bad-credentials test does.
+/// flows, but the connect, the auth handshake and the subscribe still
+/// complete, so the assertion is on the subscription: a live session on an
+/// IEX equity opened through `Datamancer::session` hears its subscription go
+/// active, with no `Unauthenticated` disconnect before it.
 #[tokio::test]
 #[ignore = "requires real Alpaca paper credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
 async fn paper_keys_authenticate_on_the_iex_stream() {
@@ -187,31 +189,55 @@ async fn paper_keys_authenticate_on_the_iex_stream() {
         stream_feed: AlpacaStreamFeed::Iex,
         ..Default::default()
     });
-
-    let (sink, mut events) = tokio::sync::mpsc::channel(32);
-    let handle = provider.start_live(sink).await.expect("start_live");
+    let dm = Datamancer::builder()
+        .provider(Box::new(provider))
+        .build()
+        .unwrap();
+    let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+    let session = dm
+        .session(
+            aapl.clone(),
+            EventKind::Trade,
+            Scope::live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .expect("the subscribe is accepted");
+    let mut stream = session.take_events().await.unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let control = loop {
+    loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let ev = tokio::time::timeout(remaining, events.recv())
+        let ev = tokio::time::timeout(remaining, stream.next())
             .await
-            .expect("timed out waiting for the connect control")
-            .expect("event channel closed before a control arrived");
+            .expect("timed out waiting for the subscription to go active")
+            .expect("stream closed before the subscription went active");
         eprintln!("event: {ev:?}");
-        if let MarketEvent::Control(c) = ev {
-            break c;
+        let MarketEvent::Control(c) = ev else {
+            continue;
+        };
+        match c.kind {
+            datamancer::ControlKind::ProviderDisconnected { cause, reason, .. } => {
+                assert_ne!(
+                    cause,
+                    DisconnectCause::Unauthenticated,
+                    "paper keys were refused on the IEX stream: {reason}"
+                );
+            }
+            datamancer::ControlKind::SubscriptionChanged {
+                instrument,
+                kind,
+                active,
+            } => {
+                assert_eq!((&instrument, kind), (&aapl, EventKind::Trade));
+                assert!(active, "the subscription went inactive");
+                break;
+            }
+            _ => {}
         }
-    };
-
-    match control.kind {
-        datamancer::ControlKind::ProviderConnected { provider } => {
-            assert_eq!(provider.as_str(), "alpaca");
-        }
-        other => panic!("expected ProviderConnected on the IEX stream, got {other:?}"),
     }
 
-    let _ = handle.close().await;
+    let _ = session.close().await;
 }
 
 /// Two live sessions on one provider share one websocket. Before the hub,
@@ -289,25 +315,20 @@ async fn two_live_sessions_share_one_stream_connection() {
     let _ = quotes.close().await;
 }
 
-/// Bad-credentials smoke test: connecting the streaming client with a
-/// deliberately-invalid explicit key pair must land as an in-band
-/// `ProviderDisconnected { cause: Unauthenticated, .. }` control — the
-/// `Error::StreamingAuth` classification wired up for oxidized-alpaca 0.0.9's
-/// "return `StreamingAuth` on rejected market-data credentials" fix. Uses the
-/// synthetic `Test` feed's connect/auth path; Alpaca rejects the bad key
-/// pair before any market data would flow, so this doesn't depend on market
-/// hours or the feed's synthetic tick cadence.
+/// Bad-credentials smoke test: a deliberately-invalid static key pair is
+/// rejected at connect (oxidized-alpaca's `StreamingAuth`), and a subscribe
+/// on the provider is answered `Error::Unauthenticated` naming the provider,
+/// not told the provider is reconnecting. Uses the synthetic `Test` feed's
+/// connect/auth path; Alpaca rejects the bad key pair before any market data
+/// would flow, so this doesn't depend on market hours.
 ///
-/// Drives `Provider::start_live` directly (bypassing `Datamancer::session`):
-/// with a `Static` credential source the streaming task can't park for a
-/// rotation on auth rejection (nothing will ever rotate it), so it falls
-/// straight into the backoff-retry loop. A `session()`-issued subscribe sent
-/// while that first backoff sleep is in flight would race and fail fast with
-/// "provider is reconnecting" — the `ProviderDisconnected` control the test
-/// wants to observe doesn't depend on a subscription existing at all.
+/// Drives `Provider::start_live` directly (bypassing `Datamancer::session`).
+/// A `Static` credential source cannot rotate, so the hub backs off rather
+/// than parking; the subscribe, queued behind the first connect, is answered
+/// during that backoff.
 #[tokio::test]
 #[ignore = "requires network access to Alpaca (but not valid credentials); invoke with `cargo test --test alpaca_real -- --ignored`"]
-async fn bad_credentials_yield_unauthenticated_disconnect() {
+async fn bad_credentials_refuse_a_subscribe_as_unauthenticated() {
     let provider = AlpacaProvider::new(AlpacaProviderConfig {
         settings: SettingsSource::Static(AlpacaSettings {
             account_type: AccountType::Paper,
@@ -321,32 +342,23 @@ async fn bad_credentials_yield_unauthenticated_disconnect() {
         ..Default::default()
     });
 
-    let (sink, mut events) = tokio::sync::mpsc::channel(32);
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
     let handle = provider.start_live(sink).await.expect("start_live");
 
     // Generous timeout: this only needs one failed connect round-trip, but
     // gives room for network latency.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let control = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let ev = tokio::time::timeout(remaining, events.recv())
-            .await
-            .expect("timed out waiting for a ProviderDisconnected control")
-            .expect("event channel closed before a control arrived");
-        eprintln!("event: {ev:?}");
-        if let MarketEvent::Control(c) = ev {
-            break c;
-        }
-    };
+    let instrument = Instrument::new(ProviderId::from_static("alpaca"), "FAKEPACA").unwrap();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.subscribe(instrument, EventKind::Trade),
+    )
+    .await
+    .expect("timed out waiting for the subscribe's answer");
 
-    match control.kind {
-        datamancer::ControlKind::ProviderDisconnected { cause, reason, .. } => {
-            assert_eq!(cause, DisconnectCause::Unauthenticated, "reason={reason:?}");
-        }
-        other => panic!("expected ProviderDisconnected, got {other:?}"),
+    match answer {
+        Err(datamancer::SubscribeError::Unauthenticated { .. }) => {}
+        other => panic!("expected Unauthenticated, got {other:?}"),
     }
-
-    let _ = handle.close().await;
 }
 
 /// History smoke test on the free data plan: daily AAPL bars for a window
@@ -384,7 +396,7 @@ async fn recent_daily_bars_fetch_on_the_default_history_feed() {
     let mut bars = 0usize;
     while let Some(ev) = events.recv().await {
         match ev {
-            MarketEvent::Bar(b) => {
+            ProviderData::Bar(b) => {
                 assert_eq!(b.instrument.symbol(), "AAPL");
                 assert_eq!(b.interval, BarInterval::OneDay);
                 bars += 1;
@@ -414,7 +426,7 @@ async fn stock_latest_returns_snapshot_event() {
     eprintln!("stock latest(AAPL, Trade) = {got:?}");
     if let Some(ev) = got {
         assert!(
-            matches!(ev, MarketEvent::Trade(_)),
+            matches!(ev, ProviderData::Trade(_)),
             "latest(Trade) must map to a Trade, got {ev:?}"
         );
     }
@@ -442,7 +454,7 @@ async fn crypto_latest_returns_snapshot_event() {
          the response map key no longer matches the requested symbol",
     );
     assert!(
-        matches!(ev, MarketEvent::Trade(_)),
+        matches!(ev, ProviderData::Trade(_)),
         "latest(Trade) must map to a Trade, got {ev:?}"
     );
 }

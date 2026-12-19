@@ -1,7 +1,7 @@
 //! Resume primitive demo (no credentials, no network).
 //!
-//! A synthetic provider serves a fixed set of historical trades and emits a
-//! live trade every 50 ms. We open one stitched live session
+//! A synthetic provider serves a fixed set of historical trades and, once
+//! subscribed, emits a live trade every 50 ms. We open one stitched live session
 //! (`backfill_from`), watch the backfill splice into the live tail, then
 //! drop the stream, let events accumulate in the session's bounded resume
 //! buffer, and re-take — the stream picks up with contiguous `seq` and no
@@ -14,19 +14,21 @@
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Datamancer, EventKind, Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price,
-    Provider, ProviderId, Result, Scope, Seq, Timestamp, Trade,
+    CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
+    ProviderTrade, Result, Scope, Seq, StartError, SubscribeError, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 const PROVIDER: &str = "synthetic";
 
@@ -34,12 +36,11 @@ fn instrument() -> Instrument {
     Instrument::from_static(ProviderId::from_static(PROVIDER), "ACME")
 }
 
-fn trade(ts: i64) -> MarketEvent {
-    MarketEvent::Trade(Trade {
-        instrument: instrument(),
+fn trade(instrument: Instrument, ts: i64) -> ProviderData {
+    ProviderData::Trade(ProviderTrade {
+        instrument,
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
-        seq: Seq(0),
         price: Price::from_f64_round(100.0),
         size: datamancer::Quantity::from_units(1),
     })
@@ -47,7 +48,6 @@ fn trade(ts: i64) -> MarketEvent {
 
 /// Historical trades at fixed timestamps; live trades on a 50 ms ticker.
 struct SyntheticProvider {
-    live_stop: Arc<AtomicBool>,
     next_live_ts: Arc<AtomicI64>,
 }
 
@@ -59,29 +59,29 @@ impl Provider for SyntheticProvider {
     fn supports(&self, _instrument: &Instrument, kind: EventKind, _surface: Surface) -> bool {
         kind == EventKind::Trade
     }
-    async fn start_live(&self, sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
-        let stop = self.live_stop.clone();
-        let next_ts = self.next_live_ts.clone();
-        tokio::spawn(async move {
-            while !stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let ts = next_ts.fetch_add(1_000, Ordering::SeqCst);
-                if sink.send(trade(ts)).await.is_err() {
-                    break;
-                }
-            }
-        });
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        // Nothing is sent until the handle is subscribed.
         Ok(Box::new(SyntheticLive {
-            stop: self.live_stop.clone(),
+            sink,
+            next_ts: self.next_live_ts.clone(),
         }))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         for ts in [100, 200, 300, 400, 500] {
-            if ts >= request.from.0 && ts < request.to.0 && sink.send(trade(ts)).await.is_err() {
+            if ts >= request.from.0
+                && ts < request.to.0
+                && sink
+                    .send(trade(request.instrument.clone(), ts))
+                    .await
+                    .is_err()
+            {
                 return Ok(());
             }
         }
@@ -89,28 +89,89 @@ impl Provider for SyntheticProvider {
     }
 }
 
+/// A started live session, not yet subscribed.
 struct SyntheticLive {
-    stop: Arc<AtomicBool>,
+    sink: mpsc::Sender<ProviderEvent>,
+    next_ts: Arc<AtomicI64>,
+}
+
+/// The subscribed pair: the ticker emitting its trades, and the sink.
+struct SyntheticSubscription {
+    sink: mpsc::Sender<ProviderEvent>,
+    emitter: JoinHandle<()>,
 }
 
 #[async_trait]
 impl LiveHandle for SyntheticLive {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
+    async fn subscribe(
+        self: Box<Self>,
+        instrument: Instrument,
+        kind: EventKind,
+    ) -> std::result::Result<Box<dyn LiveSubscription>, SubscribeError> {
+        if kind != EventKind::Trade {
+            return Err(SubscribeError::UnsupportedEventKind);
+        }
+        // Acknowledge the pair, then start its data: only the subscribed
+        // instrument's trades, and only from now on.
+        let _ = self.sink.send(ProviderEvent::Connected).await;
+        let _ = self
+            .sink
+            .send(ProviderEvent::Subscription { active: true })
+            .await;
+        let sink = self.sink.clone();
+        let next_ts = self.next_ts;
+        let emitter = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let ts = next_ts.fetch_add(1_000, Ordering::SeqCst);
+                let data = trade(instrument.clone(), ts);
+                if sink.send(ProviderEvent::Data(data)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Box::new(SyntheticSubscription {
+            sink: self.sink,
+            emitter,
+        }))
+    }
+}
+
+#[async_trait]
+impl LiveSubscription for SyntheticSubscription {
+    async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+        // Stop the ticker before the end, so no trade follows it; the sink
+        // drops on return.
+        self.emitter.abort();
+        let _ = self.emitter.await;
+        let _ = self
+            .sink
+            .send(ProviderEvent::Subscription { active: false })
+            .await;
         Ok(())
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
-        self.stop.store(true, Ordering::SeqCst);
-        Ok(())
+}
+
+/// The event's `seq`, unless it is an out-of-band synthetic control.
+fn stream_seq(event: &MarketEvent) -> Option<u64> {
+    event
+        .seq()
+        .filter(|seq| *seq != Seq::SYNTHETIC)
+        .map(|seq| seq.0)
+}
+
+/// A short name for a control on the stream.
+fn control_name(kind: &ControlKind) -> String {
+    match kind {
+        ControlKind::ProviderConnected { .. } => "connected".to_string(),
+        ControlKind::SubscriptionChanged { active, .. } => format!("subscription active={active}"),
+        other => format!("{other:?}"),
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let provider = SyntheticProvider {
-        live_stop: Arc::new(AtomicBool::new(false)),
         next_live_ts: Arc::new(AtomicI64::new(1_000_000)),
     };
     let cache = TursoCache::open(TursoCacheConfig::Memory).await?;
@@ -128,14 +189,28 @@ async fn main() -> Result<()> {
         )
         .await?;
 
-    // Phase 1: backfill (5 historical trades) splices ahead of the live tail.
+    // Phase 1: backfill (5 historical trades) splices ahead of the live tail,
+    // which the provider's acknowledgement opens.
     let mut stream = session.take_events().await?;
     let mut last_seq = 0;
+    let mut trades = 0;
     println!("first take — backfill + live tail:");
-    for _ in 0..8 {
-        if let Some(MarketEvent::Trade(t)) = stream.next().await {
-            println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
-            last_seq = t.seq.0;
+    while trades < 8 {
+        let Some(event) = stream.next().await else {
+            break;
+        };
+        if let Some(seq) = stream_seq(&event) {
+            last_seq = seq;
+        }
+        match &event {
+            MarketEvent::Trade(t) => {
+                println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
+                trades += 1;
+            }
+            MarketEvent::Control(c) if c.seq != Seq::SYNTHETIC => {
+                println!("  {} seq={}", control_name(&c.kind), c.seq.0);
+            }
+            _ => {}
         }
     }
 
@@ -148,11 +223,18 @@ async fn main() -> Result<()> {
     // Phase 3: re-take. Buffered events flow with contiguous seq and no Gap.
     let mut stream = session.take_events().await?;
     println!("re-taken — buffered events resume:");
-    for _ in 0..5 {
-        if let Some(MarketEvent::Trade(t)) = stream.next().await {
-            assert_eq!(t.seq.0, last_seq + 1, "seq contiguous across the re-take");
-            last_seq = t.seq.0;
+    let mut trades = 0;
+    while trades < 5 {
+        let Some(event) = stream.next().await else {
+            break;
+        };
+        if let Some(seq) = stream_seq(&event) {
+            assert_eq!(seq, last_seq + 1, "seq contiguous across the re-take");
+            last_seq = seq;
+        }
+        if let MarketEvent::Trade(t) = &event {
             println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
+            trades += 1;
         }
     }
 

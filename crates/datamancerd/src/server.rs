@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -168,8 +168,12 @@ struct ClientEntry {
     sink: Arc<dyn EventSink>,
     pump: JoinHandle<()>,
     service: String,
-    /// Set once the client is torn down; each [`InFlight`] command watches it.
+    /// Set once the client is torn down; each [`InFlight`] command watches
+    /// it, and so does a pump still waiting for its consumer.
     closing: watch::Sender<bool>,
+    /// The commands still waiting for their answer: each [`InFlight`]
+    /// command holds one count.
+    commands: CommandCount,
     /// Whether `open-client` has answered `ok`. Until then the client takes
     /// no other command.
     opened: Arc<AtomicBool>,
@@ -187,7 +191,7 @@ struct ClientEntry {
 impl ClientEntry {
     /// How many commands of this client are still waiting for their answer.
     fn commands_in_flight(&self) -> usize {
-        self.closing.receiver_count()
+        self.commands.get()
     }
 
     /// The session, for a command other than the client's own open: the
@@ -271,6 +275,7 @@ impl ClientEntry {
             Ok(answer) => Ok(InFlight {
                 answer,
                 closed: self.closing.subscribe(),
+                _counted: self.commands.count(),
             }),
             Err(e) => Err(Box::new(reply_from_library_error(&e))),
         }
@@ -286,6 +291,35 @@ type Refused<T> = std::result::Result<T, Box<Reply>>;
 struct InFlight<T> {
     answer: datamancer::Queued<T>,
     closed: watch::Receiver<bool>,
+    /// Counts this command among its client's commands in flight.
+    _counted: Counted,
+}
+
+/// How many of a client's commands are in flight: a [`Counted`] adds one
+/// for as long as it lives.
+#[derive(Default)]
+struct CommandCount(Arc<AtomicUsize>);
+
+impl CommandCount {
+    /// The number of [`Counted`]s alive.
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// One more command in flight, until the returned guard drops.
+    fn count(&self) -> Counted {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Counted(Arc::clone(&self.0))
+    }
+}
+
+/// One command counted in its client's [`CommandCount`].
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<T> InFlight<T> {
@@ -1666,7 +1700,7 @@ impl Server {
             }
         };
         let service = sink.data_service_name().to_string();
-        let sink = Arc::new(sink) as Arc<dyn EventSink>;
+        let sink = Arc::new(sink);
 
         let session = self.dm.client_session();
         let stream = match session.take_events().await {
@@ -1676,8 +1710,13 @@ impl Server {
                 return;
             }
         };
-        let pump = spawn_pump(stream, sink.clone());
         let (closing, _) = watch::channel(false);
+        let pump = if subscriptions.is_empty() {
+            spawn_pump(stream, sink.clone())
+        } else {
+            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe())
+        };
+        let sink = sink as Arc<dyn EventSink>;
         let opened = Arc::new(AtomicBool::new(subscriptions.is_empty()));
         let mut entry = ClientEntry {
             name: client.clone(),
@@ -1686,6 +1725,7 @@ impl Server {
             pump,
             service: service.clone(),
             closing,
+            commands: CommandCount::default(),
             opened: Arc::clone(&opened),
             reclaimed: false,
             ended,
@@ -2206,23 +2246,65 @@ pub(crate) fn reject_keys_not_round_tripped(
 /// this drives the iceoryx2 `open-client` sink; the WS surface has its own
 /// pump (`ws/conn.rs`).
 #[cfg(not(windows))]
-fn spawn_pump<S>(mut stream: S, sink: Arc<dyn EventSink>) -> JoinHandle<()>
+fn spawn_pump<S>(stream: S, sink: Arc<dyn EventSink>) -> JoinHandle<()>
+where
+    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
+{
+    tokio::spawn(pump(stream, sink))
+}
+
+/// The body of [`spawn_pump`]: publish until the stream ends or the sink
+/// rejects an event, then flush.
+#[cfg(not(windows))]
+async fn pump<S>(mut stream: S, sink: Arc<dyn EventSink>)
+where
+    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
+{
+    while let Some(ev) = stream.next().await {
+        match sink.publish(ev).await {
+            PublishOutcome::Delivered => {}
+            PublishOutcome::Rejected(_) => {
+                tracing::warn!("sink rejected event; stopping pump");
+                break;
+            }
+        }
+    }
+    if let Err(e) = sink.flush().await {
+        tracing::warn!(error = %e, "final sink flush failed");
+    }
+}
+
+/// [`spawn_pump`] for a client opened with initial subscriptions, whose
+/// events can come before its consumer attaches: that is only after the
+/// reply. The pump publishes nothing until the consumer has attached, or
+/// [`QUERY_ATTACH_GRACE`] has passed, as a query's pump waits, or the client
+/// is `closing`, whose close then waits on no consumer; the client session
+/// holds the events meanwhile. Published before the attach, a
+/// symbol's one announcement would never reach the consumer, which would
+/// then hold every event of that symbol.
+#[cfg(not(windows))]
+fn spawn_pump_after_attach<S>(
+    stream: S,
+    sink: Arc<Iceoryx2DataSink>,
+    mut closing: watch::Receiver<bool>,
+) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
     tokio::spawn(async move {
-        while let Some(ev) = stream.next().await {
-            match sink.publish(ev).await {
-                PublishOutcome::Delivered => {}
-                PublishOutcome::Rejected(_) => {
-                    tracing::warn!("sink rejected event; stopping pump");
-                    break;
+        tokio::select! {
+            attached = sink.wait_for_subscriber(QUERY_ATTACH_GRACE) => {
+                if !attached {
+                    tracing::debug!(
+                        service = %sink.data_service_name(),
+                        "no consumer attached within the grace; publishing anyway"
+                    );
                 }
             }
+            // A sender gone counts as closing: its client is gone.
+            _ = closing.wait_for(|closing| *closing) => {}
         }
-        if let Err(e) = sink.flush().await {
-            tracing::warn!(error = %e, "final sink flush failed");
-        }
+        pump(stream, sink).await;
     })
 }
 
@@ -3082,6 +3164,156 @@ mod tests {
         assert!(!text.contains("Recovering"), "{text}");
     }
 
+    /// A client opened with initial subscriptions has events before its
+    /// consumer can attach, which is only after the reply. A consumer that
+    /// attaches then resolves the pair's symbol and receives its events.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_consumer_attaching_after_the_open_reply_receives_the_pairs_events() {
+        use datamancer::transport::{DataSubscriber, Polled};
+        use datamancer::{Control, EventKind, Price, ProviderId, Quantity, Seq, Trade};
+
+        let node = create_node().expect("node");
+        let prefix = effective_service_prefix("late-attach-test").expect("prefix");
+        let sink =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
+        let aapl = Instrument::from_static(ProviderId::from_static("fake"), "AAPL");
+        let acknowledged = datamancer::MarketEvent::Control(Control {
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(0),
+            kind: ControlKind::SubscriptionChanged {
+                instrument: aapl.clone(),
+                kind: EventKind::Trade,
+                active: true,
+            },
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(acknowledged).await.expect("queued");
+        let (_closing, closed) = watch::channel(false);
+        let pump = spawn_pump_after_attach(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink),
+            closed,
+        );
+        // The acknowledgement is ready well before the consumer attaches.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut sub = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
+        tx.send(datamancer::MarketEvent::Trade(Trade {
+            instrument: aapl,
+            source_ts: Timestamp(2),
+            rx_ts: Timestamp(2),
+            seq: Seq(1),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        }))
+        .await
+        .expect("queued");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while seen.len() < 2 && tokio::time::Instant::now() < deadline {
+            match sub.poll().expect("poll") {
+                Polled::Events(events) => seen.extend(events),
+                Polled::Closed => break,
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "the consumer saw {seen:?}, holding {} for an announcement",
+            sub.held_len()
+        );
+        drop(tx);
+        pump.await.expect("the pump ends with its stream");
+    }
+
+    /// A client closed before its consumer attaches does not wait out the
+    /// attach grace: its pump stops waiting on the close and ends with its
+    /// stream, well inside the close's own bound.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_client_closed_before_its_consumer_attaches_ends_its_pump_promptly() {
+        let node = create_node().expect("node");
+        let prefix = effective_service_prefix("close-before-attach-test").expect("prefix");
+        let sink =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
+        let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
+        let (closing, closed) = watch::channel(false);
+        let pump = spawn_pump_after_attach(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink),
+            closed,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        closing.send_replace(true);
+        drop(tx);
+        tokio::time::timeout(Duration::from_millis(500), pump)
+            .await
+            .expect("the pump ends without waiting out the attach grace")
+            .expect("the pump did not panic");
+    }
+
+    /// A client opened with initial subscriptions has no command in flight
+    /// once its consumer has attached: its pump stops watching the client's
+    /// close when the attach wait ends, so an idle client is not taken for
+    /// one waiting on its provider while its pump runs on.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn an_idle_client_whose_consumer_attached_waits_on_no_provider() {
+        use datamancer::transport::DataSubscriber;
+
+        let node = create_node().expect("node");
+        let prefix = effective_service_prefix("idle-after-attach-test").expect("prefix");
+        let sink =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
+        let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
+        let mut entry = closing_entry(Arc::clone(&sink) as Arc<dyn EventSink>);
+        entry.pump = spawn_pump_after_attach(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink),
+            entry.closing.subscribe(),
+        );
+        let _consumer = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while entry.commands_in_flight() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!entry.pump.is_finished(), "the pump still runs");
+        assert_eq!(entry.commands_in_flight(), 0);
+        assert!(!entry.waits_on_provider());
+        drop(tx);
+    }
+
+    /// An opened client (every initial subscribe answered) whose consumer
+    /// has not attached yet has no command in flight: its pump's attach
+    /// wait is not counted as one.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_client_awaiting_its_consumer_has_no_command_in_flight() {
+        let node = create_node().expect("node");
+        let prefix = effective_service_prefix("adv-awaiting-attach").expect("prefix");
+        let sink =
+            Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
+        let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
+        let mut entry = closing_entry(Arc::clone(&sink) as Arc<dyn EventSink>);
+        entry.pump = spawn_pump_after_attach(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Arc::clone(&sink),
+            entry.closing.subscribe(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
+        assert!(!entry.waits_on_provider(), "nothing waits on a provider");
+        drop(tx);
+    }
+
     /// A pump waiting on a reader that has stopped ends as soon as it is
     /// aborted and lets go of the sink, round after round, so a torn-down
     /// client leaves no task or publisher behind.
@@ -3165,6 +3397,7 @@ mod tests {
             pump: tokio::spawn(async {}),
             service: "service".to_string(),
             closing: watch::channel(false).0,
+            commands: CommandCount::default(),
             opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
             ended: None,
@@ -3268,6 +3501,7 @@ mod tests {
             pump,
             service: "service".to_string(),
             closing: watch::channel(false).0,
+            commands: CommandCount::default(),
             opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
             ended: None,

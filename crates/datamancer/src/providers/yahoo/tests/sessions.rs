@@ -2,11 +2,51 @@
 //! receives. The provider reads the clock each test names; the session
 //! layer around it reads the real one.
 
+use datamancer_core::{Bar, Control, ControlKind, MarketEvent, Seq};
 use futures::StreamExt;
 
 use super::super::test_support::{answer, read_head};
 use super::*;
+use crate::session::Unnumbered;
 use crate::{Datamancer, DatamancerBuilder, EventStream, PersistenceOptions, Scope};
+
+fn control(ev: &MarketEvent) -> Option<&ControlKind> {
+    match ev {
+        MarketEvent::Control(Control { kind, .. }) => Some(kind),
+        _ => None,
+    }
+}
+
+/// The bars a consumer received.
+fn bars(events: &[MarketEvent]) -> Vec<&Bar> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            MarketEvent::Bar(bar) => Some(bar),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The subscription errors a consumer received, as `(symbol, message)`.
+fn subscription_errors(events: &[MarketEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|ev| match control(ev) {
+            Some(ControlKind::ProviderError {
+                provider,
+                message,
+                subscription: Some(sub),
+                ..
+            }) => {
+                assert_eq!(provider, &PROVIDER_ID);
+                assert_eq!(sub.kind, DAILY);
+                Some((sub.instrument.symbol().to_string(), message.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 /// A [`Datamancer`] whose one provider asks `base`, otherwise as `build`
 /// leaves the builder.
@@ -160,8 +200,11 @@ fn unstamped(bar: &Bar) -> Bar {
 /// The fixture's last daily bar, as [`unstamped`] leaves it.
 fn last_daily_bar() -> Bar {
     let chart = decoded(AAPL);
-    let MarketEvent::Bar(bar) = bar_event(&aapl(), chart.bars.last().unwrap(), Timestamp(0)) else {
-        unreachable!("bar_event makes a bar");
+    let MarketEvent::Bar(bar) =
+        Unnumbered::Data(bar_data(&aapl(), chart.bars.last().unwrap(), Timestamp(0)))
+            .numbered(Seq(0))
+    else {
+        unreachable!("bar_data makes a bar");
     };
     bar
 }

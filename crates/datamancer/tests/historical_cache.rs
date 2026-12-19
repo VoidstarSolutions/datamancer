@@ -13,9 +13,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Adjustment, Bar, BarInterval, CacheKey, ControlKind, Datamancer, EventKind, HistoricalCache,
-    Instrument, LiveHandle, MarketEvent, PersistenceOptions, Price, Provider, ProviderId, Result,
-    Scope, Seq, Timestamp,
+    Adjustment, Bar, BarInterval, CacheKey, CloseError, ControlKind, Datamancer, EventKind,
+    HistoricalCache, Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions,
+    Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, Result, Scope, Seq,
+    StartError, SubscribeError, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -31,14 +32,14 @@ type FetchLog = Arc<Mutex<Vec<(i64, i64)>>>;
 /// (that event and everything after it is NOT sent).
 struct RecordingProvider {
     id: ProviderId,
-    data: Vec<MarketEvent>,
+    data: Vec<ProviderData>,
     fetched: FetchLog,
     fail_at: Option<i64>,
     disabled: bool,
 }
 
 impl RecordingProvider {
-    fn new(id: &'static str, data: Vec<MarketEvent>) -> (Self, FetchLog) {
+    fn new(id: &'static str, data: Vec<ProviderData>) -> (Self, FetchLog) {
         let fetched = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
@@ -75,13 +76,16 @@ impl Provider for RecordingProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.fetched
             .lock()
@@ -93,11 +97,7 @@ impl Provider for RecordingProvider {
             });
         }
         for ev in &self.data {
-            let ts = match ev {
-                MarketEvent::Bar(b) => b.source_ts.0,
-                MarketEvent::Trade(t) => t.source_ts.0,
-                _ => continue,
-            };
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -141,13 +141,16 @@ impl Provider for ParkableProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        _sink: mpsc::Sender<MarketEvent>,
+        _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         let enabled = self.enabled();
         self.fetched
@@ -164,13 +167,18 @@ impl Provider for ParkableProvider {
 struct NoopLive;
 #[async_trait]
 impl LiveHandle for NoopLive {
-    async fn subscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
     }
-    async fn unsubscribe(&self, _i: Instrument, _k: EventKind) -> Result<()> {
-        Ok(())
-    }
-    async fn close(self: Box<Self>) -> Result<()> {
+}
+
+#[async_trait]
+impl LiveSubscription for NoopLive {
+    async fn close(self: Box<Self>) -> Result<(), CloseError> {
         Ok(())
     }
 }
@@ -181,7 +189,23 @@ fn inst() -> Instrument {
     Instrument::from_static(ProviderId::from_static("rec"), "AAPL")
 }
 
-fn bar(ts: i64, close: f64) -> MarketEvent {
+/// A bar the provider sends.
+fn bar(ts: i64, close: f64) -> ProviderData {
+    ProviderData::Bar(ProviderBar {
+        instrument: inst(),
+        interval: BarInterval::OneMinute,
+        source_ts: Timestamp(ts),
+        rx_ts: Timestamp(ts),
+        open: Price::from_f64_round(close),
+        high: Price::from_f64_round(close),
+        low: Price::from_f64_round(close),
+        close: Price::from_f64_round(close),
+        volume: datamancer::Quantity::from_units(1),
+    })
+}
+
+/// A bar as the cache stores it.
+fn cached_bar(ts: i64, close: f64) -> MarketEvent {
     MarketEvent::Bar(Bar {
         instrument: inst(),
         interval: BarInterval::OneMinute,
@@ -274,7 +298,7 @@ async fn fully_cached_serves_without_touching_provider() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     // Pre-populate the whole range.
     cache
-        .store(&key(0, 1000), &[bar(100, 1.0), bar(900, 2.0)])
+        .store(&key(0, 1000), &[cached_bar(100, 1.0), cached_bar(900, 2.0)])
         .await
         .unwrap();
 
@@ -316,7 +340,10 @@ async fn partial_overlap_fetches_only_the_gaps_and_merges_in_order() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     // Pre-cache the middle [300, 600).
     cache
-        .store(&key(300, 600), &[bar(350, 5.0), bar(550, 6.0)])
+        .store(
+            &key(300, 600),
+            &[cached_bar(350, 5.0), cached_bar(550, 6.0)],
+        )
         .await
         .unwrap();
 
@@ -485,7 +512,7 @@ async fn failed_gap_fetch_emits_provider_error_control() {
 async fn disabled_provider_still_serves_a_fully_cached_range() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     cache
-        .store(&key(0, 1000), &[bar(100, 1.0), bar(900, 2.0)])
+        .store(&key(0, 1000), &[cached_bar(100, 1.0), cached_bar(900, 2.0)])
         .await
         .unwrap();
     let (provider, fetched) = RecordingProvider::new("rec", vec![]);
@@ -556,7 +583,7 @@ async fn disabled_provider_reports_an_uncached_range_as_a_failed_fetch() {
 async fn disabled_provider_serves_the_cached_part_and_gaps_the_rest() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     cache
-        .store(&key(0, 500), &[bar(100, 1.0), bar(400, 2.0)])
+        .store(&key(0, 500), &[cached_bar(100, 1.0), cached_bar(400, 2.0)])
         .await
         .unwrap();
     let (provider, fetched) = RecordingProvider::new("rec", vec![]);
@@ -589,7 +616,10 @@ async fn disabled_provider_serves_the_cached_part_and_gaps_the_rest() {
 async fn a_failed_fetch_over_a_leading_hole_still_serves_the_cached_rest() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     cache
-        .store(&key(200, 1000), &[bar(300, 1.0), bar(900, 2.0)])
+        .store(
+            &key(200, 1000),
+            &[cached_bar(300, 1.0), cached_bar(900, 2.0)],
+        )
         .await
         .unwrap();
     let (provider, fetched) = RecordingProvider::new("rec", vec![bar(100, 1.0)]);
@@ -621,7 +651,10 @@ async fn a_failed_fetch_over_a_leading_hole_still_serves_the_cached_rest() {
 #[tokio::test]
 async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
-    cache.store(&key(200, 400), &[bar(300, 1.0)]).await.unwrap();
+    cache
+        .store(&key(200, 400), &[cached_bar(300, 1.0)])
+        .await
+        .unwrap();
     let (provider, fetched) = RecordingProvider::new("rec", vec![bar(100, 1.0)]);
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(provider.with_fail_at(50)))
@@ -831,7 +864,10 @@ async fn one_read_decides_both_the_fetch_slot_and_the_fetch() {
 #[tokio::test]
 async fn a_provider_enabled_during_a_cached_prefix_is_fetched_from() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
-    cache.store(&key(0, 500), &[bar(100, 1.0)]).await.unwrap();
+    cache
+        .store(&key(0, 500), &[cached_bar(100, 1.0)])
+        .await
+        .unwrap();
     let fetched: FetchLog = Arc::new(Mutex::new(Vec::new()));
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(ParkableProvider {
@@ -964,7 +1000,10 @@ async fn read_only_fetches_gaps_but_does_not_persist() {
 async fn refresh_refetches_whole_range_despite_coverage() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     // Pre-cache the whole range with STALE data.
-    cache.store(&key(0, 1000), &[bar(500, 99.0)]).await.unwrap();
+    cache
+        .store(&key(0, 1000), &[cached_bar(500, 99.0)])
+        .await
+        .unwrap();
 
     // Provider serves FRESH data across the whole range.
     let data = vec![bar(100, 1.0), bar(900, 9.0)];
@@ -1006,7 +1045,7 @@ async fn refresh_refetches_whole_range_despite_coverage() {
 /// finishes. Serves the same dataset filtered to the requested range.
 struct GatedProvider {
     id: ProviderId,
-    data: Vec<MarketEvent>,
+    data: Vec<ProviderData>,
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
@@ -1020,13 +1059,16 @@ impl Provider for GatedProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
@@ -1035,10 +1077,7 @@ impl Provider for GatedProvider {
             rx.changed().await.ok();
         }
         for ev in &self.data {
-            let ts = match ev {
-                MarketEvent::Bar(b) => b.source_ts.0,
-                _ => continue,
-            };
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -1228,7 +1267,7 @@ async fn distinct_ranges_each_fetch() {
 /// the slot is released on the failure path of a *same-process* fetch.
 struct GatedFailingProvider {
     id: ProviderId,
-    data: Vec<MarketEvent>,
+    data: Vec<ProviderData>,
     fetched: FetchLog,
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
@@ -1244,13 +1283,16 @@ impl Provider for GatedFailingProvider {
     fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
         true
     }
-    async fn start_live(&self, _sink: mpsc::Sender<MarketEvent>) -> Result<Box<dyn LiveHandle>> {
+    async fn start_live(
+        &self,
+        _sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
         &self,
         request: HistoryRequest,
-        sink: mpsc::Sender<MarketEvent>,
+        sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         self.fetched
@@ -1267,10 +1309,7 @@ impl Provider for GatedFailingProvider {
             }
         }
         for ev in &self.data {
-            let ts = match ev {
-                MarketEvent::Bar(b) => b.source_ts.0,
-                _ => continue,
-            };
+            let ts = ev.source_ts().0;
             if ts < request.from.0 || ts >= request.to.0 {
                 continue;
             }
@@ -1383,4 +1422,55 @@ async fn same_registry_failed_fetch_releases_slot_for_waiter() {
         vec![(0, 1000), (101, 1000)],
         "winner fetched the whole range (failed); waiter fetched only the remainder"
     );
+}
+
+/// A fetch that answers a bar of another pair among the session's own is
+/// neither streamed nor cached: the cache, which stores what it is given
+/// under the session's key, holds only the session's own bars.
+#[tokio::test]
+async fn a_fetched_bar_of_another_pair_is_neither_streamed_nor_cached() {
+    let ProviderData::Bar(mut other) = bar(150, 9.0) else {
+        unreachable!("bar() builds a bar");
+    };
+    other.instrument = Instrument::from_static(ProviderId::from_static("rec"), "MSFT");
+    let data = vec![bar(100, 1.0), ProviderData::Bar(other), bar(200, 2.0)];
+    let (provider, _fetched) = RecordingProvider::new("rec", data);
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .historical_cache_arc(cache.clone())
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst(),
+            EventKind::Bar(BarInterval::OneMinute),
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1000),
+            },
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+
+    let (bars, _gaps) = drain(&session).await;
+    assert_eq!(bars, vec![(100, 0), (200, 1)], "only the pair's own bars");
+    let mut stored = cache
+        .as_replay_source(key(0, 1000))
+        .open(datamancer::ReplayRequest {
+            instruments: vec![inst()],
+            kinds: vec![EventKind::Bar(BarInterval::OneMinute)],
+            from: Timestamp(0),
+            to: Timestamp(1000),
+        })
+        .await
+        .unwrap();
+    let mut cached = Vec::new();
+    while let Some(ev) = stored.next().await {
+        if let MarketEvent::Bar(b) = ev {
+            cached.push(b.source_ts.0);
+        }
+    }
+    assert_eq!(cached, vec![100, 200], "another pair's bar was cached");
 }

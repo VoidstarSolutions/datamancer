@@ -213,11 +213,17 @@ A daemon built with the off-by-default `scripted-provider` feature also has
 serves scripted trades on both surfaces, for instruments naming `scripted`
 only, with no network or credentials. Its knobs are `history_prints`,
 `history_delay_ms`, `live_interval_ms` (greater than 0), `latest`,
-`latest_delay_ms`, `failing_symbol` (history requests for that symbol fail)
-and `connect_delay_ms` (how long a live subscribe takes to return; nothing is
-emitted before it). Removed and then configured again, it resumes its open
-sessions' trades. A daemon built without the feature rejects the section as
-unknown.
+`latest_delay_ms`, `failing_symbol` (history requests for that symbol fail),
+`connect_delay_ms` (how long a live subscribe takes to return; nothing is
+emitted before it), `failing_live_symbol` (a live subscribe for that symbol
+is refused, and a subscribed pair that has become that symbol keeps its
+trades until the next reconnect, then fails after every reconnect and gets
+no trades; while connected it tries again on a short interval, and once the
+symbol changes it is acknowledged and its trades resume) and `connect_error` (a provider error every live subscription
+gets after every connect). After each connect it acknowledges every live
+subscription it does not fail. Removed and then configured again, it resumes
+its open sessions' trades. A daemon built without the feature rejects the
+section as unknown.
 
 Validation fails fast on the remaining cross-section invariants: a startup
 session naming a provider this binary lacks is refused; one using a cache preset
@@ -612,6 +618,13 @@ the catalog gets that read's answer rather than reading again.
   answers at once and the subscribe
   answers `session_closed`; the client's stream ends with `SessionClosing`
   once the provider's connect returns.
+  A client opened with initial subscriptions publishes nothing on its data
+  service until its consumer has attached (at most 5 s, as for a query): its
+  events wait in the client's session, so a consumer that attaches after the
+  reply receives them from the first.
+  The wait covers the consumer's first attach only; a later detach does not
+  hold publishing again. A client closed during the wait stops waiting, so
+  its close is not held up by a consumer that never attached.
 - `provider` is a provider id, and only that provider serves the subscription.
   An id no provider owns is `unknown_provider`, here and on `open-query`; an
   id that is not a well-formed provider id is refused as `bad_request`.
@@ -1411,6 +1424,10 @@ A `gap` or `subscription_changed` frame names its provider only inside its
 `instrument`:
 `{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"seq":…,"source_ts":…,"rx_ts":…,"from_source_ts":…,"to_source_ts":…}`,
 `{"type":"subscription_changed","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","active":true,"seq":…,"source_ts":…,"rx_ts":…}`.
+A pair gets `subscription_changed` with `active: true` when its subscribe is
+accepted and again each time the provider reconnects and the re-subscribe is
+accepted; every provider (Alpaca, Yahoo, scripted) acknowledges each live
+subscription after every connect.
 
 A `market_data_state` frame says whether the data the instrument's provider
 sends for one pair is `Realtime`, `Delayed` (lagging, still updating), `Frozen`

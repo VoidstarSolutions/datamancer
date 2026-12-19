@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use datamancer::providers::yahoo::PROVIDER_ID;
 use datamancer::providers::{YahooProvider, YahooProviderConfig};
 use datamancer::{
-    Adjustment, AssetClass, BarInterval, EventKind, HistoryRequest, Instrument, MarketEvent,
-    Provider, Quantity, Timestamp,
+    Adjustment, AssetClass, BarInterval, EventKind, HistoryRequest, Instrument, Provider,
+    ProviderData, Quantity, Timestamp,
 };
 
 const DAILY: EventKind = EventKind::Bar(BarInterval::OneDay);
@@ -54,7 +54,7 @@ async fn yahoo_serves_the_floor() {
             .await
             .unwrap_or_else(|e| panic!("{symbol}: latest failed: {e}"));
         match latest {
-            Some(MarketEvent::Bar(bar)) => {
+            Some(ProviderData::Bar(bar)) => {
                 eprintln!("{symbol}: latest daily bar {bar:?}");
                 assert_eq!(bar.interval, BarInterval::OneDay);
                 assert!(bar.close.0 > 0, "{symbol}: close must be positive");
@@ -89,7 +89,7 @@ async fn yahoo_serves_the_floor() {
         let mut starts = Vec::new();
         while let Some(ev) = events.recv().await {
             match ev {
-                MarketEvent::Bar(bar) => {
+                ProviderData::Bar(bar) => {
                     assert_eq!(bar.instrument.symbol(), symbol);
                     assert!(bar.close.0 > 0, "{symbol}: history close must be positive");
                     if class == AssetClass::Crypto {

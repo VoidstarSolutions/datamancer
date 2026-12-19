@@ -20,6 +20,7 @@ mod event;
 mod health;
 mod instrument;
 mod price;
+mod provider_event;
 mod quantity;
 mod snapshot;
 mod subscription;
@@ -29,7 +30,7 @@ pub mod traits;
 pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use decimal::ParseDecimalError;
-pub use error::{Error, Result};
+pub use error::{CloseError, Error, Result, StartError, SubscribeError};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
     GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
@@ -45,6 +46,7 @@ pub use instrument::{
     ProviderNotes, UnknownAssetClass,
 };
 pub use price::Price;
+pub use provider_event::{ProviderBar, ProviderData, ProviderEvent, ProviderQuote, ProviderTrade};
 pub use quantity::Quantity;
 pub use snapshot::{
     AuthoritativeSessionSnapshot, CacheSnapshot, ClientSessionId, ClientSessionSnapshot,
@@ -54,5 +56,6 @@ pub use snapshot::{
 pub use subscription::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use traits::{
     CacheCatalogEntry, CacheCoverage, CacheKey, EventSink, HistoricalCache, HistoryRequest,
-    LiveHandle, Provider, ProviderMetrics, PublishOutcome, ReplayRequest, ReplaySource, TapLog,
+    LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome, ReplayRequest,
+    ReplaySource, TapLog,
 };

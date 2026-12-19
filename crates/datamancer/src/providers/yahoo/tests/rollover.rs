@@ -78,7 +78,7 @@ async fn a_days_last_change_is_not_lost_when_the_next_days_row_appears() {
     handle.subscribe(btc(), DAILY).await.unwrap();
     served(&mut script).await;
     let events = drain(&mut rx);
-    let partial: Bar = bars(&events)[0].clone();
+    let partial: ProviderBar = bars(&events)[0].clone();
 
     request_at(&mut script, t0 + 10 * SECOND).await;
     let events = drain(&mut rx);
@@ -250,7 +250,7 @@ async fn todays_bar_is_sent_when_the_day_before_has_no_values_for_good() {
     ])
     .await;
     let provider = provider_at(&script.base, 10);
-    let Some(MarketEvent::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
         panic!("a bar");
     };
     served(&mut script).await;
@@ -332,7 +332,7 @@ async fn a_new_days_row_ahead_of_yahoos_market_time_is_not_sent() {
     let events = drain(&mut rx);
     assert_eq!(bars(&events).len(), 1);
 
-    let mut sent: Vec<Bar> = Vec::new();
+    let mut sent: Vec<ProviderBar> = Vec::new();
     for round in 1..=3 {
         request_at(&mut script, t0 + round * 10 * SECOND).await;
         sent.extend(bars(&drain(&mut rx)).into_iter().cloned());
@@ -375,7 +375,7 @@ async fn history_serves_a_last_day_whose_only_trades_came_in_its_first_half_hour
         .unwrap();
     let events = drain(&mut rx);
     let days: Vec<Timestamp> = bars(&events).iter().map(|bar| bar.source_ts).collect();
-    let Some(MarketEvent::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
         panic!("a bar");
     };
     assert!(
@@ -431,7 +431,7 @@ async fn a_bar_held_back_at_subscribe_is_sent_once_the_hold_ends_though_nothing_
         sent.extend(bars(&drain(&mut rx)).iter().map(|bar| bar.source_ts));
     }
     next_turn().await;
-    let Some(MarketEvent::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
+    let Some(ProviderData::Bar(latest)) = provider.latest(&aapl(), DAILY).await.unwrap() else {
         panic!("a bar");
     };
     assert_eq!(latest.source_ts, today, "`latest` answers today's bar");
