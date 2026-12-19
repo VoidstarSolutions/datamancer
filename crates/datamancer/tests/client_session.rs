@@ -359,6 +359,13 @@ fn inst(symbol: &str) -> Instrument {
     Instrument::new(fake(), symbol).unwrap()
 }
 
+fn aapl_trades() -> datamancer::SubscriptionRef {
+    datamancer::SubscriptionRef {
+        instrument: inst("AAPL"),
+        kind: EventKind::Trade,
+    }
+}
+
 fn trade(symbol: &str, ts: i64) -> ProviderData {
     ProviderData::Trade(ProviderTrade {
         instrument: inst(symbol),
@@ -834,17 +841,14 @@ async fn a_queued_joiner_gets_the_same_error_as_its_creator() {
             OpenFails::Start(error) => {
                 let expected = format!(
                     "{:?}",
-                    SubscribeError::from(error.clone()).into_error(&inst("AAPL"), EventKind::Trade)
+                    SubscribeError::from(error.clone()).into_error(&aapl_trades())
                 );
                 ctrl.fail_start(error).await;
                 ctrl.gate_next_start(gate.clone()).await;
                 expected
             }
             OpenFails::Subscribe(error) => {
-                let expected = format!(
-                    "{:?}",
-                    error.clone().into_error(&inst("AAPL"), EventKind::Trade)
-                );
+                let expected = format!("{:?}", error.clone().into_error(&aapl_trades()));
                 ctrl.fail_subscribe("AAPL", error).await;
                 ctrl.gate_next_subscribe(gate.clone()).await;
                 expected

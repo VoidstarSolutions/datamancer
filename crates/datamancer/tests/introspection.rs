@@ -16,7 +16,7 @@ use datamancer::{
     HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
     ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
-    SubscribeError, SurfaceOutcome, Timestamp,
+    SubscribeError, SubscriptionRef, SurfaceOutcome, Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -979,7 +979,10 @@ async fn open_fails(error: fn() -> SubscribeError) -> datamancer_core::SystemSna
         Err(err) => assert_eq!(
             err.to_string(),
             error()
-                .into_error(&inst("AAPL"), EventKind::Trade)
+                .into_error(&SubscriptionRef {
+                    instrument: inst("AAPL"),
+                    kind: EventKind::Trade,
+                })
                 .to_string()
         ),
     }

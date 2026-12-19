@@ -152,10 +152,12 @@ impl AuthoritativeSession {
     /// The error the session's open failed with, for a joiner that found it
     /// closed; `None` if it opened, or has not failed yet.
     pub(crate) fn open_failure(&self) -> Option<Error> {
-        self.open_failure
-            .get()
-            .cloned()
-            .map(|failure| failure.into_error(&self.instrument, self.kind))
+        self.open_failure.get().cloned().map(|failure| {
+            failure.into_error(&SubscriptionRef {
+                instrument: self.instrument.clone(),
+                kind: self.kind,
+            })
+        })
     }
 
     /// Allocate a fresh subscriber id. Used to pre-seed the opener into the

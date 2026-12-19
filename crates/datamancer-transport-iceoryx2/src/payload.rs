@@ -43,49 +43,17 @@ pub enum ControlTag {
     MarketDataState = 3,
 }
 
-/// `MarketDataState`'s wire values in field `a`: each state's value is its
-/// index here, read in both directions, so a state is encoded and decoded
-/// from this one table. A state missing from it fails to build
-/// ([`state_to_wire`]); a value past its end is read as unknown.
-const WIRE_STATES: [MarketDataState; 5] = [
-    MarketDataState::Realtime,
-    MarketDataState::Delayed,
-    MarketDataState::Frozen,
-    MarketDataState::Unknown,
-    MarketDataState::DelayedFrozen,
-];
-
-/// `state`'s index in [`WIRE_STATES`]; evaluated at build time, where a
-/// state the table lacks stops the build.
-const fn wire_value(state: MarketDataState) -> i64 {
-    let mut i = 0;
-    while i < WIRE_STATES.len() {
-        if WIRE_STATES[i] as u8 == state as u8 {
-            #[allow(clippy::cast_possible_wrap, reason = "the table has five entries")]
-            return i as i64;
-        }
-        i += 1;
-    }
-    panic!("a MarketDataState is missing from WIRE_STATES");
-}
-
+/// `MarketDataState`'s wire value in field `a`: its code in core's table.
 fn state_to_wire(state: MarketDataState) -> i64 {
-    // Exhaustive, so a new state must be given an arm, and each arm is
-    // checked against the table at build time.
-    match state {
-        MarketDataState::Realtime => const { wire_value(MarketDataState::Realtime) },
-        MarketDataState::Delayed => const { wire_value(MarketDataState::Delayed) },
-        MarketDataState::Frozen => const { wire_value(MarketDataState::Frozen) },
-        MarketDataState::Unknown => const { wire_value(MarketDataState::Unknown) },
-        MarketDataState::DelayedFrozen => const { wire_value(MarketDataState::DelayedFrozen) },
-    }
+    i64::from(state.to_wire())
 }
 
+/// The state field `a` names; a value core's table does not reach is read
+/// as unknown.
 fn state_from_wire(a: i64) -> MarketDataState {
-    usize::try_from(a)
+    u8::try_from(a)
         .ok()
-        .and_then(|i| WIRE_STATES.get(i))
-        .copied()
+        .and_then(MarketDataState::from_wire)
         .unwrap_or_default()
 }
 

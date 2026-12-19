@@ -26,15 +26,16 @@ mod snapshot;
 mod subscription;
 mod text_serde;
 pub mod traits;
+mod wire;
 
 pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use decimal::ParseDecimalError;
 pub use error::{CloseError, Error, Result, StartError, SubscribeError};
 pub use event::{
-    Bar, BarInterval, Control, ControlKind, DisconnectCause, ErrorOrigin, EventKind, FanoutId,
-    GapSpan, MarketDataState, MarketEvent, Quote, Seq, Surface, Timestamp, Trade,
-    UnknownBarInterval, UnknownEventKind, UnknownSurface,
+    Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, ErrorOrigin, EventKind,
+    FanoutId, GapSpan, MarketDataState, MarketEvent, Quote, Seq, SubscriptionState, Surface,
+    Timestamp, Trade, UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 pub use health::{
     DaemonHealth, HealthView, LatencySummary, Liveness, ModeFrom, ProviderHealth, ProviderState,
@@ -59,3 +60,4 @@ pub use traits::{
     LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome, ReplayRequest,
     ReplaySource, TapLog,
 };
+pub use wire::ControlTag;

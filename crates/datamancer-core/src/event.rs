@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Instrument, Price, ProviderId, Quantity, SubscriptionRef};
+use crate::{Instrument, Price, ProviderId, Quantity};
 
 /// A per-`(instrument, kind)` ordering identifier stamped **once at the
 /// source** of that pair's authoritative session, in the session's canonical
@@ -454,7 +454,9 @@ pub struct Control {
 /// not a fault and no reconnect is coming until it is enabled again.
 /// `CompanionUnreachable` is reserved (spec appendix: IBKR's local gateway)
 /// — nothing emits it yet.
-#[non_exhaustive]
+///
+/// The set is closed on purpose: a new cause is a break every consumer and
+/// every wire encoding must answer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisconnectCause {
@@ -820,6 +822,55 @@ pub enum MarketDataState {
     #[serde(other)]
     #[default]
     Unknown,
+}
+
+/// One `(instrument, kind)` subscription: the unit a client subscribes to,
+/// and the key its state and its losses are reported under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SubscriptionRef {
+    /// The subscribed instrument; it names the provider.
+    pub instrument: Instrument,
+    /// The subscribed event kind.
+    pub kind: EventKind,
+}
+
+/// The state of one subscription.
+///
+/// The default is [`SubscriptionState::Pending`], the state of a
+/// subscription its provider has not yet acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubscriptionState {
+    /// Asked for, and not yet acknowledged by its provider on the current
+    /// connection.
+    #[default]
+    Pending,
+    /// Acknowledged, or data has arrived for it, on the current connection.
+    Up {
+        /// The state of the data the provider sends for it.
+        data: MarketDataState,
+    },
+    /// Not served for now; it may come up again.
+    Down {
+        /// Why it is down.
+        cause: DownCause,
+    },
+    /// Over for good: unsubscribed, or ended by its provider.
+    Ended,
+}
+
+/// Why a subscription is [`SubscriptionState::Down`].
+///
+/// The set is closed on purpose: a new cause is a break every consumer and
+/// every wire encoding must answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownCause {
+    /// Its provider's connection is down, or its provider failed it, for the
+    /// [`DisconnectCause`] given.
+    Provider(DisconnectCause),
+    /// The link between the consumer and the process serving it is down.
+    Link,
+    /// The process serving it refused it.
+    Refused,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

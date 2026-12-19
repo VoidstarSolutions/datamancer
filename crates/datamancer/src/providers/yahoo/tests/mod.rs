@@ -7,7 +7,8 @@ use std::time::Duration;
 use datamancer_core::{
     Adjustment, AssetClass, BarInterval, CloseError, DisconnectCause, Error, EventKind,
     HistoryRequest, Instrument, LiveHandle, LiveSubscription, MarketDataState, Provider,
-    ProviderBar, ProviderData, ProviderEvent, Quantity, Result, Surface, Timestamp,
+    ProviderBar, ProviderData, ProviderEvent, Quantity, Result, SubscriptionRef, Surface,
+    Timestamp,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -242,7 +243,12 @@ impl Live {
         let subscription = handle
             .subscribe(instrument.clone(), kind)
             .await
-            .map_err(|refusal| refusal.into_error(&instrument, kind))?;
+            .map_err(|refusal| {
+                refusal.into_error(&SubscriptionRef {
+                    instrument: instrument.clone(),
+                    kind,
+                })
+            })?;
         *self.0.lock().unwrap() = Held::Subscription(subscription);
         Ok(())
     }

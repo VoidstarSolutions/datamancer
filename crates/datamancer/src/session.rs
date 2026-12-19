@@ -68,8 +68,8 @@ use datamancer_core::{
     HistoricalCache, HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry,
     InstrumentInfo, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData,
     ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade,
-    PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, Surface,
-    SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef,
+    Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -3713,7 +3713,10 @@ impl OpenFailed {
     /// The error the creator is told, naming the session's pair.
     fn into_error(self, instrument: &Instrument, kind: EventKind) -> Error {
         match self {
-            Self::Provider(failure) => failure.into_error(instrument, kind),
+            Self::Provider(failure) => failure.into_error(&SubscriptionRef {
+                instrument: instrument.clone(),
+                kind,
+            }),
             Self::Window(error) => error,
         }
     }
@@ -4401,7 +4404,12 @@ mod open_failed_tests {
         );
         assert_eq!(
             failed.into_error(&instrument, kind).to_string(),
-            refusal().into_error(&instrument, kind).to_string()
+            refusal()
+                .into_error(&SubscriptionRef {
+                    instrument: instrument.clone(),
+                    kind
+                })
+                .to_string()
         );
 
         let failed = OpenFailed::Provider(start_error().into());

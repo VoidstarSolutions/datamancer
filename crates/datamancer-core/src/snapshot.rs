@@ -347,12 +347,7 @@ pub struct ClientSessionSnapshot {
     pub resume_buffer: ResumeBufferSnapshot,
 }
 
-/// One `(instrument, kind)` subscription a client session holds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubscriptionRef {
-    pub instrument: Instrument,
-    pub kind: EventKind,
-}
+pub use crate::event::SubscriptionRef;
 
 // Constructors. The snapshot aggregates are `#[non_exhaustive]` (forward-compat
 // for the diagnostics plane / UI), so the in-workspace assembler in

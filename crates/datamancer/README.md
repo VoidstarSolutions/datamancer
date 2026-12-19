@@ -139,8 +139,8 @@ again starts another. Each returns its own closed error type, `StartError`, `Sub
 `CloseError`, whose variants are the whole list of what it may answer and carry only what a caller
 tells apart. None names the provider or the pair: its caller reached that provider for that pair.
 A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
-`SubscribeError::into_error` takes the pair, whose instrument names the provider, and gives its
-namesake in `Error`. A close is a release, so
+`SubscribeError::into_error` takes the subscription, a `SubscriptionRef` whose instrument names
+the provider, and gives its namesake in `Error`. A close is a release, so
 `CloseError` is informational and has no `Error` namesake: a refused close leaves the pair's
 release with the provider, which lets the pair go once nobody reads the subscription's sink; its
 caller owes nothing more.
