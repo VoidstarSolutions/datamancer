@@ -806,9 +806,7 @@ pub(crate) mod tests {
         let mut op = Box::pin(op);
         // One poll spawns the write's task and leaves the op waiting on it.
         assert!(
-            tokio::time::timeout(std::time::Duration::ZERO, &mut op)
-                .await
-                .is_err(),
+            futures::FutureExt::now_or_never(&mut op).is_none(),
             "the op finished in one poll; nothing to drop"
         );
         drop(op);
