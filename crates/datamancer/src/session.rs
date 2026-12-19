@@ -53,7 +53,7 @@
 use crate::accounting::ProviderAccounting;
 use crate::client_session::{
     Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, Held,
-    LiveStats, SubscriberGuard, SubscriberId, spawn_client,
+    LiveStats, OwedStates, SubscriberGuard, SubscriberId, spawn_client,
 };
 use crate::fetch_locks::{FetchLocks, KeyedLocks};
 
@@ -69,7 +69,7 @@ use datamancer_core::{
     InstrumentInfo, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData,
     ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade,
     PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef,
-    Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    SubscriptionState, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -1779,9 +1779,14 @@ impl Controller {
     /// is slower than the feed: [`Self::serving`] stops it pacing, so the flush
     /// ends.
     ///
-    /// A `Gap` takes the first lost event's slot and the rest stay empty. A
-    /// provider control the ring evicted past its cap has no span to report and
-    /// takes no slot.
+    /// What the ring owes goes first: a `Gap` for its loss, then the states
+    /// it evicted (the last `Ended`, then the last other state), then what it
+    /// holds, each state where it arrived, so data goes out under the state
+    /// it arrived under. A state equal to the one already sent is not sent
+    /// again. A
+    /// `Gap` takes the first lost event's slot and the rest stay empty. A
+    /// provider control the ring evicted has no span to report and takes no
+    /// slot.
     ///
     /// Returns false if the session closed meanwhile.
     async fn flush_backfill_pending(&mut self, io: &mut ReplayIo<'_>) -> bool {
@@ -1796,11 +1801,22 @@ impl Controller {
                 self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
                     .await;
                 self.skip_slots(u64::try_from(lost.saturating_sub(1)).unwrap_or(u64::MAX));
-            } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop) {
+            } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop)
+                && !self.already_told(&ev)
+            {
                 self.forward(ev).await;
             }
         }
         true
+    }
+
+    /// Whether `ev` is a state equal to the one the subscription's
+    /// subscribers were last sent: a state is sent on change only, and one
+    /// that went and came back while the seam held it is no change.
+    fn already_told(&self, ev: &Unnumbered) -> bool {
+        ev.held_state().is_some_and(|state| {
+            self.fanout.as_ref().and_then(FanOut::current_state) == Some(state)
+        })
     }
 
     /// Historical scope: spawn the provider's fetch, forward events as they
@@ -3199,19 +3215,23 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// [`Unnumbered`] events, numbered only at the seam flush, so it records no
 /// `dropped_first_seq`.
 ///
-/// The pending ring ([`EventRing::seam`]) evicts data and `Gap`s only. The
-/// other controls (the subscription's state, errors) stay, outside
-/// `capacity`, so an overflow cannot take the session's subscription state from
-/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes, never
-/// the subscription's [`ControlKind::Stream`] state. A newer state replaces the
-/// older one, so the ring holds at most one and its consumer still learns it.
+/// The pending ring ([`EventRing::seam`]) holds each state where it arrived,
+/// so its data is delivered under the state it arrived under, never after a
+/// later one. States with no data between them fold into the last, so it
+/// holds at most one state between two data events, and they are outside
+/// `capacity`. An overflow evicts the oldest event that is not a state; a
+/// state ahead of it is owed ([`OwedStates`]), not lost, and goes out ahead
+/// of everything still held, all of which came after it.
 struct EventRing<E> {
     capacity: usize,
     buf: std::collections::VecDeque<E>,
-    /// Keep provider controls out of the eviction of data (the pending ring).
-    keep_controls: bool,
-    /// Kept provider controls in `buf`.
-    controls: usize,
+    /// Keep states out of the eviction of data (the pending ring).
+    keep_states: bool,
+    /// States held in `buf`.
+    states: usize,
+    /// States evicted ahead of data, or with no data held after them (the
+    /// pending ring), boxed so a ring that owes none stays small.
+    owed: Box<OwedStates<E>>,
     dropped: Option<GapSpan>,
     /// `seq` of the first event this ring evicted (the hole start), set once on
     /// the first eviction. `None` until an eviction occurs. Read only on the
@@ -3227,9 +3247,6 @@ struct EventRing<E> {
     lost_in_flush: Option<usize>,
 }
 
-/// Provider controls a pending ring keeps past its capacity.
-pub(crate) const SEAM_CONTROL_CAP: usize = 64;
-
 /// What an [`EventRing`] reads of an event it holds: numbered on the resume
 /// path ([`MarketEvent`]), not yet numbered on the seam path ([`Unnumbered`]).
 trait Buffered {
@@ -3240,11 +3257,10 @@ trait Buffered {
     /// The event's `seq`, if it was numbered.
     fn numbered_seq(&self) -> Option<Seq>;
 
-    /// The subscription whose state this event holds, if it is a
-    /// [`ControlKind::Stream`].
-    fn held_state(&self) -> Option<&SubscriptionRef> {
+    /// The state this event holds, if it is a [`ControlKind::Stream`].
+    fn held_state(&self) -> Option<SubscriptionState> {
         match self.control()? {
-            ControlKind::Stream { subscription, .. } => Some(subscription),
+            ControlKind::Stream { state, .. } => Some(*state),
             _ => None,
         }
     }
@@ -3303,8 +3319,9 @@ impl<E: Buffered> EventRing<E> {
         Self {
             capacity: capacity.max(1),
             buf: std::collections::VecDeque::new(),
-            keep_controls: false,
-            controls: 0,
+            keep_states: false,
+            states: 0,
+            owed: Box::default(),
             dropped: None,
             dropped_first_seq: None,
             lost: 0,
@@ -3312,61 +3329,79 @@ impl<E: Buffered> EventRing<E> {
         }
     }
 
-    /// A backfill's pending ring: like [`Self::new`], but it keeps the
-    /// provider's controls.
+    /// A backfill's pending ring: like [`Self::new`], but it keeps states
+    /// out of the eviction of data.
     fn seam(capacity: usize) -> Self {
         Self {
-            keep_controls: true,
+            keep_states: true,
             ..Self::new(capacity)
         }
     }
 
-    /// Whether this ring keeps `ev` out of the eviction of data.
-    fn keeps(&self, ev: &E) -> bool {
-        self.keep_controls
-            && ev
-                .control()
-                .is_some_and(|kind| !matches!(kind, ControlKind::Gap { .. }))
-    }
-
-    /// Buffer `ev`, evicting the oldest data event or `Gap` when full. Returns
-    /// whether it did. A kept state replaces the subscription's older state,
-    /// if the ring holds one, and otherwise a kept control evicts only the
-    /// oldest kept control holding no state, past [`SEAM_CONTROL_CAP`];
-    /// neither counts.
+    /// Buffer `ev`, evicting the oldest event that is not a state when full.
+    /// Returns whether it did. A pending ring holds a state where it arrives
+    /// (see [`Self::hold_state`]) and owes the states it evicts ahead of the
+    /// evicted event; neither counts.
     fn push(&mut self, ev: E) -> bool {
-        if self.keeps(&ev) {
-            if let Some(held) = ev.held_state()
-                && let Some(at) = self.buf.iter().position(|e| e.held_state() == Some(held))
-            {
-                self.buf.remove(at);
-                self.controls -= 1;
-            }
-            self.buf.push_back(ev);
-            self.controls += 1;
-            if self.controls > SEAM_CONTROL_CAP
-                && let Some(at) = self
-                    .buf
-                    .iter()
-                    .position(|e| self.keeps(e) && e.held_state().is_none())
-                && let Some(old) = self.buf.remove(at)
-            {
-                self.controls -= 1;
-                self.note_drop(&old);
-            }
+        if self.keep_states
+            && let Some(state) = ev.held_state()
+        {
+            self.hold_state(ev, state);
             return false;
         }
-        let evicted = (self.buf.len() - self.controls == self.capacity)
-            .then(|| {
-                let at = self.buf.iter().position(|e| !self.keeps(e))?;
-                self.buf.remove(at)
-            })
-            .flatten();
+        let full = self.buf.len() - self.states == self.capacity;
+        let evicted = if full { self.evict() } else { None };
         if let Some(evicted) = &evicted {
             self.note_drop(evicted);
         }
         self.buf.push_back(ev);
         evicted.is_some()
+    }
+
+    /// Hold `ev`, a state, after the data before it. When the last event the
+    /// ring holds that is data or a state is a state, `ev` folds into it,
+    /// unless either is `Ended`: then `ev` is appended after it. With no data
+    /// and no state held, `ev` is owed, folding into an owed state the same
+    /// way ([`OwedStates::owe`]). Otherwise it is appended after the data.
+    fn hold_state(&mut self, ev: E, state: SubscriptionState) {
+        let ended = state == SubscriptionState::Ended;
+        let last = self
+            .buf
+            .iter()
+            .rposition(|e| e.data_source_ts().is_some() || e.held_state().is_some());
+        match last {
+            None => {
+                self.owed.owe(ev, ended);
+                return;
+            }
+            Some(at)
+                if !ended
+                    && self.buf[at]
+                        .held_state()
+                        .is_some_and(|held| held != SubscriptionState::Ended) =>
+            {
+                self.buf[at] = ev;
+                return;
+            }
+            Some(_) => {}
+        }
+        self.buf.push_back(ev);
+        self.states += 1;
+    }
+
+    /// Evict the oldest event that is not a state, owing the states ahead of
+    /// it.
+    fn evict(&mut self) -> Option<E> {
+        while let Some(ev) = self.buf.pop_front() {
+            match ev.held_state().filter(|_| self.keep_states) {
+                Some(state) => {
+                    self.states -= 1;
+                    self.owed.owe(ev, state == SubscriptionState::Ended);
+                }
+                None => return Some(ev),
+            }
+        }
+        None
     }
 
     /// Evicted events the dropped span covers.
@@ -3391,17 +3426,22 @@ impl<E: Buffered> EventRing<E> {
         Some((span, std::mem::take(&mut self.lost)))
     }
 
+    /// The next event: an owed `Ended`, then an owed state, then the oldest
+    /// held. The caller takes the loss first ([`Self::take_loss`]).
     fn pop(&mut self) -> Option<E> {
+        if let Some(owed) = self.owed.take() {
+            return Some(owed);
+        }
         let ev = self.buf.pop_front()?;
-        if self.keeps(&ev) {
-            self.controls -= 1;
+        if self.keep_states && ev.held_state().is_some() {
+            self.states -= 1;
         }
         Some(ev)
     }
 
-    /// No event and no loss left to report.
+    /// No event, no owed state and no loss left to report.
     fn is_drained(&self) -> bool {
-        self.buf.is_empty() && self.dropped.is_none()
+        self.buf.is_empty() && self.owed.is_empty() && self.dropped.is_none()
     }
 
     /// Extend the dropped span over an evicted event. Data events count via
@@ -4084,8 +4124,10 @@ mod event_ring_tests {
         assert_eq!(tss(&events), vec![400]);
     }
 
+    /// A seam ring evicts what it holds oldest first, the provider's controls
+    /// as well as data; an evicted control is no loss.
     #[test]
-    fn a_seam_ring_evicts_data_and_keeps_provider_controls() {
+    fn a_seam_ring_evicts_provider_controls_with_its_data() {
         let mut ring = EventRing::seam(2);
         ring.push(control(1));
         for ts in [100, 200, 300] {
@@ -4096,49 +4138,18 @@ mod event_ring_tests {
         let (dropped, _first, events) = ring.into_parts();
         let span = dropped.expect("span");
         assert_eq!((span.from_source_ts.0, span.to_source_ts.0), (100, 201));
-        assert_eq!(tss(&events), vec![1, 300, 2]);
+        assert_eq!(tss(&events), vec![300, 2]);
     }
 
+    /// A seam ring keeps the subscription's state through an overflow of
+    /// provider controls: an overflow evicts no state, and owes one ahead of
+    /// what it evicts.
     #[test]
-    fn a_seam_ring_keeps_the_newest_provider_controls_past_its_cap() {
-        use super::SEAM_CONTROL_CAP;
+    fn a_seam_ring_keeps_the_subscription_state_through_an_overflow() {
+        use datamancer_core::SubscriptionState;
         let mut ring = EventRing::seam(1);
-        let cap = i64::try_from(SEAM_CONTROL_CAP).expect("small");
-        for ts in 0..=cap {
-            assert!(!ring.push(control(ts)), "a control evicts no data");
-        }
-        ring.push(trade(1000));
-        assert_eq!(ring.lost(), 0, "an evicted control is no loss");
-        let (dropped, _first, events) = ring.into_parts();
-        assert!(dropped.is_none());
-        let mut expected: Vec<i64> = (1..=cap).collect();
-        expected.push(1000);
-        assert_eq!(tss(&events), expected, "the oldest control went");
-    }
-
-    /// A seam ring keeps the session's subscription state through an overflow
-    /// of other provider controls: the subscription's state stays for its
-    /// subscribers however many venue errors follow it.
-    #[test]
-    fn a_seam_ring_keeps_the_subscription_state_past_its_cap() {
-        use super::SEAM_CONTROL_CAP;
-        use datamancer_core::EventKind;
-        let instrument = Instrument::from_static(ProviderId::from_static("t"), "X");
-        let mut ring = EventRing::seam(1);
-        ring.push(MarketEvent::Control(Control {
-            source_ts: Timestamp(0),
-            rx_ts: Timestamp(0),
-            seq: Seq(0),
-            kind: ControlKind::Stream {
-                subscription: datamancer_core::SubscriptionRef {
-                    instrument,
-                    kind: EventKind::Trade,
-                },
-                state: datamancer_core::SubscriptionState::Pending,
-            },
-        }));
-        let cap = i64::try_from(SEAM_CONTROL_CAP).expect("small");
-        for ts in 1..=cap {
+        ring.push(state(7, SubscriptionState::Pending));
+        for ts in 1..=100 {
             ring.push(MarketEvent::Control(Control {
                 source_ts: Timestamp(ts),
                 rx_ts: Timestamp(ts),
@@ -4146,18 +4157,157 @@ mod event_ring_tests {
                 kind: ControlKind::fanout_error(ProviderId::from_static("t"), "venue"),
             }));
         }
-        let (_dropped, _first, events) = ring.into_parts();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                MarketEvent::Control(Control {
-                    kind: ControlKind::Stream { .. },
-                    ..
-                })
-            )),
-            "the subscription's state was evicted: {} events kept",
-            events.len()
-        );
+        assert_eq!(ring.lost(), 0, "an evicted control is no loss");
+        assert_eq!(popped(ring), vec![7, 100]);
+    }
+
+    fn state(ts: i64, state: datamancer_core::SubscriptionState) -> MarketEvent {
+        MarketEvent::Control(Control {
+            source_ts: Timestamp(ts),
+            rx_ts: Timestamp(ts),
+            seq: Seq(0),
+            kind: ControlKind::Stream {
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                state,
+            },
+        })
+    }
+
+    fn popped(mut ring: EventRing<MarketEvent>) -> Vec<i64> {
+        let mut out = Vec::new();
+        while let Some(ev) = ring.pop() {
+            out.push(match ev {
+                MarketEvent::Trade(t) => t.source_ts.0,
+                MarketEvent::Control(c) => c.source_ts.0,
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        out
+    }
+
+    fn up(data: datamancer_core::MarketDataState) -> datamancer_core::SubscriptionState {
+        datamancer_core::SubscriptionState::Up { data }
+    }
+
+    fn down() -> datamancer_core::SubscriptionState {
+        datamancer_core::SubscriptionState::Down {
+            cause: datamancer_core::DownCause::Provider(datamancer_core::DisconnectCause::Error),
+        }
+    }
+
+    /// Data held at the seam is delivered under the state it arrived under:
+    /// a later state comes after it.
+    #[test]
+    fn a_seam_ring_delivers_data_under_the_state_it_arrived_under() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Unknown)));
+        ring.push(trade(100));
+        ring.push(state(2, up(MarketDataState::Delayed)));
+        assert_eq!(popped(ring), vec![1, 100, 2]);
+    }
+
+    /// A `Down` after held data comes after it, never ahead.
+    #[test]
+    fn a_state_after_seam_data_comes_after_it() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Realtime)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        assert_eq!(popped(ring), vec![1, 100, 2]);
+    }
+
+    /// States with no data between them fold into the last, wherever they
+    /// stand, so the ring holds at most one state between two data events.
+    #[test]
+    fn seam_states_with_no_data_between_fold_into_the_last() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, down()));
+        ring.push(state(2, SubscriptionState::Pending));
+        ring.push(trade(100));
+        ring.push(state(3, down()));
+        ring.push(state(4, up(MarketDataState::Unknown)));
+        assert_eq!(popped(ring), vec![2, 100, 4]);
+    }
+
+    /// A state the ring evicts ahead of evicted data is owed, not lost: it
+    /// goes out ahead of every event still held, all of which came after it.
+    #[test]
+    fn an_evicted_seam_state_is_owed_not_lost() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(1);
+        ring.push(state(1, up(MarketDataState::Realtime)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        ring.push(trade(200));
+        assert_eq!(ring.lost(), 1, "print 100 went");
+        assert_eq!(popped(ring), vec![1, 2, 200]);
+    }
+
+    /// A state that arrives mid-flush, when the ring has given out its data
+    /// but still holds a state, folds into that state: it is never sent
+    /// ahead of the older one.
+    #[test]
+    fn a_state_arriving_mid_flush_folds_into_the_held_one() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, down()));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![2]);
+    }
+
+    /// A print after a state that arrived mid-flush goes out after that
+    /// state, never after the older one it replaced.
+    #[test]
+    fn a_print_after_a_mid_flush_state_goes_out_under_it() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, down()));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        ring.push(trade(300));
+        assert_eq!(popped(ring), vec![2, 300]);
+    }
+
+    /// A held `Ended` is never folded away mid-flush: a later state follows
+    /// it.
+    #[test]
+    fn a_held_end_mid_flush_is_followed_not_replaced() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, SubscriptionState::Ended));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![1, 2]);
+    }
+
+    fn popped_one(ring: &mut EventRing<MarketEvent>) -> Option<i64> {
+        ring.pop().map(|ev| match ev {
+            MarketEvent::Trade(t) => t.source_ts.0,
+            MarketEvent::Control(c) => c.source_ts.0,
+            other => panic!("unexpected {other:?}"),
+        })
+    }
+
+    /// A seam ring never folds an `Ended` into a later state: the data comes
+    /// first, then the end, then the later state.
+    #[test]
+    fn a_seam_ring_never_replaces_an_end() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, SubscriptionState::Ended));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![100, 1, 2]);
     }
 
     #[test]

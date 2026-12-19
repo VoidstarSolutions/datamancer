@@ -27,6 +27,7 @@
 //! controller runs upstream `unsubscribe` + `close` and exits, and the
 //! `Arc<AuthoritativeSession>` drop clears the registry slot.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -49,7 +50,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::session::{
     Caller, ClientSessionRegistry, Datamancer, EventStream, LiveSessionRegistry,
-    PersistenceOptions, SEAM_CONTROL_CAP, SessionCommand, default_buffer,
+    PersistenceOptions, SessionCommand, default_buffer,
 };
 
 // ---------------------------------------------------------------------------
@@ -788,19 +789,118 @@ impl Drop for ClientStats {
 // Fan-out (lives inside the authoritative controller)
 // ---------------------------------------------------------------------------
 
-/// A referrer's bounded channel plus what a full channel left owed to it. A
-/// dropped data event is folded into `pending` (a per-instrument span), and a
-/// dropped control other than a `Gap` is kept in `owed`. Both go out in `seq`
-/// order ahead of the next event once the channel has room.
+/// Subscription errors a referrer is owed at most, the newest kept.
+const OWED_ERROR_CAP: usize = 64;
+
+/// A subscription's owed states: its last `Ended` and its last other state.
+/// An end replaces an earlier owed end and drops the owed state, which came
+/// before it; a later state replaces only the owed state, never the end.
+/// The end goes out first, then the state. `E` is the event that carries a
+/// state: numbered ([`MarketEvent`]) once delivered, not yet numbered in a
+/// backfill's pending ring.
+pub(crate) struct OwedStates<E> {
+    ended: Option<E>,
+    state: Option<E>,
+}
+
+impl<E> Default for OwedStates<E> {
+    fn default() -> Self {
+        Self {
+            ended: None,
+            state: None,
+        }
+    }
+}
+
+impl<E> OwedStates<E> {
+    /// Owe `ev`, a state of the subscription, an `Ended` one when `ended`.
+    /// Returns how many owed states it replaced: the consumer will not be
+    /// told those.
+    pub(crate) fn owe(&mut self, ev: E, ended: bool) -> u64 {
+        if ended {
+            u64::from(self.state.take().is_some()) + u64::from(self.ended.replace(ev).is_some())
+        } else {
+            u64::from(self.state.replace(ev).is_some())
+        }
+    }
+
+    /// Forget the owed state, but not the end; whether there was one.
+    fn forget_state(&mut self) -> bool {
+        self.state.take().is_some()
+    }
+
+    /// The next owed state, in flush order.
+    fn next(&self) -> Option<&E> {
+        self.ended.as_ref().or(self.state.as_ref())
+    }
+
+    /// Take the next owed state, in flush order.
+    pub(crate) fn take(&mut self) -> Option<E> {
+        self.ended.take().or_else(|| self.state.take())
+    }
+
+    /// How many states are owed.
+    fn len(&self) -> usize {
+        usize::from(self.ended.is_some()) + usize::from(self.state.is_some())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ended.is_none() && self.state.is_none()
+    }
+}
+
+/// What one subscription is owed past a full channel or a detached ring: the
+/// `Gap` of the data it lost, its last `Ended` and its last other state. A
+/// state control can be lost; the state cannot. They go out in that order,
+/// ahead of the subscription's next event.
+#[derive(Default)]
+struct Owed {
+    gap: Option<PendingGap>,
+    states: OwedStates<MarketEvent>,
+}
+
+impl Owed {
+    /// Owe `ev`, which did not reach the consumer: a state is owed, data and a
+    /// `Gap` fold into the pending `Gap`, and any other control is not the
+    /// subscription's to be owed. Returns how many owed states it replaced.
+    fn owe(&mut self, ev: &MarketEvent) -> u64 {
+        if let Some((_, state)) = stream_state(ev) {
+            self.states
+                .owe(ev.clone(), state == SubscriptionState::Ended)
+        } else {
+            absorb_drop(&mut self.gap, ev);
+            0
+        }
+    }
+
+    /// How many events are owed.
+    fn len(&self) -> usize {
+        usize::from(self.gap.is_some()) + self.states.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.gap.is_none() && self.states.is_empty()
+    }
+
+    /// The owed events, in flush order.
+    fn into_events(self) -> impl Iterator<Item = MarketEvent> {
+        let Self { gap, mut states } = self;
+        gap.map(|gap| gap.to_event())
+            .into_iter()
+            .chain(std::iter::from_fn(move || states.take()))
+    }
+}
+
+/// A referrer's bounded channel plus what a full channel left owed to it:
+/// its subscription's [`Owed`], then the provider errors it missed, which go
+/// out ahead of its next event once the channel has room.
 struct Referrer {
     tx: mpsc::Sender<MarketEvent>,
-    pending: Option<PendingGap>,
-    /// Controls dropped on a full channel, in `seq` order: at most one per
-    /// kind (see [`supersedes`]), except subscription errors, of which the
-    /// newest [`SEAM_CONTROL_CAP`] are kept, as a backfill's pending ring
-    /// keeps its controls: an older one a referrer that has stopped reading
-    /// was owed is dropped and its slot stays empty (see [`Seq`]).
-    owed: Vec<MarketEvent>,
+    owed: Owed,
+    /// Provider errors dropped on a full channel, oldest first: a fan-out
+    /// error replaces its provider's older one, and of subscription errors,
+    /// which have no copy elsewhere, the newest [`OWED_ERROR_CAP`] are kept.
+    errors: Vec<MarketEvent>,
     /// This referrer does not pace a replay.
     unpaced: bool,
     /// The replay's current wait is on this referrer.
@@ -824,8 +924,8 @@ impl Referrer {
     fn new(tx: mpsc::Sender<MarketEvent>) -> Self {
         Self {
             tx,
-            pending: None,
-            owed: Vec::new(),
+            owed: Owed::default(),
+            errors: Vec::new(),
             unpaced: false,
             blocking: false,
             stalled: Duration::ZERO,
@@ -836,65 +936,59 @@ impl Referrer {
         }
     }
 
-    /// Whether a `Gap` or a control is owed to it.
+    /// Whether anything is owed to it.
     fn owes(&self) -> bool {
-        self.pending.is_some() || !self.owed.is_empty()
+        !self.owed.is_empty() || !self.errors.is_empty()
     }
 
-    /// Slots the next event takes: its own, and one for each `Gap` and control
-    /// still owed.
+    /// Slots the next event takes: its own, and one for each event still
+    /// owed.
     fn slots_needed(&self) -> usize {
-        1 + usize::from(self.pending.is_some()) + self.owed.len()
+        1 + self.owed.len() + self.errors.len()
     }
 
-    /// Record `ev`, which the full channel refused: data and `Gap`s fold into
-    /// the pending `Gap`; another control replaces an owed one it supersedes.
+    /// Record `ev`, which the full channel refused: a provider error is kept
+    /// among the owed errors, anything else is owed to the subscription (see
+    /// [`Owed::owe`]).
     fn owe(&mut self, ev: &MarketEvent) {
-        if let MarketEvent::Control(control) = ev
-            && !matches!(control.kind, ControlKind::Gap { .. })
+        let MarketEvent::Control(Control {
+            kind: ControlKind::ProviderError {
+                provider, origin, ..
+            },
+            ..
+        }) = ev
+        else {
+            self.owed.owe(ev);
+            return;
+        };
+        if let ErrorOrigin::Fanout(_) = origin {
+            self.errors
+                .retain(|owed| fanout(owed).is_none_or(|(owed, _)| owed != provider));
+        }
+        self.errors.push(ev.clone());
+        if self.errors.iter().filter(|ev| fanout(ev).is_none()).count() > OWED_ERROR_CAP
+            && let Some(oldest) = self.errors.iter().position(|ev| fanout(ev).is_none())
         {
-            self.owed.retain(|owed| match owed {
-                MarketEvent::Control(older) => !supersedes(&control.kind, &older.kind),
-                _ => true,
-            });
-            self.owed.push(ev.clone());
-            if self
-                .owed
-                .iter()
-                .filter(|ev| is_subscription_error(ev))
-                .count()
-                > SEAM_CONTROL_CAP
-                && let Some(oldest) = self.owed.iter().position(is_subscription_error)
-            {
-                self.owed.remove(oldest);
-            }
-        } else {
-            absorb_drop(&mut self.pending, ev);
+            self.errors.remove(oldest);
         }
     }
 
-    /// Send what is owed, in `seq` order, until nothing is or the channel
-    /// refuses.
+    /// Send what is owed, the pending `Gap`, then the last `Ended`, then the
+    /// last state, then the errors, until nothing is or the channel refuses.
     fn send_owed(&mut self) -> std::result::Result<(), Refused> {
-        loop {
-            match (&self.pending, self.owed.first()) {
-                (None, None) => return Ok(()),
-                (Some(gap), control)
-                    if control
-                        .and_then(MarketEvent::seq)
-                        .is_none_or(|seq| gap.first_seq <= seq) =>
-                {
-                    self.tx.try_send(gap.to_event()).map_err(Refused::from)?;
-                    self.pending = None;
-                }
-                _ => {
-                    self.tx
-                        .try_send(self.owed[0].clone())
-                        .map_err(Refused::from)?;
-                    self.owed.remove(0);
-                }
-            }
+        if let Some(gap) = &self.owed.gap {
+            self.tx.try_send(gap.to_event()).map_err(Refused::from)?;
+            self.owed.gap = None;
         }
+        while let Some(state) = self.owed.states.next() {
+            self.tx.try_send(state.clone()).map_err(Refused::from)?;
+            self.owed.states.take();
+        }
+        while let Some(error) = self.errors.first() {
+            self.tx.try_send(error.clone()).map_err(Refused::from)?;
+            self.errors.remove(0);
+        }
+        Ok(())
     }
 
     /// Whether its channel is short of the slots the next event takes.
@@ -985,50 +1079,6 @@ impl From<mpsc::error::TrySendError<MarketEvent>> for Refused {
     }
 }
 
-/// Whether `newer` replaces `older` as an owed control: a subscription's
-/// `Stream` state replaces its older one, and a fan-out `ProviderError` the
-/// provider's last fan-out error. A subscription error is never replaced, and
-/// never replaces one: it has no copy elsewhere (only the oldest past
-/// [`SEAM_CONTROL_CAP`] owed goes, see [`Referrer::owe`]).
-fn supersedes(newer: &ControlKind, older: &ControlKind) -> bool {
-    match (newer, older) {
-        (
-            ControlKind::ProviderError {
-                provider: a,
-                origin: ErrorOrigin::Fanout(_),
-                ..
-            },
-            ControlKind::ProviderError {
-                provider: b,
-                origin: ErrorOrigin::Fanout(_),
-                ..
-            },
-        ) => a == b,
-        (
-            ControlKind::Stream {
-                subscription: a, ..
-            },
-            ControlKind::Stream {
-                subscription: b, ..
-            },
-        ) => a == b,
-        (ControlKind::SessionClosing, ControlKind::SessionClosing) => true,
-        _ => false,
-    }
-}
-
-/// Whether `ev` is a subscription error, the one owed control of which a
-/// referrer may be owed more than one.
-fn is_subscription_error(ev: &MarketEvent) -> bool {
-    matches!(
-        ev,
-        MarketEvent::Control(c) if matches!(
-            c.kind,
-            ControlKind::ProviderError { origin: ErrorOrigin::Subscription, .. }
-        )
-    )
-}
-
 /// Fold a dropped event into a referrer's pending gap (starting one if needed).
 /// A drop with no per-instrument identity is not recorded here.
 fn absorb_drop(pending: &mut Option<PendingGap>, ev: &MarketEvent) {
@@ -1051,9 +1101,11 @@ fn absorb_drop(pending: &mut Option<PendingGap>, ev: &MarketEvent) {
 /// referrer. The controller **`try_send`s** so a slow/wedged referrer never
 /// stalls the provider, and its co-subscribers only within the rules below. A
 /// referrer that closes its channel is removed. A referrer whose bounded channel
-/// is full has a dropped data event folded into a pending per-instrument `Gap`,
-/// and a dropped control kept until a newer one of its kind replaces it. Both
-/// reach it in `seq` order and ahead of its next event: in the live phase as
+/// is full is owed what it missed ([`Owed`]): a dropped data event folds
+/// into a pending `Gap`, and a dropped state is kept until a newer one
+/// replaces it, though never an `Ended`; a dropped provider error is kept
+/// as before (see [`Referrer::owe`]).
+/// What is owed reaches it ahead of its next event: in the live phase as
 /// soon as its channel has room, during a replay ahead of the next replayed
 /// event.
 ///
@@ -1140,8 +1192,11 @@ impl FanOut {
             }
             if referrer.state_changes != self.state_changes
                 && let Some(state) = &self.state
+                && let Err(mpsc::error::TrySendError::Full(state)) =
+                    referrer.tx.try_send(state.clone())
             {
-                let _ = referrer.tx.try_send(state.clone());
+                referrer.owe(&state);
+                self.owing = true;
             }
         }
     }
@@ -1297,6 +1352,14 @@ impl FanOut {
         self.subscribers.len()
     }
 
+    /// The subscription's current state: the last one fanned out.
+    pub(crate) fn current_state(&self) -> Option<SubscriptionState> {
+        self.state
+            .as_ref()
+            .and_then(stream_state)
+            .map(|(_, state)| state)
+    }
+
     /// Deliver one fully-stamped event to every referrer, holding a `Stream`
     /// control as the subscription's current state (see [`Self::state`]).
     /// Removes any referrer whose channel has closed.
@@ -1360,10 +1423,12 @@ impl FanOut {
 
 /// One affected subscription's eviction record on flush: `(first_evicted_seq,
 /// subscription, span)`.
+#[cfg(test)]
 type SubscriptionGap = (Seq, SubscriptionRef, Option<GapSpan>);
 
 /// The drained contents of a [`ClientRing`]: per-subscription gaps and the
 /// surviving events.
+#[cfg(test)]
 type RingParts = (Vec<SubscriptionGap>, VecDeque<MarketEvent>);
 
 /// The provider and fan-out of `ev`, if it is a fan-out provider error.
@@ -1397,12 +1462,6 @@ fn stream_state(ev: &MarketEvent) -> Option<(&SubscriptionRef, SubscriptionState
     }
 }
 
-/// One subscription's eviction accounting inside a [`ClientRing`].
-struct DroppedSpan {
-    span: Option<GapSpan>,
-    first_seq: Seq,
-}
-
 /// What a [`ClientRing::push`] evicted.
 pub(crate) struct Evicted {
     /// The evicted event.
@@ -1416,31 +1475,30 @@ pub(crate) struct Evicted {
 /// Bounded per-client FIFO with **per-subscription** loss accounting.
 ///
 /// A single per-client ring backs the multiplexed stream, but overflow must not
-/// conflate losses across subscriptions: each evicted data event (or evicted
-/// `Control::Gap`) extends *its subscription's* span and records the
-/// first-evicted `seq` (the hole start). Flush emits one `Control::Gap` per
-/// affected subscription in first-evicted-`seq` order, then replays survivors
-/// in arrival order — neither is renumbered (events are already
-/// source-stamped).
+/// conflate losses across subscriptions: what it evicts is owed to its own
+/// subscription ([`Owed`]). Evicted data, or an evicted `Control::Gap`,
+/// extends the subscription's pending `Gap`, which records the first-evicted
+/// `seq` (the hole start). An evicted `Stream` state is not lost: the ring
+/// keeps the subscription's last `Ended` and its last other state. Other
+/// evicted controls are gone.
 ///
-/// An evicted `Stream` state is not lost: the ring keeps the last one per
-/// subscription and hands it over on flush with its original `seq`, ordered
-/// by `seq` among the `Gap`s and ahead of the survivors, so within one
-/// subscription its `seq` still rises. A kept state is forgotten once the
-/// `Ended` state that ended its subscription has reached the ring, whether
-/// the ring evicts it or still holds it at the flush: a later subscription
-/// of the pair starts its `seq` over. An evicted `Ended` is itself kept, in
-/// a slot of its own, so the consumer is always told a subscription ended:
-/// no later state replaces it, and a later subscription's kept state comes
-/// after it. Other evicted controls are gone.
+/// On flush each subscription is handed what it is owed, its `Gap`, then its
+/// `Ended`, then its state, the subscriptions in the order they were first
+/// owed; then the survivors follow in arrival order. Nothing is renumbered
+/// (events are already source-stamped).
+///
+/// A kept state is forgotten once the `Ended` state that ended its
+/// subscription has reached the ring, whether the ring evicts it or still
+/// holds it at the flush: a later subscription of the pair starts its `seq`
+/// over, and the ended one's state must not open it. A kept end is always
+/// handed over, and a later subscription's kept state comes after it.
 pub(crate) struct ClientRing {
     capacity: usize,
     buf: VecDeque<MarketEvent>,
-    dropped: HashMap<SubscriptionRef, DroppedSpan>,
-    /// The last evicted `Stream` state of each subscription, but `Ended`.
-    states: HashMap<SubscriptionRef, MarketEvent>,
-    /// The last evicted `Ended` of each subscription.
-    ends: HashMap<SubscriptionRef, MarketEvent>,
+    /// What each subscription is owed by the ring's evictions.
+    owed: HashMap<SubscriptionRef, Owed>,
+    /// The subscriptions in `owed`, in the order they were first owed.
+    order: Vec<SubscriptionRef>,
 }
 
 impl ClientRing {
@@ -1448,9 +1506,8 @@ impl ClientRing {
         Self {
             capacity: capacity.max(1),
             buf: VecDeque::new(),
-            dropped: HashMap::new(),
-            states: HashMap::new(),
-            ends: HashMap::new(),
+            owed: HashMap::new(),
+            order: Vec::new(),
         }
     }
 
@@ -1469,21 +1526,6 @@ impl ClientRing {
         evicted
     }
 
-    /// Forget a subscription's kept state when `ev` is the `Ended` state
-    /// that ended it. The ring evicts in arrival order, so whatever it kept
-    /// for the subscription came before that end, and a later subscription
-    /// of the pair is a new session whose `seq` starts over: the ended one's
-    /// state must not open its stream. Returns whether a state was
-    /// forgotten: the flush will not deliver it, so the client has missed it.
-    fn end_kept_state(&mut self, ev: &MarketEvent) -> bool {
-        match stream_state(ev) {
-            Some((subscription, SubscriptionState::Ended)) => {
-                self.states.remove(subscription).is_some()
-            }
-            _ => false,
-        }
-    }
-
     /// Remove the buffered copy of fan-out `id` from `provider`, if any.
     fn remove_fanout(&mut self, provider: &ProviderId, id: FanoutId) -> bool {
         let found = self
@@ -1498,107 +1540,85 @@ impl ClientRing {
         self.buf.len()
     }
 
-    /// Extend the dropped span for the evicted event's subscription. Data
-    /// events count as `[ts, ts+1)`; an evicted `Control::Gap` contributes
-    /// its embedded span. An evicted `Stream` state other than `Ended`
-    /// replaces its subscription's kept one: the ring evicts in arrival
-    /// order, so it is the subscription's latest. An evicted `Ended` is kept
-    /// apart, replacing only an earlier kept end. Other controls are skipped
-    /// — they carry no market-data span.
+    /// Owe the evicted event to its subscription (see [`Owed::owe`]).
     ///
     /// Returns how many events the client has missed by this eviction. A
     /// state that is the first its subscription keeps counts none, since the
     /// flush still delivers it; one that replaces a kept one counts the
-    /// older. Any other event counts itself, and a kept state it made the
-    /// ring forget.
+    /// older, and an end also counts the kept state it made the ring forget.
+    /// Any other event counts itself.
     fn note_drop(&mut self, ev: &MarketEvent) -> u64 {
-        let forgotten = self.end_kept_state(ev);
-        u64::from(forgotten) + u64::from(self.note_evicted(ev))
-    }
-
-    /// [`Self::note_drop`] for the evicted event itself: whether the client
-    /// has missed it, or the kept state it replaced.
-    fn note_evicted(&mut self, ev: &MarketEvent) -> bool {
-        if let Some((subscription, state)) = stream_state(ev) {
-            let kept = if state == SubscriptionState::Ended {
-                &mut self.ends
-            } else {
-                &mut self.states
-            };
-            return kept.insert(subscription.clone(), ev.clone()).is_some();
-        }
-        let Some((subscription, span, seq)) = gap_coords(ev) else {
-            return true;
+        let Some(subscription) = owed_to(ev) else {
+            return 1;
         };
-        match self.dropped.get_mut(&subscription) {
-            Some(existing) => widen(&mut existing.span, span),
-            None => {
-                self.dropped.insert(
-                    subscription,
-                    DroppedSpan {
-                        span,
-                        first_seq: seq,
-                    },
-                );
+        let owed = match self.owed.entry(subscription) {
+            Entry::Occupied(owed) => owed.into_mut(),
+            Entry::Vacant(vacant) => {
+                self.order.push(vacant.key().clone());
+                vacant.insert(Owed::default())
             }
+        };
+        let replaced = owed.owe(ev);
+        if stream_state(ev).is_some() {
+            replaced
+        } else {
+            1
         }
-        true
     }
 
-    /// What the ring hands a re-attaching consumer: one `Gap` per affected
-    /// subscription and each subscription's last evicted `Stream` state, in
-    /// `seq` order, then the survivors in arrival order. Within one
-    /// subscription of a pair everything evicted came before every survivor,
-    /// so the pair's `seq` rises. A `Gap` outlives a subscription that ended
-    /// while the client was detached, so a pair subscribed again in that time
-    /// can be handed the earlier subscription's `Gap` among the later one's
-    /// events.
+    /// What the ring hands a re-attaching consumer: what each subscription
+    /// is owed, in flush order, then the survivors in arrival order. A `Gap`
+    /// outlives a subscription that ended while the client was detached, so
+    /// a pair subscribed again in that time can be handed the earlier
+    /// subscription's `Gap` among the later one's events.
     ///
     /// A kept state whose subscription ended in a survivor is not handed
     /// over: the ring evicts in arrival order, so that state came before the
-    /// end. A kept end is always handed over; a kept state of the same pair
-    /// beside it came after the end, from a later subscription whose `seq`
-    /// starts over, so it follows everything else kept. Returns, beside the
-    /// events, how many forgotten states the client has missed.
+    /// end. Returns, beside the events, how many forgotten states the client
+    /// has missed.
     fn drain(mut self) -> (VecDeque<MarketEvent>, u64) {
-        let buf = std::mem::take(&mut self.buf);
-        let forgotten = buf
-            .iter()
-            .map(|ev| u64::from(self.end_kept_state(ev)))
-            .sum();
-        self.buf = buf;
-        let ends = std::mem::take(&mut self.ends);
-        let states: Vec<_> = self
-            .states
-            .drain()
-            .map(|(subscription, kept)| (ends.contains_key(&subscription), kept))
-            .collect();
-        let (gaps, events) = self.into_parts();
-        let mut drained: Vec<_> = gaps
-            .into_iter()
-            .map(|(first_seq, subscription, span)| {
-                (false, gap_event(first_seq, subscription, span))
-            })
-            .collect();
-        drained.extend(ends.into_values().map(|end| (false, end)));
-        drained.extend(states);
-        drained.sort_by_key(|(later, ev)| (*later, ev.seq()));
-        let drained: Vec<_> = drained.into_iter().map(|(_, ev)| ev).collect();
-        let mut drained = VecDeque::from(drained);
-        drained.extend(events);
+        let mut forgotten = 0;
+        for ev in &self.buf {
+            if let Some((subscription, SubscriptionState::Ended)) = stream_state(ev)
+                && let Some(owed) = self.owed.get_mut(subscription)
+            {
+                forgotten += u64::from(owed.states.forget_state());
+            }
+        }
+        let mut drained = VecDeque::new();
+        for subscription in &self.order {
+            if let Some(owed) = self.owed.remove(subscription) {
+                drained.extend(owed.into_events());
+            }
+        }
+        drained.extend(self.buf);
         (drained, forgotten)
     }
 
     /// `(gaps, events)`. Gaps are `(first_seq, subscription, span)` sorted by
     /// first-evicted `seq`; events are the survivors in arrival order.
+    #[cfg(test)]
     fn into_parts(self) -> RingParts {
         let mut gaps: Vec<SubscriptionGap> = self
-            .dropped
-            .into_iter()
-            .map(|(subscription, d)| (d.first_seq, subscription, d.span))
+            .owed
+            .into_values()
+            .filter_map(|owed| owed.gap)
+            .map(|gap| (gap.first_seq, gap.subscription, gap.span))
             .collect();
         gaps.sort_by_key(|(seq, _, _)| seq.0);
         (gaps, self.buf)
+    }
+}
+
+/// The subscription an evicted event is owed to: a state's, a `Gap`'s or a
+/// data event's. `None` for another control, which is not owed.
+fn owed_to(ev: &MarketEvent) -> Option<SubscriptionRef> {
+    match ev {
+        MarketEvent::Control(Control {
+            kind: ControlKind::Stream { subscription, .. } | ControlKind::Gap { subscription, .. },
+            ..
+        }) => Some(subscription.clone()),
+        _ => data_subscription(ev),
     }
 }
 
@@ -1632,9 +1652,9 @@ enum SubMsg {
 /// kept: at most `cap` of them, the oldest forgotten first.
 ///
 /// The window is wide, not exact. A copy can wait in a backfill's pending
-/// ring ([`SEAM_CONTROL_CAP`] controls), then in its referrer's channel
-/// ([`default_buffer`] events), then in the detached ring (`ring_capacity`),
-/// and `cap` is their sum. While it waits the client's other subscriptions
+/// ring (`ring_capacity` events, the resume buffer's size), then in its
+/// referrer's channel ([`default_buffer`] events), then in the detached ring
+/// (`ring_capacity`), and `cap` is their sum. While it waits the client's other subscriptions
 /// go on delivering newer fan-outs, with no bound on how many: a copy that
 /// arrives after `cap` newer ones from its provider is no longer recognised
 /// and is delivered again.
@@ -1651,8 +1671,8 @@ impl DeliveredFanouts {
             ids: HashSet::new(),
             order: VecDeque::new(),
             cap: ring_capacity
+                .saturating_mul(2)
                 .saturating_add(default_buffer())
-                .saturating_add(SEAM_CONTROL_CAP)
                 .saturating_add(1),
         }
     }
@@ -2868,7 +2888,7 @@ mod client_ring_tests {
 
     /// A detached ring that overflows on a busy subscription evicts its
     /// state, which came first; the flush still hands over the last state,
-    /// in `seq` order with the `Gap`, ahead of the survivors.
+    /// after the `Gap` and ahead of the survivors.
     #[test]
     fn an_overflowing_ring_keeps_a_subscriptions_last_state() {
         let mut ring = ClientRing::new(2);
@@ -2879,8 +2899,8 @@ mod client_ring_tests {
         assert_eq!(
             drained(ring),
             [
-                (0, "state AAPL Trade Up { data: Delayed }".to_string()),
                 (1, "gap AAPL".to_string()),
+                (0, "state AAPL Trade Up { data: Delayed }".to_string()),
                 (3, "data".to_string()),
                 (4, "data".to_string()),
             ]
@@ -2915,9 +2935,8 @@ mod client_ring_tests {
     }
 
     /// Of two evicted states of one subscription the later is kept, each
-    /// subscription keeps its own, and an evicted state that came after
-    /// evicted data follows the `Gap`, so each subscription's `seq` still
-    /// rises.
+    /// subscription keeps its own, and each is handed over in the order its
+    /// subscription was first owed, its `Gap` before its state.
     #[test]
     fn a_ring_keeps_the_last_state_of_each_subscription() {
         let mut ring = ClientRing::new(1);
@@ -2934,9 +2953,9 @@ mod client_ring_tests {
         assert_eq!(
             drained(ring),
             [
-                (0, "state AAPL Quote Up { data: Delayed }".to_string()),
                 (1, "gap AAPL".to_string()),
                 (2, "state AAPL Trade Up { data: Realtime }".to_string()),
+                (0, "state AAPL Quote Up { data: Delayed }".to_string()),
                 (3, "data".to_string()),
             ]
         );
@@ -3142,7 +3161,7 @@ mod fanout_tests {
 
     use futures::FutureExt as _;
 
-    use super::{FanOut, SEAM_CONTROL_CAP, SubscriberId};
+    use super::{FanOut, OWED_ERROR_CAP, SubscriberId};
     use datamancer_core::{
         ControlKind, DisconnectCause, DownCause, EventKind, Instrument, MarketDataState,
         MarketEvent, Price, ProviderId, Seq, SubscriptionRef, SubscriptionState, Timestamp, Trade,
@@ -3376,8 +3395,50 @@ mod fanout_tests {
         );
     }
 
+    /// A consumer whose channel is full while its subscription goes `Down`
+    /// then `Up` is told, once it drains, the last state: a state control
+    /// can be lost, the state cannot.
     #[test]
-    fn owed_controls_and_a_gap_come_in_seq_order() {
+    fn a_full_consumer_is_told_the_last_state_when_it_drains() {
+        let (mut fanout, mut rx) = full_referrer(2);
+        fanout.fanout(&down(2));
+        fanout.fanout(&up(3, MarketDataState::Realtime));
+        assert_eq!(
+            drain_then(&mut fanout, &mut rx, &trade(4, 4)),
+            [(3, "realtime"), (4, "data")]
+        );
+    }
+
+    /// An owed `Ended` is never replaced by a later state: both are owed,
+    /// the end first.
+    #[test]
+    fn an_owed_end_is_never_replaced_by_a_later_state() {
+        let (mut fanout, mut rx) = full_referrer(3);
+        fanout.fanout(&ended(2));
+        fanout.fanout(&pending(3));
+        assert_eq!(
+            drain_then(&mut fanout, &mut rx, &trade(4, 4)),
+            [(2, "ended"), (3, "pending"), (4, "data")]
+        );
+    }
+
+    /// What a subscription is owed goes out in one order: the pending `Gap`,
+    /// the last `Ended`, the last state, then the next event.
+    #[test]
+    fn owed_goes_out_gap_then_end_then_state_then_the_next_event() {
+        let (mut fanout, mut rx) = full_referrer(4);
+        fanout.fanout(&up(2, MarketDataState::Delayed));
+        fanout.fanout(&ended(3));
+        fanout.fanout(&pending(4));
+        fanout.fanout(&trade(5, 5));
+        assert_eq!(
+            drain_then(&mut fanout, &mut rx, &trade(6, 6)),
+            [(5, "gap"), (3, "ended"), (4, "pending"), (6, "data")]
+        );
+    }
+
+    #[test]
+    fn an_owed_gap_comes_before_an_owed_state() {
         let (mut fanout, mut rx) = full_referrer(4);
         fanout.fanout(&trade(2, 2));
         fanout.fanout(&down(3));
@@ -3387,12 +3448,11 @@ mod fanout_tests {
             [(2, "gap"), (3, "down"), (5, "data")]
         );
         let (mut fanout, mut rx) = full_referrer(4);
-        fanout.fanout(&provider_error(2));
+        fanout.fanout(&down(2));
         fanout.fanout(&trade(3, 3));
-        fanout.fanout(&down(4));
         assert_eq!(
             drain_then(&mut fanout, &mut rx, &trade(5, 5)),
-            [(2, "error"), (3, "gap"), (4, "down"), (5, "data")]
+            [(3, "gap"), (2, "down"), (5, "data")]
         );
     }
 
@@ -3403,6 +3463,8 @@ mod fanout_tests {
         )
     }
 
+    /// Owed errors come after the owed state, and a fan-out error replaces
+    /// its provider's older one.
     #[test]
     fn an_owed_error_leaves_the_owed_state() {
         let (mut fanout, mut rx) = full_referrer(4);
@@ -3417,7 +3479,7 @@ mod fanout_tests {
     }
 
     /// A referrer that has stopped reading is owed the newest
-    /// [`SEAM_CONTROL_CAP`] subscription errors, and the state beside them.
+    /// [`OWED_ERROR_CAP`] subscription errors, and the state beside them.
     #[test]
     fn a_stalled_referrer_is_owed_only_the_newest_subscription_errors() {
         let (mut fanout, _rx) = full_referrer(2);
@@ -3428,15 +3490,19 @@ mod fanout_tests {
                 ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "fetch failed"),
             ));
         }
-        let owed: Vec<u64> = fanout.subscribers[&SubscriberId(1)]
-            .owed
+        let referrer = &fanout.subscribers[&SubscriberId(1)];
+        let errors: Vec<u64> = referrer
+            .errors
             .iter()
             .map(|ev| ev.seq().unwrap().0)
             .collect();
-        let newest = (203 - SEAM_CONTROL_CAP as u64)..=202;
-        assert_eq!(owed.len(), 1 + SEAM_CONTROL_CAP);
-        assert_eq!(owed[0], 2, "the state stays owed");
-        assert!(owed[1..].iter().copied().eq(newest), "{owed:?}");
+        let newest = (203 - OWED_ERROR_CAP as u64)..=202;
+        assert_eq!(
+            referrer.owed.states.next().and_then(MarketEvent::seq),
+            Some(Seq(2)),
+            "the state stays owed"
+        );
+        assert!(errors.iter().copied().eq(newest), "{errors:?}");
     }
 
     #[test]
@@ -3444,13 +3510,14 @@ mod fanout_tests {
         let (mut fanout, mut rx) = full_referrer(1);
         fanout.fanout(&trade(2, 2));
         fanout.fanout(&down(3));
-        // Room for the Gap only: the control and the event stay owed.
+        // Room for the Gap only: the state stays owed, and the event folds
+        // into a new Gap, which goes first at the next room.
         assert_eq!(drain_then(&mut fanout, &mut rx, &trade(4, 4)), [(2, "gap")]);
-        assert_eq!(
-            drain_then(&mut fanout, &mut rx, &trade(5, 5)),
-            [(3, "down")]
-        );
-        assert_eq!(drain_then(&mut fanout, &mut rx, &trade(6, 6)), [(4, "gap")]);
+        while rx.try_recv().is_ok() {}
+        fanout.flush_owed();
+        assert_eq!(received(&mut rx), [(4, "gap")]);
+        fanout.flush_owed();
+        assert_eq!(received(&mut rx), [(3, "down")]);
     }
 
     #[tokio::test]

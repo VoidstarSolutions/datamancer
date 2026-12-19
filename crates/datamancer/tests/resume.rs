@@ -320,10 +320,10 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
     // opening state takes seq 0, the state the first print brought up seq 1,
     // and the ten events seq 2..11 at push; the states and seq 2..7 (source
     // 100..600) are evicted, leaving a real seq hole. On re-attach the
-    // subscription's state the ring kept comes first, then the eviction Gap
-    // at the first-evicted print's slot (seq 2) covering exactly the evicted
-    // span [100, 601), then the four survivors keep their push-time seq 8..11
-    // (the hole seq 3..7 is never re-delivered).
+    // eviction Gap comes first, at the first-evicted print's slot (seq 2)
+    // covering exactly the evicted span [100, 601), then the subscription's
+    // state the ring kept, then the four survivors keep their push-time seq
+    // 8..11 (the hole seq 3..7 is never re-delivered).
     let mut stream = session.take_events().await.unwrap();
     let mut seen = Vec::new();
     let mut survivors = Vec::new();
@@ -347,19 +347,19 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
         told,
         vec![
             (
-                1,
-                ControlKind::Stream {
+                2,
+                ControlKind::Gap {
                     subscription: aapl.clone(),
-                    state: datamancer::SubscriptionState::Up {
-                        data: datamancer::MarketDataState::Unknown
-                    },
+                    span: Some(GapSpan::new(Timestamp(100), Timestamp(601))),
                 }
             ),
             (
-                2,
-                ControlKind::Gap {
+                1,
+                ControlKind::Stream {
                     subscription: aapl,
-                    span: Some(GapSpan::new(Timestamp(100), Timestamp(601))),
+                    state: datamancer::SubscriptionState::Up {
+                        data: datamancer::MarketDataState::Unknown
+                    },
                 }
             ),
         ]

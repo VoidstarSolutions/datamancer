@@ -104,10 +104,15 @@ These are load-bearing design rules — violating them breaks downstream consume
     stamped at the seam (a backfill's pending ring, whose flush skips the
     evicted slots), so an overflow is a real `seq` hole, surfaced in-band as
     `Control::Gap` at the evicted span; the delivered stream is contiguous only
-    while no data is lost. The pending ring evicts data and `Gap`s only: the
-    provider's other controls stay (past 64 of them, the oldest goes, never
-    a pair's latest subscription state) and an
-    evicted control leaves no hole. A late joiner has lost nothing:
+    while no data is lost. The pending ring holds each subscription state
+    where it arrived, so its data goes out under the state it arrived under;
+    states with no data between them fold into the last unless either is
+    `Ended` (then the new one follows), a state that arrives with no data
+    and no state held is owed and sent first, a state is never
+    evicted (one ahead of evicted data is owed and sent after the loss's
+    `Gap`), and a state equal to the one already sent is not sent again. It
+    evicts everything else oldest first, and an evicted control leaves no
+    hole. A late joiner has lost nothing:
     `Subscribed` says what its stream carries. The tap log persists this
     source `seq` verbatim (it no longer mints its own), so tap-log replay
     reproduces the delivered stream's `seq`. `Seq::SYNTHETIC = Seq(u64::MAX)`

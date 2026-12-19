@@ -5341,12 +5341,32 @@ async fn an_evicted_end_reaches_a_reattaching_client() {
             .await;
         ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
             .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // AAPL's session has sent its end (seq 2, after the opening state
+        // and the acknowledged one), and the ring is full.
+        wait_until(|| {
+            let snap = dm.snapshot_live();
+            let aapl_ended = snap
+                .authoritative_sessions
+                .iter()
+                .filter(|s| s.instrument == inst("AAPL"))
+                .all(|s| s.seq_position >= Some(Seq(2)));
+            aapl_ended && snap.client_sessions[0].resume_buffer.occupancy == 2
+        })
+        .await;
         // Later events of another subscription evict AAPL's end.
         for ts in [100, 200, 300, 400] {
             ctrl.push("MSFT", trade("MSFT", ts)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Every event has reached the ring: of the nine, the two last prints
+        // stay, and it has missed five (AAPL's acknowledged state and the one
+        // its end replaced, MSFT's opening state, and prints 100 and 200);
+        // what it keeps is each subscription's last state and AAPL's end.
+        wait_until(|| {
+            let snap = dm.snapshot_live();
+            let ring = &snap.client_sessions[0].resume_buffer;
+            ring.occupancy == 2 && ring.dropped_events == 5
+        })
+        .await;
         if unsubscribe {
             let _ = client.unsubscribe(inst("AAPL"), EventKind::Trade).await;
         }
@@ -5369,4 +5389,174 @@ async fn an_evicted_end_reaches_a_reattaching_client() {
         );
         let _ = client.close().await;
     }
+}
+
+/// Wait until AAPL trades' session holds a connection phase `reached`
+/// matches: the session has taken in the event that moved it there, and
+/// every one sent before it.
+async fn connection_reaches(
+    dm: &Datamancer,
+    reached: impl Fn(&datamancer::StreamConnection) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = dm.snapshot().await.unwrap();
+        if snap
+            .authoritative_sessions
+            .iter()
+            .any(|a| a.instrument == inst("AAPL") && reached(&a.connection))
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the connection never reached the phase"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A backfilling subscriber whose history is held at `gate`, with the
+/// history fetch gated so live arrivals wait at the seam.
+async fn gated_backfill(
+    history: Vec<ProviderData>,
+) -> (
+    Datamancer,
+    Ctrl,
+    Arc<tokio::sync::Notify>,
+    datamancer::ClientSession,
+    datamancer::EventStream,
+) {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    ctrl.set_history(history).await;
+    ctrl.gate_history(gate.clone()).await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let stream = client.take_events().await.unwrap();
+    (dm, ctrl, gate, client, stream)
+}
+
+/// A reconnect while the backfill holds live arrivals at the seam leaves the
+/// subscription in the state its consumer was already told: the seam sends
+/// no state equal to the one delivered, so each state is still sent on
+/// change only.
+#[tokio::test]
+async fn a_reconnect_during_a_backfill_repeats_no_delivered_state() {
+    let (dm, ctrl, gate, client, mut stream) = gated_backfill(vec![trade("AAPL", 1)]).await;
+    ctrl.send("AAPL", disconnected()).await;
+    ctrl.send("AAPL", ProviderEvent::Connected).await;
+    connection_reaches(&dm, |connection| {
+        matches!(connection, datamancer::StreamConnection::Up { .. })
+    })
+    .await;
+    gate.notify_one();
+    // A provider's gap changes no state, and is held at the seam behind
+    // whatever the reconnect left there: once it is read, every state the
+    // reconnect could send has been.
+    let span = datamancer::GapSpan::new(Timestamp(900), Timestamp(901));
+    ctrl.send("AAPL", ProviderEvent::Gap { span: span.clone() })
+        .await;
+    let mut states = Vec::new();
+    let mut history = false;
+    loop {
+        let ev = next_ev(&mut stream).await;
+        if let Some((_, state)) = stream_state(&ev) {
+            states.push(state);
+        }
+        history |= matches!(&ev, MarketEvent::Trade(t) if t.source_ts.0 == 1);
+        if let MarketEvent::Control(datamancer::Control {
+            kind: ControlKind::Gap {
+                span: Some(got), ..
+            },
+            ..
+        }) = &ev
+            && *got == span
+        {
+            break;
+        }
+    }
+    assert!(history, "the history never arrived");
+    assert_eq!(
+        states,
+        vec![SubscriptionState::Pending],
+        "a state equal to the delivered one was sent again"
+    );
+    let _ = client.close().await;
+}
+
+/// Live data held at the seam is delivered under the state it arrived
+/// under: the `Up` its arrival brought comes before it, and a later state
+/// after it.
+#[tokio::test]
+async fn seam_data_comes_after_the_up_its_arrival_brought() {
+    let (dm, ctrl, gate, client, mut stream) = gated_backfill(vec![trade("AAPL", 1)]).await;
+    ctrl.push("AAPL", trade("AAPL", 500)).await;
+    ctrl.send(
+        "AAPL",
+        ProviderEvent::DataState {
+            state: MarketDataState::Delayed,
+        },
+    )
+    .await;
+    ctrl.send("AAPL", disconnected()).await;
+    // The disconnect is the last event sent: once the session holds the
+    // connection down, it has taken every one of them in.
+    connection_reaches(&dm, |connection| {
+        matches!(connection, datamancer::StreamConnection::Down { .. })
+    })
+    .await;
+    gate.notify_one();
+    assert_eq!(
+        seam_states_around(&mut stream, 500).await,
+        (
+            vec![
+                SubscriptionState::Pending,
+                SubscriptionState::Up {
+                    data: MarketDataState::Unknown
+                }
+            ],
+            vec![SubscriptionState::Down {
+                cause: datamancer::DownCause::Provider(datamancer::DisconnectCause::Error)
+            }]
+        ),
+        "seam data was not delivered under the state it arrived under"
+    );
+    let _ = client.close().await;
+}
+
+/// The states told before the print at `ts`, and those told after it until
+/// the stream goes quiet.
+async fn seam_states_around(
+    stream: &mut datamancer::EventStream,
+    ts: i64,
+) -> (Vec<SubscriptionState>, Vec<SubscriptionState>) {
+    let mut before = Vec::new();
+    loop {
+        let ev = next_ev(stream).await;
+        if let Some((_, state)) = stream_state(&ev) {
+            before.push(state);
+        } else if matches!(&ev, MarketEvent::Trade(t) if t.source_ts.0 == ts) {
+            break;
+        }
+    }
+    let mut after = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+        if let Some((_, state)) = stream_state(&ev) {
+            after.push(state);
+        }
+    }
+    (before, after)
 }
