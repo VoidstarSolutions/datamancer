@@ -23,7 +23,7 @@ use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
     CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
-    ProviderTrade, Result, Scope, Seq, StartError, SubscribeError, Timestamp,
+    ProviderTrade, Result, Scope, StartError, SubscribeError, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -152,12 +152,9 @@ impl LiveSubscription for SyntheticSubscription {
     }
 }
 
-/// The event's `seq`, unless it is an out-of-band synthetic control.
+/// A data event's `seq`; a control takes none.
 fn stream_seq(event: &MarketEvent) -> Option<u64> {
-    event
-        .seq()
-        .filter(|seq| *seq != Seq::SYNTHETIC)
-        .map(|seq| seq.0)
+    event.seq().map(|seq| seq.0)
 }
 
 /// A short name for a control on the stream.
@@ -206,9 +203,7 @@ async fn main() -> Result<()> {
                 println!("  trade ts={:>9} seq={}", t.source_ts.0, t.seq.0);
                 trades += 1;
             }
-            MarketEvent::Control(c) if c.seq != Seq::SYNTHETIC => {
-                println!("  {} seq={}", control_name(&c.kind), c.seq.0);
-            }
+            MarketEvent::Control(c) => println!("  {}", control_name(&c.kind)),
             _ => {}
         }
     }

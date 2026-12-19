@@ -1566,8 +1566,8 @@ impl Session {
 /// owning [`Session`] if you want events again.
 ///
 /// `seq` is **not** stamped here. The authoritative controller stamps each
-/// event once at the source, in canonical delivery order, before it reaches
-/// the sink; this stream is a pass-through.
+/// data event once at the source, in canonical delivery order, before it
+/// reaches the sink; this stream is a pass-through.
 pub struct EventStream {
     rx: mpsc::Receiver<MarketEvent>,
 }
@@ -1733,9 +1733,9 @@ struct Controller {
     /// Single-writer `seq` counter. The controller is the only task that
     /// stamps, so a plain `u64` (no atomic, no sharing) structurally encodes
     /// "stamped once at the source." Initialized to `0` at construction;
-    /// [`Controller::stamp`] reads and increments it. Control events and
-    /// evicted-then-numbered events both consume slots, so a resume-buffer
-    /// overflow is a real `seq` hole reported as `Control::Gap`.
+    /// [`Controller::stamp`] reads and increments it for data only. Evicted
+    /// data consumes its slot, so a resume-buffer overflow is a real `seq`
+    /// hole reported as `Control::Gap`.
     next_seq: u64,
     /// `Some` for a live authoritative session: events fan out to every
     /// referrer's bounded channel. `None` for a historical session, which
@@ -1783,10 +1783,8 @@ impl Controller {
     /// it evicted (the last `Ended`, then the last other state), then what it
     /// holds, each state where it arrived, so data goes out under the state
     /// it arrived under. A state equal to the one already sent is not sent
-    /// again. A
-    /// `Gap` takes the first lost event's slot and the rest stay empty. A
-    /// provider control the ring evicted has no span to report and takes no
-    /// slot.
+    /// again. The `Gap` takes no slot; the lost data's slots stay empty. A
+    /// provider control the ring evicted has no span to report.
     ///
     /// Returns false if the session closed meanwhile.
     async fn flush_backfill_pending(&mut self, io: &mut ReplayIo<'_>) -> bool {
@@ -1800,7 +1798,7 @@ impl Controller {
             if let Some((span, lost)) = io.pending.as_deref_mut().and_then(EventRing::take_loss) {
                 self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
                     .await;
-                self.skip_slots(u64::try_from(lost.saturating_sub(1)).unwrap_or(u64::MAX));
+                self.skip_slots(u64::try_from(lost).unwrap_or(u64::MAX));
             } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop)
                 && !self.already_told(&ev)
             {
@@ -2624,9 +2622,10 @@ impl Controller {
                     {
                         // Stamp in canonical order (typically just after a
                         // connect control, though this unbiased select! does not
-                        // guarantee seed-vs-control order — both keep seq
-                        // monotonic), tee to the tap log, and fan out. `forward`
-                        // sets data_forwarded so nothing else can seed. The seed
+                        // guarantee seed-vs-control order; a control takes no
+                        // seq, so data seq stays monotonic either way), tee to
+                        // the tap log, and fan out. `forward` sets
+                        // data_forwarded so nothing else can seed. The seed
                         // is not a live arrival, so stats and accounting see it
                         // as `Arrival::Seed`.
                         self.forward_with(Unnumbered::Data(seed), Arrival::Seed, Kept::AsState)
@@ -2704,33 +2703,29 @@ impl Controller {
         }
     }
 
-    /// Assign the next source `seq`, advancing the single-writer counter, so
-    /// `seq` is stamped exactly once per event, in this authoritative
-    /// session's canonical delivery order. With [`Self::skip_slots`] the only
-    /// site that moves `next_seq`.
+    /// Build the event, giving data the next source `seq` and advancing the
+    /// single-writer counter, so `seq` is stamped exactly once per data
+    /// event, in this authoritative session's canonical delivery order. A
+    /// control takes no `seq`. With [`Self::skip_slots`] the only site that
+    /// moves `next_seq`.
     fn stamp(&mut self, ev: Unnumbered) -> MarketEvent {
         let seq = Seq(self.next_seq);
-        self.skip_slots(1);
+        if ev.is_data() {
+            self.skip_slots(1);
+        }
         ev.numbered(seq)
     }
 
     /// Advance the source counter by `n` without stamping anything: the slots
-    /// of events that were lost before they could be stamped (a seam-ring
-    /// overflow), so the hole they leave is as real as a resume-buffer one.
+    /// of data lost before it could be stamped (a seam-ring overflow), so the
+    /// hole it leaves is as real as a resume-buffer one.
     fn skip_slots(&mut self, n: u64) {
-        // `Seq(u64::MAX)` is reserved as `Seq::SYNTHETIC` and must never be
-        // handed to a real event, so the source counter stamps only in
-        // `[0, u64::MAX - 1]`. `saturating_add` was wrong here: it caps *at*
-        // `u64::MAX`, i.e. exactly the sentinel. Advance with a checked add that
-        // rejects the reservation boundary; reaching it means 2^64 - 1 events on
-        // one symbol — true counter exhaustion, which we surface as the
-        // unrecoverable invariant breach it is rather than colliding with the
-        // synthetic sentinel.
+        // Reaching the end means 2^64 data events on one subscription: true
+        // counter exhaustion, an unrecoverable invariant breach.
         self.next_seq = self
             .next_seq
             .checked_add(n)
-            .filter(|&next| next != u64::MAX)
-            .expect("per-pair source seq exhausted the Seq::SYNTHETIC reservation");
+            .expect("per-subscription source seq exhausted");
     }
 
     /// Hand a fully-formed event to the sink; on rejection (consumer dropped
@@ -2776,9 +2771,9 @@ impl Controller {
         }
     }
 
-    /// Stamp `seq` at the source, then deliver toward the consumer. Used by the
-    /// direct-emit paths (cache replay, gap fetch, `SessionClosing`) that do
-    /// not tee.
+    /// Stamp data's `seq` at the source, then deliver toward the consumer.
+    /// Used by the direct-emit paths (cache replay, gap fetch,
+    /// `SessionClosing`) that do not tee.
     async fn emit(&mut self, ev: Unnumbered) {
         let ev = self.stamp(ev);
         self.deliver_with(ev, Arrival::Replay, Kept::AsState).await;
@@ -3217,8 +3212,10 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 ///
 /// The pending ring ([`EventRing::seam`]) holds each state where it arrived,
 /// so its data is delivered under the state it arrived under, never after a
-/// later one. States with no data between them fold into the last, so it
-/// holds at most one state between two data events, and they are outside
+/// later one. States with nothing held between them fold into the last
+/// unless the last is `Ended`; a held `Gap` or data after a state keeps that
+/// state. So between two held data events or `Gap`s it holds at most one
+/// state, or an `Ended` and the one state after it; states are outside
 /// `capacity`. An overflow evicts the oldest event that is not a state; a
 /// state ahead of it is owed ([`OwedStates`]), not lost, and goes out ahead
 /// of everything still held, all of which came after it.
@@ -3231,19 +3228,18 @@ struct EventRing<E> {
     states: usize,
     /// States evicted ahead of data, or with no data held after them (the
     /// pending ring), boxed so a ring that owes none stays small.
-    owed: Box<OwedStates<E>>,
+    owed: Box<OwedStates>,
     dropped: Option<GapSpan>,
-    /// `seq` of the first event this ring evicted (the hole start), set once on
-    /// the first eviction. `None` until an eviction occurs. Read only on the
-    /// resume path, whose events are stamped at push.
+    /// `seq` of the first data event this ring evicted (the hole start), set
+    /// once on the first such eviction. Read only on the resume path, whose
+    /// events are stamped at push.
     dropped_first_seq: Option<Seq>,
-    /// How many evicted events `dropped` covers: data and `Gap`s, no other
-    /// control. Read on the seam path, whose events are stamped at the flush:
-    /// the evicted ones consumed no `seq` at push, so the flush skips their
-    /// slots.
+    /// How many evicted data events `dropped` covers. Read on the seam path,
+    /// whose data is stamped at the flush: the evicted data consumed no
+    /// `seq` at push, so the flush skips its slots.
     lost: usize,
-    /// Evicted events `lost` has counted since the seam flush began; `None`
-    /// before it does.
+    /// Evicted events `dropped` covers, data and `Gap`s, since the seam
+    /// flush began; `None` before it does.
     lost_in_flush: Option<usize>,
 }
 
@@ -3254,8 +3250,12 @@ trait Buffered {
     fn control(&self) -> Option<&ControlKind>;
     /// A data event's `source_ts`; `None` for a control.
     fn data_source_ts(&self) -> Option<Timestamp>;
-    /// The event's `seq`, if it was numbered.
+    /// A data event's `seq`, if it was numbered; `None` for a control.
     fn numbered_seq(&self) -> Option<Seq>;
+    /// The event's control, if it is one, taken out of it.
+    fn into_control(self) -> Option<Control>;
+    /// The event that carries `control`.
+    fn from_control(control: Control) -> Self;
 
     /// The state this event holds, if it is a [`ControlKind::Stream`].
     fn held_state(&self) -> Option<SubscriptionState> {
@@ -3283,14 +3283,19 @@ impl Buffered for MarketEvent {
         }
     }
 
-    /// Every variant the ring can hold is `seq`-stamped, so `seq()` is
-    /// `Some`; the `.expect` documents that a future metadata-only control
-    /// with `seq() == None` would be a deliberate re-plan point.
     fn numbered_seq(&self) -> Option<Seq> {
-        Some(
-            self.seq()
-                .expect("buffered data/control events are seq-stamped"),
-        )
+        self.seq()
+    }
+
+    fn into_control(self) -> Option<Control> {
+        match self {
+            MarketEvent::Control(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn from_control(control: Control) -> Self {
+        MarketEvent::Control(control)
     }
 }
 
@@ -3311,6 +3316,17 @@ impl Buffered for Unnumbered {
 
     fn numbered_seq(&self) -> Option<Seq> {
         None
+    }
+
+    fn into_control(self) -> Option<Control> {
+        match self {
+            Unnumbered::Control { at, kind } => Some(Control { at, kind }),
+            Unnumbered::Data(_) => None,
+        }
+    }
+
+    fn from_control(Control { at, kind }: Control) -> Self {
+        Unnumbered::Control { at, kind }
     }
 }
 
@@ -3343,10 +3359,8 @@ impl<E: Buffered> EventRing<E> {
     /// (see [`Self::hold_state`]) and owes the states it evicts ahead of the
     /// evicted event; neither counts.
     fn push(&mut self, ev: E) -> bool {
-        if self.keep_states
-            && let Some(state) = ev.held_state()
-        {
-            self.hold_state(ev, state);
+        if self.keep_states && ev.held_state().is_some() {
+            self.hold_state(ev);
             return false;
         }
         let full = self.buf.len() - self.states == self.capacity;
@@ -3358,27 +3372,31 @@ impl<E: Buffered> EventRing<E> {
         evicted.is_some()
     }
 
-    /// Hold `ev`, a state, after the data before it. When the last event the
-    /// ring holds that is data or a state is a state, `ev` folds into it,
-    /// unless either is `Ended`: then `ev` is appended after it. With no data
-    /// and no state held, `ev` is owed, folding into an owed state the same
-    /// way ([`OwedStates::owe`]). Otherwise it is appended after the data.
-    fn hold_state(&mut self, ev: E, state: SubscriptionState) {
-        let ended = state == SubscriptionState::Ended;
+    /// Hold `ev`, a state, after what the ring holds before it. When the last
+    /// event the ring holds is a state, `ev` folds into it, unless that state
+    /// is `Ended`: then `ev` is appended after it. A held `Gap` or data after
+    /// a state keeps that state, and `ev` is appended after them, so a state
+    /// never goes out ahead of a `Gap` that arrived before it. With nothing
+    /// held, `ev` is owed, and folds into an owed state the same way
+    /// ([`OwedStates::owe`]): with no data between them, nothing was
+    /// delivered under the older state, so an `Ended` replaces it as any
+    /// other state does, and only a state after an `Ended` keeps both.
+    fn hold_state(&mut self, ev: E) {
         let last = self
             .buf
             .iter()
-            .rposition(|e| e.data_source_ts().is_some() || e.held_state().is_some());
+            .rposition(|e| e.data_source_ts().is_some() || e.control().is_some());
         match last {
             None => {
-                self.owed.owe(ev, ended);
+                if let Some(control) = ev.into_control() {
+                    self.owed.owe(control);
+                }
                 return;
             }
             Some(at)
-                if !ended
-                    && self.buf[at]
-                        .held_state()
-                        .is_some_and(|held| held != SubscriptionState::Ended) =>
+                if self.buf[at]
+                    .held_state()
+                    .is_some_and(|held| held != SubscriptionState::Ended) =>
             {
                 self.buf[at] = ev;
                 return;
@@ -3393,12 +3411,13 @@ impl<E: Buffered> EventRing<E> {
     /// it.
     fn evict(&mut self) -> Option<E> {
         while let Some(ev) = self.buf.pop_front() {
-            match ev.held_state().filter(|_| self.keep_states) {
-                Some(state) => {
-                    self.states -= 1;
-                    self.owed.owe(ev, state == SubscriptionState::Ended);
+            if self.keep_states && ev.held_state().is_some() {
+                self.states -= 1;
+                if let Some(control) = ev.into_control() {
+                    self.owed.owe(control);
                 }
-                None => return Some(ev),
+            } else {
+                return Some(ev);
             }
         }
         None
@@ -3420,7 +3439,7 @@ impl<E: Buffered> EventRing<E> {
         self.lost_in_flush.is_some_and(|lost| lost >= self.capacity)
     }
 
-    /// Take the loss so far: the span and how many events it covers.
+    /// Take the loss so far: the span and how many data events it covers.
     fn take_loss(&mut self) -> Option<(GapSpan, usize)> {
         let span = self.dropped.take()?;
         Some((span, std::mem::take(&mut self.lost)))
@@ -3430,7 +3449,7 @@ impl<E: Buffered> EventRing<E> {
     /// held. The caller takes the loss first ([`Self::take_loss`]).
     fn pop(&mut self) -> Option<E> {
         if let Some(owed) = self.owed.take() {
-            return Some(owed);
+            return Some(E::from_control(owed));
         }
         let ev = self.buf.pop_front()?;
         if self.keep_states && ev.held_state().is_some() {
@@ -3450,9 +3469,8 @@ impl<E: Buffered> EventRing<E> {
     /// Other controls are skipped: their wall-clock `source_ts` would skew
     /// the market-data span.
     fn note_drop(&mut self, ev: &E) {
-        // Capture the hole start on the first eviction of a numbered event
-        // (any variant — controls occupy `seq` slots too). FIFO eviction
-        // makes this the lowest `seq`.
+        // Capture the hole start on the first eviction of numbered data (a
+        // control takes no `seq`). FIFO eviction makes this the lowest `seq`.
         if self.dropped_first_seq.is_none() {
             self.dropped_first_seq = ev.numbered_seq();
         }
@@ -3465,9 +3483,9 @@ impl<E: Buffered> EventRing<E> {
             let Some(ts) = ev.data_source_ts() else {
                 return;
             };
+            self.lost += 1;
             (ts, Timestamp(ts.0.saturating_add(1)))
         };
-        self.lost += 1;
         if let Some(lost) = &mut self.lost_in_flush {
             *lost += 1;
         }
@@ -3502,32 +3520,28 @@ fn provider_error_message(e: &Error) -> String {
 }
 
 /// An event the session has taken in but not yet numbered: a provider's data,
-/// or a control, which takes a `seq` slot too. It is held as one along every
-/// path to the delivery order (the live loop, a backfill's pending ring, a
-/// history fetch, a cache replay, the seed) until [`Controller::stamp`] gives
-/// it its pair's next `seq`, through [`Self::numbered`], the only place the
-/// session builds a [`MarketEvent`] that carries one.
+/// or a control, which takes no `seq`. It is held as one along every path to
+/// the delivery order (the live loop, a backfill's pending ring, a history
+/// fetch, a cache replay, the seed) until [`Controller::stamp`] gives data its
+/// subscription's next `seq`, through [`Self::numbered`], the only place the
+/// session builds a [`MarketEvent`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Unnumbered {
     /// A trade, quote or bar.
     Data(ProviderData),
-    /// A control, with its times.
-    Control {
-        source_ts: Timestamp,
-        rx_ts: Timestamp,
-        kind: ControlKind,
-    },
+    /// A control, with the time it was raised.
+    Control { at: Timestamp, kind: ControlKind },
 }
 
 impl Unnumbered {
-    /// A control the session raises at `at`, its `source_ts` and `rx_ts`
-    /// alike.
+    /// A control the session raises at `at`.
     fn control(at: Timestamp, kind: ControlKind) -> Self {
-        Self::Control {
-            source_ts: at,
-            rx_ts: at,
-            kind,
-        }
+        Self::Control { at, kind }
+    }
+
+    /// Whether this is data, which takes a `seq`.
+    fn is_data(&self) -> bool {
+        matches!(self, Self::Data(_))
     }
 
     /// An event a cache replays, without the `seq` it was stored with: the
@@ -3563,15 +3577,15 @@ impl Unnumbered {
                 volume: b.volume,
             })),
             MarketEvent::Control(c) => Self::Control {
-                source_ts: c.source_ts,
-                rx_ts: c.rx_ts,
+                at: c.at,
                 kind: c.kind,
             },
             _ => return None,
         })
     }
 
-    /// The event numbered `seq` in its pair's order.
+    /// The event, numbered `seq` in its subscription's order if it is data.
+    /// A control takes no `seq` and leaves it unused.
     pub(crate) fn numbered(self, seq: Seq) -> MarketEvent {
         match self {
             Self::Data(ProviderData::Trade(t)) => MarketEvent::Trade(Trade {
@@ -3604,16 +3618,7 @@ impl Unnumbered {
                 close: b.close,
                 volume: b.volume,
             }),
-            Self::Control {
-                source_ts,
-                rx_ts,
-                kind,
-            } => MarketEvent::Control(Control {
-                source_ts,
-                rx_ts,
-                seq,
-                kind,
-            }),
+            Self::Control { at, kind } => MarketEvent::Control(Control { at, kind }),
         }
     }
 }
@@ -4008,9 +4013,7 @@ mod event_ring_tests {
 
     fn control(ts: i64) -> MarketEvent {
         MarketEvent::Control(Control {
-            source_ts: Timestamp(ts),
-            rx_ts: Timestamp(ts),
-            seq: Seq(0),
+            at: Timestamp(ts),
             kind: ControlKind::SessionClosing,
         })
     }
@@ -4018,9 +4021,7 @@ mod event_ring_tests {
     fn gap_control(ts: i64, from: i64, to: i64) -> MarketEvent {
         use datamancer_core::GapSpan;
         MarketEvent::Control(Control {
-            source_ts: Timestamp(ts),
-            rx_ts: Timestamp(ts),
-            seq: Seq(0),
+            at: Timestamp(ts),
             kind: ControlKind::Gap {
                 subscription: datamancer_core::SubscriptionRef {
                     instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
@@ -4036,7 +4037,7 @@ mod event_ring_tests {
             .iter()
             .map(|e| match e {
                 MarketEvent::Trade(t) => t.source_ts.0,
-                MarketEvent::Control(c) => c.source_ts.0,
+                MarketEvent::Control(c) => c.at.0,
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
@@ -4151,9 +4152,7 @@ mod event_ring_tests {
         ring.push(state(7, SubscriptionState::Pending));
         for ts in 1..=100 {
             ring.push(MarketEvent::Control(Control {
-                source_ts: Timestamp(ts),
-                rx_ts: Timestamp(ts),
-                seq: Seq(0),
+                at: Timestamp(ts),
                 kind: ControlKind::fanout_error(ProviderId::from_static("t"), "venue"),
             }));
         }
@@ -4163,9 +4162,7 @@ mod event_ring_tests {
 
     fn state(ts: i64, state: datamancer_core::SubscriptionState) -> MarketEvent {
         MarketEvent::Control(Control {
-            source_ts: Timestamp(ts),
-            rx_ts: Timestamp(ts),
-            seq: Seq(0),
+            at: Timestamp(ts),
             kind: ControlKind::Stream {
                 subscription: datamancer_core::SubscriptionRef {
                     instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
@@ -4181,7 +4178,7 @@ mod event_ring_tests {
         while let Some(ev) = ring.pop() {
             out.push(match ev {
                 MarketEvent::Trade(t) => t.source_ts.0,
-                MarketEvent::Control(c) => c.source_ts.0,
+                MarketEvent::Control(c) => c.at.0,
                 other => panic!("unexpected {other:?}"),
             });
         }
@@ -4196,6 +4193,25 @@ mod event_ring_tests {
         datamancer_core::SubscriptionState::Down {
             cause: datamancer_core::DownCause::Provider(datamancer_core::DisconnectCause::Error),
         }
+    }
+
+    /// A provider `Gap` held after a state is told before a later `Ended`:
+    /// the end does not fold into the state ahead of the `Gap`, which keeps
+    /// that state.
+    #[test]
+    fn a_held_gap_is_told_before_a_later_end() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Unknown)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        ring.push(gap_control(3, 400, 401));
+        ring.push(state(4, SubscriptionState::Ended));
+        assert_eq!(
+            popped(ring),
+            vec![1, 100, 2, 3, 4],
+            "the Down, then its Gap, then the Ended"
+        );
     }
 
     /// Data held at the seam is delivered under the state it arrived under:
@@ -4293,9 +4309,76 @@ mod event_ring_tests {
     fn popped_one(ring: &mut EventRing<MarketEvent>) -> Option<i64> {
         ring.pop().map(|ev| match ev {
             MarketEvent::Trade(t) => t.source_ts.0,
-            MarketEvent::Control(c) => c.source_ts.0,
+            MarketEvent::Control(c) => c.at.0,
             other => panic!("unexpected {other:?}"),
         })
+    }
+
+    /// An `Ended` with no data since the state before it folds that state
+    /// away, held or owed alike: nothing was delivered under it.
+    #[test]
+    fn an_end_folds_the_state_before_it_held_or_owed() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut held = EventRing::seam(4);
+        held.push(trade(100));
+        held.push(state(1, up(MarketDataState::Realtime)));
+        held.push(state(2, SubscriptionState::Ended));
+        assert_eq!(popped(held), vec![100, 2]);
+
+        let mut owed = EventRing::seam(4);
+        owed.push(state(1, up(MarketDataState::Realtime)));
+        owed.push(state(2, SubscriptionState::Ended));
+        assert_eq!(popped(owed), vec![2]);
+    }
+
+    /// Data `seq` never decreases through a seam ring, however states,
+    /// provider controls, `Gap`s and data interleave with its overflows and a
+    /// flush that pops as data arrives: the ring keeps data in arrival order,
+    /// and the states and loss it owes go ahead of it, taking no `seq`.
+    #[test]
+    fn data_seq_never_falls_through_a_seam_ring() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        for seed in 0..32_u64 {
+            let mut random = seed;
+            let mut next = || {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                random >> 33
+            };
+            let mut ring = EventRing::seam(3);
+            let mut got = Vec::new();
+            let mut seq = 0;
+            for at in 0..300 {
+                match next() % 9 {
+                    0 => ring.push(state(at, up(MarketDataState::Delayed))),
+                    1 => ring.push(state(at, SubscriptionState::Pending)),
+                    2 => ring.push(state(at, down())),
+                    3 => ring.push(gap_control(at, at, at + 1)),
+                    4 => ring.push(control(at)),
+                    5 => {
+                        for _ in 0..next() % 3 {
+                            got.extend(ring.pop());
+                        }
+                        false
+                    }
+                    _ => {
+                        seq += 1;
+                        ring.push(stamped_trade(at, seq))
+                    }
+                };
+            }
+            got.extend(std::iter::from_fn(|| ring.pop()));
+            let seqs: Vec<u64> = got
+                .iter()
+                .filter_map(MarketEvent::seq)
+                .map(|s| s.0)
+                .collect();
+            assert!(
+                seqs.windows(2).all(|w| w[0] < w[1]),
+                "seed {seed}: {seqs:?}"
+            );
+        }
     }
 
     /// A seam ring never folds an `Ended` into a later state: the data comes

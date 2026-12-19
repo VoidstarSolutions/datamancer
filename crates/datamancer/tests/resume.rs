@@ -317,13 +317,12 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
     );
 
     // Spec test 2 (overflow honesty): attach now. Under source-stamping the
-    // opening state takes seq 0, the state the first print brought up seq 1,
-    // and the ten events seq 2..11 at push; the states and seq 2..7 (source
-    // 100..600) are evicted, leaving a real seq hole. On re-attach the
-    // eviction Gap comes first, at the first-evicted print's slot (seq 2)
-    // covering exactly the evicted span [100, 601), then the subscription's
-    // state the ring kept, then the four survivors keep their push-time seq
-    // 8..11 (the hole seq 3..7 is never re-delivered).
+    // ten events take seq 0..9 at push (the states take none); the states
+    // and seq 0..5 (source 100..600) are evicted, leaving a real seq hole.
+    // On re-attach the eviction Gap comes first, covering exactly the
+    // evicted span [100, 601), then the subscription's state the ring kept,
+    // then the four survivors keep their push-time seq 6..9 (the hole seq
+    // 0..5 is never re-delivered).
     let mut stream = session.take_events().await.unwrap();
     let mut seen = Vec::new();
     let mut survivors = Vec::new();
@@ -338,7 +337,7 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
             other => panic!("expected a Trade or a Control, got {other:?}"),
         }
     }
-    let told: Vec<_> = seen.iter().map(|c| (c.seq.0, c.kind.clone())).collect();
+    let told: Vec<_> = seen.iter().map(|c| c.kind.clone()).collect();
     let aapl = datamancer::SubscriptionRef {
         instrument: inst("AAPL"),
         kind: EventKind::Trade,
@@ -346,25 +345,19 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
     assert_eq!(
         told,
         vec![
-            (
-                2,
-                ControlKind::Gap {
-                    subscription: aapl.clone(),
-                    span: Some(GapSpan::new(Timestamp(100), Timestamp(601))),
-                }
-            ),
-            (
-                1,
-                ControlKind::Stream {
-                    subscription: aapl,
-                    state: datamancer::SubscriptionState::Up {
-                        data: datamancer::MarketDataState::Unknown
-                    },
-                }
-            ),
+            ControlKind::Gap {
+                subscription: aapl.clone(),
+                span: Some(GapSpan::new(Timestamp(100), Timestamp(601))),
+            },
+            ControlKind::Stream {
+                subscription: aapl,
+                state: datamancer::SubscriptionState::Up {
+                    data: datamancer::MarketDataState::Unknown
+                },
+            },
         ]
     );
-    assert_eq!(survivors, vec![(700, 8), (800, 9), (900, 10), (1000, 11)]);
+    assert_eq!(survivors, vec![(700, 6), (800, 7), (900, 8), (1000, 9)]);
     let _ = session.close().await;
 }
 
@@ -446,19 +439,18 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
     gate.notify_one();
 
     let (data, gaps) = drain_data(&mut stream, 6).await;
-    // The opening state at seq 0, the backfill in source_ts order (cache
-    // then provider gap), the state the first live print brought up at seq 5,
-    // then the live tail in arrival order; seq contiguous across both seams;
-    // no Gap.
+    // The backfill in source_ts order (cache then provider gap), then the
+    // live tail in arrival order; the states take no seq, so seq is
+    // contiguous across both seams; no Gap.
     assert_eq!(
         data,
         vec![
-            (100, 1),
-            (300, 2),
-            (600, 3),
-            (900, 4),
-            (5_000, 6),
-            (6_000, 7)
+            (100, 0),
+            (300, 1),
+            (600, 2),
+            (900, 3),
+            (5_000, 4),
+            (6_000, 5)
         ]
     );
     assert!(gaps.is_empty(), "healthy seam emits no synthetic control");
@@ -512,8 +504,9 @@ async fn backfill_edge_follows_the_providers_subscription_ack() {
     handles.push_live(trade(first_live)).await;
 
     let (data, gaps) = drain_data(&mut stream, 2).await;
-    // The opening state takes seq 0, the acknowledged state seq 2.
-    assert_eq!(data, vec![(100, 1), (first_live, 3)]);
+    // The history print takes seq 0 and the first live one seq 1: the
+    // states take none.
+    assert_eq!(data, vec![(100, 0), (first_live, 1)]);
     assert!(gaps.is_empty(), "a cold socket is not loss: {gaps:?}");
 
     // The provider acknowledged only after the delay, and the one history
@@ -681,9 +674,9 @@ async fn tap_log_replay_reproduces_the_source_seq() {
             other => panic!("expected a Trade or a state, got {other:?}"),
         }
     }
-    // Source-stamped in delivery order, after the opening state (seq 0) and
-    // the state the first print brought up (seq 1).
-    assert_eq!(delivered, vec![(100, 2), (200, 3), (300, 4)]);
+    // Source-stamped in delivery order from seq 0: the opening state and
+    // the state the first print brought up take none.
+    assert_eq!(delivered, vec![(100, 0), (200, 1), (300, 2)]);
 
     // Tap-log replay reproduces the same (source_ts, seq) verbatim.
     let replayed = tapped_with_seq(&log).await;

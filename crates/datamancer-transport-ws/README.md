@@ -64,9 +64,9 @@ Unlike the iceoryx2 POD, the `Instrument` is carried **inline** on every
 frame — JSON is self-describing, so there is no `SymbolId` interning or
 announcement-ordering race to manage. Prices cross the wire as raw `i64` and
 sizes/volumes as raw `u64` `Quantity` units, both `1e-9` fixed-point (core
-`Price`/`Quantity` do not derive `Serialize`). The timestamp triple
-(`source_ts`/`seq`/`rx_ts`) is preserved end-to-end; `rx_ts` is never
-synthesized on decode, and `Seq::SYNTHETIC` (`u64::MAX`) round-trips verbatim.
+`Price`/`Quantity` do not derive `Serialize`). A data frame's timestamp
+triple (`source_ts`/`seq`/`rx_ts`) is preserved end-to-end, and `rx_ts` is
+never synthesized on decode. A control frame carries its `at` and no `seq`.
 
 ### Wire version negotiation
 
@@ -148,6 +148,6 @@ hardened public endpoint.
 ## Tests
 
 Unit tests cover wire round-trips per frame variant (including the suppressed
-connection-scoped controls and `Seq::SYNTHETIC`), the sink's
+connection-scoped controls and a control's `at`), the sink's
 deliver/reject-on-full-channel behavior, and the writer's string-to-`Message`
 framing. They run under normal CI (no live socket required).

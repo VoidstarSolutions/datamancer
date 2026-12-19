@@ -134,9 +134,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
         let sink = WsDataSink::new(tx);
         let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(3),
+            at: Timestamp(1),
             kind: ControlKind::fanout_error(ProviderId::from_static("alpaca"), "boom"),
         });
         // Suppressed frames are acked as Delivered but put nothing on the wire.

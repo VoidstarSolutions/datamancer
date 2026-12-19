@@ -45,9 +45,11 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
   external consumers can decode, but the layout is transport-internal and may
   change. The subscriber helper (`DataSubscriber`/`HoldBuffer`) is the supported
   decode path; Phase 5's fan-out reuses it.
-- **Timestamp triple preserved.** The POD payload carries `source_ts`, `rx_ts`,
-  and `seq` end-to-end; `rx_ts` stays observability-only and is **never**
-  synthesized by the subscriber. `seq` carries `Seq::SYNTHETIC` verbatim.
+- **Timestamp triple preserved.** The POD payload carries a data event's
+  `source_ts`, `rx_ts`, and `seq` end-to-end; `rx_ts` stays
+  observability-only and is **never** synthesized by the subscriber. A
+  control takes no `seq`: its `at` rides `source_ts` and `rx_ts`, and `seq`
+  is 0 and unread.
 - **Control routing.** A provider error (`ProviderError`) is **suppressed** on
   the data plane (`to_pod` returns `None`) — remote consumers read
   connectivity from the diagnostics `ProviderSnapshot`. A subscription's

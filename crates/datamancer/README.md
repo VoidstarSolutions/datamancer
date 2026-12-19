@@ -383,9 +383,10 @@ same setting and overflow the same way: a `Gap` names the evicted span, and the
 evicted prints' `seq` slots stay empty ahead of the survivors, so a seam overflow
 is the same real hole a resume-buffer overflow is. The subscription's states
 stay where they arrived, so buffered data goes out under the state it arrived
-under; states with no data between them fold into the last unless either is
-`Ended` (then the new one follows), a state arriving with no data and no state
-held is sent before what follows it, and an overflow
+under; states with nothing held between them fold into the last unless the
+last is `Ended` (then the new one follows; an `Ended` replaces the state before
+it), a held `Gap` or data after a state keeps that state, a state arriving
+with nothing held is sent before what follows it, and an overflow
 never evicts a state (one ahead of evicted data is sent after the `Gap`), so it
 never takes the subscription state from the stream or from a later joiner. A
 state equal to the one already sent is not sent again.

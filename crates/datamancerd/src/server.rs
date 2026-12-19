@@ -3180,9 +3180,7 @@ mod tests {
             Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
         let aapl = Instrument::from_static(ProviderId::from_static("fake"), "AAPL");
         let acknowledged = datamancer::MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(1),
-            seq: Seq(0),
+            at: Timestamp(1),
             kind: ControlKind::Stream {
                 subscription: datamancer::SubscriptionRef {
                     instrument: aapl.clone(),
@@ -4563,7 +4561,7 @@ always_on = true
     #[cfg(not(windows))]
     #[tokio::test]
     async fn a_drain_cut_off_in_the_tap_log_flush_had_published_session_closing() {
-        use datamancer::{Control, Seq};
+        use datamancer::Control;
 
         struct StalledTapLog;
 
@@ -4605,9 +4603,7 @@ always_on = true
         // What a session close emits: the terminal event, then the stream ends.
         entry.pump = spawn_pump(
             futures::stream::iter([datamancer::MarketEvent::Control(Control {
-                source_ts: Timestamp(1),
-                rx_ts: Timestamp(2),
-                seq: Seq::SYNTHETIC,
+                at: Timestamp(1),
                 kind: ControlKind::SessionClosing,
             })]),
             sink,

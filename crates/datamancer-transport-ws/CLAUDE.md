@@ -36,10 +36,10 @@ owns the listener and the per-connection orchestrator glue
 - **Instrument is carried inline, not interned.** JSON is self-describing, so
   unlike the iceoryx2 POD payload there is no `SymbolId`/announcement plane
   and no announcement-race to hold-buffer against.
-- **Timestamp triple preserved verbatim.** `source_ts`, `seq`, and `rx_ts` all
-  cross unchanged; `rx_ts` stays observability-only and is never synthesized
-  by `from_wire`. `Seq::SYNTHETIC` (`u64::MAX`) round-trips as-is — it is not
-  special-cased or filtered here.
+- **Timestamp triple preserved verbatim.** A data frame's `source_ts`, `seq`,
+  and `rx_ts` all cross unchanged; `rx_ts` stays observability-only and is
+  never synthesized by `from_wire`. A control frame carries its `at` and no
+  `seq`.
 - **Control routing.** A provider error (`ProviderError`) is **suppressed**
   on the event stream (`to_wire` returns `None`), matching the iceoryx2
   transport's rule — a remote client reads connectivity via the WS control
@@ -83,6 +83,6 @@ concrete transport.
 
 Unit tests in each module (`wire.rs`, `sink.rs`, `writer.rs`) cover wire
 round-trips per frame variant (including suppressed connection-scoped
-controls and `Seq::SYNTHETIC`), sink deliver/reject-on-full-channel behavior,
+controls and a control's `at`), sink deliver/reject-on-full-channel behavior,
 and writer framing/shutdown. All run under normal CI — no live socket or
 network required.
