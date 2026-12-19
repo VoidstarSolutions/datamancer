@@ -116,11 +116,10 @@ object with no `type`: control replies share the socket), or `UnknownType`
 not decode, is a `DecodeError`: its data is lost, and `datamancer-client`
 closes the connection, which ends the event stream.
 
-Control routing matches the iceoryx2 transport's rule: connection-scoped
-controls (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are
-**suppressed** from the event stream (`to_wire` returns `None`) — a client
-reads connectivity via the `snapshot` reply instead. Per-symbol `Gap`,
-`SubscriptionChanged` and `MarketDataState`, and the terminal
+Control routing matches the iceoryx2 transport's rule: a provider error
+(`ProviderError`) is **suppressed** from the event stream (`to_wire` returns
+`None`) — a client reads connectivity via the `snapshot` reply instead. A
+subscription's state (`stream`) and its `Gap`s, and the terminal
 `SessionClosing`, are carried on the stream.
 
 ## Backpressure

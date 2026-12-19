@@ -665,9 +665,9 @@ the catalog gets that read's answer rather than reading again.
 - `"seed_pending":true` on a joiner's reply means the session's latest-value
   seed had not settled at the join: a seeded joiner's first data event is the
   seed, unless it resolves empty or a live print comes first. A `seed: false`
-  joiner starts after the seed's slot; when the seed settles it is passed the
-  last subscription state and the last `ProviderConnected` or
-  `ProviderDisconnected` it waited through, with their original `seq`.
+  joiner starts after the seed's slot; like every joiner it is first sent the
+  subscription's current state, and when the seed settles it is passed the
+  state again, with its original `seq`, if it changed meanwhile.
 - `"backfill_in_flight":true` on a joiner's reply means a backfill was running
   at the join: its stream carries what is left of it, then the buffered live
   arrivals, then the live tail. A joiner that needs the whole history uses
@@ -701,7 +701,7 @@ A query that runs to completion ends with a terminal `SessionClosing` control
 on its data stream and the daemon reaps the entry (and the service) on its
 own — no `cancel-query` needed. A provider fetch failure is emitted
 in-band by the library, but the iceoryx2 data plane **suppresses
-connection-scoped controls** (`ProviderError`/`ProviderDisconnected`). Under
+provider errors** (`ProviderError`). Under
 a query policy that uses the cache, a `Gap` rides the data plane with the span
 each failed or skipped fetch left unserved, ahead of the terminal
 `SessionClosing`. Otherwise no `Gap` is emitted: a consumer observes an

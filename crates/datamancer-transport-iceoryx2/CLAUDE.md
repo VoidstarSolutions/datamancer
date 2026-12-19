@@ -48,11 +48,10 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 - **Timestamp triple preserved.** The POD payload carries `source_ts`, `rx_ts`,
   and `seq` end-to-end; `rx_ts` stays observability-only and is **never**
   synthesized by the subscriber. `seq` carries `Seq::SYNTHETIC` verbatim.
-- **Control routing.** Connection-scoped controls
-  (`ProviderConnected`/`Disconnected`/`ProviderError`) are **suppressed** on the
-  data plane (`to_pod` returns `None`) — remote consumers read connectivity from
-  the diagnostics `ProviderSnapshot`. Per-symbol
-  `Gap`/`SubscriptionChanged`/`MarketDataState` carry their real `SymbolId`;
+- **Control routing.** A provider error (`ProviderError`) is **suppressed** on
+  the data plane (`to_pod` returns `None`) — remote consumers read
+  connectivity from the diagnostics `ProviderSnapshot`. A subscription's
+  `Stream` state and its `Gap`s carry their real `SymbolId`;
   `SessionClosing` routes to `SymbolId::CONNECTION`.
 - **Names are typed and versioned (`naming.rs`).** `ServicePrefix`,
   `BootScopedPrefix` and `DataServiceName` carry names across the crate

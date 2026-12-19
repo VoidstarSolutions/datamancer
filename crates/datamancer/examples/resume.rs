@@ -163,8 +163,7 @@ fn stream_seq(event: &MarketEvent) -> Option<u64> {
 /// A short name for a control on the stream.
 fn control_name(kind: &ControlKind) -> String {
     match kind {
-        ControlKind::ProviderConnected { .. } => "connected".to_string(),
-        ControlKind::SubscriptionChanged { active, .. } => format!("subscription active={active}"),
+        ControlKind::Stream { state, .. } => format!("state {state:?}"),
         other => format!("{other:?}"),
     }
 }

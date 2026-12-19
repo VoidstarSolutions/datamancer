@@ -106,7 +106,7 @@ These are load-bearing design rules — violating them breaks downstream consume
     `Control::Gap` at the evicted span; the delivered stream is contiguous only
     while no data is lost. The pending ring evicts data and `Gap`s only: the
     provider's other controls stay (past 64 of them, the oldest goes, never
-    a pair's latest subscription or data state) and an
+    a pair's latest subscription state) and an
     evicted control leaves no hole. A late joiner has lost nothing:
     `Subscribed` says what its stream carries. The tap log persists this
     source `seq` verbatim (it no longer mints its own), so tap-log replay
@@ -140,8 +140,8 @@ multiplexed stream to a same-host consumer process over iceoryx2, plus a
 diagnostics plane carrying the serialized `SystemSnapshot`. The POD data payload
 preserves the timestamp triple end-to-end (`rx_ts` stays observability-only,
 never reconstructed by the subscriber) and carries a sink-local `SymbolId` in
-place of `Instrument`. Connection-scoped controls are diagnostics-plane only;
-per-symbol controls ride the data plane. Flush/shutdown ordering is load-bearing:
+place of `Instrument`. Provider errors are diagnostics-plane only; a
+subscription's state and its gaps ride the data plane. Flush/shutdown ordering is load-bearing:
 **tap-log flush before sink flush before service drop** — the sink never drops
 samples that `flush` promised, but makes no guarantee a crashed/slow subscriber
 consumed them (same-host best-effort; cross-process backpressure deferred).

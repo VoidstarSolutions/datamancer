@@ -40,13 +40,11 @@ owns the listener and the per-connection orchestrator glue
   cross unchanged; `rx_ts` stays observability-only and is never synthesized
   by `from_wire`. `Seq::SYNTHETIC` (`u64::MAX`) round-trips as-is — it is not
   special-cased or filtered here.
-- **Control routing.** Connection-scoped controls
-  (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are
-  **suppressed** on the event stream (`to_wire` returns `None`), matching the
-  iceoryx2 transport's rule — a remote client reads connectivity via the WS
-  control surface's `snapshot` reply instead. Per-symbol `Gap`,
-  `SubscriptionChanged` and `MarketDataState`, and the terminal
-  `SessionClosing`, are carried.
+- **Control routing.** A provider error (`ProviderError`) is **suppressed**
+  on the event stream (`to_wire` returns `None`), matching the iceoryx2
+  transport's rule — a remote client reads connectivity via the WS control
+  surface's `snapshot` reply instead. A subscription's state (`Stream`) and
+  its `Gap`s, and the terminal `SessionClosing`, are carried.
   `WsDataSink::publish` distinguishes "legitimately suppressed control" (acks
   `Delivered`, puts nothing on the wire) from "unencodable data variant"
   (acks `Rejected`, hands the event back) by checking `matches!(ev,

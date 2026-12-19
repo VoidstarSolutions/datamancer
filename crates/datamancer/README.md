@@ -51,12 +51,12 @@ whole finite kind space, which is what makes per-instrument capability discovery
 Every data variant carries three timestamp/identifier fields, with distinct roles that should not be conflated:
 
 - **`source_ts`** — the timestamp the provider reported for the event. Source of truth for "when did this happen in the market" and the **only** timestamp engine logic should reason about. Sourced verbatim from provider data; never assigned by datamancer. An event whose provider time a `Timestamp` cannot hold is not delivered, and unlike other data loss nothing in-band marks it: no `seq` hole, no `Control` (see `MarketEvent` and `Provider`). So a bar's `source_ts` is the start of its period as its provider places it, and providers place a day's start differently; `Bar::source_ts` says what that means for matching bars across providers.
-- **`seq: u64`** — an ordering number stamped **once at the source** of the authoritative per-`(instrument, kind)` stream, in canonical delivery order, before any sink — so it is identical across all consumers of that pair (not a per-consumer poll artifact). **The sole ordering field** for the stream, and per pair only: one instrument's trades and quotes carry independent counters, and there is no cross-pair order (the multiplex key is `(instrument, kind, seq)`). Live mode stamps `seq` in arrival order, so replaying a pair's substream in `seq` order reproduces that substream exactly (not the cross-pair interleave of the multiplexed stream). Historical fetch stamps `seq` in source-timestamp order during fetch, so `seq` order matches market order. The delivered stream is contiguous *only while no data is lost*: a consumer that loses data (a resume-buffer or backfill-seam overflow) sees a real `seq` hole, surfaced in-band as a `Control::Gap`. A `Gap` names the instrument, not the pair: with two kinds on one instrument it does not say which kind lost data (see `ControlKind::Gap`). A late joiner has lost nothing: `Subscribed` says what its stream carries.
+- **`seq: u64`** — an ordering number stamped **once at the source** of the authoritative per-`(instrument, kind)` stream, in canonical delivery order, before any sink — so it is identical across all consumers of that pair (not a per-consumer poll artifact). **The sole ordering field** for the stream, and per pair only: one instrument's trades and quotes carry independent counters, and there is no cross-pair order (the multiplex key is `(instrument, kind, seq)`). Live mode stamps `seq` in arrival order, so replaying a pair's substream in `seq` order reproduces that substream exactly (not the cross-pair interleave of the multiplexed stream). Historical fetch stamps `seq` in source-timestamp order during fetch, so `seq` order matches market order. The delivered stream is contiguous *only while no data is lost*: a consumer that loses data (a resume-buffer or backfill-seam overflow) sees a real `seq` hole, surfaced in-band as a `Control::Gap`. A `Gap` names the subscription, the `(instrument, kind)` pair that lost data, and its span when the loss has one (see `ControlKind::Gap`). A late joiner has lost nothing: `Subscribed` says what its stream carries.
 - **`rx_ts`** — wall-clock at the moment the bytes were received from the provider, captured pre-parse. **Observability only.** Used for measuring provider-to-engine latency (`rx_ts - source_ts`), correlating engine state with external wall-clock events (logs, traces, debugger sessions), and operational monitoring. **Engine decision logic must never depend on `rx_ts`** — doing so re-introduces wall-clock as a determinism hazard. For replay-from-historical-fetch, where there is no live arrival to record, `rx_ts` collapses to `source_ts`.
 
 `Control` events ride the same stream as data events because connectivity changes are part of the session's truth: a gap can invalidate downstream signals, and forcing consumers to acknowledge it in-band is safer than offering it as a separate stream they may forget to subscribe to.
 
-`ControlKind::MarketDataState { instrument, kind, state }` says whether the data the instrument's provider sends for one `(instrument, kind)` pair is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`. A consumer holds the last one per pair; a pair with none, or whose state ended with its provider's connection (told as `Unknown`), is not to be read as real-time. The full delivery contract (when it is sent, how a state ends, what a late joiner is replayed) is the rustdoc on `ControlKind::MarketDataState` and `MarketDataState` in `datamancer-core`.
+`ControlKind::Stream { subscription, state }` is a subscription's state, one per `(instrument, kind)` pair: `Pending` until its provider acknowledges it or a live print arrives, then `Up { data }`, where `data` says whether what the provider sends is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`; `Down { cause }` while it cannot deliver; `Ended` once it is over. It is the first event on every subscription, for its creator and for every joiner, and it is sent again only when it changes, so a consumer holds the last one per pair. Backfilled history does not bring a subscription up. The full contract is the rustdoc on `ControlKind::Stream` and `SubscriptionState` in `datamancer-core`.
 
 ## Sessions
 
@@ -473,14 +473,13 @@ ride one logical client connection:
   merge-sort.
 - **Diagnostics plane** — a separate service publishing the serialized
   `SystemSnapshot` (provider health/connectivity, cache catalog, live state).
-  Connection-scoped controls (`ProviderConnected`/`Disconnected`/`ProviderError`)
-  are **suppressed** on the data plane and surface here instead; remote consumers
-  read provider connectivity + last-error from `ProviderSnapshot`. A
-  `ProviderError` has two origins, one sent to every subscription and one
-  about a single subscription (a failed backfill fetch); both are suppressed
-  alike, so a remote consumer sees neither in its stream. Per-symbol
-  controls (`Gap`, `SubscriptionChanged`, `MarketDataState`) and
-  `SessionClosing` still ride the data plane.
+  `ProviderError` is **suppressed** on the data plane and surfaces here
+  instead; remote consumers read provider connectivity + last-error from
+  `ProviderSnapshot`. A `ProviderError` has two origins, one sent to every
+  subscription and one about a single subscription (a failed backfill fetch);
+  both are suppressed alike, so a remote consumer sees neither in its stream.
+  A subscription's state (`Stream`) and its `Gap`s, and `SessionClosing`,
+  ride the data plane.
 
 The POD payload preserves the timestamp triple end-to-end — `rx_ts` stays
 **observability-only** and is never reconstructed/synthesized by the subscriber.

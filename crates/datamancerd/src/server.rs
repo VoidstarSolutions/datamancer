@@ -3183,10 +3183,14 @@ mod tests {
             source_ts: Timestamp(1),
             rx_ts: Timestamp(1),
             seq: Seq(0),
-            kind: ControlKind::SubscriptionChanged {
-                instrument: aapl.clone(),
-                kind: EventKind::Trade,
-                active: true,
+            kind: ControlKind::Stream {
+                subscription: datamancer::SubscriptionRef {
+                    instrument: aapl.clone(),
+                    kind: EventKind::Trade,
+                },
+                state: datamancer::SubscriptionState::Up {
+                    data: datamancer::MarketDataState::Unknown,
+                },
             },
         });
         let (tx, rx) = tokio::sync::mpsc::channel(8);

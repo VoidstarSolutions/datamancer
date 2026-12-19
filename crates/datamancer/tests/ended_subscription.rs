@@ -116,7 +116,10 @@ async fn ends_read(events: &mut (impl Stream<Item = MarketEvent> + Unpin), quiet
         tokio::time::timeout(Duration::from_millis(quiet_ms), events.next()).await
     {
         if let MarketEvent::Control(c) = event
-            && let ControlKind::SubscriptionChanged { active: false, .. } = c.kind
+            && let ControlKind::Stream {
+                state: datamancer::SubscriptionState::Ended,
+                ..
+            } = c.kind
         {
             ends += 1;
         }

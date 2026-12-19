@@ -317,41 +317,54 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
     );
 
     // Spec test 2 (overflow honesty): attach now. Under source-stamping the
-    // ten events are stamped seq 0..9 at push; seq 0..5 (source 100..600) are
-    // evicted, leaving a real seq hole. On re-attach the eviction Gap sits at
-    // the first-evicted slot (seq 0 = dropped_first_seq) covering exactly the
-    // evicted span [100, 601), then the four survivors keep their push-time
-    // seq 6..9 (the hole seq 1..5 is never re-delivered).
+    // opening state takes seq 0, the state the first print brought up seq 1,
+    // and the ten events seq 2..11 at push; the states and seq 2..7 (source
+    // 100..600) are evicted, leaving a real seq hole. On re-attach the
+    // subscription's state the ring kept comes first, then the eviction Gap
+    // at the first-evicted print's slot (seq 2) covering exactly the evicted
+    // span [100, 601), then the four survivors keep their push-time seq 8..11
+    // (the hole seq 3..7 is never re-delivered).
     let mut stream = session.take_events().await.unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .unwrap()
-        .unwrap();
-    match first {
-        MarketEvent::Control(c) => {
-            assert_eq!(c.seq.0, 0);
-            match c.kind {
-                ControlKind::Gap { span, .. } => {
-                    assert_eq!(span.from_source_ts.0, 100);
-                    assert_eq!(span.to_source_ts.0, 601);
-                }
-                other => panic!("expected Gap, got {other:?}"),
-            }
-        }
-        other => panic!("expected Control, got {other:?}"),
-    }
+    let mut seen = Vec::new();
     let mut survivors = Vec::new();
-    for _ in 0..4 {
+    while survivors.len() < 4 {
         let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
             .unwrap()
             .unwrap();
         match ev {
             MarketEvent::Trade(t) => survivors.push((t.source_ts.0, t.seq.0)),
-            other => panic!("expected Trade, got {other:?}"),
+            MarketEvent::Control(c) => seen.push(c),
+            other => panic!("expected a Trade or a Control, got {other:?}"),
         }
     }
-    assert_eq!(survivors, vec![(700, 6), (800, 7), (900, 8), (1000, 9)]);
+    let told: Vec<_> = seen.iter().map(|c| (c.seq.0, c.kind.clone())).collect();
+    let aapl = datamancer::SubscriptionRef {
+        instrument: inst("AAPL"),
+        kind: EventKind::Trade,
+    };
+    assert_eq!(
+        told,
+        vec![
+            (
+                1,
+                ControlKind::Stream {
+                    subscription: aapl.clone(),
+                    state: datamancer::SubscriptionState::Up {
+                        data: datamancer::MarketDataState::Unknown
+                    },
+                }
+            ),
+            (
+                2,
+                ControlKind::Gap {
+                    subscription: aapl,
+                    span: Some(GapSpan::new(Timestamp(100), Timestamp(601))),
+                }
+            ),
+        ]
+    );
+    assert_eq!(survivors, vec![(700, 8), (800, 9), (900, 10), (1000, 11)]);
     let _ = session.close().await;
 }
 
@@ -381,7 +394,10 @@ async fn drain_data(
         match ev {
             MarketEvent::Trade(t) => data.push((t.source_ts.0, t.seq.0)),
             MarketEvent::Control(c) => {
-                if let ControlKind::Gap { span, .. } = c.kind {
+                if let ControlKind::Gap {
+                    span: Some(span), ..
+                } = c.kind
+                {
                     gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                 }
             }
@@ -430,17 +446,19 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
     gate.notify_one();
 
     let (data, gaps) = drain_data(&mut stream, 6).await;
-    // Backfill in source_ts order (cache then provider gap), then the live
-    // tail in arrival order; seq contiguous across both seams; no Gap.
+    // The opening state at seq 0, the backfill in source_ts order (cache
+    // then provider gap), the state the first live print brought up at seq 5,
+    // then the live tail in arrival order; seq contiguous across both seams;
+    // no Gap.
     assert_eq!(
         data,
         vec![
-            (100, 0),
-            (300, 1),
-            (600, 2),
-            (900, 3),
-            (5_000, 4),
-            (6_000, 5)
+            (100, 1),
+            (300, 2),
+            (600, 3),
+            (900, 4),
+            (5_000, 6),
+            (6_000, 7)
         ]
     );
     assert!(gaps.is_empty(), "healthy seam emits no synthetic control");
@@ -494,7 +512,8 @@ async fn backfill_edge_follows_the_providers_subscription_ack() {
     handles.push_live(trade(first_live)).await;
 
     let (data, gaps) = drain_data(&mut stream, 2).await;
-    assert_eq!(data, vec![(100, 0), (first_live, 1)]);
+    // The opening state takes seq 0, the acknowledged state seq 2.
+    assert_eq!(data, vec![(100, 1), (first_live, 3)]);
     assert!(gaps.is_empty(), "a cold socket is not loss: {gaps:?}");
 
     // The provider acknowledged only after the delay, and the one history
@@ -651,18 +670,20 @@ async fn tap_log_replay_reproduces_the_source_seq() {
     }
 
     let mut delivered = Vec::new();
-    for _ in 0..3 {
+    while delivered.len() < 3 {
         let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
             .unwrap()
             .unwrap();
         match ev {
             MarketEvent::Trade(t) => delivered.push((t.source_ts.0, t.seq.0)),
-            other => panic!("expected Trade, got {other:?}"),
+            MarketEvent::Control(c) if matches!(c.kind, ControlKind::Stream { .. }) => {}
+            other => panic!("expected a Trade or a state, got {other:?}"),
         }
     }
-    // Source-stamped from 0 in delivery order.
-    assert_eq!(delivered, vec![(100, 0), (200, 1), (300, 2)]);
+    // Source-stamped in delivery order, after the opening state (seq 0) and
+    // the state the first print brought up (seq 1).
+    assert_eq!(delivered, vec![(100, 2), (200, 3), (300, 4)]);
 
     // Tap-log replay reproduces the same (source_ts, seq) verbatim.
     let replayed = tapped_with_seq(&log).await;

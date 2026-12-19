@@ -49,9 +49,9 @@ impl ClientSessionId {
 /// [`crate::Control`] events.
 ///
 /// `Unknown` is the initial state before any connection event is observed.
-/// There is no `Reconnecting` variant: the `Control` model exposes only
-/// connected/disconnected, and a `ProviderDisconnected` already documents that
-/// a reconnect is scheduled or in flight.
+/// There is no `Reconnecting` variant: a provider reports only connected and
+/// disconnected, and a disconnect already documents that a reconnect is
+/// scheduled or in flight.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionState {
@@ -292,8 +292,8 @@ pub struct AuthoritativeSessionSnapshot {
     pub connection: StreamConnection,
 }
 
-/// One substream's upstream connection phase, judged from the in-band
-/// `ProviderConnected`/`ProviderDisconnected` controls it received. Recorded
+/// One substream's upstream connection phase, judged from the provider's
+/// connect and disconnect reports it received. Recorded
 /// **at receipt**, before any buffering or delivery, so a control held in a
 /// backfill buffer (or evicted from one) still counts. This is the one record
 /// of the connection: the provider's [`ConnectionState`] is derived from its
@@ -311,14 +311,13 @@ pub enum StreamConnection {
     Pending,
     /// Connected.
     Up {
-        /// Wall-clock receipt (`rx_ts`) of the `ProviderConnected` that
-        /// brought the substream up.
+        /// Wall-clock receipt (`rx_ts`) of the connect that brought the
+        /// substream up.
         since: Timestamp,
     },
-    /// Down after a `ProviderDisconnected`; a reconnect is scheduled or in
-    /// flight.
+    /// Down after a disconnect; a reconnect is scheduled or in flight.
     Down {
-        /// Wall-clock receipt (`rx_ts`) of the `ProviderDisconnected` that
+        /// Wall-clock receipt (`rx_ts`) of the disconnect that
         /// started the current outage; repeated disconnects while down do not
         /// move it.
         since: Timestamp,
@@ -347,7 +346,7 @@ pub struct ClientSessionSnapshot {
     pub resume_buffer: ResumeBufferSnapshot,
 }
 
-pub use crate::event::SubscriptionRef;
+use crate::event::SubscriptionRef;
 
 // Constructors. The snapshot aggregates are `#[non_exhaustive]` (forward-compat
 // for the diagnostics plane / UI), so the in-workspace assembler in

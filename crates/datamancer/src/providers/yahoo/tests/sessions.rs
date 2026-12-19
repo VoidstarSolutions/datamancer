@@ -345,7 +345,9 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
         .filter_map(|event| match event {
             MarketEvent::Bar(bar) => Some(format!("bar {}", bar.source_ts.0 / NANOS_PER_SECOND)),
             MarketEvent::Control(Control {
-                kind: ControlKind::Gap { span, .. },
+                kind: ControlKind::Gap {
+                    span: Some(span), ..
+                },
                 ..
             }) => {
                 assert!(opened <= span.to_source_ts, "the gap ends at the live edge");

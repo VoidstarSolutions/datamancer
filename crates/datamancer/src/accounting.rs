@@ -584,8 +584,11 @@ mod tests {
         let a = ProviderAccounting::default();
         a.record_forwarded(
             &control(ControlKind::Gap {
-                instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
-                span: GapSpan::new(Timestamp(1), Timestamp(2)),
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                span: Some(GapSpan::new(Timestamp(1), Timestamp(2))),
             }),
             true,
         );

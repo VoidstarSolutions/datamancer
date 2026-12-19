@@ -568,7 +568,8 @@ async fn provider_accounting_reconnects_and_last_error_from_control() {
         .unwrap();
     let mut stream = session.take_events().await.unwrap();
 
-    // start_live already emitted one ProviderConnected (the initial connect).
+    // start_live already sent one `ProviderEvent::Connected` (the initial
+    // connect).
     ctrl.push("AAPL", disconnected()).await;
     ctrl.push("AAPL", connected()).await; // the reconnect
     ctrl.push("AAPL", provider_error("boom")).await;
@@ -590,7 +591,7 @@ async fn tearing_down_a_connected_session_releases_its_connection() {
         .build()
         .unwrap();
 
-    // AAPL connects (start_live emits ProviderConnected), then closes while
+    // AAPL connects (start_live sends `ProviderEvent::Connected`), then closes while
     // still connected: its teardown must release its share of the provider's
     // connection count.
     let aapl = dm
@@ -665,9 +666,10 @@ fn backfilled() -> Scope {
 
 #[tokio::test]
 async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
-    // The ProviderConnected from start_live arrives while the creation-time
-    // backfill is parked, so it sits in the backfill ring until the seam. The
-    // phase must still be recorded at receipt: the socket IS up.
+    // The `ProviderEvent::Connected` from start_live arrives while the
+    // creation-time backfill is parked, so nothing of it reaches the stream
+    // before the seam. The phase must still be recorded at receipt: the
+    // socket IS up.
     let (provider, _ctrl, gate) = LiveProvider::gated("fake");
     let dm = Datamancer::builder()
         .provider_arc(provider)
@@ -704,10 +706,11 @@ async fn connection_phase_is_visible_while_a_backfill_holds_the_control() {
 
 #[tokio::test]
 async fn connection_phase_survives_backfill_ring_eviction() {
-    // Ring capacity 2, four live arrivals during the parked backfill
-    // (ProviderConnected + three trades): the ring evicts oldest-first, so the
-    // connect control is dropped at the seam and reported as a Gap. The phase
-    // was recorded at receipt, so the stream still reads Up afterwards.
+    // Ring capacity 2, four live arrivals during the parked backfill (the
+    // connect + three trades): the connect changes no subscription state, so
+    // it never reaches the ring, and the ring evicts the oldest trade, which
+    // the seam reports as a Gap. The phase was recorded at receipt, so the
+    // stream still reads Up afterwards.
     let (provider, ctrl, gate) = LiveProvider::gated("fake");
     let dm = Datamancer::builder()
         .provider_arc(provider)
@@ -775,7 +778,7 @@ async fn duplicate_connect_is_not_a_transition() {
     drain_until_marker(&mut stream, 0).await;
     let first = up_since(auth_snap(&dm.snapshot().await.unwrap(), "AAPL").connection);
 
-    // A second ProviderConnected while already Up (after start_live's):
+    // A second `ProviderEvent::Connected` while already Up (after start_live's):
     // no phase change, `since` keeps the original connect, no reconnect.
     ctrl.push("AAPL", connected()).await;
     ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;

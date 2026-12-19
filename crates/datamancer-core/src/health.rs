@@ -263,7 +263,7 @@ pub enum Liveness {
     /// (`DisconnectCause::Disabled`) is not a fault: the provider reads
     /// `Disabled` and the stream is judged on its data alone.
     Stale {
-        /// Wall-clock receipt (`rx_ts`) of the `ProviderDisconnected` that
+        /// Wall-clock receipt (`rx_ts`) of the provider's disconnect that
         /// started the outage the stream is still in — not the last data
         /// receipt.
         since: Timestamp,

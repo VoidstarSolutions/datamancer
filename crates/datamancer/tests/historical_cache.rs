@@ -242,7 +242,9 @@ async fn drain(session: &datamancer::Session) -> (Vec<(i64, u64)>, Vec<(i64, i64
         match ev {
             MarketEvent::Bar(b) => bars.push((b.source_ts.0, b.seq.0)),
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::Gap { span, .. } => {
+                ControlKind::Gap {
+                    span: Some(span), ..
+                } => {
                     gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                 }
                 ControlKind::SessionClosing => break,
@@ -682,7 +684,9 @@ async fn a_failed_fetch_accounts_for_a_cached_island_and_fetches_once() {
         match ev {
             MarketEvent::Bar(b) => seen.push(format!("bar {}", b.source_ts.0)),
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::Gap { span, .. } => seen.push(format!(
+                ControlKind::Gap {
+                    span: Some(span), ..
+                } => seen.push(format!(
                     "gap {}..{}",
                     span.from_source_ts.0, span.to_source_ts.0
                 )),
@@ -782,7 +786,9 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
         while let Some(ev) = stream.next().await {
             if let MarketEvent::Control(c) = ev {
                 match c.kind {
-                    ControlKind::Gap { span, .. } => {
+                    ControlKind::Gap {
+                        span: Some(span), ..
+                    } => {
                         gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                     }
                     ControlKind::ProviderError { message, .. } => provider_errors.push(message),

@@ -216,24 +216,27 @@ async fn paper_keys_authenticate_on_the_iex_stream() {
         let MarketEvent::Control(c) = ev else {
             continue;
         };
-        match c.kind {
-            datamancer::ControlKind::ProviderDisconnected { cause, reason, .. } => {
-                assert_ne!(
+        if let datamancer::ControlKind::Stream {
+            subscription,
+            state,
+        } = c.kind
+        {
+            assert_eq!(
+                (&subscription.instrument, subscription.kind),
+                (&aapl, EventKind::Trade)
+            );
+            match state {
+                datamancer::SubscriptionState::Down {
+                    cause: datamancer::DownCause::Provider(cause),
+                } => assert_ne!(
                     cause,
                     DisconnectCause::Unauthenticated,
-                    "paper keys were refused on the IEX stream: {reason}"
-                );
+                    "paper keys were refused on the IEX stream"
+                ),
+                datamancer::SubscriptionState::Up { .. } => break,
+                datamancer::SubscriptionState::Ended => panic!("the subscription ended"),
+                _ => {}
             }
-            datamancer::ControlKind::SubscriptionChanged {
-                instrument,
-                kind,
-                active,
-            } => {
-                assert_eq!((&instrument, kind), (&aapl, EventKind::Trade));
-                assert!(active, "the subscription went inactive");
-                break;
-            }
-            _ => {}
         }
     }
 
@@ -298,12 +301,18 @@ async fn two_live_sessions_share_one_stream_connection() {
                 got_quote = true;
             }
             MarketEvent::Control(c) => {
-                if let datamancer::ControlKind::ProviderDisconnected { cause, reason, .. } = &c.kind
+                if let datamancer::ControlKind::Stream {
+                    state:
+                        datamancer::SubscriptionState::Down {
+                            cause: datamancer::DownCause::Provider(cause),
+                        },
+                    ..
+                } = &c.kind
                 {
                     assert_ne!(
                         *cause,
                         DisconnectCause::Unauthenticated,
-                        "second session must not be refused as a credential rejection: {reason}"
+                        "second session must not be refused as a credential rejection"
                     );
                 }
             }

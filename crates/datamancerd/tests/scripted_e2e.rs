@@ -222,10 +222,11 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
             *ts >= from && *ts < first_live_ts,
             "history {i} ts: {trades:?}"
         );
-        assert_eq!(*seq, i as u64, "history seq: {trades:?}");
+        // Slot 0 is the subscription's opening state.
+        assert_eq!(*seq, 1 + i as u64, "history seq: {trades:?}");
     }
-    // Then the live prints, in arrival order, seq continuing after the two
-    // slots the provider's `ProviderConnected` and its acknowledgement take.
+    // Then the live prints, in arrival order, seq continuing after the slot
+    // the state the provider's acknowledgement brought up takes.
     let live = &trades[5..];
     assert!(
         live[0].0 >= 100.0,
@@ -240,8 +241,8 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
             *ts >= subscribed_at,
             "live {i} ts before subscribe: {trades:?}"
         );
-        // Slot 5 is the provider's `ProviderConnected`, which the data plane
-        // does not carry; slot 6 its `SubscriptionChanged` acknowledgement.
+        // Slot 6 is the state the acknowledgement brought up, which is no
+        // trade; the provider's connect changes no state and takes no slot.
         assert_eq!(*seq, 7 + i as u64, "live seq: {trades:?}");
     }
     assert!(
@@ -258,8 +259,8 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
 /// before then. The daemon's reply waits for that return, the backfill's
 /// live edge is fixed after it (the scripted history's last print sits at
 /// `edge - 1`, so the edge is readable off the stream), every live print is
-/// at or after the edge, `seq` has no hole but the provider's connect
-/// control, and no `Gap` is emitted: no uncovered window between the history
+/// at or after the edge, `seq` has no trade-free slot but the subscription's
+/// states, and no `Gap` is emitted: no uncovered window between the history
 /// and the first live print.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
@@ -317,7 +318,8 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
             "history {i}: {trades:?}"
         );
         assert!(*ts >= from, "history {i} ts: {trades:?}");
-        assert_eq!(*seq, i as u64, "history seq: {trades:?}");
+        // Slot 0 is the subscription's opening state.
+        assert_eq!(*seq, 1 + i as u64, "history seq: {trades:?}");
     }
     // The live edge, read off the last history print: fixed after the
     // provider acknowledged the pair (at or after request + delay) and
@@ -331,9 +333,8 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
         edge <= replied_at,
         "the live edge is fixed before the reply: edge {edge}, reply {replied_at}"
     );
-    // Every live print is at or after the edge, in order; slot 3 is the
-    // provider's `ProviderConnected`, which the data plane does not carry,
-    // and slot 4 its `SubscriptionChanged` acknowledgement.
+    // Every live print is at or after the edge, in order; slot 4 is the
+    // state the provider's acknowledgement brought up.
     let live = &trades[3..];
     for (i, (price, ts, seq)) in live.iter().enumerate() {
         assert!(
@@ -428,8 +429,8 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
     );
     let seen = collect(&mut seeded_sub, 2, Duration::from_secs(10));
     assert!(seen.len() >= 2, "{seen:?}");
-    // The provider's `ProviderConnected` holds a `seq` slot the data plane
-    // does not carry, so only the order is pinned.
+    // The subscription's states hold `seq` slots that are no trades, so only
+    // the order is pinned.
     let Seen::Trade(seed_price, seed_ts, seed_seq) = seen[0] else {
         panic!("seed first: {seen:?}");
     };
@@ -1133,9 +1134,9 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         Subscribed::joined(backfill).with_backfill_in_flight()
     );
 
-    // Slot 3 is the provider's `ProviderConnected`, which WS does not carry;
-    // slot 4 its `SubscriptionChanged` acknowledgement, which is no trade.
-    for (seq, price) in [(0, 1.0), (1, 2.0), (2, 3.0), (5, 100.0)] {
+    // Slot 0 is the subscription's opening state and slot 4 the state the
+    // acknowledgement brought up, which are no trades.
+    for (seq, price) in [(1, 1.0), (2, 2.0), (3, 3.0), (5, 100.0)] {
         let trade = next_trade(&mut events).await;
         assert!((trade.price.to_f64() - price).abs() < 1e-9, "{trade:?}");
         assert_eq!(trade.seq.0, seq, "{trade:?}");
@@ -1210,7 +1211,7 @@ fn health_reads_connected_while_scripted_trades_flow() {
 }
 
 /// `remove-provider scripted` stops an open session's trades, with the
-/// session down on a `ProviderDisconnected` whose cause is `disabled`.
+/// session down on a provider disconnect whose cause is `disabled`.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn remove_provider_stops_open_sessions_with_provider_disconnected() {

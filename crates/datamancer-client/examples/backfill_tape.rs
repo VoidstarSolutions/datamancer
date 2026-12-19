@@ -46,11 +46,12 @@
 //!   live session can receive the seed if it joined before the seed was
 //!   delivered; the seed's older `source_ts` tags it `hist`, so it can be the
 //!   summary's newest `hist` timestamp.
-//! - A `seq` hole with no `Gap` is not loss: connection-scoped controls
-//!   (`ProviderConnected`, `ProviderDisconnected`, `ProviderError`) take a
-//!   `seq` slot at the source but ride the daemon's diagnostics plane, not the
-//!   data plane this tape reads, so a provider that connects during the backfill
-//!   leaves a hole at the seam. Known loss is announced in-band as a `Gap`
+//! - A `seq` slot that holds no print is not loss: the subscription's state
+//!   (`Stream`) takes a slot of its own, opening the stream and again when the
+//!   provider's acknowledgement or first live print brings it up; a provider
+//!   error (`ProviderError`) takes a slot but rides the daemon's diagnostics
+//!   plane, not the data plane this tape reads, and leaves a hole. Known loss
+//!   is announced in-band as a `Gap`
 //!   control whose span names the missing range; an event at the live edge
 //!   can be missing, or arrive twice, with no `Gap`.
 //! - Prices and sizes are datamancer-core fixed-point values rendered as
@@ -311,43 +312,38 @@ fn seq_label(seq: Seq) -> String {
 /// One line per control kind; the Gap span is the part that matters.
 fn describe_control(kind: &ControlKind) -> String {
     match kind {
-        ControlKind::Gap { instrument, span } => format!(
-            "Gap {} span=[{}, {})",
-            instrument.key(),
+        ControlKind::Gap {
+            subscription,
+            span: Some(span),
+        } => format!(
+            "Gap {} {:?} span=[{}, {})",
+            subscription.instrument.key(),
+            subscription.kind,
             span.from_source_ts.0,
             span.to_source_ts.0
         ),
-        ControlKind::SubscriptionChanged {
-            instrument,
-            kind,
-            active,
+        ControlKind::Gap {
+            subscription,
+            span: None,
         } => format!(
-            "SubscriptionChanged {} {kind:?} active={active}",
-            instrument.key()
+            "Gap {} {:?} span=unknown",
+            subscription.instrument.key(),
+            subscription.kind
         ),
-        ControlKind::ProviderConnected { provider } => {
-            format!("ProviderConnected provider={provider}")
-        }
-        ControlKind::ProviderDisconnected {
-            provider,
-            reason,
-            cause,
-        } => format!("ProviderDisconnected provider={provider} cause={cause:?} reason={reason}"),
+        ControlKind::Stream {
+            subscription,
+            state,
+        } => format!(
+            "Stream {} {:?} state={state:?}",
+            subscription.instrument.key(),
+            subscription.kind
+        ),
         ControlKind::ProviderError {
             provider, message, ..
         } => {
             format!("ProviderError provider={provider} message={message}")
         }
         ControlKind::SessionClosing => "SessionClosing".to_string(),
-        ControlKind::MarketDataState {
-            instrument,
-            kind,
-            state,
-        } => format!(
-            "MarketDataState provider={} {} {kind:?} state={state:?}",
-            instrument.provider().as_str(),
-            instrument.symbol()
-        ),
     }
 }
 

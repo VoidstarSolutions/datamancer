@@ -17,7 +17,7 @@ use datamancer::{
     CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, MarketDataState, MarketEvent, PersistenceOptions, Price, Provider,
     ProviderData, ProviderEvent, ProviderId, ProviderTrade, Result, Scope, Seq, StartError,
-    SubscribeError, Subscribed, Timestamp,
+    SubscribeError, Subscribed, SubscriptionState, Timestamp,
 };
 use datamancer_core::{
     CacheCoverage, CacheKey, HistoricalCache, HistoryRequest, ReplaySource, TapLog,
@@ -67,8 +67,9 @@ type EnabledHold = Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
 struct FakeProvider {
     id: ProviderId,
     shared: Arc<Mutex<Shared>>,
-    /// When false, suppress `ProviderConnected` / `SubscriptionChanged` so a
-    /// test can reason about a data-only stream.
+    /// When false, send no connect or acknowledgement, so a test can reason
+    /// about a stream whose only state change is the one its first print
+    /// brings.
     chatty: bool,
     live_starts: Arc<AtomicUsize>,
     unsubscribes: Arc<AtomicUsize>,
@@ -1171,8 +1172,9 @@ async fn multiplex_interleaves_two_instruments_in_arrival_order() {
     // Each (instrument, kind) substream is internally seq-monotonic (source-stamped).
     let aapl: Vec<u64> = data.iter().filter(|d| d.0 == "AAPL").map(|d| d.2).collect();
     let msft: Vec<u64> = data.iter().filter(|d| d.0 == "MSFT").map(|d| d.2).collect();
-    assert_eq!(aapl, vec![0, 1]);
-    assert_eq!(msft, vec![0]);
+    // Slot 0 is each subscription's opening state, slot 1 its state up.
+    assert_eq!(aapl, vec![2, 3]);
+    assert_eq!(msft, vec![2]);
     // No cross-pair order is asserted (arrival order only).
     let _ = client.close().await;
 }
@@ -1199,8 +1201,9 @@ async fn client_output_stream_does_not_restamp_seq() {
         ctrl.push("AAPL", trade("AAPL", ts)).await;
     }
     let (data, _) = drain_data(&mut stream, 3).await;
-    // The seq a client observes equals the source-stamped seq, 0..2.
-    assert_eq!(data.iter().map(|d| d.2).collect::<Vec<_>>(), vec![0, 1, 2]);
+    // The seq a client observes equals the source-stamped seq, 2..4, after
+    // the opening state and the state up.
+    assert_eq!(data.iter().map(|d| d.2).collect::<Vec<_>>(), vec![2, 3, 4]);
     let _ = client.close().await;
 }
 
@@ -1241,17 +1244,13 @@ async fn runtime_subscribe_adds_instrument_midstream() {
     while !(saw_msft_data && saw_msft_sub) {
         match next_ev(&mut stream).await {
             MarketEvent::Trade(t) if t.instrument.symbol() == "MSFT" => saw_msft_data = true,
-            MarketEvent::Control(c) => {
-                if let ControlKind::SubscriptionChanged {
-                    instrument, active, ..
-                } = c.kind
-                    && instrument.symbol() == "MSFT"
-                    && active
+            ev => {
+                if let Some((subscription, SubscriptionState::Up { .. })) = stream_state(&ev)
+                    && subscription.instrument.symbol() == "MSFT"
                 {
                     saw_msft_sub = true;
                 }
             }
-            _ => {}
         }
     }
     let _ = client.close().await;
@@ -1287,26 +1286,24 @@ async fn runtime_unsubscribe_removes_instrument_midstream() {
     ctrl.push("AAPL", trade("AAPL", 100)).await;
     let _ = drain_data(&mut stream, 1).await;
 
-    // Unsubscribe MSFT: expect a client-local SubscriptionChanged{active:false}.
+    // Unsubscribe MSFT: expect the client-local end of the subscription.
     client
         .unsubscribe(inst("MSFT"), EventKind::Trade)
         .await
         .unwrap();
-    let mut saw_inactive = false;
-    while !saw_inactive {
-        if let MarketEvent::Control(c) = next_ev(&mut stream).await
-            && let ControlKind::SubscriptionChanged {
-                instrument, active, ..
-            } = c.kind
-            && instrument.symbol() == "MSFT"
+    let mut saw_ended = false;
+    while !saw_ended {
+        let ev = next_ev(&mut stream).await;
+        if let Some((subscription, state)) = stream_state(&ev)
+            && subscription.instrument.symbol() == "MSFT"
+            && state == SubscriptionState::Ended
         {
-            assert!(!active, "unsubscribe surfaces active:false");
             assert_eq!(
-                c.seq,
-                Seq::SYNTHETIC,
+                ev.seq(),
+                Some(Seq::SYNTHETIC),
                 "client-local control rides SYNTHETIC"
             );
-            saw_inactive = true;
+            saw_ended = true;
         }
     }
     assert_eq!(
@@ -1353,7 +1350,7 @@ async fn two_clients_sharing_one_authoritative_see_identical_seq_source_ts() {
         let (data, _) = drain_data(stream, 2).await;
         assert_eq!(
             data.iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(),
-            vec![(100, 0), (200, 1)]
+            vec![(100, 2), (200, 3)]
         );
     }
     let _ = a.close().await;
@@ -1634,11 +1631,12 @@ async fn per_client_overflow_reports_one_gap_per_affected_instrument() {
         );
         if let MarketEvent::Control(c) = next_ev(&mut stream).await
             && let ControlKind::Gap {
-                instrument, span, ..
+                subscription,
+                span: Some(span),
             } = c.kind
         {
             gaps.insert(
-                instrument.symbol().to_string(),
+                subscription.instrument.symbol().to_string(),
                 (span.from_source_ts.0, span.to_source_ts.0),
             );
         }
@@ -1651,15 +1649,18 @@ async fn per_client_overflow_reports_one_gap_per_affected_instrument() {
     let _ = client.close().await;
 }
 
+/// Each subscription's state rides through the multiplex as its own: a
+/// provider's connect and acknowledgement on two subscriptions are each
+/// subscription's state, told once per change.
 #[tokio::test]
-async fn connection_scoped_control_appears_once_in_multiplex() {
+async fn each_subscriptions_state_rides_through_the_multiplex() {
     let (provider, ctrl) = FakeProvider::new("fake", true);
     let dm = Datamancer::builder()
         .provider_arc(provider)
         .build()
         .unwrap();
     let client = dm.client_session();
-    // Two substreams on the same provider; each emits ProviderConnected.
+    // Two substreams on the same provider; each is connected and acknowledged.
     client
         .subscribe(
             inst("AAPL"),
@@ -1683,24 +1684,27 @@ async fn connection_scoped_control_appears_once_in_multiplex() {
     ctrl.push("AAPL", trade("AAPL", 100)).await;
     ctrl.push("MSFT", trade("MSFT", 200)).await;
 
-    let mut connected = 0;
-    let (mut data, mut subs) = (0, 0);
+    let mut states: HashMap<String, Vec<SubscriptionState>> = HashMap::new();
+    let mut data = 0;
     while data < 2 {
-        match next_ev(&mut stream).await {
-            MarketEvent::Trade(_) => data += 1,
-            MarketEvent::Control(c) => match c.kind {
-                ControlKind::ProviderConnected { .. } => connected += 1,
-                ControlKind::SubscriptionChanged { .. } => subs += 1,
-                _ => {}
-            },
-            _ => {}
+        let ev = next_ev(&mut stream).await;
+        if matches!(ev, MarketEvent::Trade(_)) {
+            data += 1;
+        } else if let Some((subscription, state)) = stream_state(&ev) {
+            states
+                .entry(subscription.instrument.symbol().to_string())
+                .or_default()
+                .push(state);
         }
     }
-    assert_eq!(
-        connected, 1,
-        "ProviderConnected coalesced to one per provider"
-    );
-    assert_eq!(subs, 2, "per-symbol SubscriptionChanged rides through");
+    let told = vec![
+        SubscriptionState::Pending,
+        SubscriptionState::Up {
+            data: MarketDataState::Unknown,
+        },
+    ];
+    assert_eq!(states.get("AAPL"), Some(&told));
+    assert_eq!(states.get("MSFT"), Some(&told));
     let _ = client.close().await;
 }
 
@@ -1856,7 +1860,7 @@ async fn session_closing_emitted_once_on_client_close() {
 }
 
 #[tokio::test]
-async fn unsubscribe_then_resubscribe_replays_subscription_changed() {
+async fn unsubscribe_then_resubscribe_sends_the_current_state() {
     let (provider, ctrl) = FakeProvider::new("fake", true);
     let dm = Datamancer::builder()
         .provider_arc(provider)
@@ -1891,8 +1895,9 @@ async fn unsubscribe_then_resubscribe_replays_subscription_changed() {
         .unsubscribe(inst("AAPL"), EventKind::Trade)
         .await
         .unwrap();
-    // Re-subscribe: the authoritative still exists (keeper holds it), so the
-    // cached SubscriptionChanged{active:true} is replayed to the rejoiner.
+    // Re-subscribe: the authoritative still exists (keeper holds it), so its
+    // current state, up, is sent to the rejoiner, after the end of its first
+    // subscription.
     client
         .subscribe(
             inst("AAPL"),
@@ -1904,93 +1909,16 @@ async fn unsubscribe_then_resubscribe_replays_subscription_changed() {
         .unwrap();
     assert_eq!(ctrl.live_starts(), 1, "still shared, no new connection");
 
-    let mut saw_active = false;
-    while !saw_active {
-        if let MarketEvent::Control(c) = next_ev(&mut stream).await
-            && let ControlKind::SubscriptionChanged {
-                instrument, active, ..
-            } = c.kind
-            && instrument.symbol() == "AAPL"
-            && active
-        {
-            saw_active = true;
-        }
-    }
+    read_to_state(&mut stream, SubscriptionState::Ended).await;
+    read_to_state(
+        &mut stream,
+        SubscriptionState::Up {
+            data: MarketDataState::Unknown,
+        },
+    )
+    .await;
     let _ = client.close().await;
     let _ = keeper.close().await;
-}
-
-/// A client that joins a shared pair after its data state was delivered is
-/// replayed the state, then the subscription state, without a fresh
-/// provider ack.
-#[tokio::test]
-async fn a_late_joiner_is_replayed_the_data_state_then_the_subscription_state() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let first = dm.client_session();
-    first
-        .subscribe(
-            inst("AAPL"),
-            EventKind::Trade,
-            live(),
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let mut first_stream = first.take_events().await.unwrap();
-    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
-        .await;
-    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
-        .await;
-    while !matches!(
-        next_ev(&mut first_stream).await,
-        MarketEvent::Control(datamancer::Control {
-            kind: ControlKind::SubscriptionChanged { active: true, .. },
-            ..
-        })
-    ) {}
-
-    let joiner = dm.client_session();
-    joiner
-        .subscribe(
-            inst("AAPL"),
-            EventKind::Trade,
-            live(),
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let mut replayed = joiner.take_events().await.unwrap();
-    let MarketEvent::Control(state) = next_ev(&mut replayed).await else {
-        panic!("expected the replayed data state");
-    };
-    assert!(
-        matches!(
-            state.kind,
-            ControlKind::MarketDataState {
-                kind: EventKind::Trade,
-                state: MarketDataState::Delayed,
-                ..
-            }
-        ),
-        "{state:?}"
-    );
-    let MarketEvent::Control(subscription) = next_ev(&mut replayed).await else {
-        panic!("expected the replayed subscription state");
-    };
-    assert!(
-        matches!(
-            subscription.kind,
-            ControlKind::SubscriptionChanged { active: true, .. }
-        ),
-        "{subscription:?}"
-    );
-    assert!(state.seq < subscription.seq, "replayed in seq order");
-    let _ = joiner.close().await;
-    let _ = first.close().await;
 }
 
 /// Replayed history moves a stream's `seq` position, but the live timestamps
@@ -2023,7 +1951,7 @@ async fn a_backfill_leaves_the_live_timestamps_alone() {
     assert_eq!(session.last_source_ts, None, "a replayed print is not live");
     assert_eq!(session.last_rx_ts, None, "a replayed print is not live");
     assert_eq!(session.latency_ns, None);
-    assert_eq!(session.seq_position, Some(Seq(1)));
+    assert_eq!(session.seq_position, Some(Seq(2)));
 
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     drain_data(&mut stream, 1).await;
@@ -2077,9 +2005,9 @@ async fn client_subscribe_with_backfill_serves_history_then_buffered_then_live()
     assert_eq!(
         data,
         vec![
-            ("AAPL".to_string(), 1, 0),
-            ("AAPL".to_string(), 2, 1),
-            ("AAPL".to_string(), 200, 2),
+            ("AAPL".to_string(), 1, 1),
+            ("AAPL".to_string(), 2, 2),
+            ("AAPL".to_string(), 200, 4),
         ]
     );
     assert_eq!(
@@ -2091,7 +2019,7 @@ async fn client_subscribe_with_backfill_serves_history_then_buffered_then_live()
     // The live tail continues after the seam.
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     let (tail, more_controls) = drain_data(&mut stream, 1).await;
-    assert_eq!(tail, vec![("AAPL".to_string(), 300, 3)]);
+    assert_eq!(tail, vec![("AAPL".to_string(), 300, 5)]);
     for control in controls.into_iter().chain(more_controls) {
         assert!(
             !matches!(control, ControlKind::Gap { .. }),
@@ -2139,10 +2067,16 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
     tokio::time::sleep(Duration::from_millis(100)).await;
     gate.notify_one();
 
-    // History, the Gap, the four survivors: seven events in delivery order.
+    // History, the Gap, the four survivors: seven events in delivery order,
+    // with the subscription's states beside them.
     let mut seen = Vec::new();
+    let mut states = Vec::new();
     while seen.len() < 7 {
-        seen.push(next_ev(&mut stream).await);
+        let ev = next_ev(&mut stream).await;
+        match stream_state(&ev) {
+            Some((_, state)) => states.push((ev.seq().unwrap().0, state)),
+            None => seen.push(ev),
+        }
     }
     let describe = |ev: &MarketEvent| match ev {
         MarketEvent::Trade(t) => format!("trade ts={} seq={}", t.source_ts.0, t.seq.0),
@@ -2154,13 +2088,15 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         MarketEvent::Trade(t) => (t.source_ts.0, t.seq.0),
         other => panic!("expected a trade at {i}, got {other:?}: {listing:?}"),
     };
-    assert_eq!(trade_at(0), (1, 0), "{listing:?}");
-    assert_eq!(trade_at(1), (2, 1), "{listing:?}");
+    assert_eq!(trade_at(0), (1, 1), "{listing:?}");
+    assert_eq!(trade_at(1), (2, 2), "{listing:?}");
     match &seen[2] {
         MarketEvent::Control(c) => match &c.kind {
-            ControlKind::Gap { span, .. } => {
+            ControlKind::Gap {
+                span: Some(span), ..
+            } => {
                 assert_eq!(
-                    c.seq.0, 2,
+                    c.seq.0, 3,
                     "the Gap takes the first evicted print's slot: {listing:?}"
                 );
                 assert_eq!(span.from_source_ts.0, 100, "{listing:?}");
@@ -2170,12 +2106,26 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         },
         other => panic!("expected the Gap after the history, got {other:?}: {listing:?}"),
     }
-    // Slot 3 belonged to the second evicted print and stays empty: the hole
-    // is real, as after a resume-buffer overflow.
+    // Slot 4 belonged to the second evicted print and stays empty: the hole
+    // is real, as after a resume-buffer overflow. The state the first live
+    // print brought up stays in the ring and takes the slot after the hole.
     assert_eq!(
         (3..7).map(trade_at).collect::<Vec<_>>(),
-        vec![(300, 4), (400, 5), (500, 6), (600, 7)],
+        vec![(300, 6), (400, 7), (500, 8), (600, 9)],
         "the survivors follow the hole in arrival order: {listing:?}"
+    );
+    assert_eq!(
+        states,
+        [
+            (0, SubscriptionState::Pending),
+            (
+                5,
+                SubscriptionState::Up {
+                    data: MarketDataState::Unknown
+                }
+            )
+        ],
+        "{listing:?}"
     );
     let _ = client.close().await;
 }
@@ -2206,7 +2156,8 @@ async fn a_seam_overflow_of_prints_leaves_a_hole_for_the_prints_only() {
         .unwrap();
     let mut stream = client.take_events().await.unwrap();
 
-    // Prints 100 and 200 are evicted; the two leading controls stay.
+    // Prints 100 and 200 are evicted; the state the acknowledgement brought
+    // up stays.
     for ts in [100, 200, 300, 400, 500, 600] {
         ctrl.push("AAPL", trade("AAPL", ts)).await;
     }
@@ -2225,11 +2176,11 @@ async fn a_seam_overflow_of_prints_leaves_a_hole_for_the_prints_only() {
             other => panic!("unexpected event: {other:?}"),
         }
     }
-    assert_eq!(gap_seq, Some(2), "{trades:?}");
+    assert_eq!(gap_seq, Some(3), "{trades:?}");
     assert_eq!(
         trades,
-        vec![(1, 0), (2, 1), (300, 6), (400, 7), (500, 8), (600, 9)],
-        "the Gap takes slot 2, slot 3 stays empty, the controls take 4 and 5"
+        vec![(1, 1), (2, 2), (300, 6), (400, 7), (500, 8), (600, 9)],
+        "the opening state takes slot 0, the Gap 3, slot 4 stays empty, the state the ring kept takes 5"
     );
     let _ = client.close().await;
 }
@@ -2544,7 +2495,10 @@ async fn a_refused_disconnect_arrives_when_the_reader_drains() {
             .expect("stream ended");
         if let MarketEvent::Control(c) = ev {
             match c.kind {
-                ControlKind::ProviderDisconnected { .. } => break,
+                ControlKind::Stream {
+                    state: SubscriptionState::Down { .. },
+                    ..
+                } => break,
                 ControlKind::Gap { .. } => gaps += 1,
                 _ => {}
             }
@@ -2739,7 +2693,10 @@ async fn read_all_accounted(mut stream: datamancer::EventStream, last: i64, tail
                 seen = ts;
             }
             MarketEvent::Control(c) => {
-                if let ControlKind::Gap { span, .. } = c.kind {
+                if let ControlKind::Gap {
+                    span: Some(span), ..
+                } = c.kind
+                {
                     gaps.push((span.from_source_ts.0, span.to_source_ts.0));
                 }
             }
@@ -3351,15 +3308,7 @@ async fn an_unsubscribe_control_arrives_with_a_zero_resume_buffer() {
         .unsubscribe(inst("AAPL"), EventKind::Trade)
         .await
         .unwrap();
-    let ev = next_ev(&mut stream).await;
-    assert!(
-        matches!(
-            &ev,
-            MarketEvent::Control(c)
-                if matches!(c.kind, ControlKind::SubscriptionChanged { active: false, .. })
-        ),
-        "{ev:?}"
-    );
+    read_to_state(&mut stream, SubscriptionState::Ended).await;
     let _ = client.close().await;
 }
 
@@ -3640,8 +3589,10 @@ async fn a_small_flush_overflow_keeps_a_reader_paced() {
     }
     assert_eq!(gaps, 1);
     let last_history = trades.iter().find(|t| t.0 == 2300).expect("history").1;
+    // The state the first live print brought up takes the slot after the
+    // history.
     for (ts, seq) in trades.iter().filter(|t| t.0 >= 5000) {
-        let slot = u64::try_from(ts - 5000).unwrap() + 1;
+        let slot = u64::try_from(ts - 5000).unwrap() + 2;
         assert_eq!(
             *seq,
             last_history + slot,
@@ -3913,9 +3864,9 @@ async fn a_close_queued_behind_the_fetch_slot_is_answered() {
     drop(holder);
 }
 
-/// The seam ring keeps the provider's controls when its prints overflow it: the
-/// stream still carries the session's `SubscriptionChanged`, a joiner after
-/// the backfill gets it replayed, and the controls cost no print its place.
+/// The seam ring keeps the subscription's state when its prints overflow it:
+/// the stream still carries the session's `Stream` state, a joiner after the
+/// backfill is sent it, and the state costs no print its place.
 #[tokio::test]
 async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
     let (provider, ctrl) = FakeProvider::new("fake", true);
@@ -3940,8 +3891,8 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
         .unwrap();
     let mut stream = client.take_events().await.unwrap();
 
-    // The connect and subscription controls lead the ring; four prints fill
-    // it and a fifth evicts print 100, not a control.
+    // The subscription's state leads the ring; four prints fill it and a
+    // fifth evicts print 100, not the state.
     for ts in [100, 200, 300, 400, 500] {
         ctrl.push("AAPL", trade("AAPL", ts)).await;
     }
@@ -3956,7 +3907,10 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
             MarketEvent::Control(c) => {
                 if matches!(
                     c.kind,
-                    ControlKind::SubscriptionChanged { active: true, .. }
+                    ControlKind::Stream {
+                        state: SubscriptionState::Up { .. },
+                        ..
+                    }
                 ) {
                     subscription_seq = Some(c.seq.0);
                 }
@@ -3967,8 +3921,8 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
     assert_eq!(subscription_seq, Some(4), "{trades:?}");
     assert_eq!(
         trades,
-        vec![(1, 0), (2, 1), (200, 5), (300, 6), (400, 7), (500, 8)],
-        "the Gap takes slot 2, the connect 3, the subscription 4"
+        vec![(1, 1), (2, 2), (200, 5), (300, 6), (400, 7), (500, 8)],
+        "the opening state takes slot 0, the Gap 3, the state the ring kept 4"
     );
 
     let joiner = dm.client_session();
@@ -3986,11 +3940,14 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
         MarketEvent::Control(c) => assert!(
             matches!(
                 c.kind,
-                ControlKind::SubscriptionChanged { active: true, .. }
+                ControlKind::Stream {
+                    state: SubscriptionState::Up { .. },
+                    ..
+                }
             ),
             "{c:?}"
         ),
-        other => panic!("expected the replayed subscription state, got {other:?}"),
+        other => panic!("expected the subscription's current state, got {other:?}"),
     }
     let _ = joiner.close().await;
     let _ = client.close().await;
@@ -4151,7 +4108,7 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
         .unwrap();
     let mut creator_stream = creator.take_events().await.unwrap();
     let (head, _) = drain_data(&mut creator_stream, 1).await;
-    assert_eq!(head, vec![("AAPL".to_string(), 1, 0)]);
+    assert_eq!(head, vec![("AAPL".to_string(), 1, 1)]);
 
     let joiner = dm.client_session();
     let outcome = joiner
@@ -4176,15 +4133,15 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
     assert_eq!(
         remainder,
         vec![
-            ("AAPL".to_string(), 2, 1),
-            ("AAPL".to_string(), 3, 2),
-            ("AAPL".to_string(), 200, 3),
+            ("AAPL".to_string(), 2, 2),
+            ("AAPL".to_string(), 3, 3),
+            ("AAPL".to_string(), 200, 5),
         ]
     );
 
     ctrl.push("AAPL", trade("AAPL", 300)).await;
     let (tail, more_controls) = drain_data(&mut joiner_stream, 1).await;
-    assert_eq!(tail, vec![("AAPL".to_string(), 300, 4)]);
+    assert_eq!(tail, vec![("AAPL".to_string(), 300, 6)]);
     controls.extend(more_controls);
     assert!(
         !controls
@@ -4196,7 +4153,7 @@ async fn a_subscriber_joining_mid_backfill_receives_the_remaining_history_then_l
     let (creator_rest, _) = drain_data(&mut creator_stream, 4).await;
     assert_eq!(
         creator_rest.last(),
-        Some(&("AAPL".to_string(), 300, 4)),
+        Some(&("AAPL".to_string(), 300, 6)),
         "both consumers observe one stream"
     );
     let _ = joiner.close().await;
@@ -4680,14 +4637,14 @@ async fn a_fanout_error_is_delivered_with_the_largest_resume_buffer() {
     let _ = client.close().await;
 }
 
-/// A data state the ring evicts, keeps and hands over at re-attach was not
+/// A state the ring evicts, keeps and hands over at re-attach was not
 /// missed, so `dropped_events` does not count it.
 #[tokio::test]
-async fn a_kept_data_state_is_not_counted_as_dropped() {
+async fn a_kept_state_is_not_counted_as_dropped() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     let dm = Datamancer::builder()
         .provider_arc(provider)
-        .resume_buffer_events(1)
+        .resume_buffer_events(2)
         .build()
         .unwrap();
     let client = dm.client_session();
@@ -4700,8 +4657,8 @@ async fn a_kept_data_state_is_not_counted_as_dropped() {
         )
         .await
         .unwrap();
-    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
-        .await;
+    // Pending, then up and the trade, evict the pending state, which the
+    // ring keeps.
     ctrl.push("AAPL", trade("AAPL", 100)).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -4716,7 +4673,11 @@ async fn a_kept_data_state_is_not_counted_as_dropped() {
         );
         match next_ev(&mut stream).await {
             MarketEvent::Control(datamancer::Control {
-                kind: ControlKind::MarketDataState { .. },
+                kind:
+                    ControlKind::Stream {
+                        state: SubscriptionState::Pending,
+                        ..
+                    },
                 ..
             }) => got_state = true,
             MarketEvent::Trade(_) => got_trade = true,
@@ -4735,8 +4696,8 @@ async fn a_kept_data_state_is_not_counted_as_dropped() {
 
 /// A detached client that unsubscribes a pair it held alone and subscribes it
 /// again gets a new authoritative session, whose `seq` starts over. When its
-/// resume buffer evicts the first subscription's events, its own
-/// `active: false` included, the state kept from that subscription is
+/// resume buffer evicts the first subscription's events, its own `Ended`
+/// included, the state kept from that subscription is
 /// forgotten with them, so the pair's `seq` rises across the re-attach.
 #[tokio::test]
 async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
@@ -4756,11 +4717,9 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
         )
         .await
         .unwrap();
-    // First subscription: two states (seq 0 and 1, as after a reconnect),
-    // and no data, so nothing is lost and no `Gap` is due.
-    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Realtime))
-        .await;
-    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Realtime))
+    // First subscription: two states (seq 0 and 1), and no data, so nothing
+    // is lost and no `Gap` is due.
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     client
@@ -4778,7 +4737,7 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
         .await
         .unwrap();
     assert_eq!(ctrl.live_starts(), 2, "a new authoritative session");
-    // Second subscription: seq 0, 1, 2.
+    // Second subscription: pending 0, up 1, trades 2 and 3.
     ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
         .await;
     ctrl.push("AAPL", trade("AAPL", 200)).await;
@@ -4787,13 +4746,12 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
 
     let mut stream = client.take_events().await.unwrap();
     let mut seqs = Vec::new();
-    while seqs.last() != Some(&(2, "data")) {
+    while seqs.last() != Some(&(3, "data")) {
         let ev = next_ev(&mut stream).await;
         let what = match &ev {
             MarketEvent::Control(c) => match c.kind {
-                ControlKind::MarketDataState { .. } => "state",
+                ControlKind::Stream { .. } => "state",
                 ControlKind::Gap { .. } => "gap",
-                ControlKind::SubscriptionChanged { .. } => "sub",
                 _ => "other",
             },
             _ => "data",
@@ -4812,7 +4770,7 @@ async fn a_resubscribed_pairs_stream_does_not_open_with_the_old_kept_state() {
 
 /// A pair whose subscription ended while the client was detached takes its
 /// evicted states with it (`Seq`'s rustdoc), however the re-attach is
-/// scheduled: the unsubscribe's `active: false` waits in the backlog, which
+/// scheduled: the unsubscribe's `Ended` waits in the backlog, which
 /// reaches the ring before the ring drains. Repeated, since the order of two
 /// ready branches decided it before.
 #[tokio::test]
@@ -4836,9 +4794,7 @@ async fn an_unsubscribed_pairs_kept_state_is_gone_at_reattach() {
             )
             .await
             .unwrap();
-        // Detached: the state is evicted by the trade and kept.
-        ctrl.send("AAPL", aapl_trade_state(MarketDataState::Realtime))
-            .await;
+        // Detached: the states are evicted by the trade and the last kept.
         ctrl.push("AAPL", trade("AAPL", 100)).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         let (unsub, stream) = tokio::join!(
@@ -4848,16 +4804,10 @@ async fn an_unsubscribed_pairs_kept_state_is_gone_at_reattach() {
         unsub.unwrap();
         let mut stream = stream.unwrap();
         loop {
-            match next_ev(&mut stream).await {
-                MarketEvent::Control(datamancer::Control {
-                    kind: ControlKind::MarketDataState { .. },
-                    ..
-                }) => handed_over += 1,
-                MarketEvent::Control(datamancer::Control {
-                    kind: ControlKind::SubscriptionChanged { active: false, .. },
-                    ..
-                }) => break,
-                _ => {}
+            match stream_state(&next_ev(&mut stream).await) {
+                Some((_, SubscriptionState::Ended)) => break,
+                Some(_) => handed_over += 1,
+                None => {}
             }
         }
         let _ = client.close().await;
@@ -4868,11 +4818,11 @@ async fn an_unsubscribed_pairs_kept_state_is_gone_at_reattach() {
     );
 }
 
-/// A pair's data state held by a backfill seam is delivered however many
+/// A subscription's state held by a backfill seam is delivered however many
 /// provider errors the seam also holds: past its control cap the seam drops
 /// older controls, never the state.
 #[tokio::test]
-async fn a_data_state_survives_a_backfill_seam_full_of_errors() {
+async fn a_state_survives_a_backfill_seam_full_of_errors() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
     let gate = Arc::new(tokio::sync::Notify::new());
     ctrl.set_history(vec![trade("AAPL", 1)]).await;
@@ -4892,7 +4842,7 @@ async fn a_data_state_survives_a_backfill_seam_full_of_errors() {
         .await
         .unwrap();
     let mut stream = client.take_events().await.unwrap();
-    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
         .await;
     for i in 0..65 {
         ctrl.send("AAPL", fanout_error(&format!("error {i}"))).await;
@@ -4904,20 +4854,24 @@ async fn a_data_state_survives_a_backfill_seam_full_of_errors() {
     loop {
         match next_ev(&mut stream).await {
             MarketEvent::Control(datamancer::Control {
-                kind: ControlKind::MarketDataState { .. },
+                kind:
+                    ControlKind::Stream {
+                        state: SubscriptionState::Up { .. },
+                        ..
+                    },
                 ..
             }) => got_state = true,
             MarketEvent::Trade(t) if t.source_ts == Timestamp(500) => break,
             _ => {}
         }
     }
-    assert!(got_state, "the pair's data state was never delivered");
+    assert!(got_state, "the subscription's state was never delivered");
     let _ = client.close().await;
 }
 
-/// Kept data states can make a drained ring far longer than the ring itself;
-/// the `SubscriptionChanged { active: false }` an unsubscribe emits still
-/// reaches a consumer that is attached and reading.
+/// Kept states can make a drained ring far longer than the ring itself; the
+/// `Ended` an unsubscribe emits still reaches a consumer that is attached and
+/// reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unsubscribe_after_a_state_heavy_flush_still_emits_its_end() {
     const PAIRS: usize = 2100;
@@ -4940,13 +4894,9 @@ async fn an_unsubscribe_after_a_state_heavy_flush_still_emits_its_end() {
             .await
             .unwrap();
     }
-    for i in 0..PAIRS {
-        let s = symbol(i);
-        let state = ProviderEvent::DataState {
-            state: MarketDataState::Delayed,
-        };
-        ctrl.send(&s, state).await;
-    }
+    // Each subscription's opening state reaches the ring, which keeps all
+    // but the last as it evicts them.
+    let _ = &ctrl;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let mut stream = client.take_events().await.unwrap();
@@ -4954,16 +4904,12 @@ async fn an_unsubscribe_after_a_state_heavy_flush_still_emits_its_end() {
         let mut ends = Vec::new();
         let mut states = 0usize;
         while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-            if let MarketEvent::Control(c) = ev {
-                match c.kind {
-                    ControlKind::SubscriptionChanged {
-                        instrument,
-                        active: false,
-                        ..
-                    } => ends.push(instrument.symbol().to_string()),
-                    ControlKind::MarketDataState { .. } => states += 1,
-                    _ => {}
+            match stream_state(&ev) {
+                Some((subscription, SubscriptionState::Ended)) => {
+                    ends.push(subscription.instrument.symbol().to_string());
                 }
+                Some(_) => states += 1,
+                None => {}
             }
         }
         (ends, states)
@@ -5080,13 +5026,8 @@ async fn a_late_joiner_after_a_failed_resubscribe_is_not_told_the_pair_is_active
     {
         seen.push(ev);
     }
-    let last_said = seen.iter().rev().find_map(|ev| match ev {
-        MarketEvent::Control(c) => match &c.kind {
-            ControlKind::SubscriptionChanged { active, .. } => Some(*active),
-            ControlKind::ProviderError { .. } => Some(false),
-            _ => None,
-        },
-        _ => None,
+    let last_said = seen.iter().rev().find_map(|ev| {
+        stream_state(ev).map(|(_, state)| matches!(state, SubscriptionState::Up { .. }))
     });
     assert_ne!(
         last_said,
@@ -5098,9 +5039,9 @@ async fn a_late_joiner_after_a_failed_resubscribe_is_not_told_the_pair_is_active
 }
 
 /// A client that joins after a backfill whose seam held the pair's
-/// acknowledgement and then its failed re-subscribe is replayed the failure:
+/// acknowledgement and then its failed re-subscribe is sent the failure:
 /// the seam keeps the subscription's latest state, and a late joiner is
-/// replayed it.
+/// sent it.
 #[tokio::test]
 async fn a_late_joiner_after_a_failure_held_at_the_seam_is_replayed_it() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
@@ -5147,13 +5088,8 @@ async fn a_late_joiner_after_a_failure_held_at_the_seam_is_replayed_it() {
     {
         seen.push(ev);
     }
-    let last_said = seen.iter().rev().find_map(|ev| match ev {
-        MarketEvent::Control(c) => match &c.kind {
-            ControlKind::SubscriptionChanged { active, .. } => Some(*active),
-            ControlKind::ProviderError { .. } => Some(false),
-            _ => None,
-        },
-        _ => None,
+    let last_said = seen.iter().rev().find_map(|ev| {
+        stream_state(ev).map(|(_, state)| matches!(state, SubscriptionState::Up { .. }))
     });
     assert_eq!(
         last_said,
@@ -5211,4 +5147,226 @@ async fn a_late_joiner_after_a_failed_backfill_fetch_is_not_replayed_its_error()
     );
     let _ = joiner.close().await;
     let _ = first.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// One state per subscription
+// ---------------------------------------------------------------------------
+
+/// The subscription and state of `ev`, if it is a `Stream` control.
+fn stream_state(ev: &MarketEvent) -> Option<(datamancer::SubscriptionRef, SubscriptionState)> {
+    match ev {
+        MarketEvent::Control(datamancer::Control {
+            kind:
+                ControlKind::Stream {
+                    subscription,
+                    state,
+                },
+            ..
+        }) => Some((subscription.clone(), *state)),
+        _ => None,
+    }
+}
+
+/// Read until a `Stream` control of AAPL trades says `state`.
+async fn read_to_state(stream: &mut datamancer::EventStream, state: SubscriptionState) {
+    loop {
+        let ev = next_ev(stream).await;
+        if stream_state(&ev) == Some((aapl_trades(), state)) {
+            return;
+        }
+    }
+}
+
+/// A creator's first event on a subscription is its state, and so is a
+/// joiner's: one that joins a session connected and acknowledged long ago
+/// is told the current state, with the data state it holds, first.
+#[tokio::test]
+async fn the_first_event_on_a_subscription_is_its_state_for_a_creator_and_a_joiner() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let creator = dm.client_session();
+    subscribe_live(&creator, "AAPL").await;
+    let mut created = creator.take_events().await.unwrap();
+    let first = next_ev(&mut created).await;
+    assert_eq!(
+        stream_state(&first),
+        Some((aapl_trades(), SubscriptionState::Pending)),
+        "{first:?}"
+    );
+
+    ctrl.send("AAPL", ProviderEvent::Connected).await;
+    ctrl.send("AAPL", aapl_trade_state(MarketDataState::Delayed))
+        .await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    ctrl.push("AAPL", trade("AAPL", 100)).await;
+    let up = SubscriptionState::Up {
+        data: MarketDataState::Delayed,
+    };
+    read_to_state(&mut created, up).await;
+
+    let late = dm.client_session();
+    subscribe_live(&late, "AAPL").await;
+    let mut joined = late.take_events().await.unwrap();
+    let first = next_ev(&mut joined).await;
+    assert_eq!(stream_state(&first), Some((aapl_trades(), up)), "{first:?}");
+    let _ = late.close().await;
+    let _ = creator.close().await;
+}
+
+/// A provider's `Disconnected`, sent to every subscription on the
+/// connection, moves each of them down, with the provider's cause.
+#[tokio::test]
+async fn a_disconnect_moves_every_subscription_of_the_provider_down() {
+    let (provider, ctrl) = FakeProvider::new("fake", true);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    subscribe_live(&client, "AAPL").await;
+    subscribe_live(&client, "MSFT").await;
+    let mut stream = client.take_events().await.unwrap();
+    let disconnected = ProviderEvent::Disconnected {
+        reason: "gone".into(),
+        cause: datamancer::DisconnectCause::Unauthenticated,
+    };
+    ctrl.send("AAPL", disconnected.clone()).await;
+    ctrl.send("MSFT", disconnected).await;
+    let down = SubscriptionState::Down {
+        cause: datamancer::DownCause::Provider(datamancer::DisconnectCause::Unauthenticated),
+    };
+    let mut downs = std::collections::BTreeSet::new();
+    while downs.len() < 2 {
+        if let Some((subscription, state)) = stream_state(&next_ev(&mut stream).await)
+            && state == down
+        {
+            downs.insert(subscription.instrument.symbol().to_string());
+        }
+    }
+    assert_eq!(
+        downs.into_iter().collect::<Vec<_>>(),
+        vec!["AAPL".to_string(), "MSFT".to_string()]
+    );
+    let _ = client.close().await;
+}
+
+/// A client's unsubscribe ends the subscription on its own stream, while
+/// the shared session another client holds goes on.
+#[tokio::test]
+async fn an_unsubscribe_ends_the_subscription_on_the_clients_stream() {
+    let (provider, _ctrl) = FakeProvider::new("fake", true);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let keeper = dm.client_session();
+    subscribe_live(&keeper, "AAPL").await;
+    let client = dm.client_session();
+    subscribe_live(&client, "AAPL").await;
+    let mut stream = client.take_events().await.unwrap();
+    client
+        .unsubscribe(inst("AAPL"), EventKind::Trade)
+        .await
+        .unwrap();
+    read_to_state(&mut stream, SubscriptionState::Ended).await;
+    let _ = client.close().await;
+    let _ = keeper.close().await;
+}
+
+/// Backfill data is not live data: it does not bring a subscription up.
+#[tokio::test]
+async fn backfill_data_does_not_bring_a_subscription_up() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    ctrl.set_history(vec![trade("AAPL", 1), trade("AAPL", 2)])
+        .await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = client.take_events().await.unwrap();
+    let mut states = Vec::new();
+    let mut history = 0;
+    while history < 2 {
+        let ev = next_ev(&mut stream).await;
+        if let Some((_, state)) = stream_state(&ev) {
+            states.push(state);
+        } else if matches!(ev, MarketEvent::Trade(_)) {
+            history += 1;
+        }
+    }
+    assert_eq!(states, vec![SubscriptionState::Pending]);
+    ctrl.push("AAPL", trade("AAPL", 300)).await;
+    read_to_state(
+        &mut stream,
+        SubscriptionState::Up {
+            data: MarketDataState::Unknown,
+        },
+    )
+    .await;
+    let _ = client.close().await;
+}
+
+/// A subscription its session ends while the client is detached, with the
+/// end evicted from the client's resume buffer by later events: on
+/// re-attach the consumer is still told `Ended`, whether or not it has
+/// unsubscribed in between, and is told nothing after it for the pair.
+#[tokio::test]
+async fn an_evicted_end_reaches_a_reattaching_client() {
+    for unsubscribe in [false, true] {
+        let (provider, ctrl) = FakeProvider::new("fake", false);
+        let dm = Datamancer::builder()
+            .provider_arc(provider)
+            .resume_buffer_events(2)
+            .build()
+            .unwrap();
+        let client = dm.client_session();
+        subscribe_live(&client, "AAPL").await;
+        subscribe_live(&client, "MSFT").await;
+        ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+            .await;
+        ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Later events of another subscription evict AAPL's end.
+        for ts in [100, 200, 300, 400] {
+            ctrl.push("MSFT", trade("MSFT", ts)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if unsubscribe {
+            let _ = client.unsubscribe(inst("AAPL"), EventKind::Trade).await;
+        }
+
+        let mut stream = client.take_events().await.unwrap();
+        let mut last = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(300), stream.next()).await
+        {
+            if let Some((subscription, state)) = stream_state(&ev)
+                && subscription == aapl_trades()
+            {
+                last = Some(state);
+            }
+        }
+        assert_eq!(
+            last,
+            Some(SubscriptionState::Ended),
+            "unsubscribe {unsubscribe}: the consumer was not told the subscription ended"
+        );
+        let _ = client.close().await;
+    }
 }

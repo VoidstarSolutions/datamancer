@@ -1593,8 +1593,8 @@ pub(crate) enum SessionCommand {
     SetPersistence(PersistenceOptions, oneshot::Sender<Result<()>>),
     Close(oneshot::Sender<()>),
     /// Register a fan-out subscriber on a live authoritative session. The
-    /// controller inserts `sender` into the fan-out (replaying the cached
-    /// `SubscriptionChanged`) and acks.
+    /// controller inserts `sender` into the fan-out (sending it the
+    /// subscription's current state) and acks.
     AddSubscriber {
         id: SubscriberId,
         sender: mpsc::Sender<MarketEvent>,
@@ -1946,8 +1946,8 @@ impl Controller {
         self.forward(Unnumbered::control(
             source_ts,
             ControlKind::Gap {
-                instrument: self.inner.instrument.clone(),
-                span: GapSpan::new(from, to),
+                subscription: self.subscription(),
+                span: Some(GapSpan::new(from, to)),
             },
         ))
         .await;
@@ -2005,14 +2005,13 @@ impl Controller {
                 ev = recv_live(&mut io.live_rx) => {
                     // A closed live side is `None`; data the intake drops
                     // is not buffered.
-                    let ev = match ev {
-                        Some(ev) => match self.take_in(ev) {
-                            Some(ev) => Some(ev),
-                            None => continue,
-                        },
-                        None => None,
+                    let evicted = match ev {
+                        Some(ev) => self.take_in(ev).fold(false, |evicted, ev| {
+                            Self::buffer_live_arrival(Some(ev), &mut io.live_rx, &mut io.pending)
+                                | evicted
+                        }),
+                        None => Self::buffer_live_arrival(None, &mut io.live_rx, &mut io.pending),
                     };
-                    let evicted = Self::buffer_live_arrival(ev, &mut io.live_rx, &mut io.pending);
                     if evicted
                         && io.pending.as_deref().is_some_and(EventRing::flush_outrun)
                         && let Some(fanout) = self.fanout.as_mut()
@@ -2540,6 +2539,14 @@ impl Controller {
         if let Some(fanout) = self.fanout.as_ref() {
             self.stats.set_subscribers(fanout.subscriber_count());
         }
+        // The subscription's state is the first event on its stream, before
+        // any history a backfill replays.
+        let opened = ControlKind::Stream {
+            subscription: self.subscription(),
+            state: self.stats.subscription_state(),
+        };
+        self.forward(Unnumbered::control(wall_clock_ts(), opened))
+            .await;
         if let Some(window) = backfill
             && !self
                 .run_backfill(window, &mut provider_rx, &mut cmd_rx, &mut remove_rx)
@@ -2580,7 +2587,7 @@ impl Controller {
                     let Some(ev) = ev else {
                         break; // provider task exited
                     };
-                    if let Some(ev) = self.take_in(ev) {
+                    for ev in self.take_in(ev) {
                         self.forward(ev).await;
                     }
                 }
@@ -2798,31 +2805,44 @@ impl Controller {
     }
 
     /// Take one event from the provider's live sink, at receipt: fold it into
-    /// this substream's connection phase and the provider's accounting, and
-    /// turn it into the event the session delivers, [`Unnumbered`] until
-    /// [`stamp`](Self::stamp) numbers it in delivery order: data as it is,
-    /// every other event a control stamped with the wall clock at receipt.
-    /// Runs on every provider arrival — the live loop and the backfill
-    /// buffer alike — so a connect held in the backfill ring is
-    /// visible while the backfill runs, and one the ring evicts is still
-    /// counted.
+    /// this substream's connection phase, the subscription's state and the
+    /// provider's accounting, and turn it into the events the session
+    /// delivers, [`Unnumbered`] until [`stamp`](Self::stamp) numbers them in
+    /// delivery order: the subscription's new state first when the event
+    /// changed it, then data as it is, or the event's own control stamped
+    /// with the wall clock at receipt. Runs on every provider arrival — the
+    /// live loop and the backfill buffer alike — so a state held in the
+    /// backfill ring is the one the subscription had when it arrived.
     ///
     /// Data that is not of this session's `(instrument, kind)` is dropped
-    /// by [`admits`](Self::admits), `None`.
-    fn take_in(&self, ev: ProviderEvent) -> Option<Unnumbered> {
+    /// by [`admits`](Self::admits), and yields nothing.
+    fn take_in(&self, ev: ProviderEvent) -> impl Iterator<Item = Unnumbered> + use<> {
         if let ProviderEvent::Data(data) = &ev
             && !self.admits(data, DataPath::Live)
         {
-            return None;
+            return None.into_iter().chain(None);
         }
         let at = wall_clock_ts();
         self.note_provider_arrival(&ev, at);
-        Some(legacy_event(
-            &self.inner.instrument,
-            self.inner.kind,
-            ev,
-            at,
-        ))
+        let subscription = self.subscription();
+        let state = self.stats.fold_state(&ev).map(|state| {
+            Unnumbered::control(
+                at,
+                ControlKind::Stream {
+                    subscription: subscription.clone(),
+                    state,
+                },
+            )
+        });
+        state.into_iter().chain(admitted(subscription, ev, at))
+    }
+
+    /// The subscription this session serves.
+    fn subscription(&self) -> SubscriptionRef {
+        SubscriptionRef {
+            instrument: self.inner.instrument.clone(),
+            kind: self.inner.kind,
+        }
     }
 
     /// Whether `data`, which reached the session by `path`, is of this
@@ -3180,13 +3200,11 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// `dropped_first_seq`.
 ///
 /// The pending ring ([`EventRing::seam`]) evicts data and `Gap`s only. The
-/// provider's other controls (connect, subscription state, errors) stay, outside
+/// other controls (the subscription's state, errors) stay, outside
 /// `capacity`, so an overflow cannot take the session's subscription state from
 /// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes, never
-/// a pair's held state: its `MarketDataState`, or its subscription state (a
-/// `SubscriptionChanged` or a subscription error). A pair's newer state of
-/// either kind replaces its older one of that kind, so the ring holds at most
-/// one of each per pair and its consumer still learns it.
+/// the subscription's [`ControlKind::Stream`] state. A newer state replaces the
+/// older one, so the ring holds at most one and its consumer still learns it.
 struct EventRing<E> {
     capacity: usize,
     buf: std::collections::VecDeque<E>,
@@ -3222,29 +3240,14 @@ trait Buffered {
     /// The event's `seq`, if it was numbered.
     fn numbered_seq(&self) -> Option<Seq>;
 
-    /// The state this event holds for the pair it names: a `MarketDataState`
-    /// its data state, a `SubscriptionChanged` or a subscription error its
-    /// subscription state; `None` for any other event.
-    fn held_state(&self) -> Option<(HeldState, (&Instrument, EventKind))> {
-        let kind = self.control()?;
-        let held = match kind {
-            ControlKind::MarketDataState { .. } => HeldState::Data,
-            ControlKind::SubscriptionChanged { .. } | ControlKind::ProviderError { .. } => {
-                HeldState::Subscription
-            }
-            _ => return None,
-        };
-        Some((held, kind.pair()?))
+    /// The subscription whose state this event holds, if it is a
+    /// [`ControlKind::Stream`].
+    fn held_state(&self) -> Option<&SubscriptionRef> {
+        match self.control()? {
+            ControlKind::Stream { subscription, .. } => Some(subscription),
+            _ => None,
+        }
     }
-}
-
-/// Which of a pair's states a kept control holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeldState {
-    /// The state of the pair's data.
-    Data,
-    /// The state of the pair's subscription.
-    Subscription,
 }
 
 impl Buffered for MarketEvent {
@@ -3327,9 +3330,10 @@ impl<E: Buffered> EventRing<E> {
     }
 
     /// Buffer `ev`, evicting the oldest data event or `Gap` when full. Returns
-    /// whether it did. A kept control replaces the pair's older state of its
-    /// kind, if it holds one, and otherwise evicts only the oldest kept control
-    /// holding no state, past [`SEAM_CONTROL_CAP`]; neither counts.
+    /// whether it did. A kept state replaces the subscription's older state,
+    /// if the ring holds one, and otherwise a kept control evicts only the
+    /// oldest kept control holding no state, past [`SEAM_CONTROL_CAP`];
+    /// neither counts.
     fn push(&mut self, ev: E) -> bool {
         if self.keeps(&ev) {
             if let Some(held) = ev.held_state()
@@ -3412,7 +3416,10 @@ impl<E: Buffered> EventRing<E> {
         if self.dropped_first_seq.is_none() {
             self.dropped_first_seq = ev.numbered_seq();
         }
-        let (from, to) = if let Some(ControlKind::Gap { span, .. }) = ev.control() {
+        let (from, to) = if let Some(ControlKind::Gap {
+            span: Some(span), ..
+        }) = ev.control()
+        {
             (span.from_source_ts, span.to_source_ts)
         } else {
             let Some(ts) = ev.data_source_ts() else {
@@ -3581,53 +3588,32 @@ fn cache_records(batch: Vec<ProviderData>) -> Vec<MarketEvent> {
         .collect()
 }
 
-/// The event the session delivers for a provider's event on the live sink of
-/// the `(instrument, kind)` subscription, received at `at`, not yet numbered:
-/// data as it is, anything else as one of today's [`ControlKind`]s, stamped
-/// `at`. The sink carries that one subscription, so the subscription
-/// and the provider are the session's. A provider's [`ProviderEvent::Error`]
-/// becomes a fan-out error with an id minted here, one per subscription it
-/// reaches.
-///
-/// A bridge while consumers read today's controls: it goes when the controls
-/// name a subscription's state themselves.
-fn legacy_event(
-    instrument: &Instrument,
-    kind: EventKind,
-    ev: ProviderEvent,
-    at: Timestamp,
-) -> Unnumbered {
-    let provider = || instrument.provider().clone();
+/// What the session delivers of a provider's event on the live sink of
+/// `subscription`, received at `at`, beside the state it folds into: data as
+/// it is, a provider's gap as the subscription's `Gap`, and an error as a
+/// provider error, stamped `at`. A failed subscribe's message is an error
+/// about the subscription; a venue's error is a fan-out error with an id
+/// minted here, one per subscription it reaches. Every other event is the
+/// subscription's state alone.
+fn admitted(subscription: SubscriptionRef, ev: ProviderEvent, at: Timestamp) -> Option<Unnumbered> {
     let control = match ev {
-        ProviderEvent::Data(data) => return Unnumbered::Data(data),
-        ProviderEvent::Connected => ControlKind::ProviderConnected {
-            provider: provider(),
-        },
-        ProviderEvent::Disconnected { reason, cause } => ControlKind::ProviderDisconnected {
-            provider: provider(),
-            reason,
-            cause,
-        },
-        ProviderEvent::Subscription { active } => ControlKind::SubscriptionChanged {
-            instrument: instrument.clone(),
-            kind,
-            active,
+        ProviderEvent::Data(data) => return Some(Unnumbered::Data(data)),
+        ProviderEvent::Gap { span } => ControlKind::Gap {
+            subscription,
+            span: Some(span),
         },
         ProviderEvent::SubscribeFailed { message } => {
-            ControlKind::subscription_error(instrument.clone(), kind, message)
+            ControlKind::subscription_error(subscription.instrument, subscription.kind, message)
         }
-        ProviderEvent::DataState { state } => ControlKind::MarketDataState {
-            instrument: instrument.clone(),
-            kind,
-            state,
-        },
-        ProviderEvent::Gap { span } => ControlKind::Gap {
-            instrument: instrument.clone(),
-            span,
-        },
-        ProviderEvent::Error { message } => ControlKind::fanout_error(provider(), message),
+        ProviderEvent::Error { message } => {
+            ControlKind::fanout_error(subscription.instrument.provider().clone(), message)
+        }
+        ProviderEvent::Connected
+        | ProviderEvent::Disconnected { .. }
+        | ProviderEvent::Subscription { .. }
+        | ProviderEvent::DataState { .. } => return None,
     };
-    Unnumbered::control(at, control)
+    Some(Unnumbered::control(at, control))
 }
 
 /// Check that a backfill in `scope` has something to fetch.
@@ -3996,8 +3982,11 @@ mod event_ring_tests {
             rx_ts: Timestamp(ts),
             seq: Seq(0),
             kind: ControlKind::Gap {
-                instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
-                span: GapSpan::new(Timestamp(from), Timestamp(to)),
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                span: Some(GapSpan::new(Timestamp(from), Timestamp(to))),
             },
         })
     }
@@ -4128,8 +4117,8 @@ mod event_ring_tests {
     }
 
     /// A seam ring keeps the session's subscription state through an overflow
-    /// of other provider controls: the subscription's acknowledgement stays
-    /// for its subscribers however many venue errors follow it.
+    /// of other provider controls: the subscription's state stays for its
+    /// subscribers however many venue errors follow it.
     #[test]
     fn a_seam_ring_keeps_the_subscription_state_past_its_cap() {
         use super::SEAM_CONTROL_CAP;
@@ -4140,10 +4129,12 @@ mod event_ring_tests {
             source_ts: Timestamp(0),
             rx_ts: Timestamp(0),
             seq: Seq(0),
-            kind: ControlKind::SubscriptionChanged {
-                instrument,
-                kind: EventKind::Trade,
-                active: true,
+            kind: ControlKind::Stream {
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument,
+                    kind: EventKind::Trade,
+                },
+                state: datamancer_core::SubscriptionState::Pending,
             },
         }));
         let cap = i64::try_from(SEAM_CONTROL_CAP).expect("small");
@@ -4160,11 +4151,11 @@ mod event_ring_tests {
             events.iter().any(|e| matches!(
                 e,
                 MarketEvent::Control(Control {
-                    kind: ControlKind::SubscriptionChanged { active: true, .. },
+                    kind: ControlKind::Stream { .. },
                     ..
                 })
             )),
-            "the subscription's acknowledgement was evicted: {} events kept",
+            "the subscription's state was evicted: {} events kept",
             events.len()
         );
     }

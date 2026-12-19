@@ -130,16 +130,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_scoped_control_is_suppressed_but_delivered() {
+    async fn a_provider_error_is_suppressed_but_delivered() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
         let sink = WsDataSink::new(tx);
         let ev = MarketEvent::Control(Control {
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(3),
-            kind: ControlKind::ProviderConnected {
-                provider: ProviderId::from_static("alpaca"),
-            },
+            kind: ControlKind::fanout_error(ProviderId::from_static("alpaca"), "boom"),
         });
         // Suppressed frames are acked as Delivered but put nothing on the wire.
         assert!(matches!(sink.publish(ev).await, PublishOutcome::Delivered));

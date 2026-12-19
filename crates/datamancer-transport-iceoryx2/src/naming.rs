@@ -36,9 +36,9 @@ use crate::error::{Result, TransportError};
 /// v3 keeps the v2 payload and scopes every per-client name by the daemon's
 /// configured service prefix, so the name a daemon advertises is the name of
 /// the service it created; v4 keeps the v3 names and adds the
-/// [`ControlTag::MarketDataState`](crate::ControlTag::MarketDataState) control tag, which gives field [`a`](crate::DataPayload::a) (the state) and
+/// `MarketDataState` control tag, which gave field [`a`](crate::DataPayload::a) (the state) and
 /// fields [`sub_kind`](crate::DataPayload::sub_kind) and [`interval`](crate::DataPayload::interval) (the pair's kind) a meaning under that
-/// tag; v5 keeps the v4 payload and carries a [`SymbolAnnouncement`](crate::SymbolAnnouncement)'s
+/// tag (since replaced by [`ControlTag::Stream`](crate::ControlTag::Stream)); v5 keeps the v4 payload and carries a [`SymbolAnnouncement`](crate::SymbolAnnouncement)'s
 /// instrument as the UTF-8 bytes of its [`Instrument::key`](datamancer_core::Instrument::key)
 /// (`provider:symbol`, no asset class) in a buffer of
 /// [`INSTRUMENT_KEY_CAPACITY`](crate::INSTRUMENT_KEY_CAPACITY) bytes.
