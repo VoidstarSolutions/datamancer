@@ -52,8 +52,8 @@
 
 use crate::accounting::ProviderAccounting;
 use crate::client_session::{
-    Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, GapOrder,
-    Held, LiveStats, SubscriberGuard, SubscriberId, spawn_client,
+    Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, GapAndState,
+    Held, LiveStats, Next, SubscriberGuard, SubscriberId, Widen, spawn_client,
 };
 use crate::fetch_locks::{FetchLocks, KeyedLocks};
 
@@ -1822,13 +1822,13 @@ impl Controller {
     /// is slower than the feed: [`Self::serving`] stops it pacing, so the flush
     /// ends.
     ///
-    /// What the ring owes goes first: a `Gap` for its loss, then the state
-    /// it owes, then what it holds, each state where it arrived, so data
-    /// goes out under the state it arrived under; once a `Gap` has gone out,
-    /// the owed state goes before a loss raised after it
-    /// ([`EventRing::pop`]). A state equal to the one already sent is not
-    /// sent again. The `Gap` takes no slot; the lost data's slots stay empty. A
-    /// provider control the ring evicted has no span to report.
+    /// What the ring owes goes first: a `Gap` for its loss and the state it
+    /// owes, the state first when the loss was raised after it
+    /// ([`EventRing::pop`]), then what it holds, each state where it
+    /// arrived, so data goes out under the state it arrived under. A state
+    /// equal to the one already sent is not sent again. The `Gap` takes no
+    /// slot; the lost data's slots stay empty. A provider control the ring
+    /// evicted has no span to report.
     ///
     /// Returns false if the session closed meanwhile.
     async fn flush_backfill_pending(&mut self, io: &mut ReplayIo<'_>) -> bool {
@@ -3309,17 +3309,14 @@ struct EventRing<E> {
     buf: std::collections::VecDeque<E>,
     /// States held in `buf`.
     states: usize,
-    /// The state evicted ahead of data, or that arrived with nothing held.
-    owed: Option<Control>,
-    /// Where the pending loss goes against `owed`.
-    gap_order: GapOrder,
-    /// The pending loss, once an eviction lost data or a `Gap`.
-    dropped: Option<Loss>,
-    /// How many evicted data events `dropped` covers. Read on the seam path,
+    /// The pending loss, once an eviction lost data or a `Gap`, and the
+    /// state evicted ahead of data, or that arrived with nothing held.
+    pending: GapAndState<Loss, Control>,
+    /// How many evicted data events the pending loss covers. Read on the seam path,
     /// whose data is stamped at the flush: the evicted data consumed no
     /// `seq` at push, so the flush skips its slots.
     lost: usize,
-    /// Evicted events `dropped` covers, data and `Gap`s, since the seam
+    /// Evicted events the pending loss covers, data and `Gap`s, since the seam
     /// flush began; `None` before it does.
     lost_in_flush: Option<usize>,
 }
@@ -3328,6 +3325,12 @@ struct EventRing<E> {
 struct Loss {
     /// The span lost, `None` once any of the loss was of unknown span.
     span: Option<GapSpan>,
+}
+
+impl Widen for Loss {
+    fn widen(&mut self, more: Self) {
+        widen(&mut self.span, more.span);
+    }
 }
 
 /// What an [`EventRing`] hands out next.
@@ -3430,9 +3433,7 @@ impl<E: Buffered> EventRing<E> {
             capacity: capacity.max(1),
             buf: std::collections::VecDeque::new(),
             states: 0,
-            owed: None,
-            gap_order: GapOrder::default(),
-            dropped: None,
+            pending: GapAndState::default(),
             lost: 0,
             lost_in_flush: None,
         }
@@ -3480,8 +3481,7 @@ impl<E: Buffered> EventRing<E> {
 
     /// Owe `state`, replacing any state owed before it.
     fn owe(&mut self, state: Control) {
-        self.gap_order.state_changed();
-        self.owed = Some(state);
+        self.pending.owe_state(state);
     }
 
     /// Evict the oldest event that is not a state, owing the states ahead of
@@ -3516,19 +3516,16 @@ impl<E: Buffered> EventRing<E> {
         self.lost_in_flush.is_some_and(|lost| lost >= self.capacity)
     }
 
-    /// The next thing to hand out: the loss, then the owed state, then the
-    /// oldest event held; but once a loss has gone out, an owed state goes
-    /// before a loss raised after it ([`GapOrder`]).
+    /// The next thing to hand out: the loss and the owed state in
+    /// [`GapAndState`]'s order, then the oldest event held.
     fn pop(&mut self) -> Option<Popped<E>> {
-        let state_first = self.gap_order.state_first() && self.owed.is_some();
-        if !state_first && let Some(Loss { span }) = self.dropped.take() {
-            self.gap_order.gap_sent();
-            let lost = std::mem::take(&mut self.lost);
-            return Some(Popped::Loss { span, lost });
-        }
-        if let Some(owed) = self.owed.take() {
-            self.gap_order.state_changed();
-            return Some(Popped::Event(E::from_control(owed)));
+        match self.pending.take_next() {
+            Some(Next::Gap(Loss { span })) => {
+                let lost = std::mem::take(&mut self.lost);
+                return Some(Popped::Loss { span, lost });
+            }
+            Some(Next::State(owed)) => return Some(Popped::Event(E::from_control(owed))),
+            None => {}
         }
         let ev = self.buf.pop_front()?;
         if E::KEEPS_STATES && ev.held_state().is_some() {
@@ -3539,7 +3536,7 @@ impl<E: Buffered> EventRing<E> {
 
     /// No event, no owed state and no loss left to report.
     fn is_drained(&self) -> bool {
-        self.buf.is_empty() && self.owed.is_none() && self.dropped.is_none()
+        self.buf.is_empty() && self.pending.is_empty()
     }
 
     /// Extend the pending loss over an evicted event. Data events count via
@@ -3561,17 +3558,7 @@ impl<E: Buffered> EventRing<E> {
         if let Some(lost) = &mut self.lost_in_flush {
             *lost += 1;
         }
-        let span = match self.dropped.take() {
-            None => {
-                self.gap_order.gap_raised(self.owed.is_some());
-                span
-            }
-            Some(Loss { span: mut held }) => {
-                widen(&mut held, span);
-                held
-            }
-        };
-        self.dropped = Some(Loss { span });
+        self.pending.owe_gap(Loss { span });
     }
 
     #[cfg(test)]
@@ -3580,7 +3567,7 @@ impl<E: Buffered> EventRing<E> {
         reason = "the outer `Option` is whether a loss is pending, the inner whether its span is known"
     )]
     fn into_parts(self) -> (Option<Option<GapSpan>>, std::collections::VecDeque<E>) {
-        (self.dropped.map(|loss| loss.span), self.buf)
+        (self.pending.into_gap().map(|loss| loss.span), self.buf)
     }
 }
 
@@ -4393,7 +4380,8 @@ mod event_ring_tests {
     }
 
     /// A state the ring evicts ahead of evicted data is owed, not lost: it
-    /// goes out ahead of every event still held, all of which came after it.
+    /// goes out ahead of every event still held, all of which came after it,
+    /// and ahead of the loss, which arrived under it.
     #[test]
     fn an_evicted_seam_state_is_owed_not_lost() {
         use datamancer_core::MarketDataState;
@@ -4403,7 +4391,21 @@ mod event_ring_tests {
         ring.push(un(state(2, down())));
         ring.push(un(trade(200)));
         assert_eq!(ring.lost(), 1, "print 100 went");
-        assert_eq!(popped(ring), vec![LOSS, 1, 2, 200]);
+        assert_eq!(popped(ring), vec![1, LOSS, 2, 200]);
+    }
+
+    /// A loss pending when a state is evicted covers data from before that
+    /// state: the one widened loss goes out first.
+    #[test]
+    fn a_loss_pending_at_an_evicted_seam_state_goes_first() {
+        let mut ring = seam(1);
+        ring.push(un(trade(50)));
+        ring.push(un(trade(100)));
+        ring.push(un(state(1, down())));
+        ring.push(un(trade(200)));
+        ring.push(un(trade(300)));
+        assert_eq!(ring.lost(), 3, "prints 50, 100 and 200 went");
+        assert_eq!(popped(ring), vec![LOSS, 1, 300]);
     }
 
     /// A state that arrives mid-flush, when the ring has given out its data

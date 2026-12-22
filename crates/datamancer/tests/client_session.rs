@@ -2204,8 +2204,9 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
     }
     // Slots 2 and 3 belonged to the evicted prints and stay empty: the hole
     // is real, as after a resume-buffer overflow. The state the first live
-    // print brought up stays in the ring and goes out after the Gap, ahead
-    // of the survivors; it takes no slot.
+    // print brought up is owed when that print is evicted, and goes out
+    // ahead of the Gap, since every evicted print arrived under it; it
+    // takes no slot.
     assert_eq!(
         (3..7).map(trade_at).collect::<Vec<_>>(),
         vec![(300, 4), (400, 5), (500, 6), (600, 7)],
@@ -2216,7 +2217,7 @@ async fn client_subscribe_with_backfill_leaves_a_real_hole_when_the_seam_ring_ov
         [
             (0, SubscriptionState::Pending),
             (
-                3,
+                2,
                 SubscriptionState::Up {
                     data: MarketDataState::Unknown
                 }
