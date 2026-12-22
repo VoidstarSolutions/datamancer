@@ -73,8 +73,8 @@ use datamancer_core::{
 };
 use futures::StreamExt;
 use futures::stream::Stream;
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -299,17 +299,51 @@ impl DatamancerInner {
 pub(crate) type LiveSessionRegistry = Arc<std::sync::Mutex<LiveSessions>>;
 
 /// The live sessions, under one lock, so a session moves from its pair's slot
-/// to the released listing in one step and a snapshot reads both at once.
+/// to the released listing in one step and a snapshot reads both at once. A
+/// session is in at most one listing, and is released only once it has left
+/// its slot.
 #[derive(Default)]
 pub(crate) struct LiveSessions {
     /// Each pair's current session, the one its next opener joins.
-    pub(crate) slots: HashMap<(Instrument, EventKind), Weak<AuthoritativeSession>>,
+    slots: HashMap<(Instrument, EventKind), Weak<AuthoritativeSession>>,
     /// Sessions whose provider ended their subscription and that left their
     /// pair's slot, listed until their last referrer lets them go.
-    pub(crate) released: Vec<Weak<AuthoritativeSession>>,
+    released: Vec<Weak<AuthoritativeSession>>,
 }
 
 impl LiveSessions {
+    /// `key`'s current session, if one holds its slot.
+    ///
+    /// The caller drops the returned `Arc` after the registry's lock: the
+    /// last one runs the session's `Drop`, which takes that lock.
+    pub(crate) fn current(
+        &self,
+        key: &(Instrument, EventKind),
+    ) -> Option<Arc<AuthoritativeSession>> {
+        self.slots.get(key).and_then(Weak::upgrade)
+    }
+
+    /// Whether a session holds `key`'s slot.
+    pub(crate) fn occupied(&self, key: &(Instrument, EventKind)) -> bool {
+        self.slots
+            .get(key)
+            .is_some_and(|slot| slot.strong_count() > 0)
+    }
+
+    /// Put `session` in `key`'s slot unless one holds it already; that one,
+    /// to join, if so. Dropped after the lock, as [`Self::current`]'s is.
+    pub(crate) fn claim(
+        &mut self,
+        key: &(Instrument, EventKind),
+        session: &Arc<AuthoritativeSession>,
+    ) -> Option<Arc<AuthoritativeSession>> {
+        if let Some(winner) = self.current(key) {
+            return Some(winner);
+        }
+        self.slots.insert(key.clone(), Arc::downgrade(session));
+        None
+    }
+
     /// Empty `key`'s slot if `session` holds it; a successor is left alone.
     pub(crate) fn vacate(&mut self, key: &(Instrument, EventKind), session: &AuthoritativeSession) {
         if self
@@ -319,6 +353,40 @@ impl LiveSessions {
         {
             self.slots.remove(key);
         }
+    }
+
+    /// Take `session`, whose provider ended its subscription, out of `key`'s
+    /// slot and list it as released.
+    pub(crate) fn release(
+        &mut self,
+        key: &(Instrument, EventKind),
+        session: &Arc<AuthoritativeSession>,
+    ) {
+        self.vacate(key, session);
+        self.released.push(Arc::downgrade(session));
+    }
+
+    /// Forget the sessions no referrer holds any more: `key`'s slot, if its
+    /// session is gone, and every released one that is gone.
+    pub(crate) fn prune(&mut self, key: &(Instrument, EventKind)) {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.strong_count() == 0)
+        {
+            self.slots.remove(key);
+        }
+        self.released.retain(|weak| weak.strong_count() > 0);
+    }
+
+    /// Every listed session still held: the pairs' current ones, then the
+    /// released ones. Dropped after the lock, as [`Self::current`]'s is.
+    pub(crate) fn sample(&self) -> Vec<Arc<AuthoritativeSession>> {
+        self.slots
+            .values()
+            .chain(&self.released)
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 }
 
@@ -430,7 +498,7 @@ impl Datamancer {
                     backfill_permits: None,
                     seed_pending: false,
                     upstream: None,
-                    session: Weak::new(),
+                    provider_ended: Arc::new(Notify::new()),
                 };
                 tokio::spawn(controller.run_historical(from, to, provider_tx, provider_rx, cmd_rx));
                 Ok(Session {
@@ -491,14 +559,12 @@ impl Datamancer {
         // attempt that meets one clears it from the slot, so the next finds a
         // live session or creates one.
         for _ in 0..JOIN_ATTEMPTS {
-            let existing = {
-                let map = self
-                    .inner
-                    .live_sessions
-                    .lock()
-                    .expect("live-session registry mutex poisoned");
-                map.slots.get(&key).and_then(Weak::upgrade)
-            };
+            let existing = self
+                .inner
+                .live_sessions
+                .lock()
+                .expect("live-session registry mutex poisoned")
+                .current(&key);
             if let Some(existing) = existing {
                 match self.join_live(existing, scope, options, caller).await {
                     Err(Error::SessionClosed) => {}
@@ -557,9 +623,7 @@ impl Datamancer {
                 .live_sessions
                 .lock()
                 .expect("live-session registry mutex poisoned")
-                .slots
-                .get(key)
-                .is_some_and(|slot| slot.strong_count() > 0);
+                .occupied(key);
             if occupied {
                 return Ok(None);
             }
@@ -738,20 +802,12 @@ impl Datamancer {
         // Re-check under the lock and either defer to a racing winner or claim
         // the slot. Our `authoritative` has spawned nothing yet, so discarding
         // it on a lost race is free. The guard is dropped before any await.
-        let winner = {
-            let mut map = self
-                .inner
-                .live_sessions
-                .lock()
-                .expect("live-session registry mutex poisoned");
-            if let Some(winner) = map.slots.get(&key).and_then(Weak::upgrade) {
-                Some(winner)
-            } else {
-                map.slots
-                    .insert(key.clone(), Arc::downgrade(&authoritative));
-                None
-            }
-        };
+        let winner = self
+            .inner
+            .live_sessions
+            .lock()
+            .expect("live-session registry mutex poisoned")
+            .claim(&key, &authoritative);
         if let Some(winner) = winner {
             return self.join_live(winner, scope, options, caller).await;
         }
@@ -764,12 +820,10 @@ impl Datamancer {
         // empty fan-out. Later referrers join via `AddSubscriber`.
         let first_id = authoritative.alloc_subscriber_id();
         let (first_tx, first_rx) = mpsc::channel::<MarketEvent>(default_buffer());
-        let mut fanout = FanOut::new();
-        fanout.add(first_id, first_tx, false);
+        let opening_state = stats.subscription_state();
+        let fanout = FanOut::opened(first_id, first_tx, &key, opening_state);
 
-        // Lock released. Start the provider connection and spawn the controller.
-        // On error, `authoritative` drops as we return and its `Drop` clears the
-        // registry slot.
+        // Start the provider connection and spawn the controller.
         let inner = Arc::new(SessionInner {
             instrument: instrument.clone(),
             kind,
@@ -829,8 +883,16 @@ impl Datamancer {
             data_forwarded: false,
             backfill_permits: self.backfill_permits(caller),
             seed_pending: false,
-            upstream: Some(Upstream::new(live, provider_rx, seed_rx, live_turn)),
-            session: Arc::downgrade(&authoritative),
+            upstream: Some(Upstream {
+                live,
+                rx: provider_rx,
+                seed: seed_rx,
+                fetch: None,
+                tap_log: self.inner.tap_log.clone(),
+                session: Arc::downgrade(&authoritative),
+                turn: live_turn,
+            }),
+            provider_ended: Arc::new(Notify::new()),
         };
         tokio::spawn(controller.run_live(backfill, cmd_rx, remove_rx));
 
@@ -1106,41 +1168,24 @@ impl Datamancer {
         // lock only to upgrade its `Weak`s, both listings at once, and drop it
         // before reading atomics (and never hold it across an await), or
         // before a sampled session can drop (its drop takes the same lock).
-        // The released listing holds sessions whose provider ended their
-        // subscription, still read here while referrers hold them.
-        let (in_slots, released): (Vec<Arc<AuthoritativeSession>>, Vec<_>) = {
-            let map = self
-                .inner
-                .live_sessions
-                .lock()
-                .expect("live-session registry mutex poisoned");
-            (
-                map.slots.values().filter_map(Weak::upgrade).collect(),
-                map.released.iter().filter_map(Weak::upgrade).collect(),
-            )
-        };
-        // Each session's state is read once, into its listed entry, and
-        // whether it counts as requested is judged from that entry: a session
-        // in its pair's slot, unless it reads `Ended` (its provider ended the
-        // subscription, and the session has yet to leave the slot). A
-        // released session is requested from no provider.
-        let sample = |auth: &Arc<AuthoritativeSession>, in_slot: bool| {
-            // True subscriber count from the fan-out, not the `Arc` strong
-            // count (which over-counts: one referrer holds several strong
-            // `Arc<AuthoritativeSession>`).
-            let refcount = u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
-            let entry = auth
-                .stats
-                .snapshot(auth.instrument.clone(), auth.kind, refcount);
-            let requested = in_slot && entry.state != SubscriptionState::Ended;
-            (entry, requested)
-        };
-        let sessions: Vec<_> = in_slots
+        let listed = self
+            .inner
+            .live_sessions
+            .lock()
+            .expect("live-session registry mutex poisoned")
+            .sample();
+        let sessions: Vec<_> = listed
             .iter()
-            .map(|auth| sample(auth, true))
-            .chain(released.iter().map(|auth| sample(auth, false)))
+            .map(|auth| {
+                // True subscriber count from the fan-out, not the `Arc` strong
+                // count (which over-counts: one referrer holds several strong
+                // `Arc<AuthoritativeSession>`).
+                let refcount = u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
+                auth.stats
+                    .snapshot(auth.instrument.clone(), auth.kind, refcount)
+            })
             .collect();
-        drop((in_slots, released));
+        drop(listed);
 
         // 1. Provider accounting, folding in the optional metrics hook.
         let providers = self
@@ -1154,16 +1199,16 @@ impl Datamancer {
                     (Some(m.bytes()), Some(m.rate_limit_hits()))
                 });
                 let enabled = provider.is_none_or(|p| p.enabled());
-                // This provider's requested substreams, from the entries listed
-                // below: their count is `active_subscriptions`, and their
-                // connection phases decide the provider's connection state —
-                // derived, so it can never disagree with the streams reported
-                // beside it.
-                let own = sessions
-                    .iter()
-                    .filter(|(entry, requested)| *requested && entry.instrument.provider() == id);
+                // This provider's requested substreams, its listed entries
+                // that have not ended: their count is `active_subscriptions`,
+                // and their connection phases decide the provider's connection
+                // state — derived, so it can never disagree with the streams
+                // reported beside it.
+                let own = sessions.iter().filter(|entry| {
+                    entry.state != SubscriptionState::Ended && entry.instrument.provider() == id
+                });
                 let active = own.clone().count();
-                let connection_state = acc.connection_state(own.map(|(entry, _)| entry.connection));
+                let connection_state = acc.connection_state(own.map(|entry| entry.connection));
                 let read = acc.errors_and_surfaces();
                 ProviderSnapshot::new(
                     id.clone(),
@@ -1191,7 +1236,7 @@ impl Datamancer {
         // for `snapshot_live`).
 
         // 3. Authoritative sessions, the entries read above.
-        let authoritative_sessions = sessions.into_iter().map(|(entry, _)| entry).collect();
+        let authoritative_sessions = sessions;
 
         // 4. Client sessions: same clone-then-release discipline.
         let client_handles: Vec<_> = {
@@ -1604,10 +1649,10 @@ impl Session {
     /// no subscription; otherwise the scope it carries is the one
     /// [`scope`](Self::scope) returns.
     #[must_use]
-    pub fn subscribed(&self) -> Option<&Subscribed> {
+    pub fn subscribed(&self) -> Option<Subscribed> {
         match &self.variant {
             SessionVariant::Historical(_) => None,
-            SessionVariant::Live(l) => Some(&l.outcome),
+            SessionVariant::Live(l) => Some(l.outcome),
         }
     }
 }
@@ -1807,37 +1852,24 @@ struct Controller {
     /// A live session's side at its provider, until the provider ends the
     /// subscription or the controller ends; `None` for a historical session.
     upstream: Option<Upstream>,
-    /// The live session this controller serves, to take it out of its
-    /// pair's slot at its provider's end; dangling for a historical session.
-    session: Weak<AuthoritativeSession>,
+    /// Woken once the provider's end has released the provider side, for a
+    /// wait the end gives up.
+    provider_ended: Arc<Notify>,
 }
 
 /// A live session's side at its provider: the subscription, the provider's
-/// channel, the latest-value seed still in flight, and the pair's turn,
-/// held until the subscription's unsubscribe there has returned.
+/// channel, the latest-value seed and the backfill's history fetch still in
+/// flight, the tap log the live tail is teed to, the session's place in its
+/// pair's slot, and the pair's turn, held until the subscription's
+/// unsubscribe there has returned and the tap log is flushed.
 struct Upstream {
-    /// Behind a lock only so the controller is `Sync`: never locked, taken
-    /// whole at the release.
-    live: std::sync::Mutex<Box<dyn LiveSubscription>>,
+    live: Box<dyn LiveSubscription>,
     rx: mpsc::Receiver<ProviderEvent>,
     seed: Option<oneshot::Receiver<Option<ProviderData>>>,
+    fetch: Option<AbortHandle>,
+    tap_log: Option<Arc<dyn TapLog>>,
+    session: Weak<AuthoritativeSession>,
     turn: OwnedMutexGuard<()>,
-}
-
-impl Upstream {
-    fn new(
-        live: Box<dyn LiveSubscription>,
-        rx: mpsc::Receiver<ProviderEvent>,
-        seed: Option<oneshot::Receiver<Option<ProviderData>>>,
-        turn: OwnedMutexGuard<()>,
-    ) -> Self {
-        Self {
-            live: std::sync::Mutex::new(live),
-            rx,
-            seed,
-            turn,
-        }
-    }
 }
 
 impl Controller {
@@ -1917,7 +1949,6 @@ impl Controller {
             let mut io = ReplayIo {
                 cmd_rx: &mut cmd_rx,
                 remove_rx: None,
-                live: false,
                 pending: None,
             };
             self.run_historical_cached(from, to, options, &mut io).await;
@@ -1975,7 +2006,6 @@ impl Controller {
         let mut io = ReplayIo {
             cmd_rx: &mut cmd_rx,
             remove_rx: None,
-            live: false,
             pending: None,
         };
         let Some(conclusion) = self.conclude_fetch(&mut io, fetch_task).await else {
@@ -2085,17 +2115,7 @@ impl Controller {
                         return None;
                     }
                 }
-                ev = recv_live(&mut self.upstream), if io.live => {
-                    // A closed live side is parked until the backfill
-                    // completes; data the intake drops is not buffered. An
-                    // arrival is not teed here: it has no `seq` until
-                    // `flush_backfill_pending` stamps it at the seam. One the
-                    // ring evicts is reported as a `Gap` there and never
-                    // persisted.
-                    let Some(ev) = ev else {
-                        io.live = false;
-                        continue;
-                    };
+                ev = recv_live(&mut self.upstream) => {
                     let evicted = self.take_in(ev).fold(false, |evicted, ev| {
                         io.pending.as_mut().is_some_and(|p| p.push(ev)) | evicted
                     });
@@ -2144,6 +2164,9 @@ impl Controller {
             fetch.abort();
             return None;
         };
+        if matches!(&joined, Err(e) if e.is_cancelled()) && self.stats.subscription_ended() {
+            return Some(FetchConclusion::Failed(FetchFailure::Ended));
+        }
         Some(record_fetch(&self.accounting, joined))
     }
 
@@ -2180,6 +2203,10 @@ impl Controller {
             max_data_ts: None,
             error: None,
         };
+        if self.stats.subscription_ended() {
+            fetched.error = Some(FetchFailure::Ended);
+            return Some(fetched);
+        }
         if !enabled {
             fetched.error = Some(FetchFailure::Disabled);
             return Some(fetched);
@@ -2188,6 +2215,9 @@ impl Controller {
         let provider = self.provider.clone();
         self.accounting.record_history_fetch();
         let fetch_task = tokio::spawn(async move { provider.fetch_history(request, tx).await });
+        if let Some(upstream) = self.upstream.as_mut() {
+            upstream.fetch = Some(fetch_task.abort_handle());
+        }
         loop {
             if !self.pace(io).await {
                 fetch_task.abort();
@@ -2519,14 +2549,25 @@ impl Controller {
         let mut io = ReplayIo {
             cmd_rx,
             remove_rx: Some(remove_rx),
-            live: true,
             pending: Some(&mut pending),
         };
+        // A backfill its provider ends while it waits gives the wait up, and
+        // never takes the permit: its fetch would not start.
         let permit = match self.backfill_permits.clone() {
-            Some(permits) => match self.serving(&mut io, permits.acquire_owned()).await {
-                Some(permit) => permit.ok(),
-                None => return false,
-            },
+            Some(permits) => {
+                let ended = Arc::clone(&self.provider_ended);
+                let wait = async move {
+                    tokio::select! {
+                        biased;
+                        () = ended.notified() => None,
+                        permit = permits.acquire_owned() => permit.ok(),
+                    }
+                };
+                match self.serving(&mut io, wait).await {
+                    Some(permit) => permit,
+                    None => return false,
+                }
+            }
             None => None,
         };
         let _backfilling_guard = BackfillingGuard::new(self.stats.clone());
@@ -2597,14 +2638,6 @@ impl Controller {
         if let Some(fanout) = self.fanout.as_ref() {
             self.stats.set_subscribers(fanout.subscriber_count());
         }
-        // The subscription's state is the first event on its stream, before
-        // any history a backfill replays.
-        let opened = ControlKind::Stream {
-            subscription: self.subscription(),
-            state: self.stats.subscription_state(),
-        };
-        self.forward(Unnumbered::control(wall_clock_ts(), opened))
-            .await;
         if let Some(window) = backfill
             && !self.run_backfill(window, &mut cmd_rx, &mut remove_rx).await
         {
@@ -2617,7 +2650,6 @@ impl Controller {
             }
             let owed_room = self.fanout.as_mut().and_then(FanOut::owed_room);
             let owing = owed_room.is_some();
-            // The provider's side, until it ends the subscription.
             let (provider_rx, seed_rx) = match self.upstream.as_mut() {
                 Some(Upstream { rx, seed, .. }) => (Some(rx), seed.as_mut()),
                 None => (None, None),
@@ -2648,13 +2680,10 @@ impl Controller {
                 }
                 ev = async move {
                     match provider_rx {
-                        Some(rx) => rx.recv().await,
+                        Some(rx) => ended_if_closed(rx.recv().await),
                         None => std::future::pending().await,
                     }
                 }, if taking => {
-                    let Some(ev) = ev else {
-                        break; // provider task exited
-                    };
                     for ev in self.take_in(ev) {
                         self.forward(ev).await;
                     }
@@ -2695,21 +2724,17 @@ impl Controller {
     }
 
     /// Once the provider's `Ended` is folded, in the backfill or live, let
-    /// the provider go at once. The session leaves its pair's slot, so the
-    /// pair's next opener opens the pair afresh and nothing counts the
-    /// subscription as requested; it releases the subscription there, and
-    /// with it the pair's turn; a seed still in flight belongs to the ended
-    /// lifetime, so nothing of it is stamped, teed or fanned out. The
-    /// session serves its referrers until they leave.
+    /// the provider go at once ([`Self::release_upstream`]): the pair's next
+    /// opener opens the pair afresh and nothing counts the subscription as
+    /// requested. A seed still in flight belongs to the ended lifetime, so
+    /// nothing of it is stamped, teed or fanned out. The session serves its
+    /// referrers until they leave.
     async fn release_if_ended(&mut self) {
-        if self.upstream.is_none() || !self.venue_ended() {
-            return;
+        if self.stats.subscription_ended() {
+            self.settle_seed();
+            self.release_upstream().await;
+            self.provider_ended.notify_one();
         }
-        if let Some(session) = self.session.upgrade() {
-            session.leave_slot_ended();
-        }
-        self.settle_seed();
-        self.release_upstream().await;
     }
 
     /// End the seed's pending window: every subscriber is passed what follows.
@@ -2754,45 +2779,54 @@ impl Controller {
     /// referrer emits its own `SessionClosing` on `close`).
     ///
     /// Nothing to release on the provider's connection state: it is derived at
-    /// snapshot time from the substreams still in the live registry, and this
-    /// one leaves the registry when its `AuthoritativeSession` drops, or
-    /// already did at its provider's end of the subscription.
+    /// snapshot time from the substreams listed in the live registry, which
+    /// this one leaves here, or already left at its provider's end of the
+    /// subscription.
     async fn teardown_upstream(&mut self) {
         // The pair's stream is over from here, however long the provider
         // takes to release.
-        self.stats.mark_ended();
+        self.stats.stop_forwarding();
         self.release_upstream().await;
     }
 
-    /// Close the upstream provider subscription, once, flush the tap log,
-    /// then let the pair's turn go.
+    /// Let the provider side go, once: leave the pair's slot, listed as
+    /// released when the provider ended the subscription; stop a history
+    /// fetch in flight, which then concludes failed; close the subscription
+    /// there; flush the tap log; then let the pair's turn go.
     async fn release_upstream(&mut self) {
-        let turn = match self.upstream.take() {
-            Some(Upstream {
-                live,
-                rx,
-                seed,
-                turn,
-            }) => {
-                // Nothing reads the provider channel from here on: let a
-                // provider blocked sending into it go, so it can hear the
-                // close.
-                drop((rx, seed));
-                let live = live
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                release_live(
-                    live,
-                    &self.inner.instrument,
-                    self.inner.kind,
-                    &self.accounting,
-                )
-                .await;
-                Some(turn)
-            }
-            None => None,
+        let Some(Upstream {
+            live,
+            rx,
+            seed,
+            fetch,
+            tap_log,
+            session,
+            turn,
+        }) = self.upstream.take()
+        else {
+            return;
         };
-        if let Some(log) = &self.tap_log {
+        if let Some(session) = session.upgrade() {
+            if self.stats.subscription_ended() {
+                session.leave_slot_ended();
+            } else {
+                session.leave_slot();
+            }
+        }
+        if let Some(fetch) = fetch {
+            fetch.abort();
+        }
+        // Nothing reads the provider channel from here on: let a provider
+        // blocked sending into it go, so it can hear the close.
+        drop((rx, seed));
+        release_live(
+            live,
+            &self.inner.instrument,
+            self.inner.kind,
+            &self.accounting,
+        )
+        .await;
+        if let Some(log) = tap_log {
             let _ = log.flush().await;
         }
         drop(turn);
@@ -2904,7 +2938,12 @@ impl Controller {
         // `Provider::latest` snapshot, not provider traffic.
         self.accounting
             .record_forwarded(&ev, self.fanout.is_some() && arrival == Arrival::Live);
-        self.tee(&ev).await;
+        // Teed before it is delivered, so a consumer that observes the event
+        // can rely on it having been enqueued for persistence; `append` is a
+        // non-blocking enqueue, so this never stalls the live stream.
+        if let Some(log) = self.tee_log(&ev) {
+            let _ = log.append(&ev).await;
+        }
         self.deliver_with(ev, arrival).await;
     }
 
@@ -2934,7 +2973,7 @@ impl Controller {
         }
         let at = wall_clock_ts();
         self.note_provider_arrival(&ev, at);
-        if self.venue_ended() {
+        if self.stats.subscription_ended() {
             return None.into_iter().chain(None);
         }
         let subscription = self.subscription();
@@ -2948,11 +2987,6 @@ impl Controller {
             )
         });
         state.into_iter().chain(admitted(subscription, ev, at))
-    }
-
-    /// Whether the subscription's state is `Ended`: over for good.
-    fn venue_ended(&self) -> bool {
-        self.stats.subscription_state() == SubscriptionState::Ended
     }
 
     /// The subscription this session serves.
@@ -2996,38 +3030,23 @@ impl Controller {
         self.accounting.record_provider_control(ev, change, at);
     }
 
-    /// Tee a data event to the tap log when this session is configured for
-    /// live capture and still holds its upstream (and so the pair's turn).
-    /// Append before forwarding so a consumer that observes the event can
-    /// rely on it having been enqueued for persistence; `append` is a
-    /// non-blocking enqueue, so this never stalls the live stream.
-    async fn tee(&self, ev: &MarketEvent) {
+    /// The tap log to tee a data event to: the live tail's, while the
+    /// session holds its provider side, when it is configured for live
+    /// capture.
+    fn tee_log(&self, ev: &MarketEvent) -> Option<Arc<dyn TapLog>> {
         if !matches!(
             ev,
             MarketEvent::Trade(_) | MarketEvent::Quote(_) | MarketEvent::Bar(_)
         ) {
-            return;
+            return None;
         }
-        // A session that has let its upstream go has given up the pair's
-        // turn: the pair's next session may be teeing into the same shard.
-        // What it still delivers (the seam's buffered arrivals, when the
-        // provider ended the subscription during a backfill) stays out of the
-        // log, so one lifetime never lands after the next one's. It cannot be
-        // teed earlier: its `seq` is stamped only at the seam, after the
-        // history still in flight.
-        if !matches!(self.inner.scope, Scope::Live(_)) || self.upstream.is_none() {
-            return;
-        }
-        let Some(log) = &self.tap_log else { return };
-        let write = self
-            .inner
+        let log = self.upstream.as_ref()?.tap_log.as_ref()?;
+        self.inner
             .persistence
             .lock()
             .expect("persistence mutex poisoned")
-            .write_tap_log;
-        if write {
-            let _ = log.append(ev).await;
-        }
+            .write_tap_log
+            .then(|| Arc::clone(log))
     }
 
     /// Returns false if the controller should exit.
@@ -3045,7 +3064,7 @@ impl Controller {
                 ack,
             }) => {
                 // The joiner is refused unanswered, so it opens the pair afresh.
-                if self.venue_ended() {
+                if self.stats.subscription_ended() {
                     return true;
                 }
                 // A join cancelled while this command was queued has dropped its
@@ -3148,6 +3167,9 @@ enum FetchConclusion {
 enum FetchFailure {
     /// The provider is disabled: no attempt was made.
     Disabled,
+    /// The provider ended the live subscription the fetch backfills, which
+    /// stopped the fetch, or left it unasked.
+    Ended,
     /// The fetch ran and failed, concluding at `at`.
     Error { message: String, at: Timestamp },
 }
@@ -3202,10 +3224,8 @@ struct ReplayIo<'a> {
     cmd_rx: &'a mut mpsc::Receiver<SessionCommand>,
     /// Subscriber-removal signal. When the last referrer goes, the backfill ends.
     remove_rx: Option<&'a mut mpsc::UnboundedReceiver<SubscriberId>>,
-    /// Whether live arrivals are taken during the backfill, buffered in
-    /// `pending` so they splice in after the backfill output: until the
-    /// provider's channel closes, which the live loop then surfaces.
-    live: bool,
+    /// Live arrivals taken during a backfill, so they splice in after its
+    /// output.
     pending: Option<&'a mut EventRing<Unnumbered>>,
 }
 
@@ -3231,11 +3251,18 @@ fn log_store_failure(
 
 /// Receive from the provider's side; pend forever when there is none (a
 /// historical session, or a subscription its provider ended).
-async fn recv_live(upstream: &mut Option<Upstream>) -> Option<ProviderEvent> {
+async fn recv_live(upstream: &mut Option<Upstream>) -> ProviderEvent {
     match upstream {
-        Some(upstream) => upstream.rx.recv().await,
+        Some(upstream) => ended_if_closed(upstream.rx.recv().await),
         None => std::future::pending().await,
     }
+}
+
+/// What the provider's live channel yielded: its next event, or, once the
+/// provider has dropped its sender, the end of the subscription, as if the
+/// provider had sent it.
+fn ended_if_closed(ev: Option<ProviderEvent>) -> ProviderEvent {
+    ev.unwrap_or(ProviderEvent::Subscription { active: false })
 }
 
 /// Outcome of polling the removal channel during a backfill.

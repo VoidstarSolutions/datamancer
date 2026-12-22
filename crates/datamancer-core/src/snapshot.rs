@@ -335,11 +335,9 @@ pub struct AuthoritativeSessionSnapshot {
     pub last_gap_rx_ts: Option<Timestamp>,
     /// Data events (trades, quotes, bars) this session's fan-out dropped on
     /// its subscribers' full channels, summed over subscribers; each
-    /// subscriber is told its own loss by a `ControlKind::Gap` that
-    /// [`gap_count`](Self::gap_count) does not count. States a subscriber
-    /// was not re-sent are not counted, unlike
-    /// [`ResumeBufferSnapshot::dropped_events`]. Zero on frames that predate
-    /// the field.
+    /// subscriber is told its own loss by a [`ControlKind::Gap`](crate::ControlKind::Gap) that
+    /// [`gap_count`](Self::gap_count) does not count. Zero on frames that
+    /// predate the field.
     #[serde(default)]
     pub fanout_lost: u64,
     /// Whether a historical→live backfill is currently in progress.
@@ -408,11 +406,16 @@ pub enum StreamConnection {
 pub struct ResumeBufferSnapshot {
     pub capacity: usize,
     pub occupancy: usize,
-    /// Cumulative data events this client missed to overflow eviction, plus
-    /// the owed states (`ControlKind::Stream`) it forgot. Unlike
-    /// [`AuthoritativeSessionSnapshot::fanout_lost`], which counts data
-    /// events only.
+    /// Cumulative data events (trades, quotes, bars) this client missed to
+    /// resume-buffer overflow eviction; each loss is told by a
+    /// [`ControlKind::Gap`](crate::ControlKind::Gap).
     pub dropped_events: u64,
+    /// Cumulative subscription states ([`ControlKind::Stream`](crate::ControlKind::Stream)) this client was
+    /// owed and will never be sent: a later state replaced them, or an end
+    /// closed them, while the client was behind. Zero on frames that predate
+    /// the field.
+    #[serde(default)]
+    pub forgotten_states: u64,
 }
 
 /// One active multiplexing client session.
@@ -656,7 +659,16 @@ impl ResumeBufferSnapshot {
             capacity,
             occupancy,
             dropped_events,
+            forgotten_states: 0,
         }
+    }
+
+    /// Set the count of owed states this client will never be sent (see
+    /// [`forgotten_states`](Self::forgotten_states)).
+    #[must_use]
+    pub fn with_forgotten_states(mut self, forgotten_states: u64) -> Self {
+        self.forgotten_states = forgotten_states;
+        self
     }
 }
 
@@ -851,6 +863,7 @@ mod tests {
                     capacity: 1024,
                     occupancy: 3,
                     dropped_events: 0,
+                    forgotten_states: 2,
                 },
             }],
         };
@@ -931,5 +944,17 @@ mod tests {
         value.as_object_mut().unwrap().remove("fanout_lost");
         let old: AuthoritativeSessionSnapshot = serde_json::from_value(value).unwrap();
         assert_eq!(old.fanout_lost, 0);
+    }
+
+    #[test]
+    fn forgotten_states_rides_the_wire_and_is_zero_on_frames_without_it() {
+        let snapshot = ResumeBufferSnapshot::new(8, 1, 3).with_forgotten_states(4);
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        let back: ResumeBufferSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((back.dropped_events, back.forgotten_states), (3, 4));
+
+        value.as_object_mut().unwrap().remove("forgotten_states");
+        let old: ResumeBufferSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!((old.dropped_events, old.forgotten_states), (3, 0));
     }
 }

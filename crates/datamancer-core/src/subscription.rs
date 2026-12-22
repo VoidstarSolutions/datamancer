@@ -43,6 +43,9 @@ pub enum LiveScope {
     /// lagging history endpoint, events at the edge can be missing with no
     /// [`Gap`](crate::ControlKind::Gap). A `Gap` reports a failed fetch, a
     /// buffer overflow or a subscriber that stops pacing the replay.
+    /// When the provider ends the subscription, the history fetch stops
+    /// there: what it had not fetched is told as a failed fetch's `Gap`,
+    /// before the [`Ended`](crate::SubscriptionState::Ended).
     ///
     /// With a tap log, live arrivals reach it at the seam. An arrival the seam
     /// ring evicts, or one still buffered when the session closes before the

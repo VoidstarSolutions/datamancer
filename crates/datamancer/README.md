@@ -526,7 +526,9 @@ transport or daemon. It composes three things:
   moved it into that state, or that turned a `down`'s cause from a deliberate
   disable to a fault or back; a provider's error lands in the provider's
   `last_error` and `notices`, not here) and per-client
-  `ClientSessionSnapshot` (subscriptions + resume-buffer occupancy/drops).
+  `ClientSessionSnapshot` (subscriptions, resume-buffer occupancy,
+  `dropped_events` — the data events its resume buffer evicted, each told by
+  a `Gap` — and `forgotten_states` — the owed states it will never be sent).
   A session whose provider ended its subscription is still listed, reading
   `ended`, while clients hold it, so a pair opened afresh meanwhile is listed
   twice.

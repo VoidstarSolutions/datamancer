@@ -2629,7 +2629,7 @@ async fn a_session_reports_what_it_opened() {
         )
         .await
         .unwrap();
-    assert_eq!(created.subscribed(), Some(&Subscribed::created(scope)));
+    assert_eq!(created.subscribed(), Some(Subscribed::created(scope)));
     let joined = dm
         .session(
             inst("AAPL"),
@@ -2639,7 +2639,13 @@ async fn a_session_reports_what_it_opened() {
         )
         .await
         .unwrap();
-    assert_eq!(joined.subscribed(), Some(&Subscribed::joined(scope)));
+    assert!(
+        joined
+            .subscribed()
+            .is_some_and(|outcome| common::joined_as(outcome, scope, false)),
+        "{:?}",
+        joined.subscribed()
+    );
     let historical = dm
         .session(
             inst("AAPL"),
@@ -4719,7 +4725,7 @@ async fn two_subscriptions_whose_backfills_fail_each_get_a_gap_and_one_notice() 
 }
 
 /// A state the ring evicts, keeps and hands over at re-attach was not
-/// missed, so `dropped_events` does not count it.
+/// missed: neither `dropped_events` nor `forgotten_states` counts it.
 #[tokio::test]
 async fn a_kept_state_is_not_counted_as_dropped() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
@@ -4765,13 +4771,41 @@ async fn a_kept_state_is_not_counted_as_dropped() {
             _ => {}
         }
     }
-    let dropped = dm.snapshot_live().client_sessions[0]
-        .resume_buffer
-        .dropped_events;
+    let snap = dm.snapshot_live();
+    let ring = &snap.client_sessions[0].resume_buffer;
     assert_eq!(
-        dropped, 0,
-        "nothing was missed, yet dropped_events = {dropped}"
+        (ring.dropped_events, ring.forgotten_states),
+        (0, 0),
+        "nothing was missed"
     );
+    let _ = client.close().await;
+}
+
+/// A kept state a newer one replaces while the client is detached is
+/// never sent: it counts in `forgotten_states`, and `dropped_events`, which
+/// counts data only, stays at zero.
+#[tokio::test]
+async fn a_replaced_kept_state_counts_as_forgotten_not_dropped() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .resume_buffer_events(1)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let counts = || {
+        let snap = dm.snapshot_live();
+        let ring = &snap.client_sessions[0].resume_buffer;
+        (ring.dropped_events, ring.forgotten_states)
+    };
+    subscribe_live(&client, "AAPL").await;
+    // The ring of one evicts the opening state, which it keeps; the end
+    // then evicts the acknowledged state, which replaces the kept one.
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: false })
+        .await;
+    wait_until(|| counts() == (0, 1)).await;
     let _ = client.close().await;
 }
 
@@ -5437,7 +5471,7 @@ async fn an_evicted_end_reaches_a_reattaching_client() {
         let missed = || {
             let snap = dm.snapshot_live();
             let ring = &snap.client_sessions[0].resume_buffer;
-            (ring.occupancy, ring.dropped_events)
+            (ring.occupancy, ring.dropped_events, ring.forgotten_states)
         };
         subscribe_live(&client, "AAPL").await;
         ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
@@ -5446,19 +5480,20 @@ async fn an_evicted_end_reaches_a_reattaching_client() {
             .await;
         // The ring of one holds AAPL's end: it evicted the opening state,
         // which it keeps, then the acknowledged one, which replaced it, so
-        // the client has missed one.
-        wait_until(|| missed() == (1, 1)).await;
+        // the client has forgotten one state and missed no data.
+        wait_until(|| missed() == (1, 0, 1)).await;
         // Later events of another subscription evict AAPL's end.
         subscribe_live(&client, "MSFT").await;
         for ts in [100, 200, 300, 400] {
             ctrl.push("MSFT", trade("MSFT", ts)).await;
         }
-        // Every event has reached the ring: the last print stays, and it has
-        // missed six (AAPL's acknowledged state and the one its end
-        // replaced, MSFT's opening state, which the state its first print
-        // brought up replaced, and prints 100 to 300); what it keeps is
-        // AAPL's end and MSFT's last state.
-        wait_until(|| missed() == (1, 6)).await;
+        // Every event has reached the ring: the last print stays, it has
+        // missed three prints (100 to 300) and forgotten three states
+        // (AAPL's opening state, the acknowledged one its end made the ring
+        // forget, and MSFT's opening state, which the state its first print
+        // brought up replaced); what it keeps is AAPL's end and MSFT's last
+        // state.
+        wait_until(|| missed() == (1, 3, 3)).await;
         if unsubscribe {
             let _ = client.unsubscribe(inst("AAPL"), EventKind::Trade).await;
         }

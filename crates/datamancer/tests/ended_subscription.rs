@@ -3,107 +3,36 @@
 //! is gone, in the window while it still waits on the provider's release,
 //! and subscribed again.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::endable::{EndableProvider, aapl, aapl_sessions, fake_provider_reading, trade};
 use datamancer::Surface;
 use datamancer::{
-    CloseError, ControlKind, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope,
-    LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider, ProviderData,
-    ProviderEvent, ProviderId, ProviderTrade, Result, StartError, SubscribeError, Subscribed,
-    Timestamp,
+    ControlKind, Datamancer, Error, EventKind, Instrument, LIVE_TURN_LIMIT, LiveHandle, LiveScope,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
+    ProviderTrade, Result, Scope, StartError, Subscribed, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::{Stream, StreamExt};
 use tokio::sync::{Mutex, Notify, mpsc};
 
-/// A provider whose one live stream the test can end.
-struct EndableProvider {
-    sink: Arc<Mutex<Option<mpsc::Sender<ProviderEvent>>>>,
-    /// How many times the provider was asked to release (close).
-    releases: Arc<AtomicUsize>,
-    /// How many of those releases have finished.
-    closes: Arc<AtomicUsize>,
-    /// When set, the subscription's close waits for this before it finishes.
-    gate: Option<Arc<Notify>>,
-}
-
-struct EndableHandle {
-    releases: Arc<AtomicUsize>,
-    closes: Arc<AtomicUsize>,
-    gate: Option<Arc<Notify>>,
-}
-
-#[async_trait]
-impl Provider for EndableProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::from_static("fake")
-    }
-    fn supports(&self, _i: &Instrument, _k: EventKind, _s: Surface) -> bool {
-        true
-    }
-    async fn start_live(
-        &self,
-        sink: mpsc::Sender<ProviderEvent>,
-    ) -> Result<Box<dyn LiveHandle>, StartError> {
-        *self.sink.lock().await = Some(sink);
-        Ok(Box::new(EndableHandle {
-            releases: self.releases.clone(),
-            closes: self.closes.clone(),
-            gate: self.gate.clone(),
-        }))
-    }
-    async fn fetch_history(
-        &self,
-        _request: HistoryRequest,
-        _sink: mpsc::Sender<ProviderData>,
-    ) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl LiveHandle for EndableHandle {
-    async fn subscribe(
-        self: Box<Self>,
-        _instrument: Instrument,
-        _kind: EventKind,
-    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
-        Ok(self)
-    }
-}
-
-#[async_trait]
-impl LiveSubscription for EndableHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        if let Some(gate) = &self.gate {
-            gate.notified().await;
-        }
-        self.closes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-fn aapl() -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), "AAPL").unwrap()
-}
-
-fn trade(ts: i64) -> ProviderEvent {
-    ProviderEvent::Data(ProviderData::Trade(ProviderTrade {
-        instrument: aapl(),
-        source_ts: Timestamp(ts),
-        rx_ts: Timestamp(ts),
-        price: Price::from_f64_round(1.0),
-        size: datamancer::Quantity::from_units(1),
-    }))
-}
-
 async fn wait_for(counter: &AtomicUsize, what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while counter.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait up to 5 s until `holds`, checking every 10 ms.
+async fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !holds() {
         assert!(tokio::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -168,7 +97,7 @@ async fn a_subscribe_of_a_pair_whose_session_ended_unread_is_not_already_so() {
     // The provider ends the pair's stream; its shared session tears down.
     drop(provider_sink);
     wait_for(&closes, "session never tore down").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_end(&dm).await;
 
     // The pair's session is gone, and the consumer has not yet read that it
     // ended. The same subscribe, asked again, is not "already so": it opens
@@ -235,10 +164,16 @@ async fn a_subscribe_while_the_ended_session_releases_its_provider_is_not_alread
 
     // The subscribe waits for the release; let the teardown finish under
     // it and see what the stream then says.
-    let (again, ()) = tokio::join!(subscribe(), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        gate.notify_one();
-    });
+    let again = subscribe();
+    tokio::pin!(again);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut again)
+            .await
+            .is_err(),
+        "the subscribe waits for the release"
+    );
+    gate.notify_one();
+    let again = again.await;
     wait_for(&closes, "session never tore down").await;
     ends += ends_read(&mut events, 500).await;
     assert_eq!(ends, 1, "the stream says the subscription ended, once");
@@ -285,7 +220,7 @@ async fn an_unsubscribe_in_the_ended_unread_window_ends_the_pair_once() {
     }
     drop(provider_sink);
     wait_for(&closes, "session never tore down").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_end(&dm).await;
 
     // In the window: listed as held.
     assert_eq!(client.subscriptions().await.len(), 1);
@@ -468,33 +403,6 @@ async fn a_provider_whose_last_subscription_it_ended_reads_idle() {
     );
 }
 
-/// Snapshot entries for AAPL trades, in snapshot order.
-fn aapl_sessions(dm: &Datamancer) -> Vec<datamancer::AuthoritativeSessionSnapshot> {
-    dm.snapshot_live()
-        .authoritative_sessions
-        .into_iter()
-        .filter(|s| s.instrument == aapl() && s.kind == EventKind::Trade)
-        .collect()
-}
-
-fn fake_provider_reading(dm: &Datamancer) -> (u32, datamancer::ProviderState) {
-    let active = dm
-        .snapshot_live()
-        .providers
-        .into_iter()
-        .find(|p| p.provider == ProviderId::from_static("fake"))
-        .unwrap()
-        .active_subscriptions;
-    let state = dm
-        .health()
-        .providers
-        .into_iter()
-        .find(|p| p.provider == ProviderId::from_static("fake"))
-        .unwrap()
-        .state;
-    (active, state)
-}
-
 /// Wait until the snapshot lists `n` AAPL trade sessions.
 async fn wait_for_sessions(dm: &Datamancer, n: usize, what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -545,7 +453,12 @@ async fn an_ended_subscription_a_client_holds_reads_ended_until_it_is_let_go() {
         .await
         .unwrap();
     provider_sink.send(trade(1)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until("the trade was never received", || {
+        aapl_sessions(&dm)
+            .first()
+            .is_some_and(|s| s.last_rx_ts.is_some())
+    })
+    .await;
     let up_since = aapl_sessions(&dm)[0].state_since;
     tokio::time::sleep(Duration::from_millis(5)).await;
     provider_sink
@@ -647,7 +560,12 @@ async fn an_ended_held_session_is_listed_beside_the_fresh_one_health_shows_the_f
         .send(ProviderEvent::Subscription { active: true })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until("the fresh subscription never came up", || {
+        aapl_sessions(&dm)
+            .iter()
+            .any(|s| matches!(s.state, datamancer::SubscriptionState::Up { .. }))
+    })
+    .await;
 
     let mut states: Vec<_> = aapl_sessions(&dm)
         .into_iter()
@@ -1029,8 +947,8 @@ async fn read_quiet_by_pair(
 /// `ClientSession::subscribe`: a subscription its provider ended "is opened
 /// afresh" and `subscribe` never waits on the old one's end.
 ///
-/// AAPL's provider ends it during a backfill, so its session holds the end
-/// until the history answers. A subscribe of AAPL again is in flight while
+/// AAPL's provider ends it during a backfill, whose history fetch then
+/// stops. A subscribe of AAPL again is in flight while
 /// MSFT prints and `subscriptions` is asked: neither waits on AAPL.
 #[tokio::test]
 async fn a_subscribe_after_an_end_holds_up_no_other_pair() {
@@ -1117,7 +1035,8 @@ async fn a_subscribe_after_an_end_holds_up_no_other_pair() {
 /// before the new one's events".
 ///
 /// The provider ends AAPL during a backfill after two live prints, so the
-/// session holds both and its end until the history answers.
+/// session stops its history fetch, tells the unfetched span as a `Gap`,
+/// then the two prints and its end.
 #[tokio::test]
 async fn a_subscribe_after_an_end_answers_at_once_and_tells_the_old_rest_first() {
     let sink = Arc::new(Mutex::new(None));
@@ -1203,7 +1122,16 @@ async fn a_subscribe_after_an_end_answers_at_once_and_tells_the_old_rest_first()
         Some("state Pending"),
         "then the new state: {seen:?}"
     );
-    assert!(!seen.iter().any(|s| s == "gap"), "nothing lost: {seen:?}");
+    assert_eq!(
+        seen.iter().filter(|s| *s == "gap").count(),
+        1,
+        "the unfetched history, once: {seen:?}"
+    );
+    let gap = seen.iter().position(|s| s == "gap").unwrap();
+    assert!(
+        gap < ended,
+        "the unfetched history before the end: {seen:?}"
+    );
 }
 
 /// A provider like [`EndableProvider`] whose second live start fails.
@@ -1469,4 +1397,386 @@ async fn a_subscribe_after_an_end_in_a_long_backfill_keeps_the_lifetimes_apart()
             .any(|(symbol, said)| symbol == "MSFT" && said == "state Ended"),
         "MSFT's unsubscribe is told its Ended: {seen:?}"
     );
+}
+
+/// [`ProviderEvent::Subscription`]: a provider whose live sink is dropped
+/// has ended its subscriptions there. The session reads `Ended`, nothing
+/// counts it as requested, and the pair's next opener opens it afresh while
+/// a single-pair `Session` still holds the old one.
+#[tokio::test]
+async fn a_provider_task_that_exits_ends_the_subscription() {
+    let sink = Arc::new(Mutex::new(None));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let dm = Datamancer::builder()
+        .provider(Box::new(EndableProvider {
+            closes: closes.clone(),
+            ..EndableProvider::new(sink.clone())
+        }))
+        .build()
+        .unwrap();
+    let held = dm
+        .session(
+            aapl(),
+            EventKind::Trade,
+            Scope::Live(LiveScope::unseeded()),
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut held_events = held.take_events().await.unwrap();
+    let provider_sink = sink.lock().await.take().expect("live started");
+    provider_sink.send(ProviderEvent::Connected).await.unwrap();
+    provider_sink
+        .send(ProviderEvent::Subscription { active: true })
+        .await
+        .unwrap();
+    wait_until("the subscription never came up", || {
+        aapl_sessions(&dm)
+            .iter()
+            .any(|s| matches!(s.state, datamancer::SubscriptionState::Up { .. }))
+    })
+    .await;
+
+    // The provider's live task exits without a word.
+    drop(provider_sink);
+    wait_for(&closes, "the exited stream was never released").await;
+    wait_until("the held session never read Ended", || {
+        aapl_sessions(&dm)
+            .iter()
+            .map(|s| s.state)
+            .eq([datamancer::SubscriptionState::Ended])
+    })
+    .await;
+    assert_eq!(
+        fake_provider_reading(&dm),
+        (0, datamancer::ProviderState::Idle),
+        "nothing is requested from the provider"
+    );
+    assert_eq!(
+        read_quiet(&mut held_events).await,
+        ["state Pending", "state Up { data: Unknown }", "state Ended"],
+        "the holder reads the end"
+    );
+
+    let client = dm.client_session();
+    let opened = client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            LiveScope::unseeded(),
+            PersistenceOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        opened.as_ref().ok(),
+        Some(&Subscribed::created(LiveScope::unseeded())),
+        "expected a fresh open, got {opened:?}"
+    );
+    assert!(
+        sink.lock().await.is_some(),
+        "the fresh open started the provider's live stream again"
+    );
+}
+
+/// `LIVE_TURN_LIMIT` bounds how long the pair's next session waits on the
+/// previous one; README: "every failed fetch sends a `Gap`".
+///
+/// The provider ends a backfill session's subscription while its history
+/// hangs. The session stops the fetch there: its stream is told the
+/// unfetched span as a `Gap`, then `Ended`, and a subscribe of the pair
+/// again reaches the stream within the live turn limit.
+#[tokio::test(start_paused = true)]
+async fn an_ended_backfill_stops_its_fetch_and_tells_the_gap() {
+    let sink = Arc::new(Mutex::new(None));
+    let dm = Datamancer::builder()
+        .provider(Box::new(SlowHistoryProvider {
+            inner: EndableProvider::new(sink.clone()),
+            history: Duration::from_hours(1),
+        }))
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let mut events = client.take_events().await.unwrap();
+    client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let provider_sink = sink.lock().await.take().expect("live started");
+    provider_sink
+        .send(ProviderEvent::Subscription { active: false })
+        .await
+        .unwrap();
+    wait_for_end(&dm).await;
+
+    let again = client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            LiveScope::unseeded(),
+            PersistenceOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        again.ok(),
+        Some(Subscribed::created(LiveScope::unseeded())),
+        "opened afresh"
+    );
+    let fresh_sink = sink.lock().await.take().expect("live started again");
+    fresh_sink.send(trade(100)).await.unwrap();
+
+    let mut seen = Vec::new();
+    let read = tokio::time::timeout(LIVE_TURN_LIMIT, async {
+        while let Some(event) = events.next().await {
+            seen.push(match event {
+                MarketEvent::Trade(t) => format!("trade {}", t.source_ts.0),
+                MarketEvent::Control(c) => match c.kind {
+                    ControlKind::Stream { state, .. } => format!("state {state:?}"),
+                    ControlKind::Gap {
+                        span: Some(span), ..
+                    } if span.to_source_ts > span.from_source_ts => {
+                        format!("gap from {}", span.from_source_ts.0)
+                    }
+                    ControlKind::Gap { span, .. } => format!("gap {span:?}"),
+                    ControlKind::SessionClosing => "closing".to_owned(),
+                },
+                other => format!("{other:?}"),
+            });
+            if seen.last().is_some_and(|s| s == "trade 100") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        read.is_ok(),
+        "the new print did not come within the live turn limit: {seen:?}"
+    );
+    assert_eq!(
+        seen,
+        [
+            "state Pending",
+            "gap from 0",
+            "state Ended",
+            "state Pending",
+            "state Up { data: Unknown }",
+            "trade 100"
+        ],
+        "the unfetched span, the old end, then the new subscription"
+    );
+}
+
+/// The subscription's first event is its state, for its creator too: a
+/// client that subscribes and unsubscribes at once is told the state its
+/// session opened with, then `Ended`.
+#[tokio::test]
+async fn a_creator_dropped_at_once_was_told_the_opening_state() {
+    let sink = Arc::new(Mutex::new(None));
+    let dm = Datamancer::builder()
+        .provider(Box::new(EndableProvider::new(sink.clone())))
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let mut events = client.take_events().await.unwrap();
+    client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            LiveScope::unseeded(),
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let answered = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    client.unsubscribe(aapl(), EventKind::Trade).await.unwrap();
+
+    let mut told = Vec::new();
+    while let Ok(Some(MarketEvent::Control(c))) =
+        tokio::time::timeout(Duration::from_millis(300), events.next()).await
+    {
+        if let ControlKind::Stream { state, .. } = c.kind {
+            told.push((state, c.at));
+        }
+    }
+    let states: Vec<_> = told.iter().map(|(state, _)| *state).collect();
+    assert_eq!(
+        states,
+        [
+            datamancer::SubscriptionState::Pending,
+            datamancer::SubscriptionState::Ended
+        ],
+        "the state the session opened with, then its end"
+    );
+    assert!(
+        u128::try_from(told[0].1.0).unwrap() <= answered,
+        "the opening state was raised before the subscribe answered"
+    );
+}
+
+/// [`datamancer::DatamancerBuilder::max_concurrent_client_backfills`]: a
+/// queued backfill waits for a permit. One whose provider ends it while it
+/// waits gives the wait up: it tells the whole unfetched span as a `Gap`,
+/// then `Ended`, and a subscribe of the pair again reaches the stream within
+/// the live turn limit, while another pair's hung history holds the permit.
+#[tokio::test(start_paused = true)]
+async fn an_ended_backfill_gives_up_its_wait_for_a_permit() {
+    let sink = Arc::new(Mutex::new(None));
+    let dm = Datamancer::builder()
+        .provider(Box::new(SlowHistoryProvider {
+            inner: EndableProvider::new(sink.clone()),
+            history: Duration::from_hours(1),
+        }))
+        .max_concurrent_client_backfills(std::num::NonZeroUsize::MIN)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let mut events = client.take_events().await.unwrap();
+    let backfill = LiveScope::backfill(Timestamp(0));
+    client
+        .subscribe(
+            msft(),
+            EventKind::Trade,
+            backfill,
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let _msft_sink = sink.lock().await.take().expect("MSFT live started");
+    client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            backfill,
+            PersistenceOptions::default(),
+        )
+        .await
+        .unwrap();
+    let aapl_sink = sink.lock().await.take().expect("AAPL live started");
+    aapl_sink
+        .send(ProviderEvent::Subscription { active: false })
+        .await
+        .unwrap();
+    wait_for_end(&dm).await;
+
+    let again = client
+        .subscribe(
+            aapl(),
+            EventKind::Trade,
+            LiveScope::unseeded(),
+            PersistenceOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        again.ok(),
+        Some(Subscribed::created(LiveScope::unseeded())),
+        "opened afresh"
+    );
+    let fresh_sink = sink.lock().await.take().expect("live started again");
+    fresh_sink.send(trade(100)).await.unwrap();
+
+    let mut seen = Vec::new();
+    let read = tokio::time::timeout(LIVE_TURN_LIMIT, async {
+        while let Some(event) = events.next().await {
+            let said = match event {
+                MarketEvent::Trade(t) if t.instrument == aapl() => {
+                    format!("trade {}", t.source_ts.0)
+                }
+                MarketEvent::Control(c) => match c.kind {
+                    ControlKind::Stream {
+                        subscription,
+                        state,
+                    } if subscription.instrument == aapl() => format!("state {state:?}"),
+                    ControlKind::Gap {
+                        subscription,
+                        span: Some(span),
+                    } if subscription.instrument == aapl() => {
+                        format!("gap from {}", span.from_source_ts.0)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            seen.push(said);
+            if seen.last().is_some_and(|s| s == "trade 100") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        read.is_ok(),
+        "the new print did not come within the live turn limit: {seen:?}"
+    );
+    assert_eq!(
+        seen,
+        [
+            "state Pending",
+            "gap from 0",
+            "state Ended",
+            "state Pending",
+            "state Up { data: Unknown }",
+            "trade 100"
+        ],
+        "the unfetched span, the old end, then the new subscription"
+    );
+}
+
+/// The old lifetime's `Ended` fills the consumer's channel or not, a new
+/// lifetime is subscribed (parked behind the old substream when it does),
+/// then unsubscribed: the stream was told none of the new lifetime and is
+/// owed no end before it, so its state arrives just ahead of its `Ended`.
+#[tokio::test]
+async fn an_unsubscribe_of_a_lifetime_parked_behind_a_routed_end_tells_its_state_and_end() {
+    for fill in [1020_i64, 1021] {
+        let sink = Arc::new(Mutex::new(None));
+        let dm = Datamancer::builder()
+            .provider(Box::new(EndableProvider::new(sink.clone())))
+            .build()
+            .unwrap();
+        let client = dm.client_session();
+        let mut events = client.take_events().await.unwrap();
+        let scope = LiveScope::unseeded();
+        let subscribe = || {
+            client.subscribe(
+                aapl(),
+                EventKind::Trade,
+                scope,
+                PersistenceOptions::default(),
+            )
+        };
+        subscribe().await.unwrap();
+        let provider_sink = sink.lock().await.take().expect("live started");
+        for ts in 0..fill {
+            provider_sink.send(trade(ts)).await.unwrap();
+        }
+        provider_sink
+            .send(ProviderEvent::Subscription { active: false })
+            .await
+            .unwrap();
+        wait_for_end(&dm).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        subscribe().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.unsubscribe(aapl(), EventKind::Trade).await.unwrap();
+        let seen = read_quiet(&mut events).await;
+        let states: Vec<&String> = seen.iter().filter(|s| s.starts_with("state")).collect();
+        assert_eq!(
+            states,
+            [
+                "state Pending",
+                "state Up { data: Unknown }",
+                "state Ended",
+                "state Pending",
+                "state Ended"
+            ],
+            "fill {fill}: the old end, then the new lifetime's state and its end"
+        );
+    }
 }
