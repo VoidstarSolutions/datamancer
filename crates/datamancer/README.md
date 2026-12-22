@@ -1,6 +1,6 @@
 # Datamancer
 
-A unified subscription and replay layer for financial market data. Datamancer talks to whatever providers it's configured against, normalizes their messages into typed events, and presents them through a multiplexed client-session stream that downstream consumers (analysis engines, persistence sinks, UIs) consume without caring which provider any given event came from. Ordering is **per `(instrument, kind)` pair** — each pair's substream is a source-stamped total order (`(instrument, kind, seq)`); trades and quotes on one instrument are not ordered against each other, and across pairs the multiplex interleaves in arrival order rather than computing a global order.
+A unified subscription and replay layer for financial market data. Datamancer talks to whatever providers it's configured against, normalizes their messages into typed events, and presents them through a multiplexed client-session stream that downstream consumers (analysis engines, persistence sinks, UIs) consume without caring which provider any given event came from. Ordering is **per `(instrument, kind)` pair** — each subscription of a pair is a source-stamped total order (`(instrument, kind, seq)`, unique within one subscription; a later subscription of the pair starts its `seq` over); trades and quotes on one instrument are not ordered against each other, and across pairs the multiplex interleaves in arrival order rather than computing a global order.
 
 ## Status and Scope
 
@@ -52,11 +52,11 @@ Every data variant carries three timestamp/identifier fields, with distinct role
 
 - **`source_ts`** — the timestamp the provider reported for the event. Source of truth for "when did this happen in the market" and the **only** timestamp engine logic should reason about. Sourced verbatim from provider data; never assigned by datamancer. An event whose provider time a `Timestamp` cannot hold is not delivered, and unlike other data loss nothing in-band marks it: no `seq` hole, no `Control` (see `MarketEvent` and `Provider`). So a bar's `source_ts` is the start of its period as its provider places it, and providers place a day's start differently; `Bar::source_ts` says what that means for matching bars across providers.
 - **`seq: u64`** — an ordering number stamped **once at the source** of the authoritative stream of a subscription (one `(instrument, kind)`), in canonical delivery order, before any sink — so it is identical across all consumers of that subscription (not a per-consumer poll artifact). **The sole ordering field** for the stream, and per subscription only: one instrument's trades and quotes carry independent counters, a later subscription of the same `(instrument, kind)` starts its own, and there is no order across subscriptions (the multiplex key is `(instrument, kind, seq)`). Live mode stamps `seq` in arrival order, so replaying a subscription's substream in `seq` order reproduces that substream exactly (not the interleave of the multiplexed stream). Historical fetch stamps `seq` in source-timestamp order during fetch, so `seq` order matches market order. The delivered stream is contiguous *only while no data is lost*: a consumer that loses data (a resume-buffer or backfill-seam overflow) sees a real `seq` hole, surfaced in-band as a `ControlKind::Gap`. A `Gap` names the subscription that lost data, and its span when the loss has one. Only data is stamped: a control takes no `seq`, so two data events of a subscription with no loss between them have consecutive `seq`, and a hole means loss, told by a `Gap`. A late joiner has lost nothing: its stream opens with its subscription's current state, then carries data from the session's current `seq` (`Subscribed` says what else it carries).
-- **`rx_ts`** — wall-clock at the moment the bytes were received from the provider, captured pre-parse. **Observability only.** Used for measuring provider-to-engine latency (`rx_ts - source_ts`), correlating engine state with external wall-clock events (logs, traces, debugger sessions), and operational monitoring. **Engine decision logic must never depend on `rx_ts`** — doing so re-introduces wall-clock as a determinism hazard. Datamancer stamps the history it fetches, and its controls, with the wall clock.
+- **`rx_ts`** — wall-clock at the moment the bytes were received from the provider, captured pre-parse. **Observability only.** Used for measuring provider-to-engine latency (`rx_ts - source_ts`), correlating engine state with external wall-clock events (logs, traces, debugger sessions), and operational monitoring. **Engine decision logic must never depend on `rx_ts`** — doing so re-introduces wall-clock as a determinism hazard. Datamancer stamps the history it fetches with the wall clock. A control has no `rx_ts`: its `at` is the wall clock when datamancer raised it.
 
 `Control` events ride the same stream as data events because connectivity changes are part of the session's truth: a gap can invalidate downstream signals, and forcing consumers to acknowledge it in-band is safer than offering it as a separate stream they may forget to subscribe to.
 
-`ControlKind::Stream { subscription, state }` is a subscription's state, one per subscription: `Pending` until its provider acknowledges it or a live print arrives, then `Up { data }`, where `data` says whether what the provider sends is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`; `Down { cause }` while it cannot deliver; `Ended` once it is over. It is the first event on every subscription, for its creator and for every joiner, and it is sent again only when it changes, so a consumer holds the last one per subscription. Backfilled history does not bring a subscription up. The full contract is the rustdoc on `ControlKind::Stream` and `SubscriptionState` in `datamancer-core`.
+`ControlKind::Stream { subscription, state }` is a subscription's state, one per subscription: `Pending` until its provider acknowledges it or a live print arrives, then `Up { data }`, where `data` says whether what the provider sends is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`; `Down { cause }` while it cannot deliver; `Ended` once it is over. It opens each subscription on a stream, for its creator and for every joiner, and the source raises it again only when it changes, so a consumer holds the last one per subscription. A stream that falls behind is owed only the latest state, and a stream taken again may open with a `Gap` and repeat a state it already had (the `resume` module's Guarantees). Backfilled history does not bring a subscription up. The full contract is the rustdoc on `ControlKind::Stream` and `SubscriptionState` in `datamancer-core`.
 
 ## Sessions
 
@@ -221,7 +221,7 @@ type's docs say what a joiner receives. A start at or past the live edge is
 (`max_client_backfill`, past it `Error::BackfillTooOld`) and how many client backfills fetch at
 once (`max_concurrent_client_backfills`). Bounded ranges are a `Session` concern (`Scope::Historical`).
 
-Subscriptions accumulate; the client session's multiplexed stream **interleaves** everything that has been requested — deterministic per `(instrument, kind)` pair (`(instrument, kind, seq)`, source-stamped within each pair), arrival-order across pairs, never globally merge-sorted. Each `(instrument, kind)` pair is backed by a refcounted shared **authoritative session**, so two consumers of the same pair observe identical `(seq, source_ts)`. Adding the same instrument with a new event kind extends the subscription set rather than duplicating it.
+Subscriptions accumulate; the client session's multiplexed stream **interleaves** everything that has been requested — deterministic per `(instrument, kind)` pair (`(instrument, kind, seq)`, source-stamped within each subscription of the pair), arrival-order across pairs, never globally merge-sorted. Each `(instrument, kind)` pair is backed by a refcounted shared **authoritative session**, so two consumers of the same pair observe identical `(seq, source_ts)`. Adding the same instrument with a new event kind extends the subscription set rather than duplicating it.
 
 ## Configuration
 
@@ -236,7 +236,7 @@ client backfill limits.
 pure-live, and stitched consumers simultaneously. Datamancer owns the backfill→live seam: a
 failed fetch, a buffer overflow or a subscriber that stops pacing the replay there is a
 `ControlKind::Gap`, and at the live edge an event can arrive twice or be missing with no `Gap` (see
-[Resume](#resume)).
+`resume` module docs).
 
 **Per-provider configuration** is the provider's own struct, carrying two hot-reloadable
 sources rather than being fixed at build time:
@@ -385,101 +385,12 @@ See `examples/cached_history.rs` for a runnable, credential-free demo.
 
 ## Resume
 
-Live sessions survive consumer absence. The `Session` handle is the lifecycle
-anchor: hold it and the session keeps running (and recording, when
-configured) whether or not a stream is attached. `take_events` is async and
-multi-shot for live scope — drop the stream, re-take later, and delivery
-resumes from a bounded in-memory buffer (`DatamancerBuilder::resume_buffer_events`,
-default 65 536 events). If the buffer overflowed, one
-in-band `ControlKind::Gap` reports exactly the evicted span before the survivors
-flow. `seq` is stamped once at the source (not per-consumer), so survivors keep
-their original `seq` and an evicted event is a reported gap **and** a real `seq`
-hole at the evicted span — the delivered stream is contiguous only while
-no data is lost. The live arrivals buffered during a backfill are bounded by the
-same setting and overflow the same way: a `Gap` names the evicted span, and the
-evicted prints' `seq` slots stay empty ahead of the survivors, so a seam overflow
-is the same real hole a resume-buffer overflow is. The subscription's states
-stay where they arrived, so buffered data goes out under the state it arrived
-under; states with nothing held between them fold into the last (an `Ended`
-replaces the state before it, and a session never spans an end, so nothing
-follows a held `Ended`), a held `Gap` or data after a state keeps that state,
-a state arriving with nothing held is sent before what follows it, and an
-overflow never evicts a state (one ahead of evicted data is owed: it is sent
-after the pending `Gap`, but once a `Gap` has gone out, before a `Gap` raised
-after it), so it never takes the subscription state from the stream or from a
-later joiner. A
-state equal to the one already sent is not sent again. Events still unread in
-a dropped stream's channel are lost, and how many is not known, so the next
-stream opens like a new joiner, ahead of what the buffer holds (the loss rule
-below).
-
-A consumer that falls behind is owed, per subscription lifetime (from a
-state to the `Ended` that closes it), what it lost, in an order set by what
-it was told of that lifetime. One it was told (it was sent the state, or
-anything under it) is owed the pending `Gap`, then `Ended`, then the last
-state, then the next event; once a `Gap` of it has gone out, its last state
-goes before a `Gap` raised after that state, so a consumer drained slowly
-while data keeps overflowing learns the state before the later loss. One it
-was told nothing of (a stream never taken,
-or a lifetime begun after an end) is owed its last state first, then its
-`Gap`, then its `Ended`: a subscription's first event on a stream is its
-state, and no data or `Gap` goes out under a state the stream was not told.
-What is owed after an `Ended` follows that end, so a loss is told in the
-lifetime it happened in; a lifetime that lost nothing and ended is told only
-its end, and an `Ended` is never told twice in a row. Data held at the seam
-is delivered under the state it arrived under. The loss rule, whole:
-
-- Every loss is a `Gap` naming its subscription. A lost stretch whose span is
-  not known is still a `Gap`, with `span: None`.
-- Every failed fetch sends a `Gap` (see [How read-through works](#how-read-through-works)).
-- A stream taken again opens like a new joiner. The client records only which
-  subscription lifetimes the dropped stream was sent anything for, not what it
-  sent last or what was read. A subscription the dropped stream was sent an
-  `Ended` of is told the newest such `Ended` first, even when the pair is
-  subscribed again: a new subscription starts its `seq` over, and only the
-  `Ended` between them tells the consumer so. When the dropped stream was sent
-  anything of that lifetime before its `Ended`, a `Gap { span: None }` comes
-  before the `Ended`, for what may have been left unread. Each lifetime still
-  open at the drop that the dropped stream was sent anything for then gets a
-  `Gap { span: None }` for what may have been left unread, then its state,
-  even when it has ended since (its `Ended` then follows). A subscription it
-  was sent nothing of opens with its state, as for any joiner. The buffered
-  events follow, in the owed order above, with no state told again that the
-  new stream was just told. What is owed again is repeated at every retake,
-  newest end per subscription, so a stream dropped unread after it was sent
-  them leaves them owed to the next; the record is bounded by the
-  subscriptions, not by retakes. The accepted cost: a consumer may see a
-  state, a `Gap` or an `Ended` it already had, and a `Gap` that reports a loss
-  that did not happen.
-- The iceoryx2 sink refuses a sample when no subscriber is attached; the
-  daemon holds it until a consumer attaches, so no `seq` hole goes untold. A
-  transport failure stops that client's pump, with a warning in the log.
-- A provider's errors are no loss and no control: they are its health
-  notices (`ProviderHealth.notices`, the newest 16, a repeat folded into the
-  newest) and its `detail`, and a failed fetch also records `Failing` on
-  `surfaces.history`.
-
-`Scope::live_backfill(t)` stitches history ahead of the live tail: the window
-`[t, live-edge)` is served through the historical read-through path (cache +
-provider gap-fetch, honoring the session's `read_cache`/`write_cache` axes)
-while live arrivals buffer; the seam drains in arrival order. The live edge is
-the local wall clock sampled once the provider has confirmed the live
-subscription (`LiveHandle::subscribe` returned), so a provider that connects
-lazily on the first subscribe has its socket up and the pair acknowledged by
-then. Coverage for the segment touching the live edge is claimed conservatively
-(history endpoints lag the live feed): only up to the last instant the fetch
-received, since the endpoint may not yet hold every event of that instant. That
-instant and the sliver after it are not stored, and a later request re-fetches
-them instead of permanently masking them; the fetch succeeded, so no `Gap` is
-sent. Nothing dedupes at the seam: an event between
-the provider's acknowledgement and the local clock reading can arrive on both
-sides, and with clock skew or a lagging history endpoint events can be missing.
-None of these is known loss, so none is a `Gap`; a `Gap` reports a failed fetch,
-a buffer overflow or a subscriber that stops pacing the replay. The tap log
-captures only the live tail — backfill data belongs to the cache. Live
-arrivals buffered for the seam are logged at the seam; those the provider's end
-of the subscription finds still buffered are delivered but not logged, since
-the pair is let go at the end and its next session may log first.
+Live sessions survive consumer absence: hold the `Session` and it keeps running,
+and a consumer that falls behind or re-takes its stream is owed what it lost, in an
+order its guarantees set. The resume contract (its guarantees, buffering and loss
+rule) is written once, in the rustdoc of the `resume` module
+(`cargo doc -p datamancer --open`, or [docs.rs](https://docs.rs/datamancer) for a release); read it before touching
+the client ring, the fan-out or the backfill seam.
 
 See `examples/resume.rs` for a runnable, credential-free demo.
 

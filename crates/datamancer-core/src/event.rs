@@ -435,11 +435,14 @@ pub enum DisconnectCause {
 pub enum ControlKind {
     /// The subscription's state, a [`SubscriptionState`].
     ///
-    /// - **First.** It is the first event on every subscription: a creator's
-    ///   stream opens with it, and so does a joiner's, which is sent the
-    ///   current state before anything else.
-    /// - **On change.** It is sent again whenever the state changes, and only
-    ///   then: an input that leaves the state as it is sends nothing.
+    /// - **First.** It opens each subscription on a stream: a creator's stream
+    ///   opens with it, and so does a joiner's, which is sent the current
+    ///   state before anything else. A stream retaken after one was dropped
+    ///   may open with a `Gap` first (`datamancer::resume`).
+    /// - **On change.** The source raises it only when the state changes: an
+    ///   input that leaves the state as it is raises nothing. A stream that
+    ///   falls behind is owed only the latest state, and a retaken one may
+    ///   repeat a state it already had (`datamancer::resume`).
     /// - **Whole.** Each one carries the whole state, so a consumer needs only
     ///   the last one of each subscription.
     ///

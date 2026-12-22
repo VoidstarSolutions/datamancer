@@ -58,6 +58,7 @@ use crate::client_session::{
 use crate::fetch_locks::{FetchLocks, KeyedLocks};
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -514,6 +515,7 @@ impl Datamancer {
                     session: authoritative,
                     guard,
                     rx,
+                    forgotten,
                     outcome,
                 } = self
                     .authoritative(instrument.clone(), kind, scope, options, Caller::Operator)
@@ -525,6 +527,7 @@ impl Datamancer {
                         (instrument.clone(), kind),
                         Held::new(guard, scope, options, outcome),
                         rx,
+                        forgotten,
                     )),
                 );
                 Ok(Session {
@@ -821,7 +824,7 @@ impl Datamancer {
         let first_id = authoritative.alloc_subscriber_id();
         let (first_tx, first_rx) = mpsc::channel::<MarketEvent>(default_buffer());
         let opening_state = stats.subscription_state();
-        let fanout = FanOut::opened(first_id, first_tx, &key, opening_state);
+        let (fanout, forgotten) = FanOut::opened(first_id, first_tx, &key, opening_state);
 
         // Start the provider connection and spawn the controller.
         let inner = Arc::new(SessionInner {
@@ -896,11 +899,11 @@ impl Datamancer {
         };
         tokio::spawn(controller.run_live(backfill, cmd_rx, remove_rx));
 
-        let guard = SubscriberGuard::new(authoritative.clone(), first_id);
         Ok(Attached {
+            guard: SubscriberGuard::new(authoritative.clone(), first_id),
             session: authoritative,
-            guard,
             rx: first_rx,
+            forgotten,
             outcome: Subscribed::created(scope),
         })
     }
@@ -1508,16 +1511,13 @@ impl Session {
     /// **Live scope — multi-shot.** The first call attaches a stream; after
     /// the consumer drops it, a later call re-attaches. Events arriving while
     /// detached are buffered (bounded — see
-    /// [`DatamancerBuilder::resume_buffer_events`]); on re-attach a single
-    /// [`ControlKind::Gap`] reports anything the buffer had to evict, then
-    /// the buffered events flow, then live continues. Events still sitting
-    /// undelivered in a dropped stream's channel are lost (bounded by the
-    /// channel buffer), so the next stream opens with a [`ControlKind::Gap`]
-    /// of unknown span when the dropped one had been sent anything and the
-    /// subscription is still live, and goes on past their `seq` slots. That
-    /// `Gap` is owed even when the dropped stream was fully drained, so it
-    /// may report a loss that did not happen. Drain before dropping if you
-    /// need every event, or record via the tap log.
+    /// [`DatamancerBuilder::resume_buffer_events`]); on re-attach the
+    /// stream is told what it is owed, then the buffered events flow, then
+    /// live continues. Events still sitting undelivered in a dropped
+    /// stream's channel are lost (bounded by the channel buffer), so the
+    /// next stream opens like a new joiner. What it is told, in what order, and
+    /// what a retake repeats is set by the
+    /// [resume contract](crate::resume).
     ///
     /// **Historical scope — single-shot.** The first call returns the
     /// stream; subsequent calls error.
@@ -1703,6 +1703,9 @@ pub(crate) enum SessionCommand {
 
 /// What is in flight on a session when a subscriber joins it.
 pub(crate) struct JoinState {
+    /// The joiner's forgotten-state count ([`FanOut::add`]); a fresh one,
+    /// never counted into, when it was not added.
+    pub(crate) forgotten: Arc<AtomicU64>,
     /// A backfill is running.
     pub(crate) backfill_in_flight: bool,
     /// The latest-value seed has not settled.
@@ -1726,7 +1729,7 @@ pub(crate) fn default_buffer() -> usize {
 ///   unsubscribe, then its tap-log flush), after which the open fails with
 ///   [`Error::TeardownPending`];
 /// - for the provider's latest value to seed the session
-///   ([`Provider::latest`](crate::Provider::latest)), after which the
+///   ([`Provider::latest`]), after which the
 ///   session goes on without a seed.
 pub const LIVE_TURN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -1814,6 +1817,8 @@ impl EventSink for InProcessSink {
 struct Controller {
     inner: Arc<SessionInner>,
     provider: Arc<dyn Provider>,
+    /// The configured tap log, kept for shutdown and validation; the tee
+    /// reads [`Upstream`]'s copy.
     tap_log: Option<Arc<dyn TapLog>>,
     historical_cache: Option<Arc<dyn HistoricalCache>>,
     sink: Sink,
@@ -2154,7 +2159,9 @@ impl Controller {
     }
 
     /// Join a drained fetch while serving, and record how it concluded on the
-    /// history surface. `None` when the session closed.
+    /// history surface; a fetch stopped by the provider's end of the
+    /// subscription concludes failed and records nothing there. `None` when
+    /// the session closed.
     async fn conclude_fetch(
         &mut self,
         io: &mut ReplayIo<'_>,
@@ -3072,11 +3079,13 @@ impl Controller {
                 // Neither may stay a referrer.
                 let open = !sender.is_closed();
                 let awaits_seed = !seeded && self.seed_pending;
+                let mut forgotten = Arc::default();
                 if open && let Some(fanout) = self.fanout.as_mut() {
-                    fanout.add(id, sender, awaits_seed);
+                    forgotten = fanout.add(id, sender, awaits_seed);
                     self.stats.set_subscribers(fanout.subscriber_count());
                 }
                 let state = JoinState {
+                    forgotten,
                     backfill_in_flight: self.stats.backfilling(),
                     seed_pending: self.seed_pending,
                 };
@@ -3335,32 +3344,8 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
     out
 }
 
-/// Bounded FIFO of pending consumer events with honest overflow accounting.
-///
-/// While no consumer stream is attached, the controller buffers events here.
-/// Pushing beyond capacity evicts the oldest event and extends `dropped` to
-/// cover the evicted event's `source_ts` (an evicted [`ControlKind::Gap`]
-/// contributes its embedded span instead, so eviction never erases loss
-/// accounting, and one of unknown span leaves the whole span unknown); the
-/// loss is surfaced as one in-band [`ControlKind::Gap`] when a consumer
-/// (re)attaches.
-///
-/// On the resume path events are stamped at push (`emit` → `deliver` → push),
-/// so eviction is both a reported gap **and** a real `seq` hole. A backfill's
-/// pending ring holds [`Unnumbered`] events, numbered only at the seam
-/// flush, which skips the evicted data's slots.
-///
-/// The pending ring ([`Buffered::KEEPS_STATES`]) holds each state where it
-/// arrived, so its data is delivered under the state it arrived under, never
-/// after a later one. A state with nothing held after it folds into the
-/// next; a held `Gap` or data after a state keeps that state. So between two
-/// held data events or `Gap`s it holds at most one state; states are outside
-/// `capacity`. An overflow evicts the oldest event that is not a state; a
-/// state ahead of it is owed, not lost, and goes out ahead of everything
-/// still held, all of which came after it. A session never spans an end
-/// (nothing is taken in after `Ended`), so the ring holds and owes one
-/// lifetime: an `Ended` folds the state before it like any other state, and
-/// nothing follows it.
+/// Bounded FIFO of pending consumer events that owes what an overflow evicts
+/// by the contract of [`crate::resume`].
 struct EventRing<E> {
     capacity: usize,
     buf: std::collections::VecDeque<E>,
@@ -3514,13 +3499,11 @@ impl<E: Buffered> EventRing<E> {
         evicted.is_some()
     }
 
-    /// Hold `ev`, a state, after what the ring holds before it. When the last
-    /// event the ring holds is a state, `ev` folds into it: with no data
-    /// between them, nothing was delivered under the older one. A held `Gap`
-    /// or data after a state keeps that state, and `ev` is appended after
-    /// them, so a state never goes out ahead of a `Gap` that arrived before
-    /// it. With nothing held, `ev` is owed, and folds into an owed state the
-    /// same way.
+    /// Hold `ev`, a state, where it arrived ([`crate::resume`]), so the data
+    /// after it goes out under it. A state with nothing held after it folds
+    /// into the next, an `Ended` included (a session never spans an end, so
+    /// nothing follows a held `Ended`); a held `Gap` or data after a state
+    /// keeps that state.
     fn hold_state(&mut self, ev: E) {
         match self.buf.back_mut() {
             None => {
@@ -3542,7 +3525,8 @@ impl<E: Buffered> EventRing<E> {
     }
 
     /// Evict the oldest event that is not a state, owing the states ahead of
-    /// it.
+    /// it. A state is never evicted: one ahead of evicted data is owed, so it
+    /// is never taken from the stream or from a later joiner.
     fn evict(&mut self) -> Option<E> {
         while let Some(ev) = self.buf.pop_front() {
             if E::KEEPS_STATES && ev.held_state().is_some() {

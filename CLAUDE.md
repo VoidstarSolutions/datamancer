@@ -87,7 +87,7 @@ Because the version is unchanged in every PR, `semver-checks.sh` does not requir
 These are load-bearing design rules — violating them breaks downstream consumers in subtle ways. The crate README (`crates/datamancer/README.md`) is the authoritative design doc; read it before changing public API.
 
 - **Source-agnostic output.** All provider-specific concerns stay inside `datamancer`. Once an event leaves the crate it has the same shape and meaning whichever provider it came from; its `Instrument` still names that provider.
-- **Multiplexed stream, per-pair determinism (not global merge).** A `ClientSession` is the primary consumer handle: it holds a mutable `(instrument, kind)` subscription set and presents **one multiplexed stream** over it. The ordering key is `(instrument, kind, seq)` — monotonic *within* each `(instrument, kind)` pair (source-stamped, data events only: a control takes no `seq`), arrival-order *across* pairs (one instrument's trades and quotes are not ordered against each other). It **interleaves**, it does not merge-sort, and there is no cross-pair/global order (the never-realized global-merge model is an explicit non-goal). Per-instrument demux is a consumer concern. The single-pair `Session` is the one-subscription case (its live path is a referrer onto the same shared authoritative session that backs `ClientSession`). A second live open for a pair **shares** the authoritative session rather than conflicting.
+- **Multiplexed stream, per-pair determinism (not global merge).** A `ClientSession` is the primary consumer handle: it holds a mutable `(instrument, kind)` subscription set and presents **one multiplexed stream** over it. The ordering key is `(instrument, kind, seq)` — monotonic *within* each subscription of an `(instrument, kind)` pair (source-stamped, data events only: a control takes no `seq`; a later subscription of the pair starts over), arrival-order *across* pairs (one instrument's trades and quotes are not ordered against each other). It **interleaves**, it does not merge-sort, and there is no cross-pair/global order (the never-realized global-merge model is an explicit non-goal). Per-instrument demux is a consumer concern. The single-pair `Session` is the one-subscription case (its live path is a referrer onto the same shared authoritative session that backs `ClientSession`). A second live open for a pair **shares** the authoritative session rather than conflicting.
 - **Three timestamp fields, distinct roles** (on every data event):
   - `source_ts` — provider-reported market time. **Only** field engine logic should reason about. Never assigned by datamancer.
   - `seq: u64` — **per-`(instrument, kind)`** ordering field of **data events
@@ -96,8 +96,10 @@ These are load-bearing design rules — violating them breaks downstream consume
     canonical delivery order, before any sink (`stamp → tee → emit`). Identical
     across all consumers of that subscription — it is a property of the shared
     stream, not of per-consumer poll timing. **The sole ordering field**, per
-    `(instrument, kind)` only (there is no order across subscriptions; the
-    multiplex key is `(instrument, kind, seq)`). Live: arrival order.
+    subscription only: a later subscription of the pair starts its count
+    over, there is no order across subscriptions, and the multiplex key
+    `(instrument, kind, seq)` is unique within one subscription. Live:
+    arrival order.
     Historical fetch: source-timestamp order. A `Control` takes no `seq`
     (`Control { at, kind }`; `MarketEvent::seq()` is `None` for it): only data
     is stamped. Within a subscription a delivered data event's `seq` never goes
@@ -111,42 +113,29 @@ These are load-bearing design rules — violating them breaks downstream consume
     its own), so tap-log replay reproduces the delivered stream's `seq`;
     a backfill its provider ended writes nothing to the tap log after it
     gives up the pair, so those prints are delivered but not logged.
-  - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Datamancer stamps the history it fetches, and its controls, with the wall clock.
-- **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`, bounded at 16 with the oldest dropped, in time order, a repeat of a kept notice folded into it at the later time) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
+  - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Datamancer stamps the history it fetches with the wall clock; a control has no `rx_ts`, its `at` is the wall clock when datamancer raised it.
+- **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`; `ProviderNotice`'s rustdoc holds how many are kept and how a repeat folds) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
 - **One state per subscription.** Each `SubscriptionRef` has one
   `SubscriptionState` (`Pending`, `Up { data: MarketDataState }`,
   `Down { cause: DownCause }`, `Ended`; `DownCause` is `Provider(DisconnectCause)`,
   `Link` or `Refused`), told by `ControlKind::Stream { subscription, state }`.
-  Its first event is its current state, for its creator and for a joiner
-  alike, and a state is sent only when it changes. The controls are `Stream`,
+  It opens each subscription on a stream, for its creator and for a joiner
+  alike, and the source raises it only when it changes (a stream behind is
+  owed only the latest; a retaken one may repeat it, per `resume`). The controls are `Stream`,
   `Gap { subscription, span: Option<GapSpan> }` and `SessionClosing`.
-- **Owed order.** A consumer that falls behind is owed, per subscription
-  lifetime, by what it was told of it. A lifetime it was told: the pending
-  `Gap`, then `Ended`, then the last state, then the next event; once a `Gap`
-  of it has gone out, its last state goes before a `Gap` raised after that
-  state. A lifetime it was told nothing of (a stream never taken, or a
-  lifetime begun after an end): its last state, then its `Gap`, then its
-  `Ended`, so no data or `Gap` goes out under a state the stream was not
-  told. What is owed after
-  an `Ended` follows it, and an `Ended` is never told twice in a row. A
-  stream taken again opens like a new joiner (see the loss rule), then gets
-  the buffered events in this order.
-  The seam's pending ring holds each state where it arrived, so its data goes
-  out under the state it arrived under; a state is never evicted, and an
-  evicted control leaves no hole.
-- **Loss rule.** Every loss is a `Gap`: a lost stretch of unknown span is
-  still a `Gap { span: None }`, and every failed fetch sends a `Gap`. A stream
-  taken again opens like a new joiner: the client records only which
-  subscription lifetimes the dropped stream was sent anything for, not what it
-  read. A subscription it was sent an `Ended` of is told the newest such
-  `Ended` first, after a `Gap { span: None }` when it was sent anything of
-  that lifetime before the `Ended`; each lifetime still open at the drop that
-  it was sent anything for then gets a `Gap { span: None }` and its state,
-  even when it has ended since; one it was sent nothing of opens with its
-  state. What is owed again is repeated at every retake (newest end per
-  subscription), so a stream dropped unread leaves it owed to the next.
-  Accepted cost: a consumer may see again a state, a `Gap` or an `Ended` it
-  already had, and a `Gap` that reports a loss that did not happen.
+- **Owed order and loss rule.** A consumer that falls behind is owed what
+  it lost, per subscription lifetime, in an order set by what it was told of
+  that lifetime; every loss is a `Gap` (`span: None` when the span is not
+  known), every failed fetch sends one, and a stream taken again opens like
+  a new joiner. The contract as a consumer sees it is the rustdoc of the `resume`
+  module (`crates/datamancer/src/resume.rs`), whose "Guarantees" section is
+  the normative part; the per-case order the client keeps, which is not
+  contract, is on the private types that link back to it (`Lifetime`'s
+  variants and `Owed`, `SentTo::owed_again` for a retake, `Backlog`, `Sent`,
+  `EventRing`). Read both before touching the client ring, the
+  fan-out or the backfill seam. The seam's pending ring holds each state
+  where it arrived, so its data goes out under the state it arrived under; a
+  state is never evicted, and an evicted control leaves no hole.
   The iceoryx2 sink refuses a sample when no subscriber is attached, and the
   daemon holds it until a consumer attaches; a transport failure stops that
   client's pump with a warn.

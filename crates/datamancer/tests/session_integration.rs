@@ -856,8 +856,8 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
     ctrl.push_data(trade("AAPL", 400, 4.0)).await;
 
     // The first stream may have left something unread, how much is not
-    // known: the second opens with a `Gap` of unknown span, and no other,
-    // then the state the first was sent last.
+    // known: the second opens with a `Gap` of unknown span, then the state
+    // the first was sent last.
     let mut second = session.take_events().await.unwrap();
     let opened = tokio::time::timeout(Duration::from_secs(2), second.next())
         .await

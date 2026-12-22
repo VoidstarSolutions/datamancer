@@ -20,10 +20,11 @@ lifecycle, and a control surface — **no** new ordering, transport, or event se
 
 ## Core design rule: per-pair determinism
 
-Ordering is **per `(instrument, kind)` pair only**. Each pair's substream is a
-source-stamped total order — the key is `(instrument, kind, seq)`, so a symbol's trades
-and quotes count separately and are not ordered against each other. Across pairs the
-multiplexed stream *interleaves* in arrival order; it does **not** compute a global,
+Ordering is **per `(instrument, kind)` pair only**. Each subscription of a pair is a
+source-stamped total order — the key is `(instrument, kind, seq)`, unique within one
+subscription (a later subscription of the pair starts its `seq` over), so a symbol's
+trades and quotes count separately and are not ordered against each other. Across pairs
+the multiplexed stream *interleaves* in arrival order; it does **not** compute a global,
 cross-pair order, and a globally merge-sorted stream is an explicit non-goal. Two
 consumers of the same pair observe byte-identical `(seq, source_ts)` because they share
 one authoritative per-`(instrument, kind)` session.

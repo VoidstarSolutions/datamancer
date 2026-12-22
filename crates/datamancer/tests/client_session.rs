@@ -702,72 +702,6 @@ async fn two_joins_survive_the_creator_giving_up() {
     );
 }
 
-/// Every client queued to join a pair whose open the provider refuses is
-/// told the provider's refusal, not that the session closed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn joiners_of_a_refused_open_get_the_providers_error() {
-    const JOINERS: usize = 16;
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    ctrl.refuse_subscribe("AAPL", "symbol not permitted").await;
-    let gate = Arc::new(tokio::sync::Notify::new());
-    ctrl.gate_next_subscribe(gate.clone()).await;
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let subscribe = |client: &datamancer::ClientSession| {
-        client
-            .queue_subscribe(
-                inst("AAPL"),
-                EventKind::Trade,
-                live(),
-                PersistenceOptions::none(),
-            )
-            .expect("queue the subscribe")
-    };
-    let creator = dm.client_session();
-    let creating = subscribe(&creator);
-    wait_until(|| ctrl.live_starts() == 1).await;
-    let joiners: Vec<_> = (0..JOINERS).map(|_| dm.client_session()).collect();
-    let joining: Vec<_> = joiners.iter().map(subscribe).collect();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    gate.notify_one();
-    let refused = |answer: &Result<Subscribed>| {
-        matches!(
-            answer,
-            Err(datamancer::Error::ProviderRefused { provider, message })
-                if provider.as_str() == "fake" && message == "symbol not permitted"
-        )
-    };
-    let created = creating.await;
-    assert!(refused(&created), "the creator: {created:?}");
-    let mut wrong = Vec::new();
-    for (i, join) in joining.into_iter().enumerate() {
-        let answer = tokio::time::timeout(Duration::from_secs(5), join)
-            .await
-            .expect("the join was never answered");
-        if !refused(&answer) {
-            wrong.push(format!("joiner {i}: {answer:?}"));
-        }
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} of {JOINERS} joiners were not told the refusal:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
-    assert_eq!(
-        ctrl.live_starts(),
-        1,
-        "no joiner retried the open or started a session of its own"
-    );
-    for client in joiners {
-        let _ = client.close().await;
-    }
-    let _ = creator.close().await;
-}
-
 /// How a test makes a pair's open fail: its live start or its subscribe.
 enum OpenFails {
     Start(StartError),
@@ -829,12 +763,13 @@ fn open_failures() -> [(&'static str, OpenFails); 9] {
     ]
 }
 
-/// A client queued to join a pair whose open fails is told the error its
-/// creator is told, the same variant with the same fields, for every
+/// Every client queued to join a pair whose open fails is told the error
+/// its creator is told, the same variant with the same fields, for every
 /// [`StartError`] a live start returns and every [`SubscribeError`] a live
-/// subscribe returns.
+/// subscribe returns, and none retries the open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_queued_joiner_gets_the_same_error_as_its_creator() {
+async fn every_queued_joiner_gets_the_same_error_as_its_creator() {
+    const JOINERS: usize = 16;
     for (name, failure) in open_failures() {
         let (provider, ctrl) = FakeProvider::new("fake", false);
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -872,20 +807,32 @@ async fn a_queued_joiner_gets_the_same_error_as_its_creator() {
         let creator = dm.client_session();
         let creating = subscribe(&creator);
         wait_until(|| ctrl.live_starts() == 1).await;
-        let joiner = dm.client_session();
-        let joining = subscribe(&joiner);
+        let joiners: Vec<_> = (0..JOINERS).map(|_| dm.client_session()).collect();
+        let joining: Vec<_> = joiners.iter().map(subscribe).collect();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         gate.notify_one();
         let creators = creating.await.expect_err("the open fails");
-        let joiners = tokio::time::timeout(Duration::from_secs(5), joining)
-            .await
-            .expect("the join was never answered")
-            .expect_err("the join fails");
         assert_eq!(format!("{creators:?}"), expected, "{name}: the creator");
-        assert_eq!(format!("{joiners:?}"), expected, "{name}: the joiner");
-        assert_eq!(ctrl.live_starts(), 1, "{name}: the joiner did not retry");
-        let _ = joiner.close().await;
+        let mut wrong = Vec::new();
+        for (i, join) in joining.into_iter().enumerate() {
+            let answer = tokio::time::timeout(Duration::from_secs(5), join)
+                .await
+                .expect("the join was never answered");
+            if !answer.as_ref().is_err_and(|e| format!("{e:?}") == expected) {
+                wrong.push(format!("joiner {i}: {answer:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{name}: {} of {JOINERS} joiners were not told the creator's error:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert_eq!(ctrl.live_starts(), 1, "{name}: no joiner retried the open");
+        for client in joiners {
+            let _ = client.close().await;
+        }
         let _ = creator.close().await;
     }
 }
@@ -5646,8 +5593,13 @@ async fn seam_data_comes_after_the_up_its_arrival_brought() {
     })
     .await;
     gate.notify_one();
+    // A provider's gap changes no state and follows every event sent before
+    // it: once it is read, every state the seam could send has been.
+    let span = datamancer::GapSpan::new(Timestamp(900), Timestamp(901));
+    ctrl.send("AAPL", ProviderEvent::Gap { span: span.clone() })
+        .await;
     assert_eq!(
-        seam_states_around(&mut stream, 500).await,
+        seam_states_around(&mut stream, 500, &span).await,
         (
             vec![
                 SubscriptionState::Pending,
@@ -5665,10 +5617,11 @@ async fn seam_data_comes_after_the_up_its_arrival_brought() {
 }
 
 /// The states told before the print at `ts`, and those told after it until
-/// the stream goes quiet.
+/// the `Gap` over `until`.
 async fn seam_states_around(
     stream: &mut datamancer::EventStream,
     ts: i64,
+    until: &datamancer::GapSpan,
 ) -> (Vec<SubscriptionState>, Vec<SubscriptionState>) {
     let mut before = Vec::new();
     loop {
@@ -5680,12 +5633,21 @@ async fn seam_states_around(
         }
     }
     let mut after = Vec::new();
-    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+    loop {
+        let ev = next_ev(stream).await;
         if let Some((_, state)) = stream_state(&ev) {
             after.push(state);
+        } else if let MarketEvent::Control(datamancer::Control {
+            kind: ControlKind::Gap {
+                span: Some(span), ..
+            },
+            ..
+        }) = &ev
+            && span == until
+        {
+            return (before, after);
         }
     }
-    (before, after)
 }
 
 /// A stream taken again after the one before it was dropped opens with a
@@ -6233,8 +6195,8 @@ async fn a_never_taken_stream_opens_with_the_state_not_a_gap() {
 /// A stream reads a subscription's `Ended` and is dropped; the pair is
 /// subscribed again. The retaken stream is told the end again (it cannot
 /// know the dropped one read it), and knows nothing of the new
-/// subscription, so it is owed its state first, then its `Gap` (README
-/// "Owed order").
+/// subscription, so it is owed its state first, then its `Gap` (the told
+/// lifetime's order, on the private `Lifetime`).
 #[tokio::test]
 async fn a_retake_after_a_read_end_tells_it_again_then_the_new_state_before_its_gap() {
     let (dm, ctrl, keeper) = tiny_ring_with_keeper().await;
@@ -7055,4 +7017,152 @@ async fn a_join_that_lands_after_a_provider_end_opens_afresh() {
     assert_eq!(data[0].1, 100);
     let _ = joiner.close().await;
     let _ = holder.close().await;
+}
+
+/// Adversarial: a consumer that stops reading backs its channels up into the
+/// fan-out. States the fan-out owes it there and replaces before it reads
+/// are states "this client was owed and will never be sent: a later state
+/// replaced them ... while the client was behind" (`forgotten_states`).
+#[tokio::test]
+async fn states_the_fan_out_forgets_count_in_forgotten_states() {
+    const PUSHED: i64 = 4000;
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    subscribe_live(&client, "AAPL").await;
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    loop {
+        if let MarketEvent::Control(datamancer::Control {
+            kind:
+                ControlKind::Stream {
+                    state: SubscriptionState::Up { .. },
+                    ..
+                },
+            ..
+        }) = next_ev(&mut stream).await
+        {
+            break;
+        }
+    }
+    // Stop reading: every channel between the session and the consumer fills.
+    for ts in 1..=PUSHED {
+        ctrl.push("AAPL", trade("AAPL", ts)).await;
+    }
+    // Down, then back up: the consumer is owed `Down`, which `Up` replaces.
+    ctrl.send(
+        "AAPL",
+        ProviderEvent::Disconnected {
+            reason: "x".into(),
+            cause: datamancer::DisconnectCause::Error,
+        },
+    )
+    .await;
+    ctrl.send("AAPL", ProviderEvent::Connected).await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut states = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+        if let MarketEvent::Control(datamancer::Control {
+            kind: ControlKind::Stream { state, .. },
+            ..
+        }) = ev
+        {
+            states.push(state);
+        }
+    }
+    let never_sent = u64::from(
+        !states
+            .iter()
+            .any(|s| matches!(s, SubscriptionState::Down { .. })),
+    ) + u64::from(!states.contains(&SubscriptionState::Pending));
+    let snap = dm.snapshot().await.unwrap();
+    let ring = &snap.client_sessions[0].resume_buffer;
+    assert_eq!(
+        ring.forgotten_states, never_sent,
+        "states read after the fill: {states:?}"
+    );
+    let _ = client.close().await;
+}
+
+/// Adversarial: as `states_the_fan_out_forgets_count_in_forgotten_states`,
+/// but the consumer unsubscribes the pair before its client reads the
+/// substream again. The states the fan-out replaced while the client was
+/// behind were still "owed and will never be sent", so they count.
+#[tokio::test]
+async fn states_the_fan_out_forgets_count_even_when_the_pair_is_unsubscribed_unread() {
+    const PUSHED: i64 = 4000;
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    subscribe_live(&client, "AAPL").await;
+    let mut stream = client.take_events().await.unwrap();
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    loop {
+        if let MarketEvent::Control(datamancer::Control {
+            kind:
+                ControlKind::Stream {
+                    state: SubscriptionState::Up { .. },
+                    ..
+                },
+            ..
+        }) = next_ev(&mut stream).await
+        {
+            break;
+        }
+    }
+    for ts in 1..=PUSHED {
+        ctrl.push("AAPL", trade("AAPL", ts)).await;
+    }
+    ctrl.send(
+        "AAPL",
+        ProviderEvent::Disconnected {
+            reason: "x".into(),
+            cause: datamancer::DisconnectCause::Error,
+        },
+    )
+    .await;
+    ctrl.send("AAPL", ProviderEvent::Connected).await;
+    ctrl.send("AAPL", ProviderEvent::Subscription { active: true })
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The consumer, still behind, asks to stop the pair.
+    client
+        .unsubscribe(inst("AAPL"), EventKind::Trade)
+        .await
+        .unwrap();
+
+    let mut states = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+        if let MarketEvent::Control(datamancer::Control {
+            kind: ControlKind::Stream { state, .. },
+            ..
+        }) = ev
+        {
+            states.push(state);
+        }
+    }
+    let never_sent = u64::from(
+        !states
+            .iter()
+            .any(|s| matches!(s, SubscriptionState::Down { .. })),
+    ) + u64::from(!states.contains(&SubscriptionState::Pending));
+    assert!(never_sent > 0, "states read: {states:?}");
+    let snap = dm.snapshot().await.unwrap();
+    let ring = &snap.client_sessions[0].resume_buffer;
+    assert_eq!(
+        ring.forgotten_states, never_sent,
+        "states read after the fill: {states:?}"
+    );
+    let _ = client.close().await;
 }

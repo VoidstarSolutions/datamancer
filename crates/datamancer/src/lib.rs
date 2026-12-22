@@ -37,6 +37,7 @@ mod accounting;
 mod client_session;
 mod fetch_locks;
 pub mod providers;
+pub mod resume;
 mod session;
 pub mod storage;
 
