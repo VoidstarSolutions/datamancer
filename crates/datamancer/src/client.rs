@@ -875,43 +875,6 @@ impl Drop for ClientStats {
 // Fan-out (lives inside the authoritative controller)
 // ---------------------------------------------------------------------------
 
-/// A subscription's owed states, each the `Stream` control that carries it
-/// (a control takes no `seq`, so nothing in it ties it to a place in the
-/// order): its last `Ended` and its last other state since. An end replaces
-/// an earlier owed end and drops the owed state, which came before it with
-/// no data between them, so nothing was delivered under it; a later state
-/// replaces only the owed state, never the end. The end goes out first, then
-/// the state. A backfill's pending ring folds a held state into a later end
-/// the same way.
-#[derive(Default)]
-pub(crate) struct OwedStates {
-    ended: Option<Control>,
-    state: Option<Control>,
-}
-
-impl OwedStates {
-    /// Owe `state`, a `Stream` control of the subscription. Returns how many
-    /// owed states it replaced: the consumer will not be told those.
-    pub(crate) fn owe(&mut self, state: Control) -> u64 {
-        if is_end(&state) {
-            let forgotten = self.state.take().is_some();
-            let replaced = self.ended.replace(state).is_some();
-            u64::from(forgotten) + u64::from(replaced)
-        } else {
-            u64::from(self.state.replace(state).is_some())
-        }
-    }
-
-    /// Take the next owed state, in flush order.
-    pub(crate) fn take(&mut self) -> Option<Control> {
-        self.ended.take().or_else(|| self.state.take())
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ended.is_none() && self.state.is_none()
-    }
-}
-
 /// What one lifetime of a subscription is owed: the `Gap` of the data it
 /// lost, its last state and, once it has ended, its `Ended`. A lifetime runs
 /// from a state to the `Ended` that closes it; what is owed after that end
@@ -929,6 +892,8 @@ struct Owing {
     state_sent: bool,
     /// Whether `end` was sent to a dropped stream, owed again.
     end_sent: bool,
+    /// Where `gap` goes against `state`.
+    gap_order: GapOrder,
 }
 
 impl Owing {
@@ -967,6 +932,62 @@ impl Owing {
     }
 }
 
+/// Where a pending `Gap` goes against an owed state. Until a `Gap` has
+/// gone out it goes first; once one has, a state owed goes before a `Gap`
+/// raised after it, so a consumer drained slowly while data keeps
+/// overflowing learns the state before the later loss.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum GapOrder {
+    /// No `Gap` has gone out.
+    #[default]
+    GapFirst,
+    /// A `Gap` has gone out, and the pending one, if any, was raised before
+    /// the owed state.
+    Told,
+    /// A `Gap` has gone out, and the pending one was raised after the owed
+    /// state.
+    StateFirst,
+}
+
+impl GapOrder {
+    /// A new `Gap` is pending, raised with a state owed or not.
+    pub(crate) fn gap_raised(&mut self, state_owed: bool) {
+        if *self != Self::GapFirst {
+            *self = if state_owed {
+                Self::StateFirst
+            } else {
+                Self::Told
+            };
+        }
+    }
+
+    /// The owed state was replaced or went out: a pending `Gap` was raised
+    /// before any state owed now.
+    pub(crate) fn state_changed(&mut self) {
+        if *self == Self::StateFirst {
+            *self = Self::Told;
+        }
+    }
+
+    /// A `Gap` went out.
+    pub(crate) fn gap_sent(&mut self) {
+        *self = Self::Told;
+    }
+
+    /// Whether the owed state goes before the pending `Gap`.
+    pub(crate) fn state_first(self) -> bool {
+        self == Self::StateFirst
+    }
+}
+
+/// One owed event of a lifetime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Gap,
+    State,
+    End,
+}
+
 /// One lifetime of a subscription, by whether the consumer has been told
 /// it, which sets the order it is owed in.
 enum Lifetime {
@@ -1000,10 +1021,29 @@ impl Lifetime {
         }
     }
 
-    #[cfg(test)]
     fn into_owing(self) -> Owing {
         match self {
             Self::Told(owing) | Self::Untold(owing) | Self::Rejoined(owing) => owing,
+        }
+    }
+
+    /// What of it goes out next ([`Owed`]'s order); `None` when nothing is
+    /// owed.
+    fn next_part(&self) -> Option<Part> {
+        let owing = self.owing();
+        let gap = owing.gap.is_some().then_some(Part::Gap);
+        let state = owing.state.is_some().then_some(Part::State);
+        let end = owing.end.is_some().then_some(Part::End);
+        let (first, second) = if owing.gap_order.state_first() {
+            (state, gap)
+        } else {
+            (gap, state)
+        };
+        match self {
+            Self::Told(_) if end.is_some() => gap.or(end),
+            Self::Told(_) => first.or(second),
+            Self::Untold(_) => state.or(gap).or(end),
+            Self::Rejoined(_) => first.or(second).or(end),
         }
     }
 
@@ -1014,21 +1054,9 @@ impl Lifetime {
 }
 
 /// What one subscription is owed past a full channel or a detached ring,
-/// per lifetime of the subscription, oldest first; every lifetime but the
-/// last has ended. A state control can be lost; the state cannot.
-///
-/// Each lifetime is owed in the order of what the consumer was told of it
-/// ([`Lifetime`]). A lifetime the consumer has not been told is owed its
-/// state first, then its `Gap`, then its `Ended`: a subscription's first
-/// event on a stream is its state. A lifetime it has been told is owed its
-/// `Gap`, then its `Ended`, then the last state of the next lifetime. A
-/// lifetime begun after an end the consumer is owed is one it has not been
-/// told, except one a retaken stream is owed again for the dropped one
-/// ([`SentTo::owed_again`]): it is owed its `Gap`, then its state, then
-/// its `Ended`. Once anything of a lifetime is sent, it is told; a
-/// rejoined one, once its state is. A lifetime that lost no data and ended
-/// is owed only its end, which folds into the end before it: the consumer
-/// is never told `Ended` twice in a row.
+/// per lifetime of the subscription, oldest first, each in its
+/// [`Lifetime`]'s order; every lifetime but the last has ended. A state
+/// control can be lost; the state cannot.
 #[derive(Default)]
 struct Owed {
     lifetimes: VecDeque<Lifetime>,
@@ -1084,14 +1112,17 @@ impl Owed {
 
     fn owe_gap(&mut self, more: PendingGap) {
         let open = self.open();
-        match &mut open.gap {
-            Some(gap) => widen(&mut gap.span, more.span),
-            None => open.gap = Some(more),
+        if let Some(gap) = &mut open.gap {
+            widen(&mut gap.span, more.span);
+        } else {
+            open.gap_order.gap_raised(open.state.is_some());
+            open.gap = Some(more);
         }
     }
 
     fn owe_state(&mut self, state: Control) -> u64 {
         let open = self.open();
+        open.gap_order.state_changed();
         let sent = std::mem::take(&mut open.state_sent);
         u64::from(open.state.replace(state).is_some() && !sent)
     }
@@ -1166,63 +1197,35 @@ impl Owed {
     fn is_empty(&self) -> bool {
         self.lifetimes.iter().all(|l| l.owing().is_empty())
     }
+}
 
-    /// The next owed event, in flush order.
-    fn front(&self) -> Option<MarketEvent> {
-        let first = self.lifetimes.front()?;
-        let owing = first.owing();
-        let gap = owing.gap.as_ref().map(PendingGap::to_event);
-        let state = owing.state.clone().map(MarketEvent::Control);
-        let end = owing.end.clone().map(MarketEvent::Control);
-        match first {
-            Lifetime::Told(_) if end.is_some() => gap.or(end),
-            Lifetime::Told(_) => gap.or(state),
-            Lifetime::Untold(_) => state.or(gap).or(end),
-            Lifetime::Rejoined(_) => gap.or(state).or(end),
-        }
-    }
+impl Iterator for Owed {
+    type Item = MarketEvent;
 
-    /// Drop the event [`Self::front`] returns. The lifetime is told once
-    /// anything of it is, and gone once its end is.
-    fn pop_front(&mut self) {
-        let Some(first) = self.lifetimes.front_mut() else {
-            return;
-        };
-        if let Lifetime::Rejoined(owing) = first {
-            if owing.gap.take().is_some() {
-                return;
-            }
-            if owing.state.take().is_some() {
-                owing.state_sent = false;
-                let owing = std::mem::take(owing);
-                *first = Lifetime::Told(owing);
-                return;
-            }
-            self.lifetimes.pop_front();
-            return;
+    /// Take the next owed event, in flush order. The lifetime is told once
+    /// anything of it is (a rejoined one once its state is), and gone once
+    /// its end is.
+    fn next(&mut self) -> Option<MarketEvent> {
+        let part = self.lifetimes.front()?.next_part()?;
+        if part == Part::End {
+            let owing = self.lifetimes.pop_front()?.into_owing();
+            return owing.end.map(MarketEvent::Control);
         }
-        let told = matches!(first, Lifetime::Told(_));
+        let first = self.lifetimes.front_mut()?;
         let owing = first.owing_mut();
-        let ended = if told {
-            owing.gap.take().is_none() && (owing.end.is_some() || owing.state.take().is_none())
+        let ev = if part == Part::Gap {
+            owing.gap_order.gap_sent();
+            owing.gap.take().as_ref().map(PendingGap::to_event)
         } else {
-            owing.state.take().is_none() && owing.gap.take().is_none()
+            owing.gap_order.state_changed();
+            owing.state_sent = false;
+            owing.state.take().map(MarketEvent::Control)
         };
-        if ended {
-            self.lifetimes.pop_front();
-        } else if !told {
-            let owing = std::mem::take(owing);
-            *first = Lifetime::Told(owing);
+        let rejoined_gap = matches!(first, Lifetime::Rejoined(_)) && part == Part::Gap;
+        if !matches!(first, Lifetime::Told(_)) && !rejoined_gap {
+            *first = Lifetime::Told(std::mem::take(first.owing_mut()));
         }
-    }
-
-    /// The owed events, in flush order.
-    fn into_events(mut self) -> impl Iterator<Item = MarketEvent> {
-        std::iter::from_fn(move || {
-            let ev = self.front()?;
-            self.pop_front();
-            Some(ev)
-        })
+        ev
     }
 }
 
@@ -1285,9 +1288,12 @@ impl Referrer {
     /// Send what is owed, in flush order (see [`Owed`]), until nothing is
     /// or the channel refuses.
     fn send_owed(&mut self) -> std::result::Result<(), Refused> {
-        while let Some(ev) = self.owed.front() {
-            self.tx.try_send(ev).map_err(Refused::from)?;
-            self.owed.pop_front();
+        while !self.owed.is_empty() {
+            let permit = self.tx.try_reserve()?;
+            let Some(ev) = self.owed.next() else {
+                break;
+            };
+            permit.send(ev);
         }
         Ok(())
     }
@@ -1348,8 +1354,8 @@ enum Refused {
     Closed,
 }
 
-impl From<mpsc::error::TrySendError<MarketEvent>> for Refused {
-    fn from(e: mpsc::error::TrySendError<MarketEvent>) -> Self {
+impl<T> From<mpsc::error::TrySendError<T>> for Refused {
+    fn from(e: mpsc::error::TrySendError<T>) -> Self {
         match e {
             mpsc::error::TrySendError::Full(_) => Self::Full,
             mpsc::error::TrySendError::Closed(_) => Self::Closed,
@@ -1809,9 +1815,9 @@ impl ClientRing {
 
     /// Push one event, evicting the oldest on overflow. Returns how many
     /// events the client has missed by the eviction: none when nothing was
-    /// evicted or the evicted event is a `Stream` state the ring keeps for
-    /// the flush, and one more than its own when it also made the ring
-    /// forget a kept state.
+    /// evicted or the evicted event is a `Gap` or a `Stream` state the ring
+    /// keeps for the flush, and one more than its own when it also made the
+    /// ring forget a kept state.
     pub(crate) fn push(&mut self, ev: MarketEvent) -> u64 {
         let missed = if self.buf.len() == self.capacity {
             self.buf
@@ -1835,7 +1841,8 @@ impl ClientRing {
     /// state that is the first its subscription keeps counts none, since the
     /// flush still delivers it; one that replaces a kept one counts the
     /// older, and an end also counts the kept state it made the ring forget.
-    /// Any other event counts itself.
+    /// A `Gap` folds into the owed `Gap` and counts none. Any other event
+    /// counts itself.
     fn note_drop(&mut self, ev: &MarketEvent) -> u64 {
         let Some(subscription) = owed_to(ev) else {
             return 1;
@@ -1848,10 +1855,13 @@ impl ClientRing {
             }
         };
         let replaced = owed.owe(ev);
-        if stream_state(ev).is_some() {
-            replaced
-        } else {
-            1
+        match ev {
+            MarketEvent::Control(Control {
+                kind: ControlKind::Gap { .. },
+                ..
+            }) => 0,
+            _ if stream_state(ev).is_some() => replaced,
+            _ => 1,
         }
     }
 
@@ -1886,7 +1896,7 @@ impl ClientRing {
         for subscription in &self.order {
             if let Some(owed) = self.owed.remove(subscription) {
                 forgotten += owed.untold();
-                drained.extend(owed.into_events());
+                drained.extend(owed);
             }
         }
         drained.extend(self.buf);
@@ -4036,6 +4046,19 @@ mod client_ring_tests {
         );
     }
 
+    /// ADVERSARIAL: `ResumeBufferSnapshot::dropped_events` counts "data events
+    /// ... missed to overflow eviction, plus the owed states it forgot". An
+    /// evicted `Gap` is neither (it folds into the owed `Gap` and is told), so
+    /// its eviction must count nothing.
+    #[test]
+    fn an_evicted_gap_is_not_counted_dropped() {
+        let mut ring = ClientRing::new(1);
+        let mut missed = ring.push(gap("AAPL", 100, 201));
+        missed += ring.push(trade("AAPL", 300, 6)); // evicts the gap control
+        let (_events, forgotten) = ring.drain();
+        assert_eq!(missed + forgotten, 0, "no data event or state was lost");
+    }
+
     #[test]
     fn evicted_gap_control_folds_into_its_subscription() {
         let mut ring = ClientRing::new(1);
@@ -5048,13 +5071,33 @@ mod fanout_tests {
         fanout.fanout(&trade(2, 2));
         fanout.fanout(&down(3));
         // Room for the Gap only: the state stays owed, and the event folds
-        // into a new Gap, which goes first at the next room.
+        // into a new Gap, raised after the state, so the state goes first
+        // at the next room.
         assert_eq!(drain_then(&mut fanout, &mut rx, &trade(4, 4)), [(2, "gap")]);
         while rx.try_recv().is_ok() {}
         fanout.flush_owed();
-        assert_eq!(received(&mut rx), [(4, "gap")]);
-        fanout.flush_owed();
         assert_eq!(received(&mut rx), [(3, "down")]);
+        fanout.flush_owed();
+        assert_eq!(received(&mut rx), [(4, "gap")]);
+    }
+
+    /// Once a subscription's `Gap` has gone out, its owed state goes out
+    /// before a `Gap` raised after it: a channel drained one slot at a time
+    /// while data keeps overflowing never holds the state back behind fresh
+    /// gaps.
+    #[test]
+    fn an_owed_state_goes_before_a_gap_raised_after_it() {
+        let (mut fanout, mut rx) = full_referrer(1);
+        fanout.fanout(&trade(2, 2));
+        while rx.try_recv().is_ok() {}
+        fanout.fanout(&down(3));
+        fanout.fanout(&trade(4, 4));
+        let mut got = received(&mut rx);
+        for _ in 0..2 {
+            fanout.flush_owed();
+            got.extend(received(&mut rx));
+        }
+        assert_eq!(got, [(2, "gap"), (3, "down"), (4, "gap")]);
     }
 
     #[tokio::test]

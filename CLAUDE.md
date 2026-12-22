@@ -122,10 +122,12 @@ These are load-bearing design rules — violating them breaks downstream consume
   `Gap { subscription, span: Option<GapSpan> }` and `SessionClosing`.
 - **Owed order.** A consumer that falls behind is owed, per subscription
   lifetime, by what it was told of it. A lifetime it was told: the pending
-  `Gap`, then `Ended`, then the last state, then the next event. A lifetime
-  it was told nothing of (a stream never taken, or a lifetime begun after an
-  end): its last state, then its `Gap`, then its `Ended`, so no data or
-  `Gap` goes out under a state the stream was not told. What is owed after
+  `Gap`, then `Ended`, then the last state, then the next event; once a `Gap`
+  of it has gone out, its last state goes before a `Gap` raised after that
+  state. A lifetime it was told nothing of (a stream never taken, or a
+  lifetime begun after an end): its last state, then its `Gap`, then its
+  `Ended`, so no data or `Gap` goes out under a state the stream was not
+  told. What is owed after
   an `Ended` follows it, and an `Ended` is never told twice in a row. A
   stream taken again opens like a new joiner (see the loss rule), then gets
   the buffered events in this order.

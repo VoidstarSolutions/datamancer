@@ -398,12 +398,14 @@ same setting and overflow the same way: a `Gap` names the evicted span, and the
 evicted prints' `seq` slots stay empty ahead of the survivors, so a seam overflow
 is the same real hole a resume-buffer overflow is. The subscription's states
 stay where they arrived, so buffered data goes out under the state it arrived
-under; states with nothing held between them fold into the last unless the
-last is `Ended` (then the new one follows; an `Ended` replaces the state before
-it), a held `Gap` or data after a state keeps that state, a state arriving
-with nothing held is sent before what follows it, and an overflow
-never evicts a state (one ahead of evicted data is sent after the `Gap`), so it
-never takes the subscription state from the stream or from a later joiner. A
+under; states with nothing held between them fold into the last (an `Ended`
+replaces the state before it, and a session never spans an end, so nothing
+follows a held `Ended`), a held `Gap` or data after a state keeps that state,
+a state arriving with nothing held is sent before what follows it, and an
+overflow never evicts a state (one ahead of evicted data is owed: it is sent
+after the pending `Gap`, but once a `Gap` has gone out, before a `Gap` raised
+after it), so it never takes the subscription state from the stream or from a
+later joiner. A
 state equal to the one already sent is not sent again. Events still unread in
 a dropped stream's channel are lost, and how many is not known, so the next
 stream opens like a new joiner, ahead of what the buffer holds (the loss rule
@@ -413,7 +415,10 @@ A consumer that falls behind is owed, per subscription lifetime (from a
 state to the `Ended` that closes it), what it lost, in an order set by what
 it was told of that lifetime. One it was told (it was sent the state, or
 anything under it) is owed the pending `Gap`, then `Ended`, then the last
-state, then the next event. One it was told nothing of (a stream never taken,
+state, then the next event; once a `Gap` of it has gone out, its last state
+goes before a `Gap` raised after that state, so a consumer drained slowly
+while data keeps overflowing learns the state before the later loss. One it
+was told nothing of (a stream never taken,
 or a lifetime begun after an end) is owed its last state first, then its
 `Gap`, then its `Ended`: a subscription's first event on a stream is its
 state, and no data or `Gap` goes out under a state the stream was not told.
