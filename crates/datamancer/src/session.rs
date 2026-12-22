@@ -1947,10 +1947,9 @@ impl Controller {
         let Some(conclusion) = self.conclude_fetch(&mut io, fetch_task).await else {
             return;
         };
-        if let FetchConclusion::Failed(message) = conclusion {
-            self.emit_gap_of(Some(unconfirmed(max_data_ts, from, to)))
-                .await;
-            self.note_fetch_error(&message);
+        if let FetchConclusion::Failed(failure) = conclusion {
+            self.emit_gap_of(unconfirmed(max_data_ts, from, to)).await;
+            self.note_fetch_error(&failure);
         }
 
         self.finish_historical(&mut cmd_rx).await;
@@ -2019,12 +2018,15 @@ impl Controller {
 
     /// Record a failed provider fetch (missing credentials, an auth
     /// rejection, a mid-stream transport fault) as the provider's error on
-    /// its history surface: its last error and a notice. The fetch's `Gap`
-    /// already tells the consumer what it did not confirm; the error itself
-    /// is the provider's, not the subscription's, so it rides no stream.
-    fn note_fetch_error(&self, message: &str) {
-        self.accounting
-            .record_error(Surface::History, wall_clock_ts(), message);
+    /// its history surface: its last error and a notice, at the time its
+    /// failing outcome was recorded. The fetch's `Gap` already tells the
+    /// consumer what it did not confirm; the error itself is the provider's,
+    /// not the subscription's, so it rides no stream. A fetch skipped because
+    /// the provider is disabled was no attempt and records nothing.
+    fn note_fetch_error(&self, failure: &FetchFailure) {
+        if let FetchFailure::Error { message, at } = failure {
+            self.accounting.record_error(Surface::History, *at, message);
+        }
     }
 
     /// Await `work` while taking commands, removals and live arrivals. `None`
@@ -2145,9 +2147,7 @@ impl Controller {
             error: None,
         };
         if !enabled {
-            fetched.error = Some(provider_error_message(&Error::ProviderDisabled {
-                provider: self.provider.id(),
-            }));
+            fetched.error = Some(FetchFailure::Disabled);
             return Some(fetched);
         }
         let (tx, mut rx) = mpsc::channel::<ProviderData>(default_buffer());
@@ -2178,8 +2178,8 @@ impl Controller {
             self.emit(Unnumbered::Data(data)).await;
         }
         fetched.error = match self.conclude_fetch(io, fetch_task).await? {
-            FetchConclusion::Failed(message) => Some(message),
-            FetchConclusion::Succeeded | FetchConclusion::Cancelled => None,
+            FetchConclusion::Failed(failure) => Some(failure),
+            FetchConclusion::Succeeded => None,
         };
         Some(fetched)
     }
@@ -2310,7 +2310,7 @@ impl Controller {
                     } else {
                         confirmed_prefix_end(max_data_ts, f, t)
                     };
-                    if options.write_cache {
+                    if options.write_cache && claim_to > f {
                         let batch = batch
                             .into_iter()
                             .filter(|data| data.source_ts() < claim_to)
@@ -2326,19 +2326,18 @@ impl Controller {
                             return SegmentOutcome::Closed;
                         }
                     }
-                    if let Some(message) = fetch_error {
+                    if let Some(failure) = fetch_error {
                         // The rest of the segment is gapped through to the
                         // live edge when one exists.
                         if !self.pace(io).await {
                             return SegmentOutcome::Closed;
                         }
                         let gap_to = edge.unwrap_or(t);
-                        self.emit_gap_of(Some(unconfirmed(max_data_ts, f, gap_to)))
-                            .await;
+                        self.emit_gap_of(unconfirmed(max_data_ts, f, gap_to)).await;
                         // The gap above only records coverage; the underlying
                         // cause is the provider's notice, so its health tells a
                         // failed fetch from a legitimately empty range.
-                        self.note_fetch_error(&message);
+                        self.note_fetch_error(&failure);
                         if edge.is_some() {
                             break;
                         }
@@ -3107,37 +3106,40 @@ enum Segment {
 /// How a joined `fetch_history` task ended.
 enum FetchConclusion {
     Succeeded,
-    Failed(String),
-    Cancelled,
+    Failed(FetchFailure),
+}
+
+/// How a fetch failed.
+#[derive(Debug, PartialEq, Eq)]
+enum FetchFailure {
+    /// The provider is disabled: no attempt was made.
+    Disabled,
+    /// The fetch ran and failed, concluding at `at`.
+    Error { message: String, at: Timestamp },
 }
 
 /// Record how a joined `fetch_history` task concluded on the history surface.
-/// A cancelled fetch concluded nothing and a fetch refused with
-/// [`Error::ProviderDisabled`] is no attempt: neither records anything.
+/// A fetch refused with [`Error::ProviderDisabled`] is no attempt and records
+/// nothing. A cancelled fetch is failed: only what arrived is claimed.
 fn record_fetch(
     accounting: &ProviderAccounting,
     joined: std::result::Result<Result<()>, tokio::task::JoinError>,
 ) -> FetchConclusion {
-    let conclusion = match joined {
-        Ok(Err(e @ Error::ProviderDisabled { .. })) => {
-            return FetchConclusion::Failed(provider_error_message(&e));
+    let message = match joined {
+        Ok(Err(Error::ProviderDisabled { .. })) => {
+            return FetchConclusion::Failed(FetchFailure::Disabled);
         }
-        Ok(Ok(())) => FetchConclusion::Succeeded,
-        Ok(Err(e)) => FetchConclusion::Failed(provider_error_message(&e)),
-        Err(join_err) if join_err.is_cancelled() => FetchConclusion::Cancelled,
-        Err(join_err) => FetchConclusion::Failed(format!("fetch task panicked: {join_err}")),
+        Ok(Ok(())) => {
+            accounting.record_history_outcome(SurfaceOutcome::ok(wall_clock_ts()));
+            return FetchConclusion::Succeeded;
+        }
+        Ok(Err(e)) => provider_error_message(&e),
+        Err(join_err) if join_err.is_cancelled() => "fetch task cancelled".to_string(),
+        Err(join_err) => format!("fetch task panicked: {join_err}"),
     };
     let at = wall_clock_ts();
-    match &conclusion {
-        FetchConclusion::Succeeded => {
-            accounting.record_history_outcome(SurfaceOutcome::ok(at));
-        }
-        FetchConclusion::Failed(error) => {
-            accounting.record_history_outcome(SurfaceOutcome::failing(at, error.clone()));
-        }
-        FetchConclusion::Cancelled => {}
-    }
-    conclusion
+    accounting.record_history_outcome(SurfaceOutcome::failing(at, message.clone()));
+    FetchConclusion::Failed(FetchFailure::Error { message, at })
 }
 
 /// Outcome of streaming a planned segment sequence.
@@ -3157,7 +3159,7 @@ enum SegmentOutcome {
 struct FetchedGap {
     batch: Vec<ProviderData>,
     max_data_ts: Option<Timestamp>,
-    error: Option<String>,
+    error: Option<FetchFailure>,
 }
 
 /// What a replay serves while it works. A historical session has only commands;
@@ -3235,16 +3237,11 @@ fn confirmed_prefix_end(max_data_ts: Option<Timestamp>, f: Timestamp, t: Timesta
 
 /// What a failed fetch of `[f, to)` did not confirm: from the end of its
 /// confirmed prefix ([`confirmed_prefix_end`], its last instant received
-/// included) to `to`. When that prefix reached `to`, the last instant before
-/// it: a failed fetch always leaves something unconfirmed.
-fn unconfirmed(max_data_ts: Option<Timestamp>, f: Timestamp, to: Timestamp) -> GapSpan {
+/// included) to `to`. `None` when that prefix reached `to`: the failure may
+/// have cut its last instant short, but no stretch is known to be missing.
+fn unconfirmed(max_data_ts: Option<Timestamp>, f: Timestamp, to: Timestamp) -> Option<GapSpan> {
     let confirmed = confirmed_prefix_end(max_data_ts, f, to);
-    let from = if confirmed < to {
-        confirmed
-    } else {
-        Timestamp(to.0.saturating_sub(1)).max(f)
-    };
-    GapSpan::new(from, to)
+    (confirmed < to).then(|| GapSpan::new(confirmed, to))
 }
 
 /// Partition `[from, to)` into ordered, disjoint segments. `gaps` are the
@@ -4120,18 +4117,15 @@ mod prefix_tests {
         assert_eq!(confirmed_prefix_end(None, F, T), F);
         assert_eq!(
             unconfirmed(Some(Timestamp(200)), F, T),
-            GapSpan::new(Timestamp(200), T)
+            Some(GapSpan::new(Timestamp(200), T))
         );
-        assert_eq!(unconfirmed(None, F, T), GapSpan::new(F, T));
+        assert_eq!(unconfirmed(None, F, T), Some(GapSpan::new(F, T)));
     }
 
     #[test]
-    fn a_failed_fetch_past_its_end_still_leaves_the_last_instant() {
+    fn a_failed_fetch_past_its_end_leaves_no_known_stretch() {
         assert_eq!(confirmed_prefix_end(Some(Timestamp(5000)), F, T), T);
-        assert_eq!(
-            unconfirmed(Some(Timestamp(5000)), F, T),
-            GapSpan::new(Timestamp(999), T)
-        );
+        assert_eq!(unconfirmed(Some(Timestamp(5000)), F, T), None);
     }
 }
 
@@ -4722,13 +4716,16 @@ mod conclude_fetch_tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_cancelled_fetch_records_nothing() {
+    async fn a_cancelled_fetch_concludes_failed() {
         let accounting = ProviderAccounting::default();
         let task = tokio::spawn(std::future::pending::<Result<()>>());
         task.abort();
         let conclusion = record_fetch(&accounting, task.await);
-        assert!(matches!(conclusion, FetchConclusion::Cancelled));
-        assert_eq!(accounting.surfaces().history, SurfaceOutcome::Unknown);
+        assert!(matches!(conclusion, FetchConclusion::Failed(_)));
+        assert!(matches!(
+            accounting.surfaces().history,
+            SurfaceOutcome::Failing { .. }
+        ));
     }
 
     #[tokio::test]
@@ -4743,7 +4740,7 @@ mod conclude_fetch_tests {
         let conclusion = record_fetch(&accounting, task.await);
         assert!(matches!(
             conclusion,
-            FetchConclusion::Failed(message) if message == "provider disabled"
+            FetchConclusion::Failed(FetchFailure::Disabled)
         ));
         assert_eq!(
             accounting.surfaces().history,

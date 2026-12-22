@@ -555,7 +555,7 @@ async fn disabled_provider_still_serves_a_fully_cached_range() {
 }
 
 #[tokio::test]
-async fn disabled_provider_reports_an_uncached_range_as_a_failed_fetch() {
+async fn a_fetch_skipped_for_a_disabled_provider_records_no_error() {
     let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
     let (provider, fetched) = RecordingProvider::new("rec", vec![]);
     let dm = Datamancer::builder()
@@ -577,16 +577,82 @@ async fn disabled_provider_reports_an_uncached_range_as_a_failed_fetch() {
         .await
         .expect("the open is not refused");
 
-    let mut stream = session.take_events().await.unwrap();
-    while let Some(ev) = stream.next().await {
-        if let MarketEvent::Control(c) = ev
-            && matches!(c.kind, ControlKind::SessionClosing)
-        {
-            break;
-        }
-    }
-    assert_eq!(notices(&dm, "rec").await, ["provider disabled"]);
+    let (bars, gaps) = drain(&session).await;
+    assert!(bars.is_empty());
+    assert_eq!(gaps, vec![(0, 1000)], "the loss is still told");
+    assert!(notices(&dm, "rec").await.is_empty());
+    let snap = dm.snapshot().await.unwrap();
+    let provider = snap
+        .providers
+        .iter()
+        .find(|p| p.provider.as_str() == "rec")
+        .unwrap();
+    assert_eq!(provider.last_error, None);
     assert!(fetched.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_fetch_that_got_nothing_stores_no_coverage() {
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    let (provider, _fetched) = RecordingProvider::new("rec", vec![bar(100, 1.0)]);
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider.with_fail_at(50)))
+        .historical_cache_arc(cache.clone())
+        .build()
+        .unwrap();
+
+    let session = dm
+        .session(
+            inst(),
+            EventKind::Bar(BarInterval::OneMinute),
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1000),
+            },
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let (bars, gaps) = drain(&session).await;
+
+    assert!(bars.is_empty());
+    assert_eq!(gaps, vec![(0, 1000)]);
+    assert!(cache.catalog().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_fetch_takes_one_time_for_its_notice_and_failing() {
+    let (provider, _fetched) = RecordingProvider::new("rec", vec![bar(100, 1.0)]);
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider.with_fail_at(50)))
+        .build()
+        .unwrap();
+
+    let session = dm
+        .session(
+            inst(),
+            EventKind::Bar(BarInterval::OneMinute),
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1000),
+            },
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    drain(&session).await;
+
+    let snap = dm.snapshot().await.unwrap();
+    let provider = snap
+        .providers
+        .iter()
+        .find(|p| p.provider.as_str() == "rec")
+        .unwrap();
+    let datamancer::SurfaceOutcome::Failing { at, .. } = provider.surfaces.history else {
+        panic!("{:?}", provider.surfaces);
+    };
+    assert_eq!(provider.notices.len(), 1);
+    assert_eq!(provider.notices[0].at, at);
 }
 
 #[tokio::test]
@@ -807,7 +873,7 @@ async fn a_parked_provider_is_not_fetched_and_covers_nothing() {
 
     assert_eq!(gaps, vec![(0, 1000)]);
     assert!(
-        notices(&dm, "rec")
+        !notices(&dm, "rec")
             .await
             .contains(&"provider disabled".to_string())
     );

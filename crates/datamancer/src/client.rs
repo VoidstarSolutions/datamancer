@@ -601,7 +601,7 @@ impl LiveStats {
                     self.gap_count.fetch_add(1, Ordering::Relaxed);
                     // Per-pair stats are a live session's, whose controls
                     // are raised at the wall clock.
-                    self.last_gap_rx_ts.store(c.at.0, Ordering::Relaxed);
+                    self.last_gap_rx_ts.fetch_max(c.at.0, Ordering::Relaxed);
                     self.has_gap_rx.store(true, Ordering::Relaxed);
                     if let Some(span) = span
                         && let Ok(mut ring) = self.recent_gaps.lock()
@@ -3186,6 +3186,26 @@ mod live_stats_tests {
         assert_eq!(spans[0].from_source_ts, Timestamp(2));
         assert_eq!(stats.last_gap_rx_ts(), Some(Timestamp(1_009)));
         assert_eq!(stats.gap_count(), 10);
+    }
+
+    #[test]
+    fn the_last_gap_time_never_moves_back() {
+        let stats = LiveStats::new(Timestamp(0));
+        let gap_at = |at: i64| {
+            MarketEvent::Control(Control {
+                at: Timestamp(at),
+                kind: ControlKind::Gap {
+                    subscription: SubscriptionRef {
+                        instrument: Instrument::from_static(ProviderId::from_static("p"), "X"),
+                        kind: EventKind::Trade,
+                    },
+                    span: None,
+                },
+            })
+        };
+        stats.record_event(&gap_at(1_009));
+        stats.record_event(&gap_at(1_005));
+        assert_eq!(stats.last_gap_rx_ts(), Some(Timestamp(1_009)));
     }
 
     /// The states `inputs` move a fresh subscription through, one per

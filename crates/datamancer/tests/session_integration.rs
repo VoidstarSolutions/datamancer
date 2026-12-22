@@ -559,13 +559,14 @@ async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
     assert_eq!(marks, ["G(200, 1000)"]);
 }
 
-/// A failed fetch whose data reached the end of its range still sends a
-/// `Gap`: the failure may have cut the last instant short.
+/// A failed fetch whose data reached the end of its range sends a `Gap` of
+/// no span: it may have cut the last instant short, and no stretch is known
+/// to be missing.
 #[tokio::test]
-async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
+async fn a_failed_fetch_that_reached_its_end_sends_a_gap_with_no_span() {
     for persistence in [PersistenceOptions::none(), PersistenceOptions::cached()] {
         let (provider, ctrl) = FakeProvider::new("fake");
-        ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 999, 2.0)])
+        ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 1000, 2.0)])
             .await;
         ctrl.set_history_error("HTTP 500").await;
         let cache = Arc::new(
@@ -581,8 +582,8 @@ async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
 
         let (bars, marks) = history_marks(&dm, persistence).await;
 
-        assert_eq!(bars, [100, 999], "{persistence:?}");
-        assert_eq!(marks, ["G(999, 1000)"], "{persistence:?}");
+        assert_eq!(bars, [100, 1000], "{persistence:?}");
+        assert_eq!(marks, ["G(?)"], "{persistence:?}");
     }
 }
 

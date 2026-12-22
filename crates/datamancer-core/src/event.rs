@@ -303,11 +303,12 @@ impl FromStr for Surface {
 ///   provider's own time, never a placeholder: an event whose provider time a
 ///   [`Timestamp`] cannot hold is not delivered, and nothing in the stream
 ///   marks its absence (see [`Provider`](crate::Provider)).
-/// - `seq` — datamancer's per-`(instrument, kind)`, source-stamped ordering
-///   field.
+/// - `seq` — datamancer's ordering field, stamped once at the source, per
+///   subscription of one `(instrument, kind)`.
 /// - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine
-///   decision logic must never depend on `rx_ts`. For replay-from-historical,
-///   `rx_ts` collapses to `source_ts`.
+///   decision logic must never depend on `rx_ts`. Datamancer stamps the
+///   history it fetches with the wall clock. A control has no `rx_ts`: its
+///   [`at`](Control::at) is the wall clock when datamancer raised it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarketEvent {

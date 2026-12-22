@@ -111,7 +111,7 @@ These are load-bearing design rules — violating them breaks downstream consume
     its own), so tap-log replay reproduces the delivered stream's `seq`;
     a backfill its provider ended writes nothing to the tap log after it
     gives up the pair, so those prints are delivered but not logged.
-  - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Collapses to `source_ts` in pure-historical replay.
+  - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Datamancer stamps the history it fetches, and its controls, with the wall clock.
 - **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`, bounded at 16 with the oldest dropped, in time order, a repeat of a kept notice folded into it at the later time) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
 - **One state per subscription.** Each `SubscriptionRef` has one
   `SubscriptionState` (`Pending`, `Up { data: MarketDataState }`,
