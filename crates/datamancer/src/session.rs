@@ -806,7 +806,7 @@ impl Datamancer {
                     authoritative.record_open_failure(failure);
                 }
                 let providers = matches!(failed, OpenFailed::Provider(_));
-                let error = failed.into_error(&instrument, kind);
+                let error = failed.into_error(&SubscriptionRef { instrument, kind });
                 if providers {
                     accounting.record_open_failure(&error, wall_clock_ts());
                 }
@@ -3844,12 +3844,9 @@ impl OpenFailed {
     }
 
     /// The error the creator is told, naming the session's pair.
-    fn into_error(self, instrument: &Instrument, kind: EventKind) -> Error {
+    fn into_error(self, subscription: &SubscriptionRef) -> Error {
         match self {
-            Self::Provider(failure) => failure.into_error(&SubscriptionRef {
-                instrument: instrument.clone(),
-                kind,
-            }),
+            Self::Provider(failure) => failure.into_error(subscription),
             Self::Window(error) => error,
         }
     }
@@ -3938,9 +3935,11 @@ impl PendingOpen {
     }
 
     async fn outcome(mut self) -> std::result::Result<Opened, OpenFailed> {
-        (&mut self.outcome)
-            .await
-            .expect("an open's task answers unless it panics")
+        (&mut self.outcome).await.unwrap_or_else(|_| {
+            Err(OpenFailed::Provider(SubscribeError::Provider {
+                message: "the provider's open did not answer".to_string(),
+            }))
+        })
     }
 }
 
@@ -4804,6 +4803,7 @@ mod open_failed_tests {
     #[test]
     fn a_providers_failure_is_told_to_joiners() {
         let (instrument, kind) = pair();
+        let subscription = SubscriptionRef { instrument, kind };
         let failed = OpenFailed::Provider(refusal());
         assert!(
             matches!(
@@ -4813,13 +4813,8 @@ mod open_failed_tests {
             "{failed:?}"
         );
         assert_eq!(
-            failed.into_error(&instrument, kind).to_string(),
-            refusal()
-                .into_error(&SubscriptionRef {
-                    instrument: instrument.clone(),
-                    kind
-                })
-                .to_string()
+            failed.into_error(&subscription).to_string(),
+            refusal().into_error(&subscription).to_string()
         );
 
         let failed = OpenFailed::Provider(start_error().into());
@@ -4830,7 +4825,7 @@ mod open_failed_tests {
             ),
             "{failed:?}"
         );
-        let error = failed.into_error(&instrument, kind);
+        let error = failed.into_error(&subscription);
         assert!(
             matches!(
                 &error,
@@ -4846,6 +4841,7 @@ mod open_failed_tests {
     #[test]
     fn a_window_failure_is_the_creators_alone() {
         let (instrument, kind) = pair();
+        let subscription = SubscriptionRef { instrument, kind };
         let failed = OpenFailed::Window(window_error());
         assert!(
             failed.joiners_failure().is_none(),
@@ -4853,8 +4849,65 @@ mod open_failed_tests {
             failed.joiners_failure()
         );
         assert_eq!(
-            failed.into_error(&instrument, kind).to_string(),
+            failed.into_error(&subscription).to_string(),
             window_error().to_string()
+        );
+    }
+}
+
+#[cfg(test)]
+mod panicking_open_tests {
+    use super::*;
+
+    use async_trait::async_trait;
+    use datamancer_core::{HistoryRequest, ProviderData, StartError};
+
+    struct PanicsInOpen;
+
+    #[async_trait]
+    impl Provider for PanicsInOpen {
+        fn id(&self) -> ProviderId {
+            ProviderId::from_static("p")
+        }
+        fn supports(&self, _: &Instrument, _: EventKind, _: Surface) -> bool {
+            true
+        }
+        async fn start_live(
+            &self,
+            _: mpsc::Sender<ProviderEvent>,
+        ) -> std::result::Result<Box<dyn datamancer_core::LiveHandle>, StartError> {
+            panic!("the provider's open panics");
+        }
+        async fn fetch_history(
+            &self,
+            _: HistoryRequest,
+            _: mpsc::Sender<ProviderData>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_panics_in_open_fails_the_open() {
+        let dm = Datamancer::builder()
+            .provider_arc(Arc::new(PanicsInOpen))
+            .build()
+            .unwrap();
+        let outcome = dm
+            .session(
+                Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(Error::Provider { message, .. }) if message.contains("did not answer")
+            ),
+            "{:?}",
+            outcome.map(|_| ())
         );
     }
 }

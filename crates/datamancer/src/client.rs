@@ -520,7 +520,10 @@ impl LiveStats {
         ev: &ProviderEvent,
         at: Timestamp,
     ) -> Option<SubscriptionState> {
-        let mut slot = self.subscription.lock().ok()?;
+        let mut slot = self
+            .subscription
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (held, since) = &mut *slot;
         let before = held.state();
         let next = held.fold(ev)?;
@@ -3287,6 +3290,29 @@ mod live_stats_tests {
             view.streams[0].liveness,
             Liveness::Stale {
                 since: Timestamp(200)
+            }
+        );
+    }
+
+    #[test]
+    fn a_poisoned_stats_lock_still_folds_states() {
+        let stats = std::sync::Arc::new(LiveStats::new(Timestamp(0)));
+        let holder = std::sync::Arc::clone(&stats);
+        let _ = std::thread::spawn(move || {
+            let _slot = holder.subscription.lock().unwrap();
+            panic!("poison the subscription lock");
+        })
+        .join();
+        assert!(stats.subscription.is_poisoned());
+        let down = ProviderEvent::Disconnected {
+            cause: DisconnectCause::Error,
+            reason: String::new(),
+        };
+        assert!(stats.fold_state(&down, Timestamp(1)).is_some());
+        assert_eq!(
+            stats.held_state().0,
+            SubscriptionState::Down {
+                cause: DownCause::Provider(DisconnectCause::Error)
             }
         );
     }
