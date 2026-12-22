@@ -2524,6 +2524,137 @@ async fn a_client_backfill_past_the_limit_waits_for_the_history_before_it() {
     let _ = second.close().await;
 }
 
+/// A consumer that unsubscribes every pair before it reads is still told of
+/// every end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_end_reaches_the_stream_past_the_control_backlog() {
+    const PAIRS: usize = 2100;
+    let (provider, _ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .resume_buffer_events(1)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    let symbol = |i: usize| format!("S{i:04}");
+    for i in 0..PAIRS {
+        client
+            .subscribe(
+                inst(&symbol(i)),
+                EventKind::Trade,
+                live(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut stream = client.take_events().await.unwrap();
+    for i in 0..PAIRS {
+        client
+            .unsubscribe(inst(&symbol(i)), EventKind::Trade)
+            .await
+            .unwrap();
+    }
+    let mut ends = 0usize;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+        if let MarketEvent::Control(c) = ev
+            && let ControlKind::Stream {
+                state: SubscriptionState::Ended,
+                ..
+            } = c.kind
+        {
+            ends += 1;
+        }
+    }
+    assert_eq!(ends, PAIRS, "every unsubscribe's end reaches the consumer");
+    let _ = client.close().await;
+}
+
+/// A backfill queued behind the limit is not `Backfilling` until it holds
+/// its place.
+#[tokio::test]
+async fn a_backfill_waiting_for_its_permit_does_not_read_backfilling() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    ctrl.set_history(vec![trade("AAPL", 1), trade("MSFT", 1)])
+        .await;
+    ctrl.gate_history(gate.clone()).await;
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .max_concurrent_client_backfills(std::num::NonZeroUsize::MIN)
+        .build()
+        .unwrap();
+    let first = backfill_symbol(&dm, "AAPL").await;
+    let _first_stream = first.take_events().await.unwrap();
+    wait_for_fetches(&ctrl, 1).await;
+    let second = backfill_symbol(&dm, "MSFT").await;
+    let _second_stream = second.take_events().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let backfilling = |symbol: &str| {
+        let snapshot = futures::executor::block_on(dm.snapshot()).unwrap();
+        snapshot
+            .authoritative_sessions
+            .iter()
+            .find(|a| a.instrument.symbol() == symbol)
+            .map(|a| a.backfilling)
+    };
+    assert_eq!(backfilling("AAPL"), Some(true), "the running backfill");
+    assert_eq!(backfilling("MSFT"), Some(false), "the queued backfill");
+
+    gate.notify_one();
+    wait_for_fetches(&ctrl, 2).await;
+    assert_eq!(backfilling("MSFT"), Some(true), "once it runs");
+    gate.notify_one();
+    let _ = first.close().await;
+    let _ = second.close().await;
+}
+
+/// A session reports what its open reported; a historical one opened no
+/// subscription.
+#[tokio::test]
+async fn a_session_reports_what_it_opened() {
+    let (provider, _ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let scope = LiveScope::default();
+    let created = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Live(scope),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.subscribed(), Some(&Subscribed::created(scope)));
+    let joined = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Live(scope),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined.subscribed(), Some(&Subscribed::joined(scope)));
+    let historical = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            Scope::Historical {
+                from: Timestamp(0),
+                to: Timestamp(1),
+            },
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(historical.subscribed(), None);
+}
+
 /// A `Session`'s backfill takes no room: it fetches while a client's backfill
 /// holds the only slot.
 #[tokio::test]

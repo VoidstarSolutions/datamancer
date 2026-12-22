@@ -2846,10 +2846,13 @@ impl ClientController {
 
     /// Queue a client-local control; whether it was. Past
     /// [`CONTROL_BACKLOG`] on top of a drained ring the consumer has stopped
-    /// reading, and the control is lost.
+    /// reading, and the control is lost, except an `Ended`: it is told once
+    /// per subscription lifetime, so the backlog grows by at most one per
+    /// subscription past its bound.
     fn queue_control(&mut self, ev: MarketEvent) -> bool {
         let drained = self.ring_capacity.max(self.flushed);
-        let queued = self.backlog.len() < drained.saturating_add(CONTROL_BACKLOG);
+        let ends = matches!(stream_state(&ev), Some((_, SubscriptionState::Ended)));
+        let queued = ends || self.backlog.len() < drained.saturating_add(CONTROL_BACKLOG);
         if queued {
             self.backlog.push_back(ev);
             self.sync_occupancy();

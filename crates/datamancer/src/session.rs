@@ -465,6 +465,7 @@ impl Datamancer {
                         authoritative,
                         instrument,
                         kind,
+                        outcome,
                     }),
                 })
             }
@@ -1432,6 +1433,7 @@ struct LiveSession {
     authoritative: Arc<AuthoritativeSession>,
     instrument: Instrument,
     kind: EventKind,
+    outcome: Subscribed,
 }
 
 struct SessionInner {
@@ -1590,6 +1592,22 @@ impl Session {
         match &self.variant {
             SessionVariant::Historical(h) => h.inner.scope,
             SessionVariant::Live(l) => Scope::Live(l.authoritative.scope),
+        }
+    }
+
+    /// What opening this session reported: whether it created the pair's
+    /// subscription or joined one. It is the open's report, frozen at the
+    /// open: [`Subscribed::Joined`]'s `seed_pending` and `backfill_in_flight`
+    /// say how things stood when the session opened, not now.
+    ///
+    /// `None` exactly when [`scope`](Self::scope) is historical, which opens
+    /// no subscription; otherwise the scope it carries is the one
+    /// [`scope`](Self::scope) returns.
+    #[must_use]
+    pub fn subscribed(&self) -> Option<&Subscribed> {
+        match &self.variant {
+            SessionVariant::Historical(_) => None,
+            SessionVariant::Live(l) => Some(&l.outcome),
         }
     }
 }
@@ -2486,10 +2504,6 @@ impl Controller {
         remove_rx: &mut mpsc::UnboundedReceiver<SubscriberId>,
     ) -> bool {
         let BackfillWindow { from, edge } = window;
-        // Guard clears `backfilling` on every exit path (both early `return`s
-        // below and the fall-through after the seam flush), so a panic or a
-        // future added exit can't leave the flag stuck `true`.
-        let _backfilling_guard = BackfillingGuard::new(self.stats.clone());
         let options = *self
             .inner
             .persistence
@@ -2515,6 +2529,7 @@ impl Controller {
             },
             None => None,
         };
+        let _backfilling_guard = BackfillingGuard::new(self.stats.clone());
         // NOTE: single-flight (see `run_historical_cached`) is deliberately
         // NOT wired here. Backfill is the stitched-live path and out of scope
         // for the cold-sweep coalescer, which only runs over `Scope::Historical`
