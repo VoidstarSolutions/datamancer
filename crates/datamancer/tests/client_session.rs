@@ -1430,6 +1430,51 @@ async fn slow_client_does_not_stall_co_subscriber() {
     let _ = fast.close().await;
 }
 
+/// A consumer that stops reading backs its channels up into the fan-out,
+/// whose full channel drops the prints that follow: the pair's snapshot
+/// counts each one the consumer never reads.
+#[tokio::test]
+async fn loss_in_the_fan_out_is_counted() {
+    const PUSHED: i64 = 4000;
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let client = dm.client_session();
+    client
+        .subscribe(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = client.take_events().await.unwrap();
+    for ts in 1..=PUSHED {
+        ctrl.push("AAPL", trade("AAPL", ts)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut read = 0_u64;
+    let mut gaps = 0;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+        match ev {
+            MarketEvent::Trade(_) => read += 1,
+            MarketEvent::Control(c) if matches!(c.kind, ControlKind::Gap { .. }) => gaps += 1,
+            _ => {}
+        }
+    }
+    let snap = dm.snapshot().await.unwrap();
+    let lost = snap.authoritative_sessions[0].fanout_lost;
+    assert!(lost > 0, "the fan-out lost nothing; read {read}");
+    assert!(gaps > 0, "a loss is told by a Gap");
+    assert_eq!(snap.client_sessions[0].resume_buffer.dropped_events, 0);
+    assert_eq!(lost + read, u64::try_from(PUSHED).unwrap());
+    let _ = client.close().await;
+}
+
 #[tokio::test]
 async fn last_referrer_drop_tears_down_authoritative_session() {
     let (provider, ctrl) = FakeProvider::new("fake", true);

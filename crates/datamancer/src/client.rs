@@ -382,6 +382,7 @@ pub(crate) struct LiveStats {
     last_source_ts: AtomicI64,
     last_rx_ts: AtomicI64,
     gap_count: AtomicU64,
+    fanout_lost: AtomicU64,
     /// Recent gap spans (bounded ring; cold mutex, written only on Gap).
     recent_gaps: std::sync::Mutex<VecDeque<GapSpan>>,
     has_gap_rx: AtomicBool,
@@ -497,6 +498,7 @@ impl LiveStats {
             last_source_ts: AtomicI64::new(0),
             last_rx_ts: AtomicI64::new(0),
             gap_count: AtomicU64::new(0),
+            fanout_lost: AtomicU64::new(0),
             recent_gaps: std::sync::Mutex::new(VecDeque::new()),
             has_gap_rx: AtomicBool::new(false),
             last_gap_rx_ts: AtomicI64::new(0),
@@ -571,6 +573,20 @@ impl LiveStats {
         .with_gaps(self.recent_gaps(), self.last_gap_rx_ts())
         .with_backfilling(self.backfilling())
         .with_connection(self.connection())
+        .with_fanout_lost(self.fanout_lost())
+    }
+
+    /// Count `lost` more data events the fan-out dropped on full referrer
+    /// channels ([`FanOut::fanout`]).
+    pub(crate) fn record_fanout_lost(&self, lost: u64) {
+        if lost > 0 {
+            self.fanout_lost.fetch_add(lost, Ordering::Relaxed);
+        }
+    }
+
+    /// Data events the fan-out has dropped on full referrer channels.
+    pub(crate) fn fanout_lost(&self) -> u64 {
+        self.fanout_lost.load(Ordering::Relaxed)
     }
 
     /// Record the current fan-out subscriber count (set after each add/remove).
@@ -1287,6 +1303,41 @@ impl Owed {
         u64::try_from(untold).unwrap_or(u64::MAX)
     }
 
+    /// Drop the owed state that goes out next when it is `sent`, the state
+    /// the consumer holds: a state is sent only when it changes.
+    fn drop_resent(&mut self, sent: SubscriptionState) {
+        let Some(first) = self.lifetimes.front_mut() else {
+            return;
+        };
+        if first.next_part() != Some(Part::State) {
+            return;
+        }
+        let pending = &mut first.owing_mut().pending;
+        if pending
+            .state()
+            .is_some_and(|kept| control_state(&kept.control) == Some(sent))
+        {
+            pending.take_state();
+        }
+    }
+
+    /// Drop the state the open lifetime owes when it is `sent`, the last
+    /// state the consumer was sent, of that same told lifetime: a state is
+    /// sent only when it changes. Its pending `Gap` is still owed.
+    fn drop_told_state(&mut self, sent: SubscriptionState) {
+        let Some(Lifetime::Told(owing)) = self.lifetimes.back_mut() else {
+            return;
+        };
+        if owing.end.is_none()
+            && owing
+                .pending
+                .state()
+                .is_some_and(|kept| control_state(&kept.control) == Some(sent))
+        {
+            owing.pending.take_state();
+        }
+    }
+
     /// How many events are owed.
     fn len(&self) -> usize {
         let all: usize = self.lifetimes.iter().map(|l| l.owing().len()).sum();
@@ -1347,9 +1398,10 @@ struct Referrer {
     /// Its channel's free slots when the replay's current wait began.
     free_at_wait: usize,
     /// This referrer joined unseeded while the seed was pending: it is passed
-    /// nothing until [`FanOut::seed_settled`].
+    /// nothing until [`FanOut::seed_settled`], and owed the `Gap`s raised and
+    /// the states changed to meanwhile, as they come (see [`Owed`]).
     awaits_seed: bool,
-    /// The state it was sent at its add, if any.
+    /// The last state it was sent, if any: at its add, or since.
     sent_state: Option<SubscriptionState>,
 }
 
@@ -1379,9 +1431,25 @@ impl Referrer {
         1 + self.owed.len()
     }
 
-    /// Record `ev`, which the full channel refused (see [`Owed::owe`]).
-    fn owe(&mut self, ev: &MarketEvent) {
+    /// Record `ev`, which the full channel refused (see [`Owed::owe`]); a
+    /// state owed back to the one it was last sent is owed no more.
+    /// Returns how many data events it lost: data folds into the owed
+    /// `Gap`, and the consumer never reads it.
+    fn owe(&mut self, ev: &MarketEvent) -> u64 {
         self.owed.owe(ev);
+        if let Some(sent) = self.sent_state {
+            self.owed.drop_told_state(sent);
+        }
+        u64::from(matches!(
+            ev,
+            MarketEvent::Trade(_) | MarketEvent::Quote(_) | MarketEvent::Bar(_)
+        ))
+    }
+
+    /// Whether what is owed to it can go out: not while it waits on the
+    /// seed.
+    fn flushes(&self) -> bool {
+        !self.awaits_seed && self.owes()
     }
 
     /// Send what is owed, in flush order (see [`Owed`]), until nothing is
@@ -1392,9 +1460,19 @@ impl Referrer {
             let Some(ev) = self.owed.next() else {
                 break;
             };
+            if let Some((_, state)) = stream_state(&ev) {
+                self.sent_state = Some(state);
+            }
             permit.send(ev);
         }
         Ok(())
+    }
+
+    /// Note `ev` as sent to it: a state becomes the one it was last sent.
+    fn note_sent(&mut self, ev: &MarketEvent) {
+        if let Some((_, state)) = stream_state(ev) {
+            self.sent_state = Some(state);
+        }
     }
 
     /// Whether its channel is short of the slots the next event takes.
@@ -1529,8 +1607,7 @@ impl FanOut {
 
     /// Add a referrer, sending it the subscription's current state first.
     /// One that `awaits_seed` is passed nothing further until
-    /// [`Self::seed_settled`] sends it the state, if it differs from the one
-    /// sent here.
+    /// [`Self::seed_settled`] sends it what it was owed meanwhile.
     pub(crate) fn add(
         &mut self,
         id: SubscriberId,
@@ -1574,21 +1651,19 @@ impl FanOut {
 
     /// The seed was delivered, resolved empty, or is about to be beaten by a
     /// data event: every referrer is passed what follows. One that waited is
-    /// first sent the subscription's current state, if it changed while it
-    /// waited to one it was not sent: a state that changed and came back is
-    /// not sent again.
+    /// first sent what it is owed: each `Gap` raised while it waited and each
+    /// state the subscription changed to meanwhile, owed as they came, in
+    /// [`Owed`]'s order for a lifetime it was told. An owed state that goes
+    /// out next and equals the one sent at its add is not sent again.
     pub(crate) fn seed_settled(&mut self) {
-        let current = self.current_state();
         for referrer in self.subscribers.values_mut() {
             if !std::mem::take(&mut referrer.awaits_seed) {
                 continue;
             }
-            if current != referrer.sent_state
-                && let Some(state) = &self.state
-                && let Err(mpsc::error::TrySendError::Full(state)) =
-                    referrer.tx.try_send(state.clone())
-            {
-                referrer.owe(&state);
+            if let Some(sent) = referrer.sent_state {
+                referrer.owed.drop_resent(sent);
+            }
+            if matches!(referrer.send_owed(), Err(Refused::Full)) {
                 self.owing = true;
             }
         }
@@ -1685,7 +1760,7 @@ impl FanOut {
         let owing: Vec<_> = self
             .subscribers
             .values()
-            .filter(|r| r.owes())
+            .filter(|r| r.flushes())
             .map(|r| r.tx.clone())
             .collect();
         if owing.is_empty() {
@@ -1702,14 +1777,14 @@ impl FanOut {
     pub(crate) fn flush_owed(&mut self) {
         let mut dead: Vec<SubscriberId> = Vec::new();
         for (id, r) in &mut self.subscribers {
-            if r.owes() && matches!(r.send_owed(), Err(Refused::Closed)) {
+            if r.flushes() && matches!(r.send_owed(), Err(Refused::Closed)) {
                 dead.push(*id);
             }
         }
         for id in dead {
             self.subscribers.remove(&id);
         }
-        self.owing = self.subscribers.values().any(Referrer::owes);
+        self.owing = self.subscribers.values().any(Referrer::flushes);
         self.close_ended();
     }
 
@@ -1758,8 +1833,11 @@ impl FanOut {
 
     /// Deliver one fully-stamped event to every referrer, holding a `Stream`
     /// control as the subscription's current state (see [`Self::state`]).
-    /// Removes any referrer whose channel has closed.
-    pub(crate) fn fanout(&mut self, ev: &MarketEvent) {
+    /// A referrer waiting on the seed is owed a `Gap` or a state, and passed
+    /// nothing.
+    /// Removes any referrer whose channel has closed. Returns how many data
+    /// events full channels lost, summed over referrers.
+    pub(crate) fn fanout(&mut self, ev: &MarketEvent) -> u64 {
         if let MarketEvent::Control(Control {
             kind: ControlKind::Stream { .. },
             ..
@@ -1768,8 +1846,18 @@ impl FanOut {
             self.state = Some(ev.clone());
         }
         let mut dead: Vec<SubscriberId> = Vec::new();
+        let mut lost = 0;
         for (id, r) in &mut self.subscribers {
             if r.awaits_seed {
+                if matches!(
+                    ev,
+                    MarketEvent::Control(Control {
+                        kind: ControlKind::Gap { .. } | ControlKind::Stream { .. },
+                        ..
+                    })
+                ) {
+                    r.owe(ev);
+                }
                 continue;
             }
             // What a full channel left owed goes first. If the channel is still
@@ -1779,7 +1867,7 @@ impl FanOut {
                 match r.send_owed() {
                     Ok(()) => {}
                     Err(Refused::Full) => {
-                        r.owe(ev);
+                        lost += r.owe(ev);
                         self.owing = true;
                         continue;
                     }
@@ -1790,9 +1878,9 @@ impl FanOut {
                 }
             }
             match r.tx.try_send(ev.clone()) {
-                Ok(()) => {}
+                Ok(()) => r.note_sent(ev),
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    r.owe(ev);
+                    lost += r.owe(ev);
                     self.owing = true;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => dead.push(*id),
@@ -1802,6 +1890,7 @@ impl FanOut {
             self.subscribers.remove(&id);
         }
         self.close_ended();
+        lost
     }
 }
 
@@ -1830,6 +1919,14 @@ fn stream_state(ev: &MarketEvent) -> Option<(&SubscriptionRef, SubscriptionState
                 },
             ..
         }) => Some((subscription, *state)),
+        _ => None,
+    }
+}
+
+/// The state `control` tells, if it is a `Stream` control.
+fn control_state(control: &Control) -> Option<SubscriptionState> {
+    match control.kind {
+        ControlKind::Stream { state, .. } => Some(state),
         _ => None,
     }
 }
@@ -4889,7 +4986,7 @@ mod fanout_tests {
 
     use futures::FutureExt as _;
 
-    use super::{FanOut, SubscriberId, wall_clock_ts};
+    use super::{FanOut, LiveStats, SubscriberId, wall_clock_ts};
     use datamancer_core::{
         Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan, Instrument,
         MarketDataState, MarketEvent, Price, ProviderId, Seq, SubscriptionRef, SubscriptionState,
@@ -4989,16 +5086,24 @@ mod fanout_tests {
             let mut seq = 0;
             for at in 0..300 {
                 match next_random(&mut random) % 8 {
-                    0 => fanout.fanout(&pending(at)),
-                    1 => fanout.fanout(&down(at)),
-                    2 => fanout.fanout(&up(at, MarketDataState::Delayed)),
-                    3 => fanout.fanout(&control(
-                        at,
-                        ControlKind::Gap {
-                            subscription: aapl_trades(),
-                            span: Some(GapSpan::new(Timestamp(at), Timestamp(at + 1))),
-                        },
-                    )),
+                    0 => {
+                        fanout.fanout(&pending(at));
+                    }
+                    1 => {
+                        fanout.fanout(&down(at));
+                    }
+                    2 => {
+                        fanout.fanout(&up(at, MarketDataState::Delayed));
+                    }
+                    3 => {
+                        fanout.fanout(&control(
+                            at,
+                            ControlKind::Gap {
+                                subscription: aapl_trades(),
+                                span: Some(GapSpan::new(Timestamp(at), Timestamp(at + 1))),
+                            },
+                        ));
+                    }
                     4 => {
                         for _ in 0..next_random(&mut random) % 3 {
                             got.extend(rx.try_recv().ok());
@@ -5226,6 +5331,116 @@ mod fanout_tests {
             received(&mut waiter_rx).is_empty(),
             "the waiter already holds `realtime`"
         );
+    }
+
+    fn spanned_gap(from: i64, to: i64) -> MarketEvent {
+        control(
+            0,
+            ControlKind::Gap {
+                subscription: aapl_trades(),
+                span: Some(GapSpan::new(Timestamp(from), Timestamp(to))),
+            },
+        )
+    }
+
+    /// A joiner waiting on the seed is owed a `Gap` raised while it waits,
+    /// and told it when the seed settles, after the state it joined at.
+    #[test]
+    fn a_seed_waiter_is_told_a_gap_raised_meanwhile() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&up(1, MarketDataState::Realtime));
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        fanout.fanout(&spanned_gap(10, 20));
+        assert_eq!(received(&mut waiter_rx), [(1, "realtime")]);
+        fanout.seed_settled();
+        assert_eq!(received(&mut waiter_rx), [(10, "gap")]);
+    }
+
+    /// A seed waiter is owed the state the subscription changed to while it
+    /// waited, and a `Gap` raised under that state goes after it, as its
+    /// co-subscriber read them.
+    #[test]
+    fn a_seed_waiter_is_told_a_changed_state_before_the_gap_raised_under_it() {
+        let mut fanout = FanOut::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&up(1, MarketDataState::Realtime));
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        fanout.fanout(&down(2));
+        fanout.fanout(&spanned_gap(10, 20));
+        fanout.seed_settled();
+        assert_eq!(
+            received(&mut rx),
+            [(1, "realtime"), (2, "down"), (10, "gap")]
+        );
+        assert_eq!(
+            received(&mut waiter_rx),
+            [(1, "realtime"), (2, "down"), (10, "gap")]
+        );
+    }
+
+    /// A seed waiter is told a `Gap` raised while it waited, but not a
+    /// state that changed and came back to the one it was sent: a state is
+    /// sent only when it changes.
+    #[test]
+    fn a_seed_waiter_is_told_the_gap_but_not_a_state_that_came_back() {
+        let mut fanout = FanOut::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&up(1, MarketDataState::Realtime));
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        fanout.fanout(&down(2));
+        fanout.fanout(&spanned_gap(10, 20));
+        fanout.fanout(&up(3, MarketDataState::Realtime));
+        fanout.seed_settled();
+        assert_eq!(
+            received(&mut rx),
+            [(1, "realtime"), (2, "down"), (10, "gap"), (3, "realtime")]
+        );
+        assert_eq!(received(&mut waiter_rx), [(1, "realtime"), (10, "gap")]);
+    }
+
+    /// A `Gap` raised while a joiner waits on the seed goes out before the
+    /// `Ended` that followed it: nothing follows an `Ended`.
+    #[test]
+    fn a_seed_waiter_is_told_a_gap_before_the_end_that_followed_it() {
+        let mut fanout = FanOut::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&up(1, MarketDataState::Realtime));
+        let (waiter, mut waiter_rx) = mpsc::channel(8);
+        fanout.add(SubscriberId(2), waiter, true);
+        fanout.fanout(&spanned_gap(10, 20));
+        fanout.fanout(&spanned_gap(30, 40));
+        fanout.fanout(&ended(2));
+        fanout.seed_settled();
+        assert_eq!(
+            received(&mut waiter_rx),
+            [(1, "realtime"), (10, "gap"), (2, "ended")]
+        );
+    }
+
+    /// The data a full referrer's channel refuses is counted as fan-out
+    /// loss; a refused control is not, since it is owed, not lost.
+    #[test]
+    fn data_a_full_referrer_refuses_is_counted_as_fan_out_loss() {
+        let (mut fanout, _rx) = full_referrer(2);
+        let lost: u64 = (0..3).map(|_| fanout.fanout(&trade(1, 0))).sum();
+        assert_eq!(lost, 3);
+        assert_eq!(fanout.fanout(&spanned_gap(10, 20)), 0);
+        assert_eq!(fanout.fanout(&up(5, MarketDataState::Realtime)), 0);
+
+        let stats = LiveStats::new(Timestamp(0));
+        stats.record_fanout_lost(lost);
+        stats.record_fanout_lost(2);
+        assert_eq!(stats.fanout_lost(), 5);
+        let snapshot = stats.snapshot(inst("AAPL"), EventKind::Trade, 1);
+        assert_eq!(snapshot.fanout_lost, 5);
     }
 
     #[test]
@@ -5558,6 +5773,53 @@ mod fanout_tests {
         // The other fills; the replay waits on it alone, from zero.
         fanout.fanout(&trade(2, 2));
         assert_eq!(timer(&mut fanout, Duration::ZERO).await, Some(LIMIT));
+    }
+
+    /// Read `rx` and flush what is owed, a few rounds over, as `(tag,
+    /// what)` (see [`received`]).
+    fn read_owed(
+        fanout: &mut FanOut,
+        rx: &mut mpsc::Receiver<MarketEvent>,
+    ) -> Vec<(i64, &'static str)> {
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            got.extend(received(rx));
+            fanout.flush_owed();
+        }
+        got
+    }
+
+    /// A state owed while the channel is full, then owed back to the one
+    /// the referrer was last sent, is not sent again: a state is sent only
+    /// when it changes.
+    #[test]
+    fn a_state_that_went_and_came_back_while_full_is_not_sent_again() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut fanout = FanOut::new();
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&pending(0));
+        assert_eq!(received(&mut rx), [(0, "pending")]);
+        fanout.fanout(&up(1, MarketDataState::Realtime)); // the channel is full
+        fanout.fanout(&down(2));
+        fanout.fanout(&up(3, MarketDataState::Realtime));
+        assert_eq!(read_owed(&mut fanout, &mut rx), [(1, "realtime")]);
+    }
+
+    /// Data lost under a state that went and came back is still told by its
+    /// `Gap`; the state equal to the one sent is not sent again.
+    #[test]
+    fn a_state_that_came_back_after_lost_data_is_not_sent_again_but_the_gap_is() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut fanout = FanOut::new();
+        fanout.add(SubscriberId(1), tx, false);
+        fanout.fanout(&up(1, MarketDataState::Realtime));
+        fanout.fanout(&trade(10, 0)); // the channel is full: lost
+        fanout.fanout(&down(2));
+        fanout.fanout(&up(3, MarketDataState::Realtime));
+        assert_eq!(
+            read_owed(&mut fanout, &mut rx),
+            [(1, "realtime"), (10, "gap")]
+        );
     }
 
     #[tokio::test]

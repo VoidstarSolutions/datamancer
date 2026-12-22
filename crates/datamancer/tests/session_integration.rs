@@ -1802,6 +1802,103 @@ async fn a_seed_false_joiner_starts_at_the_first_print_when_latest_never_resolve
     let _ = joiner.close().await;
 }
 
+fn is_gap(ev: &MarketEvent, span: &datamancer::GapSpan) -> bool {
+    matches!(
+        ev,
+        MarketEvent::Control(Control {
+            kind: ControlKind::Gap { span: Some(got), .. },
+            ..
+        }) if got == span
+    )
+}
+
+/// A `seed: false` joiner that waits on the seed while the provider loses
+/// data is told the `Gap` when the seed settles, after the state it joined
+/// at.
+#[tokio::test]
+async fn a_joiner_waiting_on_the_seed_is_told_a_gap_raised_meanwhile() {
+    let (dm, ctrl, gate) = seeding_fake().await;
+    let (opener, mut opener_stream, joiner, mut stream) =
+        join_while_the_seed_is_pending(&ctrl, &dm, UNSEEDED).await;
+    assert!(is_pending(&opener_stream.next().await.unwrap()));
+    let joined_at = stream.next().await.expect("the state it joined at");
+    assert!(is_pending(&joined_at), "{joined_at:?}");
+
+    let span = datamancer::GapSpan::new(Timestamp(10), Timestamp(20));
+    ctrl.push_live(ProviderEvent::Gap { span: span.clone() })
+        .await;
+    let gap = opener_stream.next().await.expect("the opener's gap");
+    assert!(is_gap(&gap, &span), "{gap:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "the joiner waits on the seed"
+    );
+
+    gate.notify_one();
+    assert_eq!(opener_stream.next().await.unwrap().seq(), Some(Seq(0)));
+    let gap = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the joiner is told the gap at the seed's settle")
+        .expect("gap");
+    assert!(is_gap(&gap, &span), "{gap:?}");
+    let _ = opener.close().await;
+    let _ = joiner.close().await;
+}
+
+/// A seed whose `latest` never answers settles after the live turn limit, as
+/// a failed seed does: a `seed: false` joiner is then passed what follows,
+/// controls and live data alike.
+#[tokio::test(start_paused = true)]
+#[allow(
+    clippy::float_cmp,
+    reason = "trade_price compares exact literal-constructed Price values round-tripped through from_f64_round; no accumulated float error"
+)]
+async fn a_seed_that_never_answers_settles_after_the_turn_limit() {
+    let (dm, ctrl, _gate) = seeding_fake().await;
+    let (opener, mut opener_stream, joiner, mut stream) =
+        join_while_the_seed_is_pending(&ctrl, &dm, UNSEEDED).await;
+    assert!(is_pending(&opener_stream.next().await.unwrap()));
+    let joined_at = stream.next().await.expect("the state it joined at");
+    assert!(is_pending(&joined_at), "{joined_at:?}");
+    ctrl.push_live(subscription_ack()).await;
+    let ack = opener_stream.next().await.expect("the opener's ack");
+    assert_eq!(ack.seq(), None, "{ack:?}");
+
+    let early = datamancer::LIVE_TURN_LIMIT.saturating_sub(Duration::from_secs(1));
+    assert!(
+        tokio::time::timeout(early, stream.next()).await.is_err(),
+        "the joiner waits on the seed within the limit"
+    );
+    let ack = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("the seed settles at the limit")
+        .expect("ack");
+    assert!(
+        matches!(
+            ack,
+            MarketEvent::Control(Control {
+                kind: ControlKind::Stream {
+                    state: SubscriptionState::Up { .. },
+                    ..
+                },
+                ..
+            })
+        ),
+        "{ack:?}"
+    );
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
+    let print = stream.next().await.expect("print");
+    assert_eq!(
+        (trade_price(&print), print.seq()),
+        (10.0, Some(Seq(0))),
+        "{print:?}"
+    );
+    let _ = opener.close().await;
+    let _ = joiner.close().await;
+}
+
 #[tokio::test]
 async fn no_seed_under_backfill() {
     let (provider, ctrl) = FakeProvider::new("fake");

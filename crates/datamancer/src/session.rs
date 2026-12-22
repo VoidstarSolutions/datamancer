@@ -845,7 +845,8 @@ impl Datamancer {
     /// Spawn the non-gating `Provider::latest` fetch for a seeded session
     /// and return the receiver half. Fires concurrently with the live connect;
     /// `run_live` injects the result as the first data event unless a real
-    /// live value wins the race first.
+    /// live value wins the race first. A fetch that fails, or does not
+    /// answer within [`LIVE_TURN_LIMIT`], resolves empty.
     fn spawn_latest_seed(
         provider: Arc<dyn Provider>,
         instrument: Instrument,
@@ -853,13 +854,21 @@ impl Datamancer {
     ) -> oneshot::Receiver<Option<ProviderData>> {
         let (seed_tx, seed_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let seed = match provider.latest(&instrument, kind).await {
-                Ok(seed) => seed,
-                Err(e) => {
+            let latest = tokio::time::timeout(LIVE_TURN_LIMIT, provider.latest(&instrument, kind));
+            let seed = match latest.await {
+                Ok(Ok(seed)) => seed,
+                Ok(Err(e)) => {
                     tracing::debug!(
                         instrument = %instrument,
                         error = %e,
                         "latest() fetch failed; no live seed"
+                    );
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        instrument = %instrument,
+                        "latest() fetch did not answer in time; no live seed"
                     );
                     None
                 }
@@ -1645,11 +1654,17 @@ pub(crate) fn default_buffer() -> usize {
     1024
 }
 
-/// How long an open that creates a pair's live session
+/// The longest an open that creates a pair's live session
 /// ([`ClientSession::subscribe`](crate::ClientSession::subscribe), or
-/// [`Datamancer::session`] with a [`Scope::Live`]) waits for the pair's previous
-/// session to finish tearing down (its provider unsubscribe, then its
-/// tap-log flush) before it fails with [`Error::TeardownPending`].
+/// [`Datamancer::session`] with a [`Scope::Live`]) waits on anything before
+/// its stream starts. It bounds two waits:
+///
+/// - for the pair's previous session to finish tearing down (its provider
+///   unsubscribe, then its tap-log flush), after which the open fails with
+///   [`Error::TeardownPending`];
+/// - for the provider's latest value to seed the session
+///   ([`Provider::latest`](crate::Provider::latest)), after which the
+///   session goes on without a seed.
 pub const LIVE_TURN_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many times an opener looks again after meeting a session that tore
@@ -2815,7 +2830,7 @@ impl Controller {
                 Arrival::Seed => self.stats.record_seed(&ev),
             }
             if let Some(fanout) = self.fanout.as_mut() {
-                fanout.fanout(&ev);
+                self.stats.record_fanout_lost(fanout.fanout(&ev));
             }
             return;
         }

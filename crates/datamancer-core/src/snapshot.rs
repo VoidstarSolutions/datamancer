@@ -333,6 +333,15 @@ pub struct AuthoritativeSessionSnapshot {
     pub recent_gaps: Vec<GapSpan>,
     /// Wall-clock receipt of the most recent `ControlKind::Gap` (observability).
     pub last_gap_rx_ts: Option<Timestamp>,
+    /// Data events (trades, quotes, bars) this session's fan-out dropped on
+    /// its subscribers' full channels, summed over subscribers; each
+    /// subscriber is told its own loss by a `ControlKind::Gap` that
+    /// [`gap_count`](Self::gap_count) does not count. States a subscriber
+    /// was not re-sent are not counted, unlike
+    /// [`ResumeBufferSnapshot::dropped_events`]. Zero on frames that predate
+    /// the field.
+    #[serde(default)]
+    pub fanout_lost: u64,
     /// Whether a historical→live backfill is currently in progress.
     #[serde(default)]
     pub backfilling: bool,
@@ -399,7 +408,10 @@ pub enum StreamConnection {
 pub struct ResumeBufferSnapshot {
     pub capacity: usize,
     pub occupancy: usize,
-    /// Cumulative events this client missed to overflow eviction.
+    /// Cumulative data events this client missed to overflow eviction, plus
+    /// the owed states (`ControlKind::Stream`) it forgot. Unlike
+    /// [`AuthoritativeSessionSnapshot::fanout_lost`], which counts data
+    /// events only.
     pub dropped_events: u64,
 }
 
@@ -561,6 +573,7 @@ impl AuthoritativeSessionSnapshot {
             gap_count,
             recent_gaps: Vec::new(),
             last_gap_rx_ts: None,
+            fanout_lost: 0,
             backfilling: false,
             connection: StreamConnection::Pending,
             state,
@@ -617,6 +630,14 @@ impl AuthoritativeSessionSnapshot {
     ) -> Self {
         self.recent_gaps = recent_gaps;
         self.last_gap_rx_ts = last_gap_rx_ts;
+        self
+    }
+
+    /// Set the count of data events the fan-out dropped on full channels
+    /// (see [`fanout_lost`](Self::fanout_lost)).
+    #[must_use]
+    pub fn with_fanout_lost(mut self, fanout_lost: u64) -> Self {
+        self.fanout_lost = fanout_lost;
         self
     }
 
@@ -809,6 +830,7 @@ mod tests {
                     to_source_ts: Timestamp(100),
                 }],
                 last_gap_rx_ts: Some(Timestamp(9)),
+                fanout_lost: 3,
                 backfilling: true,
                 connection: StreamConnection::Down {
                     since: Timestamp(11),
@@ -888,5 +910,26 @@ mod tests {
         assert!(s.recent_gaps.is_empty());
         assert_eq!(s.last_gap_rx_ts, None);
         assert!(!s.backfilling);
+    }
+
+    #[test]
+    fn fanout_lost_rides_the_wire_and_is_zero_on_frames_without_it() {
+        let inst = Instrument::from_static(ProviderId::from_static("p"), "AAPL");
+        let snapshot = AuthoritativeSessionSnapshot::new(
+            inst,
+            EventKind::Trade,
+            1,
+            0,
+            SubscriptionState::Pending,
+            Timestamp(0),
+        )
+        .with_fanout_lost(7);
+        let mut value = serde_json::to_value(&snapshot).unwrap();
+        let back: AuthoritativeSessionSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back.fanout_lost, 7);
+
+        value.as_object_mut().unwrap().remove("fanout_lost");
+        let old: AuthoritativeSessionSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(old.fanout_lost, 0);
     }
 }

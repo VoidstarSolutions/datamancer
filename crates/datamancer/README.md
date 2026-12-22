@@ -191,7 +191,9 @@ client.subscribe(aapl, EventKind::Quote, scope, options).await?;
 ```
 
 `scope` is a `LiveScope`: `LiveScope::live()`, the default, which delivers the provider's latest
-value before the first live print; `LiveScope::unseeded()`, which does not; or
+value before the first live print, waiting for it at most `LIVE_TURN_LIMIT`; `LiveScope::unseeded()`,
+which does not (one that joins while that value is awaited starts after it, and is told each `Gap`
+raised meanwhile); or
 `LiveScope::backfill(from)`, a backfill from `from` to the live edge seamed ahead of the live tail.
 The session subscribes upstream first, buffers live arrivals while the backfill runs, and delivers
 the history, then those arrivals in arrival order, then the live tail, with a `Gap` only for real
@@ -514,7 +516,9 @@ transport or daemon. It composes three things:
   per-pair property, not a cache property).
 - **Live state** — per-`(instrument, kind)` `AuthoritativeSessionSnapshot`
   (subscriber refcount, last source/rx timestamps, `latency_ns =
-  rx_ts − source_ts`, per-pair gap count, seq position, the substream's own
+  rx_ts − source_ts`, per-pair gap count, `fanout_lost` — the data events
+  its subscribers' full channels dropped, each subscriber told by its own
+  `Gap` — seq position, the substream's own
   `connection` phase — `pending`/`up`/`down`, each with the receipt time of the
   control that entered it, its `state`, the subscription's
   `SubscriptionState`, and `state_since`, since when it has held: the

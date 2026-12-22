@@ -578,8 +578,7 @@ pub struct SubscriptionRef {
 
 /// The state of one subscription.
 ///
-/// The set is closed on purpose: a new state is a break every consumer and
-/// every wire encoding must answer.
+/// The set is closed: adding a variant is a breaking change.
 ///
 /// The default is [`SubscriptionState::Pending`], the state of a
 /// subscription its provider has not yet acknowledged.
