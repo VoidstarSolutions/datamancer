@@ -33,7 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    event::{DisconnectCause, DownCause, EventKind, GapSpan, SubscriptionState, Timestamp},
+    event::{EventKind, GapSpan, SubscriptionState, Timestamp},
     instrument::{Instrument, ProviderId},
     snapshot::{
         AuthoritativeSessionSnapshot, ConnectionState, ProviderNotice, ProviderSnapshot,
@@ -255,7 +255,7 @@ pub struct StreamHealth {
 ///
 /// Precedence: `Backfilling` wins over everything (judgment is suspended
 /// mid-seam). Otherwise, by [`StreamHealth::state`]:
-/// - `Down` for any cause but `Provider(Disabled)` is `Stale`.
+/// - `Down` on a [fault](crate::DownCause::is_fault) is `Stale`.
 /// - `Pending` is `AwaitingData`: nothing has been acknowledged on the
 ///   current connection, whatever arrived before it.
 /// - `Up`: no `last_rx_ts` is `AwaitingData`; otherwise data older than the
@@ -263,7 +263,7 @@ pub struct StreamHealth {
 ///   *not* quiet — a cycle-1 triage residual, locked in); otherwise a
 ///   `ControlKind::Gap` received within the threshold window is `Gapped`;
 ///   otherwise `Live`.
-/// - `Down` on `Provider(Disabled)` (a deliberate disable) and `Ended`: no
+/// - `Down` on a cause that is not a fault, and `Ended`: no
 ///   `last_rx_ts` is `AwaitingData`, otherwise `Quiet` — never `Live` or
 ///   `Gapped`, as no data is flowing, and never `Stale`, as neither is a
 ///   fault.
@@ -280,15 +280,13 @@ pub enum Liveness {
     /// The subscription is `Up`, with data received within the threshold and
     /// no recent gap.
     Live,
-    /// Soft error, needs diagnosing: the subscription is `Down` on a fault —
-    /// its provider dropped or failed it, or the link to or the process
-    /// serving it is down or refused it. Judged on the subscription's own
+    /// Soft error, needs diagnosing: the subscription is `Down` on a
+    /// [fault](crate::DownCause::is_fault). Judged on the subscription's own
     /// state only — provider errors are connection-scoped and surface on the
     /// provider's `detail` and `notices`, and a failed backfill fetch is
     /// reported in-band as a `Gap` — so one stream never reads `Stale` for
-    /// another's trouble. A drop because the provider was deliberately
-    /// disabled (`DisconnectCause::Disabled`) is not a fault: the provider
-    /// reads `Disabled` and the stream reads `Quiet` or `AwaitingData`.
+    /// another's trouble. A drop that is not a fault reads `Quiet` or
+    /// `AwaitingData`.
     Stale {
         /// Wall-clock receipt (`rx_ts`) of the event that took the
         /// subscription `Down` — the start of the outage it is still in, not
@@ -429,18 +427,12 @@ fn liveness(
         return Liveness::Backfilling;
     }
     match s.state {
-        // A deliberate disable is not a fault, and a subscription that is
-        // over is not failing: neither is Stale, and with no data flowing
-        // neither is Live or Gapped.
-        SubscriptionState::Down {
-            cause: DownCause::Provider(DisconnectCause::Disabled),
-        }
-        | SubscriptionState::Ended => s
-            .last_rx_ts
-            .map_or(Liveness::AwaitingData, |since| Liveness::Quiet { since }),
-        SubscriptionState::Down { .. } => Liveness::Stale {
+        SubscriptionState::Down { cause } if cause.is_fault() => Liveness::Stale {
             since: s.state_since,
         },
+        SubscriptionState::Down { .. } | SubscriptionState::Ended => s
+            .last_rx_ts
+            .map_or(Liveness::AwaitingData, |since| Liveness::Quiet { since }),
         SubscriptionState::Pending => Liveness::AwaitingData,
         SubscriptionState::Up { .. } => match s.last_rx_ts {
             None => Liveness::AwaitingData,

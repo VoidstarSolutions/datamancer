@@ -448,14 +448,9 @@ impl HeldState {
     }
 }
 
-/// Whether `state` is `Down` on a fault: any cause but a deliberate disable.
+/// Whether `state` is `Down` on a [fault](DownCause::is_fault).
 fn is_outage(state: SubscriptionState) -> bool {
-    match state {
-        SubscriptionState::Down { cause } => {
-            cause != DownCause::Provider(DisconnectCause::Disabled)
-        }
-        _ => false,
-    }
+    matches!(state, SubscriptionState::Down { cause } if cause.is_fault())
 }
 
 /// Bounded per-pair recent-gap detail (oldest evicted).

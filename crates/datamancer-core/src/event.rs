@@ -623,6 +623,24 @@ pub enum DownCause {
     Refused,
 }
 
+impl DownCause {
+    /// Whether this cause is a fault: true for every cause except a
+    /// deliberate disable ([`DisconnectCause::Disabled`]).
+    #[must_use]
+    pub const fn is_fault(self) -> bool {
+        match self {
+            Self::Provider(DisconnectCause::Disabled) => false,
+            Self::Provider(
+                DisconnectCause::Error
+                | DisconnectCause::Unauthenticated
+                | DisconnectCause::CompanionUnreachable,
+            )
+            | Self::Link
+            | Self::Refused => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GapSpan {
@@ -704,6 +722,21 @@ mod serde_tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn down_is_a_fault_unless_disabled() {
+        let faults = [
+            DownCause::Provider(DisconnectCause::Error),
+            DownCause::Provider(DisconnectCause::Unauthenticated),
+            DownCause::Provider(DisconnectCause::CompanionUnreachable),
+            DownCause::Link,
+            DownCause::Refused,
+        ];
+        for cause in faults {
+            assert!(cause.is_fault(), "{cause:?}");
+        }
+        assert!(!DownCause::Provider(DisconnectCause::Disabled).is_fault());
     }
 
     fn aapl_trades() -> SubscriptionRef {
