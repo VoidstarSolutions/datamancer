@@ -56,8 +56,8 @@ pub use snapshot::{
 };
 pub use subscription::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use traits::{
-    CacheCatalogEntry, CacheCoverage, CacheKey, CloseOutcome, EventSink, HistoricalCache,
-    HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome,
-    ReplayRequest, ReplaySource, SinkFailure, TapLog,
+    CacheCatalogEntry, CacheCoverage, CacheKey, CloseOutcome, CredentialStanding, EventSink,
+    HistoricalCache, HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics,
+    PublishOutcome, ReplayRequest, ReplaySource, SinkFailure, TapLog,
 };
 pub use wire::{ControlTag, StateCode};

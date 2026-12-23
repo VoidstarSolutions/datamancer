@@ -5,6 +5,7 @@
 //! legacy env-var path (`ALPACA_{PAPER,LIVE}_API_*`), which is deprecated
 //! for daemon use but remains the embedder default.
 
+use datamancer_core::CredentialStanding;
 use datamancer_provider::{ProviderCredentials, Secret};
 use oxidized_alpaca::{AccountType, ApiKey};
 
@@ -109,10 +110,13 @@ pub enum CredentialsSource {
     },
 }
 
-/// When a provider's stream last refused each key, newest first, for up to
-/// [`KEPT`](Self::KEPT) keys, shared between the provider, which records
-/// them, and the owner of the watched source the keys came from, which reads
-/// them. A refusal of one key never erases another's; past the bound, the
+/// When a provider's stream last refused each key since the key was last
+/// given or connected, newest first, for up to [`KEPT`](Self::KEPT) keys,
+/// shared between the provider, which records them, and the owner of the
+/// watched source the keys came from, which reads them. The source giving a
+/// key, the same one again included, or a connect with it supersedes its
+/// refusal, which the record then drops. A refusal of one key, or giving or
+/// connecting with it, never erases another's; past the bound, the
 /// oldest key's goes. Cloning shares the record.
 #[derive(Clone, Debug, Default)]
 pub struct Refusals(std::sync::Arc<std::sync::Mutex<Vec<Refusal>>>);
@@ -128,8 +132,9 @@ impl Refusals {
     }
 
     /// When the key of identity `key` was last refused; `None` when the
-    /// record holds no refusal of it. The record keeps only a refused key's
-    /// identity, never its secret.
+    /// record holds no refusal of it, or the source has given it or the
+    /// stream connected with it since. The record keeps only a refused
+    /// key's identity, never its secret.
     #[must_use]
     pub fn refused_at(&self, key: &KeyIdentity) -> Option<datamancer_core::Timestamp> {
         self.book()
@@ -154,6 +159,14 @@ impl Refusals {
         *book = kept;
     }
 
+    /// Drop the refusal of the key of identity `identity`, if the record
+    /// holds one: the source gave it again or the stream connected with
+    /// it, so it no longer stands refused. Only a provider's stream writes
+    /// here.
+    pub(crate) fn forget(&self, identity: &KeyIdentity) {
+        self.book().retain(|refusal| refusal.identity != *identity);
+    }
+
     /// [`record`](Self::record) for a test of the record's owner, which has
     /// no stream to refuse a key. Behind the off-by-default `test-support`
     /// feature, which only test builds turn on.
@@ -172,28 +185,29 @@ impl Refusals {
     }
 }
 
-/// When a provider was last handed a key it had not connected with (wall
-/// clock), shared between the provider's stream, which sets it, and the
-/// provider, which reports it. Cloning shares it.
+/// Whether a provider's stream holds its key rejected, shared between the
+/// stream, which sets it, and the provider, which reports it (see
+/// [`Provider::credential_standing`](datamancer_core::Provider::credential_standing)).
+/// [`Untracked`](CredentialStanding::Untracked) until the stream reads a
+/// watched source, and for good from any other. Cloning shares it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Provisioned(std::sync::Arc<std::sync::Mutex<Option<datamancer_core::Timestamp>>>);
+pub(crate) struct KeyStanding(std::sync::Arc<std::sync::Mutex<CredentialStanding>>);
 
-impl Provisioned {
-    /// When a key was last provisioned; `None` before the first.
-    pub(crate) fn at(&self) -> Option<datamancer_core::Timestamp> {
-        *self.slot()
-    }
-
-    /// Record that a key was provisioned at `at`.
-    pub(crate) fn set(&self, at: datamancer_core::Timestamp) {
-        *self.slot() = Some(at);
-    }
-
-    /// A write replaces the value whole, so a poisoned lock is read through.
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<datamancer_core::Timestamp>> {
-        self.0
+impl KeyStanding {
+    /// The stream's standing.
+    pub(crate) fn get(&self) -> CredentialStanding {
+        *self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record the stream's standing.
+    pub(crate) fn set(&self, standing: CredentialStanding) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = standing;
     }
 }
 
@@ -276,12 +290,12 @@ impl CredentialsSource {
         }
     }
 
-    /// Record that the stream refused the key of identity `identity`, where
-    /// a watched source's owner reads it; nothing for another source, which
-    /// no one rotates.
-    pub(crate) fn refused(&self, identity: KeyIdentity) {
-        if let Self::Watch { refusals, .. } = self {
-            refusals.record(identity, super::runtime::wall_clock_ts());
+    /// Where a watched source's owner reads the keys the stream refused;
+    /// `None` for another source, which no one rotates.
+    pub(crate) fn refusals(&self) -> Option<&Refusals> {
+        match self {
+            Self::Watch { refusals, .. } => Some(refusals),
+            Self::Env | Self::Static(_) => None,
         }
     }
 

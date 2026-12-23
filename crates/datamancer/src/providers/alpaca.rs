@@ -57,18 +57,25 @@
 //!   disable parks it as disabled), or the credentials sender goes away (the
 //!   park becomes a backoff). From a static source they back off instead.
 //! - At connect the upstream client cannot tell a connection-limit `406`
-//!   from a rejected key, so any connect-time auth refusal counts as
-//!   rejected credentials; from a watched source the hub backs off and
-//!   retries it a few times before it parks, since a key another
-//!   connection holds clears once that closes
-//!   (<https://github.com/VoidstarSolutions/datamancer/issues/183>). The
-//!   refused key is recorded only at the park. A connect that succeeds, or
+//!   from a rejected key when the refusal carries no code, so such a
+//!   refusal counts as rejected credentials, but from a watched source the
+//!   hub backs off and retries it a few times before it parks, since a key
+//!   another connection holds clears once that closes
+//!   (<https://github.com/VoidstarSolutions/datamancer/issues/183>); a
+//!   connect refused with `402 auth failed` itself parks at once. Every
+//!   refusal of a watched key, a retried one included, rejects it
+//!   ([`Provider::credential_standing`]) and is recorded in the source's
+//!   [`Refusals`](crate::Refusals) until a connect with it succeeds or the
+//!   source gives it again. A connect that succeeds, or
 //!   any key the source delivers, the same one again included, starts the
-//!   retries over.
-//! - A subscribe on a [`LiveHandle`], or a close of its subscription,
-//!   refused for its credentials on a live connection parks nothing; the
-//!   refusal is returned to that call as unauthenticated. Session teardown
-//!   logs a refused close as a warning.
+//!   retries over; a key delivered during a retry's backoff ends it, and the
+//!   hub connects with that key at once.
+//! - A subscribe on a [`LiveHandle`] refused for its credentials on a live
+//!   connection parks nothing; the refusal is returned to that call as
+//!   unauthenticated. A close of its subscription the venue refuses, for
+//!   any reason, parks nothing either: the close succeeds, the refusal is a
+//!   health notice told ahead of the subscription's end, and the hub keeps
+//!   removing the pair upstream.
 //! - While parked, or backing off after rejected credentials (a static
 //!   source, a watched one whose sender has gone, or a connect retried
 //!   before the park), a subscribe that opens
@@ -118,7 +125,7 @@ use super::alpaca_common::{
     SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts, venue_error,
 };
 use super::credentials::{
-    AlpacaCredentials, CredentialsSource, PresentCredentials, Provisioned, Resolved,
+    AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
 };
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
@@ -419,8 +426,8 @@ pub struct AlpacaProvider {
     /// The one hub task behind every live session (see the module docs);
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
-    /// When the hub was last given a key it had not connected with.
-    provisioned: Provisioned,
+    /// Whether the hub's key stands rejected, as the hub judges it.
+    standing: KeyStanding,
 }
 
 impl AlpacaProvider {
@@ -441,16 +448,7 @@ impl AlpacaProvider {
             cred_rx,
             settings_rx,
         });
-        let provisioned = Provisioned::default();
-        Self {
-            hub: hub_slot(
-                StockConnector::new(&cfg),
-                hub_sources(&cfg, provisioned.clone()),
-            ),
-            cfg,
-            rest,
-            provisioned,
-        }
+        Self::assemble(cfg, rest)
     }
 
     /// Construct with an explicit market-data REST client. Useful in tests.
@@ -469,15 +467,21 @@ impl AlpacaProvider {
             cred_rx,
             settings_rx,
         });
-        let provisioned = Provisioned::default();
+        Self::assemble(cfg, rest)
+    }
+
+    /// `cfg` and its REST state, with the hub that records how it judges the
+    /// credentials in the provider's own standing.
+    fn assemble(cfg: AlpacaProviderConfig, rest: std::sync::Mutex<RestState>) -> Self {
+        let standing = KeyStanding::default();
         Self {
             hub: hub_slot(
                 StockConnector::new(&cfg),
-                hub_sources(&cfg, provisioned.clone()),
+                hub_sources(&cfg, standing.clone()),
             ),
             cfg,
             rest,
-            provisioned,
+            standing,
         }
     }
 
@@ -532,8 +536,8 @@ impl Provider for AlpacaProvider {
         self.cfg.settings.current().is_some()
     }
 
-    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
-        self.provisioned.at()
+    fn credential_standing(&self) -> datamancer_core::CredentialStanding {
+        self.standing.get()
     }
 
     fn data_notes(&self) -> Vec<DataNote> {
@@ -676,13 +680,13 @@ impl Provider for AlpacaProvider {
 // Hub connector
 // ---------------------------------------------------------------------------
 
-/// What the hub reads from `cfg`, recording provisioned keys in
-/// `provisioned`.
-fn hub_sources(cfg: &AlpacaProviderConfig, provisioned: Provisioned) -> HubSources<AlpacaSettings> {
+/// What the hub reads from `cfg`, recording how it judges the credentials
+/// in `standing`.
+fn hub_sources(cfg: &AlpacaProviderConfig, standing: KeyStanding) -> HubSources<AlpacaSettings> {
     HubSources {
         settings: cfg.settings.clone(),
         credentials: cfg.credentials.clone(),
-        provisioned,
+        standing,
         reconnect: cfg.reconnect,
     }
 }
@@ -2137,6 +2141,244 @@ pub(super) mod tests {
         assert_eq!(ok.1.asset_class, Some(AssetClass::Equity));
     }
 
+    /// A provider whose open was refused for a rejected key reads
+    /// unauthenticated until a later connect with that key succeeds, then
+    /// no longer, with no session open to hear the connect.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_after_a_refused_open_clears_the_rejection_with_no_session_open() {
+        use crate::providers::hub::HubSources;
+        use crate::providers::hub::tests::{
+            FakeConnector, FakeUpstream, Refused, test_credentials,
+        };
+        use crate::{Datamancer, PersistenceOptions, Scope};
+        use std::sync::atomic::Ordering;
+
+        let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            credentials: CredentialsSource::watch(keys),
+            // No snapshot surface, so an open seeds nothing over the network.
+            stream_feed: AlpacaStreamFeed::Test,
+            ..Default::default()
+        });
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let connects = connector.connect_count();
+        let (hub, _spawned) = recorded_hub_slot(
+            connector,
+            HubSources {
+                settings: SettingsSource::Static(()),
+                credentials: p.cfg.credentials.clone(),
+                standing: p.standing.clone(),
+                reconnect: crate::ReconnectPolicy::default()
+                    .with_initial(Duration::from_secs(1))
+                    .with_max(Duration::from_secs(30))
+                    .with_jitter(false),
+            },
+        );
+        let dm = Datamancer::builder()
+            .provider_arc(Arc::new(AlpacaProvider { hub, ..p }))
+            .build()
+            .unwrap();
+        let state = |snap: &crate::SystemSnapshot| {
+            let provider = snap
+                .providers
+                .iter()
+                .find(|provider| provider.provider == PROVIDER_ID)
+                .expect("the provider's snapshot");
+            let view =
+                crate::HealthView::from_snapshot(snap, crate::HealthView::DEFAULT_QUIET_AFTER_NS);
+            (provider.connection_state, view.providers[0].state)
+        };
+
+        let opened = dm
+            .session(
+                provider_instrument("AAPL"),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await;
+        assert!(opened.is_err(), "the open is refused");
+        assert_eq!(
+            state(&dm.snapshot().await.unwrap()),
+            (
+                crate::ConnectionState::Unauthenticated,
+                crate::ProviderState::Unauthenticated
+            ),
+            "the refusal stands"
+        );
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry connected");
+        let (connection, health) = state(&dm.snapshot().await.unwrap());
+        assert_ne!(connection, crate::ConnectionState::Unauthenticated);
+        assert_ne!(health, crate::ProviderState::Unauthenticated);
+    }
+
+    /// A connect refused as a rejected or busy key rejects the key from its
+    /// first refusal: through each retry before the park, the provider
+    /// reports its key rejected, health reads it unauthenticated with no
+    /// session open, and the source's owner finds the refusal recorded.
+    #[tokio::test(start_paused = true)]
+    async fn the_retries_before_the_park_read_unauthenticated() {
+        use crate::providers::credentials::{KeyIdentity, Refusals};
+        use crate::providers::hub::HubSources;
+        use crate::providers::hub::tests::{FakeConnector, Refused, test_credentials};
+        use crate::{CredentialStanding, Datamancer, PersistenceOptions, Scope};
+        use std::sync::atomic::Ordering;
+
+        let refusals = Refusals::new();
+        let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            credentials: CredentialsSource::Watch {
+                keys,
+                refusals: refusals.clone(),
+            },
+            stream_feed: AlpacaStreamFeed::Test,
+            ..Default::default()
+        });
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+        ]);
+        let connects = connector.connect_count();
+        let (hub, _spawned) = recorded_hub_slot(
+            connector,
+            HubSources {
+                settings: SettingsSource::Static(()),
+                credentials: p.cfg.credentials.clone(),
+                standing: p.standing.clone(),
+                reconnect: crate::ReconnectPolicy::default()
+                    .with_initial(Duration::from_secs(1))
+                    .with_max(Duration::from_secs(30))
+                    .with_jitter(false),
+            },
+        );
+        let provider = Arc::new(AlpacaProvider { hub, ..p });
+        let dm = Datamancer::builder()
+            .provider_arc(provider.clone())
+            .build()
+            .unwrap();
+        let health = |snap: &crate::SystemSnapshot| {
+            crate::HealthView::from_snapshot(snap, crate::HealthView::DEFAULT_QUIET_AFTER_NS)
+                .providers[0]
+                .state
+        };
+        let key = KeyIdentity::of(&test_credentials());
+
+        let opened = dm
+            .session(
+                provider_instrument("AAPL"),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await;
+        assert!(opened.is_err(), "the open is refused");
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert!(
+            refusals.refused_at(&key).is_some(),
+            "the first refusal is recorded"
+        );
+
+        for retry in 1..=2 {
+            assert_eq!(
+                provider.credential_standing(),
+                CredentialStanding::Rejected,
+                "before retry {retry}"
+            );
+            assert_eq!(
+                health(&dm.snapshot().await.unwrap()),
+                crate::ProviderState::Unauthenticated,
+                "before retry {retry}"
+            );
+            tokio::time::sleep(Duration::from_millis(1_000 * (1 << (retry - 1)) + 100)).await;
+            assert_eq!(
+                connects.load(Ordering::SeqCst),
+                retry + 1,
+                "retry {retry} was refused"
+            );
+        }
+        assert_eq!(
+            health(&dm.snapshot().await.unwrap()),
+            crate::ProviderState::Unauthenticated,
+            "parked"
+        );
+    }
+
+    /// A connected hub whose venue refuses a session's own
+    /// subscribe as a rejected credential answers the open
+    /// `Unauthenticated`. No connect succeeds after it and no new key is
+    /// provisioned, so the provider reports its key rejected and health
+    /// reads it so, though the key connected before.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_refused_as_unauthenticated_after_a_connect_stands() {
+        use crate::providers::hub::HubSources;
+        use crate::providers::hub::tests::{
+            FakeConnector, FakeUpstream, Refused, test_credentials,
+        };
+        use crate::{Datamancer, PersistenceOptions, Scope};
+
+        let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            credentials: CredentialsSource::watch(keys),
+            stream_feed: AlpacaStreamFeed::Test,
+            ..Default::default()
+        });
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::refusing_adds(Refused(
+            StreamFailure::Unauthenticated,
+        )))]);
+        let (hub, _spawned) = recorded_hub_slot(
+            connector,
+            HubSources {
+                settings: SettingsSource::Static(()),
+                credentials: p.cfg.credentials.clone(),
+                standing: p.standing.clone(),
+                reconnect: crate::ReconnectPolicy::default()
+                    .with_initial(Duration::from_secs(1))
+                    .with_max(Duration::from_secs(30))
+                    .with_jitter(false),
+            },
+        );
+        let dm = Datamancer::builder()
+            .provider_arc(Arc::new(AlpacaProvider { hub, ..p }))
+            .build()
+            .unwrap();
+        let opened = dm
+            .session(
+                provider_instrument("AAPL"),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await;
+        let err = opened.err().expect("the open is refused");
+        assert!(
+            matches!(err, crate::Error::Unauthenticated { .. }),
+            "refused as a rejected credential: {err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let snap = dm.snapshot().await.unwrap();
+        let provider = snap
+            .providers
+            .iter()
+            .find(|provider| provider.provider == PROVIDER_ID)
+            .expect("the provider's snapshot");
+        let view =
+            crate::HealthView::from_snapshot(&snap, crate::HealthView::DEFAULT_QUIET_AFTER_NS);
+        assert_eq!(
+            (provider.connection_state, view.providers[0].state),
+            (
+                crate::ConnectionState::Unauthenticated,
+                crate::ProviderState::Unauthenticated
+            ),
+            "a rejection after the last connect, with no key provisioned since, stands"
+        );
+    }
+
     /// Two live sessions on one provider share one hub (and so one socket):
     /// `start_live` spawns nothing, the first subscribe spawns the hub, the
     /// second session's subscribe is served by the same task, and the task
@@ -2151,7 +2393,7 @@ pub(super) mod tests {
         });
         let (hub, spawned) = recorded_hub_slot(
             StockConnector::new(&p.cfg),
-            hub_sources(&p.cfg, p.provisioned.clone()),
+            hub_sources(&p.cfg, p.standing.clone()),
         );
         let p = AlpacaProvider { hub, ..p };
         let (sink_a, _events_a) = mpsc::channel(8);
@@ -2211,9 +2453,9 @@ pub(super) mod tests {
     /// `402 auth failed` is the only server error read as a rejected
     /// credential; a `406 connection limit exceeded` (another connection
     /// holds the slot), `407 slow client` and the other server codes are
-    /// transient. The payload-less connect-time `StreamingAuth` is a
-    /// rejected credential too (see the classifier's docs for the upstream
-    /// limitation).
+    /// transient. The payload-less connect-time `StreamingAuth` may be
+    /// either a rejected credential or a busy one (see the classifier's
+    /// docs for the upstream limitation).
     #[test]
     fn stream_failures_classify_402_as_unauthenticated_and_406_as_transient() {
         let mid_stream = oxidized_alpaca::Error::StreamingError;
@@ -2236,7 +2478,7 @@ pub(super) mod tests {
         }
         assert_eq!(
             oxidized_alpaca::Error::StreamingAuth.classify(),
-            StreamFailure::Unauthenticated
+            StreamFailure::RejectedOrBusy
         );
         assert_eq!(
             oxidized_alpaca::Error::UnexpectedConnectionMessage("boom".to_string()).classify(),

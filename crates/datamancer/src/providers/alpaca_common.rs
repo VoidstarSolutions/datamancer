@@ -396,20 +396,20 @@ impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
 /// (`Error::StreamingSubscribe`). Any other code on either variant,
 /// `401 not authenticated` included, is transient.
 ///
-/// Limitation to know about: at **connect** time `oxidized_alpaca` 0.0.10
-/// (and 0.0.11) collapses every non-`authenticated` auth response into the
-/// payload-less `Error::StreamingAuth` and only logs the envelope, so a 406
-/// there is indistinguishable from a 402. The hub itself never opens a
-/// second connection, so a connect-time rejection is treated as the
-/// credential case it usually is, but the hub retries it a few times
-/// before the park, since a key another connection holds is refused the
-/// same way and clears once that closes; once upstream carries the
-/// `StreamError` on that path, it classifies through the same arm as the
-/// mid-stream case below with no further change here.
+/// At **connect** time `oxidized_alpaca` 0.0.10 (and 0.0.11) collapses
+/// every non-`authenticated` auth response into the payload-less
+/// `Error::StreamingAuth` and only logs the envelope, so a 406 there is
+/// indistinguishable from a 402: that one case is
+/// [`StreamFailure::RejectedOrBusy`], which the hub retries a few times
+/// before the park, since a key another connection holds clears once that
+/// closes. A 402 that does arrive as a `StreamError` is a clear
+/// rejection and parks at once. Once upstream carries the `StreamError` on
+/// the connect path, it classifies through the same arm as the mid-stream
+/// case below with no further change here.
 impl Classify for oxidized_alpaca::Error {
     fn classify(&self) -> StreamFailure {
         match self {
-            Self::StreamingAuth => StreamFailure::Unauthenticated,
+            Self::StreamingAuth => StreamFailure::RejectedOrBusy,
             Self::StreamingError(e) | Self::StreamingSubscribe(e) => match e.code {
                 StreamErrorCode::AuthFailed => StreamFailure::Unauthenticated,
                 _ => StreamFailure::Transient,

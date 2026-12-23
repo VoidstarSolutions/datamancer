@@ -103,10 +103,10 @@ pub struct ProviderSnapshot {
     /// beside it): `Connected` while any is `Up`; otherwise `Unauthenticated`
     /// if any is down on an auth rejection; otherwise `Disconnected` if any is
     /// down; otherwise `Unknown` (a connect in flight). With no active
-    /// substream, the provider's history decides: the last rejection
-    /// (`Unauthenticated`), ever having connected (`Disconnected`), else
-    /// `Unknown`. Never a separately kept counter, so it cannot disagree with
-    /// the streams.
+    /// substream: a rejected key (`Unauthenticated`, when is stated at
+    /// [`crate::Provider::credential_standing`]); then ever having connected
+    /// (`Disconnected`); else `Unknown`. Never a separately kept counter, so
+    /// it cannot disagree with the streams.
     pub connection_state: ConnectionState,
     pub history_fetches: u64,
     pub history_fetch_coalesced: u64,

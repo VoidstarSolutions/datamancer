@@ -232,16 +232,22 @@ pub trait Provider: Send + Sync + 'static {
         true
     }
 
-    /// When this provider was last handed a key it had not connected with,
-    /// by the wall clock. A rejection of its credentials recorded before
-    /// then no longer stands: the provider no longer reads
-    /// [`ConnectionState::Unauthenticated`](crate::ConnectionState::Unauthenticated)
-    /// for it.
+    /// Whether this provider's key stands rejected, as the provider itself
+    /// judges it now. A provider that tracks its key is the one owner of
+    /// that answer.
     ///
-    /// Default `None`: a provider whose credentials do not change at run
-    /// time is never handed one.
-    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
-        None
+    /// This decides when the provider reads
+    /// [`ProviderState::Unauthenticated`](crate::ProviderState::Unauthenticated)
+    /// with none of its subscriptions open: exactly while it reports
+    /// [`CredentialStanding::Rejected`]. For
+    /// [`CredentialStanding::Untracked`], datamancer's own record decides,
+    /// a rejection the provider's streams or opens reported, standing until
+    /// a connect succeeds. An open subscription reads its own stream's
+    /// state.
+    ///
+    /// Default [`CredentialStanding::Untracked`].
+    fn credential_standing(&self) -> CredentialStanding {
+        CredentialStanding::Untracked
     }
 
     /// One-shot most-recent value for a symbol, for immediate consumer feedback
@@ -274,6 +280,23 @@ pub trait Provider: Send + Sync + 'static {
         let _ = (instrument, kind);
         Ok(None)
     }
+}
+
+/// Whether a provider's key stands rejected, as
+/// [`Provider::credential_standing`] reports it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CredentialStanding {
+    /// The provider does not track its key; datamancer's own record of the
+    /// rejections it saw decides (see [`Provider::credential_standing`]).
+    #[default]
+    Untracked,
+    /// The provider holds a key not refused since it was given or last
+    /// connected.
+    Accepted,
+    /// The provider's key was refused and has not connected or been given
+    /// again since, or the provider holds no key.
+    Rejected,
 }
 
 /// Provider-side accounting sink for metrics invisible at datamancer's cold

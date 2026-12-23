@@ -25,9 +25,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datamancer_core::{
-    ConnectionState, Control, ControlKind, DisconnectCause, Error, MarketEvent, ProviderEvent,
-    ProviderNotice, ProviderSurfaces, StreamConnection, SubscriptionRef, Surface, SurfaceOutcome,
-    Timestamp,
+    ConnectionState, Control, ControlKind, CredentialStanding, DisconnectCause, Error, MarketEvent,
+    ProviderEvent, ProviderNotice, ProviderSurfaces, StreamConnection, SubscriptionRef, Surface,
+    SurfaceOutcome, Timestamp,
 };
 
 use crate::client_session::ConnectionChange;
@@ -53,13 +53,13 @@ pub(crate) struct ProviderAccounting {
     /// The provider's errors and its surfaces' outcomes, behind one mutex
     /// (cold, set rarely) so one read sees them together.
     outcomes: std::sync::Mutex<Outcomes>,
-    /// When the provider's credentials were last rejected: a disconnect
+    /// Whether the provider's credentials were rejected: a disconnect
     /// that carried `DisconnectCause::Unauthenticated`, or an open refused
     /// as [`Error::Unauthenticated`]; cleared on the next successful
     /// connect. Sticky so a provider whose last substream has gone keeps
-    /// reporting the rejection, until a key provisioned after it
-    /// ([`Self::connection_state`]).
-    auth_failed_at: std::sync::Mutex<Option<Timestamp>>,
+    /// reporting the rejection. Read only for a provider that does not
+    /// track its key ([`Self::connection_state`]).
+    auth_failed: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ProviderAccounting {
@@ -75,7 +75,7 @@ impl Default for ProviderAccounting {
             gaps_emitted: AtomicU64::new(0),
             ever_connected: std::sync::atomic::AtomicBool::new(false),
             outcomes: std::sync::Mutex::new(Outcomes::default()),
-            auth_failed_at: std::sync::Mutex::new(None),
+            auth_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -168,7 +168,7 @@ impl ProviderAccounting {
     ) {
         if let ConnectionChange::Connected { reconnect } = change {
             self.ever_connected.store(true, Ordering::Relaxed);
-            *self.last_rejection() = None;
+            self.auth_failed.store(false, Ordering::Relaxed);
             if reconnect {
                 self.reconnects.fetch_add(1, Ordering::Relaxed);
             }
@@ -185,7 +185,7 @@ impl ProviderAccounting {
             }
             ProviderEvent::Disconnected { reason, cause } => {
                 if *cause == DisconnectCause::Unauthenticated {
-                    self.record_auth_failure(at);
+                    self.record_auth_failure();
                     self.record_error(Surface::Live, at, reason);
                 }
                 if *cause != DisconnectCause::Disabled {
@@ -209,19 +209,9 @@ impl ProviderAccounting {
         }
     }
 
-    /// Record a rejection of the provider's credentials at `at`, unless a
-    /// newer one is recorded.
-    fn record_auth_failure(&self, at: Timestamp) {
-        let mut failed_at = self.last_rejection();
-        *failed_at = (*failed_at).max(Some(at));
-    }
-
-    /// The time of the last rejection. A write replaces it whole, so a
-    /// poisoned lock is read through.
-    fn last_rejection(&self) -> std::sync::MutexGuard<'_, Option<Timestamp>> {
-        self.auth_failed_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Record a rejection of the provider's credentials.
+    fn record_auth_failure(&self) {
+        self.auth_failed.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn record_history_outcome(&self, outcome: SurfaceOutcome) {
@@ -262,7 +252,7 @@ impl ProviderAccounting {
     pub(crate) fn record_open_failure(&self, error: &Error, at: Timestamp) {
         match error {
             Error::ProviderDisabled { .. } => return,
-            Error::Unauthenticated { .. } => self.record_auth_failure(at),
+            Error::Unauthenticated { .. } => self.record_auth_failure(),
             _ => {}
         }
         let message = error.to_string();
@@ -522,14 +512,15 @@ impl ProviderAccounting {
     /// disagree with them: `Connected` while any is `Up`; otherwise
     /// `Unauthenticated` if any is down on an auth rejection; otherwise
     /// `Disconnected` if any is down; otherwise (all still `Pending`) `Unknown`,
-    /// a connect in flight. With no active substream the sticky facts decide:
-    /// the last rejection, when it is newer than the key provisioned at
-    /// `provisioned_at` (`Unauthenticated`), ever having connected
-    /// (`Disconnected`), else `Unknown`.
+    /// a connect in flight. With no active substream: a rejected key
+    /// (`Unauthenticated`), then ever having connected (`Disconnected`), else
+    /// `Unknown`. Whether the key stands rejected is the provider's
+    /// `standing` when it tracks its key, and this record's last rejection
+    /// otherwise.
     pub(crate) fn connection_state(
         &self,
         streams: impl IntoIterator<Item = StreamConnection>,
-        provisioned_at: Option<Timestamp>,
+        standing: CredentialStanding,
     ) -> ConnectionState {
         let (mut any, mut up, mut down, mut unauthenticated) = (false, false, false, false);
         for phase in streams {
@@ -547,7 +538,7 @@ impl ProviderAccounting {
         }
         if up {
             ConnectionState::Connected
-        } else if unauthenticated || (!any && self.rejection_stands(provisioned_at)) {
+        } else if unauthenticated || (!any && self.key_rejected(standing)) {
             ConnectionState::Unauthenticated
         } else if down || (!any && self.ever_connected.load(Ordering::Relaxed)) {
             ConnectionState::Disconnected
@@ -556,10 +547,16 @@ impl ProviderAccounting {
         }
     }
 
-    /// Whether the last rejection is newer than the key provisioned at
-    /// `provisioned_at`.
-    fn rejection_stands(&self, provisioned_at: Option<Timestamp>) -> bool {
-        (*self.last_rejection()).is_some_and(|failed| Some(failed) > provisioned_at)
+    /// Whether the provider's key stands rejected: as the provider reports
+    /// it, or, for one that does not track its key, as this record has it.
+    fn key_rejected(&self, standing: CredentialStanding) -> bool {
+        match standing {
+            CredentialStanding::Accepted => false,
+            CredentialStanding::Rejected => true,
+            // `Untracked`, and any standing a future core adds
+            // (`non_exhaustive`).
+            _ => self.auth_failed.load(Ordering::Relaxed),
+        }
     }
 
     /// The provider's last error, its surfaces and its notices, read under
@@ -589,6 +586,7 @@ impl ProviderAccounting {
 #[cfg(test)]
 mod tests {
     use super::{ConnectionChange, ProviderAccounting};
+    use datamancer_core::CredentialStanding;
     use datamancer_core::{
         ConnectionState, Control, ControlKind, DisconnectCause, EventKind, GapSpan, Instrument,
         MarketEvent, Price, ProviderEvent, ProviderId, ProviderNotice, ProviderSurfaces, Seq,
@@ -673,10 +671,13 @@ mod tests {
     fn connection_state_is_derived_from_the_active_substreams() {
         let a = ProviderAccounting::default();
         // Nothing active, never connected: Unknown.
-        assert_eq!(a.connection_state([], None), ConnectionState::Unknown);
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown
+        );
         // A connect in flight: still Unknown (Connecting), not Disconnected.
         assert_eq!(
-            a.connection_state([StreamConnection::Pending], None),
+            a.connection_state([StreamConnection::Pending], CredentialStanding::Untracked),
             ConnectionState::Unknown
         );
         // Any Up wins, whatever the others are doing.
@@ -687,7 +688,7 @@ mod tests {
                     up(),
                     StreamConnection::Pending
                 ],
-                None
+                CredentialStanding::Untracked
             ),
             ConnectionState::Connected
         );
@@ -695,7 +696,7 @@ mod tests {
         assert_eq!(
             a.connection_state(
                 [down(DisconnectCause::Error), StreamConnection::Pending],
-                None
+                CredentialStanding::Untracked
             ),
             ConnectionState::Disconnected
         );
@@ -705,7 +706,7 @@ mod tests {
                     down(DisconnectCause::Error),
                     down(DisconnectCause::Unauthenticated),
                 ],
-                None
+                CredentialStanding::Untracked
             ),
             ConnectionState::Unauthenticated
         );
@@ -755,7 +756,7 @@ mod tests {
             Timestamp(1),
         );
         assert_eq!(
-            a.connection_state([], None),
+            a.connection_state([], CredentialStanding::Untracked),
             ConnectionState::Unauthenticated
         );
         assert_eq!(a.last_error(), Some("auth rejected".to_string()));
@@ -767,8 +768,14 @@ mod tests {
             ConnectionChange::Connected { reconnect: true },
             Timestamp(1),
         );
-        assert_eq!(a.connection_state([up()], None), ConnectionState::Connected);
-        assert_eq!(a.connection_state([], None), ConnectionState::Disconnected);
+        assert_eq!(
+            a.connection_state([up()], CredentialStanding::Untracked),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Disconnected
+        );
     }
 
     #[test]
@@ -780,7 +787,10 @@ mod tests {
             ConnectionChange::Disconnected,
             Timestamp(1),
         );
-        assert_eq!(a.connection_state([], None), ConnectionState::Unknown);
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown
+        );
         assert_eq!(a.last_error(), None);
     }
 
@@ -1084,11 +1094,23 @@ mod tests {
         assert_eq!(a.last_error(), None, "success last");
     }
 
-    /// A key provisioned after a rejection clears it, with no connect; a
-    /// rejection after the provisioning stands again.
+    /// A provider that does not track its key reads unauthenticated from
+    /// the rejection this record saw; one that does is read as it reports,
+    /// whatever this record saw: accepted clears a recorded rejection, and
+    /// rejected stands with none recorded.
     #[test]
-    fn a_rejection_stands_only_when_newer_than_the_provisioning() {
+    fn the_provider_that_tracks_its_key_decides_whether_it_stands_rejected() {
         let a = ProviderAccounting::default();
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown,
+            "no rejection recorded"
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Rejected),
+            ConnectionState::Unauthenticated,
+            "the provider reports its key rejected, with nothing recorded"
+        );
         a.record_provider_control(
             &pair("X"),
             &disconnected("auth rejected", DisconnectCause::Unauthenticated),
@@ -1096,23 +1118,21 @@ mod tests {
             Timestamp(5),
         );
         assert_eq!(
-            a.connection_state([], Some(Timestamp(4))),
+            a.connection_state([], CredentialStanding::Untracked),
             ConnectionState::Unauthenticated
         );
         assert_eq!(
-            a.connection_state([], Some(Timestamp(6))),
-            ConnectionState::Unknown
-        );
-        a.record_open_failure(
-            &datamancer_core::Error::Unauthenticated {
-                provider: ProviderId::from_static("p"),
-                message: "refused".to_string(),
-            },
-            Timestamp(7),
+            a.connection_state([], CredentialStanding::Accepted),
+            ConnectionState::Unknown,
+            "the provider reports its key accepted"
         );
         assert_eq!(
-            a.connection_state([], Some(Timestamp(6))),
-            ConnectionState::Unauthenticated
+            a.connection_state(
+                [down(DisconnectCause::Unauthenticated)],
+                CredentialStanding::Accepted
+            ),
+            ConnectionState::Unauthenticated,
+            "an open subscription reads its own stream"
         );
     }
 

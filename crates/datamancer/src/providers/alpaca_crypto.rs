@@ -61,7 +61,7 @@ use super::alpaca_common::{
     SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
 use super::credentials::{
-    AlpacaCredentials, CredentialsSource, PresentCredentials, Provisioned, Resolved,
+    AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
 };
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
@@ -292,8 +292,8 @@ pub struct AlpacaCryptoProvider {
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
     rest: std::sync::Mutex<RestState>,
-    /// When the hub was last given a key it had not connected with.
-    provisioned: Provisioned,
+    /// Whether the hub's key stands rejected, as the hub judges it.
+    standing: KeyStanding,
 }
 
 impl AlpacaCryptoProvider {
@@ -315,20 +315,20 @@ impl AlpacaCryptoProvider {
         };
         state.rebuild(&cfg);
         let rest = std::sync::Mutex::new(state);
-        let provisioned = Provisioned::default();
+        let standing = KeyStanding::default();
         Self {
             hub: hub_slot(
                 CryptoConnector,
                 HubSources {
                     settings: cfg.settings.clone(),
                     credentials: cfg.credentials.clone(),
-                    provisioned: provisioned.clone(),
+                    standing: standing.clone(),
                     reconnect: cfg.reconnect,
                 },
             ),
             cfg,
             rest,
-            provisioned,
+            standing,
         }
     }
 
@@ -358,8 +358,8 @@ impl Provider for AlpacaCryptoProvider {
         self.cfg.settings.current().is_some()
     }
 
-    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
-        self.provisioned.at()
+    fn credential_standing(&self) -> datamancer_core::CredentialStanding {
+        self.standing.get()
     }
 
     /// Whether `kind` is served on `surface`, for any instrument: a symbol
@@ -1174,7 +1174,7 @@ mod tests {
     fn crypto_stream_failures_classify_402_as_unauthenticated_and_406_as_transient() {
         assert_eq!(
             oxidized_alpaca::Error::StreamingAuth.classify(),
-            StreamFailure::Unauthenticated
+            StreamFailure::RejectedOrBusy
         );
         assert_eq!(
             server_error(

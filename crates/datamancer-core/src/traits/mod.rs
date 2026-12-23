@@ -14,7 +14,8 @@ pub mod sink;
 pub mod storage;
 
 pub use provider::{
-    CloseOutcome, HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics,
+    CloseOutcome, CredentialStanding, HistoryRequest, LiveHandle, LiveSubscription, Provider,
+    ProviderMetrics,
 };
 pub use sink::{EventSink, PublishOutcome, SinkFailure};
 pub use storage::{

@@ -12,7 +12,7 @@ The supported providers are Alpaca equities and Alpaca crypto. Provider integrat
 
 ## What Datamancer Does
 
-- **Provider integration.** Per-provider transports (websocket for live, REST for historical), authentication, rate-limit handling, and reconnect logic, isolated behind a unified surface. Each Alpaca provider holds one upstream stream connection shared by all its live sessions: rejected credentials from a watched source park it, and any other failed connection backs off and reconnects; the exact rules are in the `providers::alpaca` module docs ("Rejected credentials").
+- **Provider integration.** Per-provider transports (websocket for live, REST for historical), authentication, rate-limit handling, and reconnect logic, isolated behind a unified surface. Each Alpaca provider holds one upstream stream connection shared by all its live sessions: rejected credentials from a watched source park it (a connect refused without saying whether the key is wrong or busy only after a few retries with a backoff), and any other failed connection backs off and reconnects; the exact rules are in the `providers::alpaca` module docs ("Rejected credentials").
 - **Typed event production.** Provider-native messages are converted into datamancer's public event types. Consumers never see provider-specific shapes.
 - **Subscription management.** A live session's subscription set is mutable at runtime: instruments and event kinds can be added or removed without tearing down the underlying connection.
 - **Historical fetch.** Pulling bar (and eventually trade and quote) history for an instrument set over a date range, with pagination and rate-limit handling abstracted away.

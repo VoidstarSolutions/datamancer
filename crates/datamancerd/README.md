@@ -1080,8 +1080,8 @@ so no entry's state is merged into another's.
 | `keys` | When |
 |---|---|
 | `none` | No entry holds a key. |
-| `accepted` | An entry holding the key is connected; or, with none connected, the last `check-credentials` of that same key (id and secret) in the environment of the first entry holding it whose section names one (any mode when none does) was accepted and came after any refusal of it by a holding entry's stream. |
-| `rejected` | With none connected, a holding entry's stream refused that same key and no check of it came later; or that check was refused by the provider (`key_rejected`). A check that never sent the key (`key_unsendable`), or did not reach the provider, leaves `keys` as it was. |
+| `accepted` | An entry holding the key is connected; or, with none connected, the last `check-credentials` of that same key (id and secret) in the environment of the first entry holding it whose section names one (any mode when none does) was accepted and came after any refusal of it by a holding entry's stream since the key was last given or connected. |
+| `rejected` | With none connected, a holding entry's stream refused that same key since it was last given or connected and no check of it came later; or that check was refused by the provider (`key_rejected`). A check that never sent the key (`key_unsendable`), or did not reach the provider, leaves `keys` as it was. |
 | `unchecked` | Nothing has shown yet whether the key is taken. |
 
 A connected stream wins over a check, and so does a refusal after the
@@ -1090,8 +1090,12 @@ when it was sent, not when its answer came back: a refusal while a check is
 answered is newer than it, of two checks of one key in one mode the
 later-sent one stands, whichever is answered last, and with no environment
 the later-sent check in either mode is the last check. Each entry's stream
-records when it last refused each key (the latest 16 keys), so a refusal
-counts only against the key it refused, and a later refusal of another key
+records when it last refused each key (the latest 16 keys) at every
+refusal, a refused connect it will retry included, and drops a key's
+refusal once `set-credentials` gives that key again or the stream connects
+with it, so with no entry connected such a key is judged by its checks
+alone until it is refused again. A refusal counts only against
+the key it refused, and a later refusal of, or connect with, another key
 erases none: one of a key held before, or a failure that is no
 refusal (a network fault, a connection limit met while streaming), says
 nothing of the key held now. A connection limit met as the stream first
@@ -1148,9 +1152,20 @@ Nothing credential-shaped lives in the config file.
   for it.
 - **A rejected key parks the provider.** Each provider holds one upstream
   stream connection that all its live sessions share. When the provider
-  rejects the stored keys, the stream stops retrying until `set-credentials`
-  delivers new ones or `configure-provider` changes its settings; meanwhile a
-  subscribe that opens a new pair answers `unauthenticated`. The exact rules,
+  rejects the stored keys as the stream connects, without saying whether
+  the keys are wrong or another connection holds them, the stream retries
+  the connect after a backoff a few times first, since a key another
+  connection still holds is refused that way until that one closes (a
+  `set-credentials` during such a backoff is tried at once); then, or at
+  once for a clear rejection or a rejection on a stream already up, it
+  stops retrying until
+  `set-credentials` delivers new ones or `configure-provider` changes its
+  settings. From the first refusal, retries included, a subscribe that
+  opens a new pair answers `unauthenticated`, health `state` reads
+  `unauthenticated` (while a session is open it reads that session's stream
+  state instead, until the stream hears the next one) and
+  `provider-status` `keys` reads `rejected`, until a
+  connect with that key succeeds or the key is given again. The exact rules,
   including the cases that do not park, are in the `datamancer` crate's
   `providers::alpaca` docs ("Rejected credentials").
 - **Clear withdraws the key.** `clear-credentials` empties the store, then

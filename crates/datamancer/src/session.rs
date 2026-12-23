@@ -65,12 +65,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer_core::{
     Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseOutcome, Control,
-    ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache, HistoryRequest,
-    Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveScope, LiveSubscription,
-    MarketEvent, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderNotes,
-    ProviderQuote, ProviderSnapshot, ProviderTrade, PublishOutcome, Quote, ReplayRequest, Result,
-    Seq, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome,
-    SystemSnapshot, TapLog, Timestamp, Trade,
+    ControlKind, CredentialStanding, Error, EventKind, EventSink, GapSpan, HealthView,
+    HistoricalCache, HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry,
+    InstrumentInfo, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData,
+    ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade,
+    PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef,
+    SubscriptionState, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -1217,7 +1217,7 @@ impl Datamancer {
                 let read = acc.errors_and_surfaces();
                 let connection_state = acc.connection_state(
                     own.iter().map(|entry| entry.connection),
-                    provider.and_then(|p| p.credentials_provisioned_at()),
+                    provider.map_or(CredentialStanding::Untracked, |p| p.credential_standing()),
                 );
                 ProviderSnapshot::new(
                     id.clone(),

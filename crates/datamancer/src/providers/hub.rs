@@ -40,8 +40,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datamancer_core::{
-    CloseOutcome, DisconnectCause, EventKind, Instrument, MarketDataState, ProviderData,
-    ProviderEvent, ProviderId, Result, SubscribeError,
+    CloseOutcome, CredentialStanding, DisconnectCause, EventKind, Instrument, MarketDataState,
+    ProviderData, ProviderEvent, ProviderId, Result, SubscribeError,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -51,7 +51,7 @@ use super::after;
 use super::alpaca_common::{AlpacaInstrument, StreamedKind};
 use super::answer::Answer;
 use super::credentials::{
-    AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials, Provisioned,
+    AlpacaCredentials, CredentialsSource, KeyIdentity, KeyStanding, PresentCredentials, Refusals,
 };
 #[cfg(test)]
 use super::delivery::{Backlog, TAIL_AT_EXIT_WAIT};
@@ -60,7 +60,7 @@ use super::delivery::{
 };
 #[cfg(test)]
 use super::runtime::Spawned;
-use super::runtime::{SettingsSource, Strong, TaskSlot, WatchRead, Watched, wall_clock_ts};
+use super::runtime::{SettingsSource, Strong, TaskSlot, WatchRead, Watched};
 use crate::session::ReconnectPolicy;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
@@ -68,19 +68,34 @@ use crate::session::ReconnectPolicy;
 /// rejected key pair from a watched source parks the hub (retrying cannot
 /// help, provisioning can; [`Disconnected`] says what ends a park); one
 /// from a static source, and everything transient, backs off. A connect
-/// rejected so is retried [`CONNECT_REFUSALS_BEFORE_PARK`] times before
-/// the park, since a key another connection holds is refused the same way,
-/// until the Alpaca client reports which refusal it was. A session's
-/// subscribe the upstream refuses is only answered by its class and never
-/// parks the hub; the hub's own re-subscribe, on a fresh connection or a
-/// retry of it, refused as a rejected credential, ends that connection like
-/// a failed stream.
+/// refused in a way that may be either a rejected key or a key another
+/// connection holds ([`Self::RejectedOrBusy`]) is retried
+/// [`CONNECT_REFUSALS_BEFORE_PARK`] times before the park, since the busy
+/// case clears once that other connection closes; a clear rejection parks
+/// at once. A session's subscribe the upstream refuses is only answered by
+/// its class and never parks the hub; the hub's own re-subscribe, on a
+/// fresh connection or a retry of it, refused as a rejected credential,
+/// ends that connection like a failed stream.
 /// Which of an upstream's failures are which is the failure type's to say,
 /// in its [`Classify`] impl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamFailure {
+    /// The key pair is rejected.
     Unauthenticated,
+    /// The key pair is rejected, or another connection on it holds the
+    /// slot: the upstream cannot say which. Handled as a rejection, except
+    /// that a connect refused so is retried before the park.
+    RejectedOrBusy,
+    /// Anything else: it may clear on its own.
     Transient,
+}
+
+impl StreamFailure {
+    /// Whether the failure is, or may be, a rejection of the key, which is
+    /// what the routes hear, and what parks a watched source.
+    fn rejects_key(self) -> bool {
+        matches!(self, Self::Unauthenticated | Self::RejectedOrBusy)
+    }
 }
 
 /// Why the hub has no connection, which says what ends the wait besides a
@@ -92,7 +107,9 @@ pub(super) enum StreamFailure {
 /// applied and succeeds.
 #[derive(Debug, Clone, Copy)]
 enum Disconnected {
-    /// Parked until the settings re-enable the provider.
+    /// Parked until the settings re-enable the provider; a key the
+    /// credential source gives meanwhile, or its clear, is judged where it
+    /// arrives, the park going on.
     Disabled,
     /// Parked until a watched credential source delivers its first value.
     MissingCredentials,
@@ -100,7 +117,10 @@ enum Disconnected {
     /// or can rotate no more.
     RejectedCredentials,
     /// Sleeping out a backoff until `until` before the next connect, after
-    /// a failure the routes heard as `cause`.
+    /// a failure the routes heard as `cause`; after a rejected key, only
+    /// until a watched credential source delivers a value, if it does first.
+    /// After any other failure a key given meanwhile, or its clear, is
+    /// judged where it arrives, the sleep going on.
     Reconnecting {
         until: Instant,
         cause: DisconnectCause,
@@ -130,27 +150,41 @@ impl Disconnected {
         }
     }
 
-    /// Resolves, with what the hub does next, once the wait in this state
-    /// is over: a credential park by what the watched credential source `rx`
-    /// does, a backoff by the clock. Pends where only a settings change ends
-    /// the wait. A rejected pair whose source can rotate no more is retried
-    /// like a static one; credentials that never came cannot come once their
-    /// sender is gone, so that park goes on.
-    async fn ended(self, rx: &mut CredentialsRx) -> Next {
+    /// Resolves once the wait in this state is over, with what the hub does
+    /// next: a credential park by what the watched credential source `rx`
+    /// does, a value it delivers ending the park as [`Next::KeyDelivered`],
+    /// a backoff by the clock, or, after a rejected key, by such a value if
+    /// it lands first, since it is what the refusal waits on. A rejected
+    /// pair whose source can rotate no more is retried like a static one;
+    /// credentials that never came cannot come once their sender is gone,
+    /// so that park goes on. Where a delivery does not end the wait (a
+    /// disable, any other backoff) it resolves with the value instead, for
+    /// the hub to judge before it waits again; a disable otherwise pends,
+    /// only a settings change ending it.
+    async fn ended(self, rx: &mut CredentialsRx) -> Waited {
         match self {
-            Self::Disabled => std::future::pending().await,
+            Self::Disabled => Waited::Given(rx.changed().await),
             Self::MissingCredentials => {
                 rx.changed().await;
-                Next::Reconnect
+                Waited::Over(Next::KeyDelivered)
             }
-            Self::RejectedCredentials => match rx.changed_or_gone().await {
-                Some(_) => Next::Reconnect,
-                None => Next::BackOff(DisconnectCause::Unauthenticated),
+            Self::RejectedCredentials => Waited::Over(match rx.changed_or_gone().await {
+                Some(_) => Next::KeyDelivered,
+                None => Next::BackOff {
+                    cause: DisconnectCause::Unauthenticated,
+                },
+            }),
+            Self::Reconnecting {
+                until,
+                cause: DisconnectCause::Unauthenticated,
+            } => tokio::select! {
+                () = tokio::time::sleep_until(until) => Waited::Over(Next::Reconnect),
+                _ = rx.changed() => Waited::Over(Next::KeyDelivered),
             },
-            Self::Reconnecting { until, .. } => {
-                tokio::time::sleep_until(until).await;
-                Next::Reconnect
-            }
+            Self::Reconnecting { until, .. } => tokio::select! {
+                () = tokio::time::sleep_until(until) => Waited::Over(Next::Reconnect),
+                given = rx.changed() => Waited::Given(given),
+            },
         }
     }
 
@@ -166,6 +200,15 @@ impl Disconnected {
             Self::RejectedCredentials | Self::Reconnecting { .. } => None,
         }
     }
+}
+
+/// What a wait in a [`Disconnected`] state came to.
+enum Waited {
+    /// The wait is over: what the hub does next.
+    Over(Next),
+    /// The credential source delivered this value, marked seen, during a
+    /// wait it does not end.
+    Given(Option<AlpacaCredentials>),
 }
 
 /// A provider's aggregate subscription set, as its upstream takes it. It
@@ -186,7 +229,8 @@ pub(super) trait SubscriptionSet: Clone + Send + Sync + 'static {
 /// does about it. A property of the failure type, so every upstream that
 /// fails the same way classifies the same way.
 pub(super) trait Classify {
-    /// Whether this failure is a rejected credential or transient.
+    /// Whether this failure is a rejected credential, one that may be a
+    /// rejected credential or a busy one, or transient.
     fn classify(&self) -> StreamFailure;
 }
 
@@ -289,9 +333,12 @@ pub(super) struct HubSources<S> {
     pub(super) settings: SettingsSource<S>,
     /// Where the credentials come from; none yet parks the hub.
     pub(super) credentials: CredentialsSource,
-    /// Where the hub records when the source gave it a key it had not
-    /// connected with, for the provider to report.
-    pub(super) provisioned: Provisioned,
+    /// Where the hub records whether a watched source's key stands
+    /// rejected, for the provider to report: accepted once the source gives
+    /// a key, new or the same one again, or a key it gave connects;
+    /// rejected once a connect, a subscribe or the stream refuses it, or
+    /// once the source has no key to give. Untracked for any other source.
+    pub(super) standing: KeyStanding,
     /// The backoff policy between failed connects.
     pub(super) reconnect: ReconnectPolicy,
 }
@@ -718,9 +765,21 @@ type SettingsRx<S> = Watched<Option<S>>;
 enum Next {
     /// Resolve the sources again and connect.
     Reconnect,
+    /// As [`Self::Reconnect`], after the credential source delivered a
+    /// value while the hub was parked waiting for one, backing off after a
+    /// rejected key, or connected, which the watch has already marked seen:
+    /// the next cycle judges it as a delivery, at its read or, finding the
+    /// provider disabled, before it parks.
+    KeyDelivered,
     /// Sleep out the current backoff, after a failure the routes heard as
-    /// this cause, then connect.
-    BackOff(DisconnectCause),
+    /// `cause`, then connect.
+    BackOff { cause: DisconnectCause },
+    /// Retry a connect refused as a rejected or busy key
+    /// ([`KeyRefused::Retry`]):
+    /// sleep out the current backoff, but no less than
+    /// [`REFUSED_CONNECT_RETRY_FLOOR`], then connect; a key delivered
+    /// meanwhile ends the sleep at once.
+    RetryRefusedKey,
     /// The provider and every handle are gone: exit.
     Exit,
 }
@@ -869,9 +928,10 @@ impl Ending {
                 failure,
                 chain,
             } => (
-                match failure {
-                    StreamFailure::Unauthenticated => DisconnectCause::Unauthenticated,
-                    StreamFailure::Transient => DisconnectCause::Error,
+                if failure.rejects_key() {
+                    DisconnectCause::Unauthenticated
+                } else {
+                    DisconnectCause::Error
                 },
                 point.reason(chain),
             ),
@@ -883,10 +943,270 @@ impl Ending {
     }
 }
 
-/// How many connects in a row refused as a rejected key from a watched
-/// source the hub retries after a backoff before it parks: a key another
-/// connection holds is refused the same way and clears once that closes.
+/// How many connects in a row refused as [`StreamFailure::RejectedOrBusy`]
+/// from a watched source the hub retries after a backoff before it parks:
+/// a key another connection holds is refused that way and clears once that
+/// closes. A connect refused as a clear rejection is not retried.
 const CONNECT_REFUSALS_BEFORE_PARK: u32 = 2;
+
+/// The shortest wait before a retry of a connect refused as a rejected or
+/// busy key ahead of the park, whatever the ladder picks: a key another connection
+/// holds is freed only once that connection's socket has closed, which
+/// takes time.
+const REFUSED_CONNECT_RETRY_FLOOR: Duration = Duration::from_secs(1);
+
+/// The hub's hold on its credentials across connect cycles: the key it
+/// connects with and the last one the source gave, by identity, never the
+/// secret; the connects in a row refused as a rejected or busy key, up to
+/// the park (see [`CONNECT_REFUSALS_BEFORE_PARK`]); and, for a watched
+/// source, the one judgement of whether its key stands rejected: the
+/// [`KeyStanding`] the provider reports and the source's [`Refusals`],
+/// written one after the other by [`Self::judge`], both before any route
+/// hears of the event, so the record holds a key's refusal only while the
+/// key, refused since it was last given or connected, stands rejected. Each transition makes the writes it implies
+/// and says what the hub does next where that is the key's to say.
+#[derive(Debug)]
+struct KeyCycle {
+    /// The identity of the key the current cycle connects with, when it is
+    /// one the source gave (not the environment's).
+    connecting_with: Option<KeyIdentity>,
+    /// The identity of the last key the source gave, kept across cycles
+    /// until the source is cleared, so a read can tell a new key from the
+    /// one already tried.
+    last_key: Option<KeyIdentity>,
+    /// The connects in a row refused as a rejected or busy key from a
+    /// watched source.
+    refusals: u32,
+    /// Whether the key stands rejected, as the provider reports it; only
+    /// written for a watched source.
+    standing: KeyStanding,
+    /// Where a watched source's owner reads each key refused; `None` for
+    /// any other source, whose key the hub does not judge, so the
+    /// provider's standing stays untracked.
+    watched: Option<Refusals>,
+}
+
+/// What the hub does about credentials refused as rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRefused {
+    /// A connect refused as a rejected or busy key within its retries:
+    /// retry it after the backoff,
+    /// no sooner than [`REFUSED_CONNECT_RETRY_FLOOR`], or at once with a new
+    /// key delivered meanwhile.
+    Retry,
+    /// Park until the credentials rotate.
+    Park,
+    /// Back off: the source can rotate no more.
+    BackOff,
+}
+
+/// What a connection's end made of the key, once [`KeyCycle::ended`] has
+/// made its writes: the only way to tell the routes of the end
+/// ([`Hub::broadcast_ended`]), so they cannot hear it first.
+#[must_use]
+#[derive(Debug)]
+struct EndedKey {
+    /// What to do about the key refused as rejected, if it was.
+    refused: Option<KeyRefused>,
+}
+
+impl EndedKey {
+    /// What to do about the refused key, the routes having heard the end.
+    fn into_refused(self) -> Option<KeyRefused> {
+        self.refused
+    }
+}
+
+impl KeyCycle {
+    /// A cycle that reports through `standing`, and judges the key only
+    /// for a watched source, whose refusals go to `watched`.
+    fn new(standing: KeyStanding, watched: Option<Refusals>) -> Self {
+        Self {
+            connecting_with: None,
+            last_key: None,
+            refusals: 0,
+            standing,
+            watched,
+        }
+    }
+
+    /// Judge the key the cycle connects with, when a watched source gave
+    /// it: a refused key stands rejected and its refusal is recorded, any
+    /// other stands accepted and its refusal is forgotten. The standing and
+    /// the record are two writes, one after the other, both made before any
+    /// route hears of the event. Nothing for
+    /// another source or the environment's key.
+    fn judge(&self, refused: bool) {
+        let (Some(watched), Some(identity)) = (&self.watched, self.connecting_with) else {
+            return;
+        };
+        if refused {
+            self.standing.set(CredentialStanding::Rejected);
+            watched.record(identity, super::runtime::wall_clock_ts());
+        } else {
+            self.standing.set(CredentialStanding::Accepted);
+            watched.forget(&identity);
+        }
+    }
+
+    /// Take `credentials` as the key this cycle connects with; `changed`
+    /// says whether the source delivered a value since the last read,
+    /// however the hub came to hear of it. A key delivered, the same one
+    /// again included, or a new key starts the refusals over, since a key
+    /// resent once its other connection has closed is no longer refused,
+    /// and a key the source gave so stands accepted, its refusal
+    /// forgotten, until it is refused again.
+    fn read(&mut self, credentials: &PresentCredentials, changed: bool) {
+        self.take(
+            match credentials {
+                PresentCredentials::Creds(key) => Some(KeyIdentity::of(key)),
+                PresentCredentials::Env => None,
+            },
+            changed,
+        );
+    }
+
+    /// The source gave `key`, or was cleared, while the hub waits on
+    /// something else (a disable, a backoff after a failure that did not
+    /// reject the key): judged where it arrives, as a read that saw the
+    /// delivery would, while the wait goes on. A key stands accepted and
+    /// its refusal is forgotten; a clear is [`Self::cleared`], so the key
+    /// stands rejected at once. The watch has marked the delivery seen, so
+    /// the next read takes the same key as no new delivery, and finding
+    /// the source still empty makes the same writes again, changing
+    /// nothing.
+    fn given_while_waiting(&mut self, key: Option<&AlpacaCredentials>) {
+        match key {
+            Some(key) => self.take(Some(KeyIdentity::of(key)), true),
+            None => self.cleared(),
+        }
+    }
+
+    /// Take the key named by `identity` (`None` for the environment's) as
+    /// the one this cycle connects with; `changed` as [`Self::read`] says.
+    fn take(&mut self, identity: Option<KeyIdentity>, changed: bool) {
+        self.connecting_with = identity;
+        let new_key = self
+            .connecting_with
+            .is_some_and(|key| self.last_key != Some(key));
+        if new_key {
+            self.last_key = self.connecting_with;
+        }
+        if changed || new_key {
+            self.refusals = 0;
+            self.judge(false);
+        }
+    }
+
+    /// The source holds no key, read so or cleared while connected or
+    /// while the hub waits: with no key to connect with the key stands
+    /// rejected, so health reads the provider unauthenticated unless it is
+    /// disabled; the refusals start over, and the next key the source
+    /// gives, the same one included, is a fresh provisioning.
+    /// No refusal is recorded: no key was refused.
+    fn cleared(&mut self) {
+        self.last_key = None;
+        self.refusals = 0;
+        if self.watched.is_some() {
+            self.standing.set(CredentialStanding::Rejected);
+        }
+    }
+
+    /// A connect succeeded: the refusals start over, and a key the source
+    /// gave stands accepted, its refusal forgotten, a key refused before
+    /// included, though no route may be left to hear the connect.
+    fn connected(&mut self) {
+        self.refusals = 0;
+        self.judge(false);
+    }
+
+    /// The key the cycle connects with was refused: it stands rejected, and
+    /// a watched source's owner reads the refusal, both written before the
+    /// routes hear of it, so a status read once health shows it finds it.
+    fn reject(&self) {
+        self.judge(true);
+    }
+
+    /// A session's subscribe was refused as a rejected key on a link whose
+    /// connect succeeded: the key is rejected ([`Self::reject`]) until a
+    /// connect succeeds or the source gives a key again. The link stays up
+    /// and the hub serves on, so the refusal does not count toward the
+    /// park. Written before the route hears the answer.
+    fn refused_on_link(&mut self) {
+        self.reject();
+    }
+
+    /// A connection, or the attempt at one, ended as `ending`, from a
+    /// source that `may_change`: make every write the end implies for the
+    /// key, which a reader of the standing must see before the routes hear
+    /// of the end, so a status read once health shows it finds it. A key
+    /// refused as rejected is handled as [`Self::refused`] says; a connect
+    /// that ended otherwise, failed for another reason or never answered,
+    /// breaks the run of refusals; a clear is [`Self::cleared`].
+    ///
+    /// The routes hear the end only through [`Hub::broadcast_ended`], which
+    /// takes the [`EndedKey`] this returns.
+    fn ended(&mut self, ending: &Ending, may_change: bool) -> EndedKey {
+        let refused = match ending {
+            Ending::Failed { point, failure, .. } if failure.rejects_key() => {
+                Some(self.refused(*point, *failure, may_change))
+            }
+            Ending::Failed {
+                point: FailurePoint::Connect,
+                ..
+            }
+            | Ending::Silent(UpstreamCall::Connect) => {
+                self.refusals = 0;
+                None
+            }
+            Ending::CredentialsCleared => {
+                self.cleared();
+                None
+            }
+            _ => None,
+        };
+        EndedKey { refused }
+    }
+
+    /// The key was refused as `failure`, a rejection or maybe one, at
+    /// `point`, from a source that `may_change`; say what to do about it. A
+    /// connect refused as [`StreamFailure::RejectedOrBusy`] is retried, the
+    /// first [`CONNECT_REFUSALS_BEFORE_PARK`] in a row, then parked on; a
+    /// connect refused as a clear rejection, and a refused re-subscribe or
+    /// stream, park at once; any of them backs off when the source can
+    /// rotate no more. A refused connect that backs off, or is a clear
+    /// rejection, breaks a run of retried ones. Every refusal, a retried
+    /// one included, rejects the key ([`Self::reject`]), since the routes
+    /// hear it as one.
+    fn refused(
+        &mut self,
+        point: FailurePoint,
+        failure: StreamFailure,
+        may_change: bool,
+    ) -> KeyRefused {
+        let connect = matches!(point, FailurePoint::Connect);
+        let refused = if !may_change {
+            if connect {
+                self.refusals = 0;
+            }
+            KeyRefused::BackOff
+        } else if connect && failure == StreamFailure::RejectedOrBusy {
+            self.refusals = self.refusals.saturating_add(1);
+            if self.refusals <= CONNECT_REFUSALS_BEFORE_PARK {
+                KeyRefused::Retry
+            } else {
+                KeyRefused::Park
+            }
+        } else {
+            if connect {
+                self.refusals = 0;
+            }
+            KeyRefused::Park
+        };
+        self.reject();
+        refused
+    }
+}
 
 /// The backoff between failures: it starts at the policy's initial wait,
 /// doubles after each failure up to its maximum, and starts over once a
@@ -964,20 +1284,9 @@ struct Hub<C: Connector> {
     routes_heard: Option<DisconnectCause>,
     /// The credentials watch of the current cycle, taken at its read.
     cred_rx: CredentialsRx,
-    /// The identity of the key the current cycle connects with, when it is
-    /// one the source gave (not the environment's), so a refusal can be
-    /// recorded against it. Never the key itself: the hub keeps no copy of a
-    /// secret past the connect.
-    connecting_with: Option<KeyIdentity>,
-    /// The identity of the last key the source gave, kept across cycles, so
-    /// a read can tell a new key from the one already tried.
-    last_key: Option<KeyIdentity>,
-    /// The connects in a row refused as a rejected key from a watched
-    /// source, up to the park (see [`CONNECT_REFUSALS_BEFORE_PARK`]);
-    /// started over by a connect that succeeds, a new key, and any key the
-    /// source delivers, the same one again included: a key resent once its
-    /// other connection has closed is no longer refused.
-    connect_refusals: u32,
+    /// The key the hub connects with and what has become of it. Never the
+    /// key itself: the hub keeps no copy of a secret past the connect.
+    keys: KeyCycle,
     /// The settings watch of the current cycle, taken at its read.
     settings_rx: SettingsRx<C::Settings>,
     /// What the routes that ended with their sinks full still owe them.
@@ -998,15 +1307,16 @@ async fn run_hub<C: Connector>(
 ) {
     let mut hub = Hub {
         ladder: Ladder::new(&sources.reconnect),
+        keys: KeyCycle::new(
+            sources.standing.clone(),
+            sources.credentials.refusals().cloned(),
+        ),
         connector,
         sources,
         cmd_rx,
         routes: HashMap::new(),
         routes_heard: None,
         cred_rx: Watched(None),
-        connecting_with: None,
-        last_key: None,
-        connect_refusals: 0,
         settings_rx: Watched(None),
         tails: Tails::new(),
         catch_up: catch_up_interval(),
@@ -1014,8 +1324,16 @@ async fn run_hub<C: Connector>(
     let mut next = Next::Reconnect;
     loop {
         next = match next {
-            Next::Reconnect => hub.cycle().await,
-            Next::BackOff(cause) => hub.back_off(cause).await,
+            Next::Reconnect => hub.cycle(false).await,
+            Next::KeyDelivered => hub.cycle(true).await,
+            Next::BackOff { cause } => hub.back_off(cause, Duration::ZERO).await,
+            Next::RetryRefusedKey => {
+                hub.back_off(
+                    DisconnectCause::Unauthenticated,
+                    REFUSED_CONNECT_RETRY_FLOOR,
+                )
+                .await
+            }
             Next::Exit => {
                 leave_tails(std::mem::take(&mut hub.tails));
                 return;
@@ -1027,55 +1345,44 @@ async fn run_hub<C: Connector>(
 impl<C: Connector> Hub<C> {
     /// One connect cycle: resolve the sources, connect, apply the aggregate
     /// subscription set and serve the stream until it ends, parking or
-    /// backing off as its end demands.
-    async fn cycle(&mut self) -> Next {
+    /// backing off as its end demands. `delivered` says the credential
+    /// source delivered a value the watch has already marked seen, while
+    /// the hub was parked, backing off or connected
+    /// ([`Next::KeyDelivered`]).
+    async fn cycle(&mut self, delivered: bool) -> Next {
         let settings = match self.sources.settings.read() {
             WatchRead::Value { value, rx } => {
                 self.settings_rx = rx;
                 value
             }
-            // Disabled: park until the settings watch delivers a value.
+            // Disabled: park until the settings watch delivers a value. A
+            // delivery already marked seen is judged now, as the read that
+            // would have seen it does, so the key it gave stands as given
+            // while the hub is disabled; the next cycle's read then finds
+            // nothing new. A delivery not yet marked seen is judged where
+            // the park hears it.
             WatchRead::Empty(rx) => {
                 self.settings_rx = rx;
+                if delivered {
+                    self.read_credentials(true);
+                }
                 return self.idle(Disconnected::Disabled).await;
             }
         };
-        // A key the source delivered while the last cycle backed off, the
-        // same one included, starts the connect retries over.
-        if self.cred_rx.take_change() {
-            self.connect_refusals = 0;
-        }
-        let (credentials, new_key) = match self.sources.credentials.read() {
-            WatchRead::Value { value, rx } => {
-                self.cred_rx = rx;
-                self.connecting_with = match &value {
-                    PresentCredentials::Creds(key) => Some(KeyIdentity::of(key)),
-                    PresentCredentials::Env => None,
-                };
-                let new_key = self
-                    .connecting_with
-                    .is_some_and(|key| self.last_key != Some(key));
-                if new_key {
-                    self.last_key = self.connecting_with;
-                    self.sources.provisioned.set(wall_clock_ts());
-                }
-                (value, new_key)
-            }
-            // No credentials yet: wait for provisioning instead of hammering
-            // bad auth, then resolve again.
-            WatchRead::Empty(rx) => {
-                self.cred_rx = rx;
-                return self.idle(Disconnected::MissingCredentials).await;
-            }
+        // Whether the source delivered a value since the last read, the same
+        // key included: while the hub parked waiting for one, or while it
+        // backed off or connected.
+        let changed = delivered | self.cred_rx.take_change();
+        // No credentials yet: wait for provisioning instead of hammering bad
+        // auth, then resolve again.
+        let Some(credentials) = self.read_credentials(changed) else {
+            return self.idle(Disconnected::MissingCredentials).await;
         };
 
-        if new_key {
-            self.connect_refusals = 0;
-        }
         let connect = self.connector.connect(&settings, credentials);
         let mut conn = match within(UpstreamCall::Connect, connect).await {
             Ok(upstream) => {
-                self.connect_refusals = 0;
+                self.keys.connected();
                 self.routes_heard = None;
                 tell_connected(&mut self.routes);
                 Connection::new(upstream, self.ladder.steady_after)
@@ -1100,14 +1407,35 @@ impl<C: Connector> Hub<C> {
         self.serve(conn).await
     }
 
+    /// Read the credential source, taking the watch the next change
+    /// arrives on, and judge its key as [`KeyCycle::read`] does with
+    /// `changed`, or as [`KeyCycle::cleared`] when it holds none, which is
+    /// `None`.
+    fn read_credentials(&mut self, changed: bool) -> Option<PresentCredentials> {
+        match self.sources.credentials.read() {
+            WatchRead::Value { value, rx } => {
+                self.cred_rx = rx;
+                self.keys.read(&value, changed);
+                Some(value)
+            }
+            WatchRead::Empty(rx) => {
+                self.cred_rx = rx;
+                self.keys.cleared();
+                None
+            }
+        }
+    }
+
     /// Reconcile the venue with the routes and apply the aggregate
     /// subscription set on `conn`. Applied, the hub settles (see
     /// [`Self::settle`]) and every route not yet acknowledged on this
-    /// connection is told it is active. Refused, every route not yet told
-    /// so is told its subscribe failed; a refusal as a rejected credential
-    /// is returned as the connection's ending, and any other leaves the
-    /// link up, `Ok`, for a later re-apply to retry. A call the server
-    /// never answers ends the connection too.
+    /// connection is told it is active. A refusal as a rejected credential
+    /// is returned as the connection's ending, its routes told their
+    /// subscribe failed only once the key is judged
+    /// ([`Self::broadcast_ended`]); any other refusal tells every route not
+    /// yet told so that its subscribe failed and leaves the link up, `Ok`,
+    /// for a later re-apply to retry. A call the server never answers ends
+    /// the connection too.
     async fn reapply(&mut self, conn: &mut Connection<C::Upstream>) -> Result<(), Ending> {
         reconcile::<C>(&mut self.routes, conn)
             .await
@@ -1120,18 +1448,14 @@ impl<C: Connector> Hub<C> {
             }
             Err(CallFailed::Silent(call)) => Err(Ending::Silent(call)),
             Err(CallFailed::Refused(err)) => {
-                let message = format!("re-subscribe failed: {}", error_chain(&err));
-                for route in self.routes.values_mut() {
-                    if let Some(failed) = route.heard.answer.refused(&message) {
-                        route.deliver(failed);
-                    }
-                }
-                if err.classify() == StreamFailure::Unauthenticated {
+                if err.classify().rejects_key() {
                     return Err(Ending::failed(FailurePoint::Resubscribe, &err));
                 }
+                let chain = error_chain(&err);
+                refuse_routes(&mut self.routes, &chain);
                 tracing::warn!(
                     provider = %C::PROVIDER_ID,
-                    error = %error_chain(&err),
+                    error = %chain,
                     "{}; retrying after a backoff",
                     FailurePoint::Resubscribe.log_message()
                 );
@@ -1213,6 +1537,7 @@ impl<C: Connector> Hub<C> {
                     match handle_route_command::<C>(
                         &mut self.routes,
                         &mut self.tails,
+                        &mut self.keys,
                         &mut conn,
                         cmd,
                     )
@@ -1264,13 +1589,13 @@ impl<C: Connector> Hub<C> {
     /// that follows it. A rejected credential from a watched source parks
     /// until the credentials rotate (retrying cannot help, provisioning
     /// can), and is recorded against its key, except a refused connect
-    /// within its retries (see [`Self::retries_refused_connect`]); any
-    /// other failure backs off (a static source cannot rotate, and anything
-    /// else may clear on its own), a silent server among them; every other
-    /// ending reconnects at once.
+    /// within its retries (see [`KeyCycle::refused`]); any other failure
+    /// backs off (a static source cannot rotate, and anything else may
+    /// clear on its own), a silent server among them; every other ending
+    /// reconnects at once, a rotation with its key taken as delivered.
     async fn end_connection(&mut self, upstream: Option<C::Upstream>, ending: Ending) -> Next {
         let (cause, reason) = ending.announcement();
-        let retried = self.retries_refused_connect(&ending);
+        let key = self.keys.ended(&ending, self.cred_rx.may_change());
         if let Ending::Failed {
             point,
             failure,
@@ -1289,18 +1614,7 @@ impl<C: Connector> Hub<C> {
         } else {
             tracing::info!(provider = %C::PROVIDER_ID, "{reason}; reconnecting");
         }
-        // Recorded before the routes hear of it, so a status read once health
-        // shows the refusal finds it, however long the close below takes.
-        if let Ending::Failed {
-            failure: StreamFailure::Unauthenticated,
-            ..
-        } = ending
-            && !retried
-            && let Some(identity) = self.connecting_with
-        {
-            self.sources.credentials.refused(identity);
-        }
-        self.broadcast_disconnected(cause, reason);
+        let refused = self.broadcast_ended(key, &ending, cause, reason);
         if let Some(upstream) = upstream {
             match ending {
                 // The stream has already failed, or the server has stopped
@@ -1313,36 +1627,15 @@ impl<C: Connector> Hub<C> {
                 _ => close::<C>(upstream).await,
             }
         }
-        match ending {
-            Ending::Failed {
-                failure: StreamFailure::Unauthenticated,
-                ..
-            } if !retried && self.cred_rx.may_change() => {
-                self.idle(Disconnected::RejectedCredentials).await
+        match (refused, ending) {
+            (Some(KeyRefused::Park), _) => self.idle(Disconnected::RejectedCredentials).await,
+            (Some(KeyRefused::Retry), _) => Next::RetryRefusedKey,
+            (Some(KeyRefused::BackOff), _) | (None, Ending::Failed { .. } | Ending::Silent(_)) => {
+                Next::BackOff { cause }
             }
-            Ending::Failed { .. } | Ending::Silent(_) => Next::BackOff(cause),
-            _ => Next::Reconnect,
+            (None, Ending::CredentialsRotated) => Next::KeyDelivered,
+            (None, _) => Next::Reconnect,
         }
-    }
-
-    /// Whether `ending` is a connect refused as a rejected key from a
-    /// watched source that the hub retries after a backoff rather than
-    /// parks on, counting it: the first [`CONNECT_REFUSALS_BEFORE_PARK`] in
-    /// a row are. A refused re-subscribe or stream is never retried.
-    fn retries_refused_connect(&mut self, ending: &Ending) -> bool {
-        let Ending::Failed {
-            point: FailurePoint::Connect,
-            failure: StreamFailure::Unauthenticated,
-            ..
-        } = ending
-        else {
-            return false;
-        };
-        if !self.cred_rx.may_change() {
-            return false;
-        }
-        self.connect_refusals = self.connect_refusals.saturating_add(1);
-        self.connect_refusals <= CONNECT_REFUSALS_BEFORE_PARK
     }
 
     /// Whether any sink, a live route's or an ended one's, is owed what it
@@ -1370,12 +1663,39 @@ impl<C: Connector> Hub<C> {
         }
     }
 
+    /// Tell every route a connection ended as `ending`, as
+    /// [`Self::broadcast_disconnected`] does, once [`KeyCycle::ended`] has
+    /// made the writes `key` stands for, so a status read once health shows
+    /// the end finds them, however long the close that follows takes. A
+    /// refused re-subscribe first tells every route not yet told so that its
+    /// subscribe failed. Returns what to do about a refused key.
+    fn broadcast_ended(
+        &mut self,
+        key: EndedKey,
+        ending: &Ending,
+        cause: DisconnectCause,
+        reason: String,
+    ) -> Option<KeyRefused> {
+        if let Ending::Failed {
+            point: FailurePoint::Resubscribe,
+            chain,
+            ..
+        } = ending
+        {
+            refuse_routes(&mut self.routes, chain);
+        }
+        self.broadcast_disconnected(cause, reason);
+        key.into_refused()
+    }
+
     /// Tell every route the provider disconnected with `cause`, for
     /// `reason`, then end what each route was told on the connection: a
     /// route told a state other than `Unknown` is told `Unknown`, in the
     /// pair's own control, so the end reaches every consumer that holds the
     /// last state per pair, whether or not it hears connection controls. The
-    /// next connection starts from a fresh [`RouteHeard`].
+    /// next connection starts from a fresh [`RouteHeard`]. A connection's
+    /// end is told through [`Self::broadcast_ended`]; this alone tells a
+    /// park entered with no connection left to end.
     fn broadcast_disconnected(&mut self, cause: DisconnectCause, reason: String) {
         self.routes_heard = Some(cause);
         broadcast(
@@ -1411,16 +1731,10 @@ impl<C: Connector> Hub<C> {
             let owed = self.owes();
             tokio::select! {
                 _ = self.catch_up.tick(), if owed => self.catch_up_all(),
-                next = why.ended(&mut self.cred_rx) => {
-                    if matches!(
-                        why,
-                        Disconnected::MissingCredentials | Disconnected::RejectedCredentials
-                    ) && next == Next::Reconnect
-                    {
-                        self.connect_refusals = 0;
-                    }
-                    return next;
-                }
+                waited = why.ended(&mut self.cred_rx) => match waited {
+                    Waited::Over(next) => return next,
+                    Waited::Given(key) => self.keys.given_while_waiting(key.as_ref()),
+                },
                 _ = self.settings_rx.changed() => return Next::Reconnect,
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -1437,11 +1751,15 @@ impl<C: Connector> Hub<C> {
     /// is no reason to try the server again sooner. A settings change is,
     /// being a reconfiguration rather than a retry: it ends the sleep and
     /// the next cycle connects with the new settings, or parks disabled.
+    /// After a rejected key a credentials delivery is too, being what the
+    /// refusal waits on; any other backoff sleeps through one.
     ///
     /// `cause` is how the routes heard the failure that led here, which a
-    /// subscribe meanwhile is refused as.
-    async fn back_off(&mut self, cause: DisconnectCause) -> Next {
-        let until = after(Instant::now(), self.ladder.delay());
+    /// subscribe meanwhile is refused as. The wait is never under
+    /// `at_least` ([`Next::RetryRefusedKey`]).
+    async fn back_off(&mut self, cause: DisconnectCause, at_least: Duration) -> Next {
+        let wait = self.ladder.delay().max(at_least);
+        let until = after(Instant::now(), wait);
         self.ladder.climb();
         self.idle(Disconnected::Reconnecting { until, cause }).await
     }
@@ -1533,9 +1851,10 @@ fn data_route_key(data: &ProviderData) -> (Instrument, EventKind) {
 /// it.
 fn subscribe_refused<C: Connector>(failure: &FailureOf<C>) -> SubscribeError {
     let message = format!("add_subscriptions: {}", error_chain(failure));
-    match failure.classify() {
-        StreamFailure::Unauthenticated => SubscribeError::Unauthenticated { message },
-        StreamFailure::Transient => SubscribeError::Provider { message },
+    if failure.classify().rejects_key() {
+        SubscribeError::Unauthenticated { message }
+    } else {
+        SubscribeError::Provider { message }
     }
 }
 
@@ -1672,6 +1991,7 @@ async fn add_set<C: Connector>(
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
     tails: &mut Tails,
+    keys: &mut KeyCycle,
     conn: &mut Connection<C::Upstream>,
     cmd: HubCommand,
 ) -> std::result::Result<(), UpstreamCall> {
@@ -1695,7 +2015,7 @@ async fn handle_route_command<C: Connector>(
             {
                 left_behind.end(tails);
             }
-            let (res, link) = match subscribe_route::<C>(routes, conn, &key).await {
+            let (res, link) = match subscribe_route::<C>(routes, keys, conn, &key).await {
                 Subscribed::Added => (Ok(()), Ok(())),
                 Subscribed::Refused(error) => (Err(error), Ok(())),
                 Subscribed::LinkDead { error, call } => (Err(error), Err(call)),
@@ -1755,15 +2075,14 @@ async fn handle_route_command<C: Connector>(
 /// owes. If the upstream refuses, the new route is dropped again, so a
 /// reconnect does not apply a subscription the server rejected, and the
 /// venue is reconciled again, so a pair the refused add may have applied
-/// leaves it before the refusal is answered.
-///
-/// # Errors
-///
-/// The subscribe's answer and the call the server never answered, the new
-/// route dropped: the link is dead, and the subscribe a fault of the
-/// provider, since a silent server is not one that said no.
+/// leaves it before the refusal is answered; a refusal as a rejected key
+/// is made of `keys` first (see [`KeyCycle::refused_on_link`]). A call the
+/// server never answers is [`Subscribed::LinkDead`], the new route
+/// dropped: the link is dead, and the subscribe a fault of the provider,
+/// since a silent server is not one that said no.
 async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
+    keys: &mut KeyCycle,
     conn: &mut Connection<C::Upstream>,
     key: &(Instrument, EventKind),
 ) -> Subscribed {
@@ -1785,6 +2104,9 @@ async fn subscribe_route<C: Connector>(
     routes.remove(key);
     match failed {
         CallFailed::Refused(failure) => {
+            if failure.classify().rejects_key() {
+                keys.refused_on_link();
+            }
             let error = subscribe_refused::<C>(&failure);
             match reconcile::<C>(routes, conn).await {
                 Ok(_) => Subscribed::Refused(error),
@@ -1867,6 +2189,18 @@ fn announce_routes(routes: &mut Routes) {
     }
 }
 
+/// The aggregate set's re-subscribe was refused with the error `chain`:
+/// every route not yet told so on this connection is told its subscribe
+/// failed.
+fn refuse_routes(routes: &mut Routes, chain: &str) {
+    let message = format!("re-subscribe failed: {chain}");
+    for route in routes.values_mut() {
+        if let Some(failed) = route.heard.answer.refused(&message) {
+            route.deliver(failed);
+        }
+    }
+}
+
 /// Walk a `std::error::Error` source chain to a single string, so a wrapped
 /// websocket or I/O cause lands in the control's reason and the log line
 /// rather than only the outer variant's text.
@@ -1897,7 +2231,7 @@ pub(super) mod tests {
 
     /// The fake connector's failure, carrying how it classifies.
     #[derive(Debug, Clone, Copy)]
-    struct Refused(StreamFailure);
+    pub(in crate::providers) struct Refused(pub(in crate::providers) StreamFailure);
 
     impl std::fmt::Display for Refused {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1915,7 +2249,7 @@ pub(super) mod tests {
 
     /// A subscription set that is just the pairs it holds.
     #[derive(Debug, Clone, Default)]
-    struct PairSet(BTreeSet<(Instrument, EventKind)>);
+    pub(in crate::providers) struct PairSet(BTreeSet<(Instrument, EventKind)>);
 
     impl SubscriptionSet for PairSet {
         fn empty() -> Self {
@@ -1950,7 +2284,7 @@ pub(super) mod tests {
     /// with `refuse_first_add` and every `add` with `refuse_add`, and yields
     /// `events` in order, then pends.
     #[derive(Default)]
-    struct FakeUpstream {
+    pub(in crate::providers) struct FakeUpstream {
         /// How many times `add` was called, readable after the upstream
         /// moves into the hub.
         adds: Arc<AtomicUsize>,
@@ -2000,7 +2334,7 @@ pub(super) mod tests {
 
     impl FakeUpstream {
         /// An upstream whose `next_events` pends forever.
-        fn idle() -> Self {
+        pub(in crate::providers) fn idle() -> Self {
             Self::default()
         }
 
@@ -2021,7 +2355,7 @@ pub(super) mod tests {
         }
 
         /// An idle upstream that refuses every `add` with `refused`.
-        fn refusing_adds(refused: Refused) -> Self {
+        pub(in crate::providers) fn refusing_adds(refused: Refused) -> Self {
             Self {
                 refuse_add: Some(refused),
                 ..Self::default()
@@ -2133,7 +2467,7 @@ pub(super) mod tests {
     }
 
     /// A connector that answers each connect from a script.
-    struct FakeConnector {
+    pub(in crate::providers) struct FakeConnector {
         connects: std::sync::Mutex<VecDeque<std::result::Result<FakeUpstream, Refused>>>,
         connect_count: Arc<AtomicUsize>,
         /// When the hub called `connect`, each time.
@@ -2148,7 +2482,9 @@ pub(super) mod tests {
 
     impl FakeConnector {
         /// Once the script runs out, `connect` pends forever.
-        fn scripted(connects: Vec<std::result::Result<FakeUpstream, Refused>>) -> Self {
+        pub(in crate::providers) fn scripted(
+            connects: Vec<std::result::Result<FakeUpstream, Refused>>,
+        ) -> Self {
             Self {
                 connects: std::sync::Mutex::new(connects.into()),
                 connect_count: Arc::default(),
@@ -2173,7 +2509,7 @@ pub(super) mod tests {
 
         /// How many times the hub has called `connect`, readable after the
         /// connector moves into the hub.
-        fn connect_count(&self) -> Arc<AtomicUsize> {
+        pub(in crate::providers) fn connect_count(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.connect_count)
         }
 
@@ -2190,7 +2526,7 @@ pub(super) mod tests {
         HubSources {
             settings: SettingsSource::Static(()),
             credentials: CredentialsSource::Env,
-            provisioned: Provisioned::default(),
+            standing: KeyStanding::default(),
             reconnect: ReconnectPolicy::default()
                 .with_initial(Duration::from_secs(1))
                 .with_max(Duration::from_secs(30))
@@ -2282,7 +2618,7 @@ pub(super) mod tests {
         SharedLiveHandle::new(cmd_tx, sink)
     }
 
-    fn test_credentials() -> AlpacaCredentials {
+    pub(in crate::providers) fn test_credentials() -> AlpacaCredentials {
         AlpacaCredentials {
             key_id: "test-key".to_string(),
             secret: datamancer_provider::Secret::new("test-secret".to_string()),
@@ -2690,8 +3026,8 @@ pub(super) mod tests {
     }
 
     /// A stream that refuses the watched key records that key, and when,
-    /// where the source's owner reads it; so does a refused connect, once
-    /// its retries have run out.
+    /// where the source's owner reads it; so does a refused connect, its
+    /// retries and the park that follows them included.
     #[tokio::test(start_paused = true)]
     async fn a_refused_watched_key_is_recorded_for_the_sources_owner() {
         for (mut script, parked_by) in [
@@ -2755,6 +3091,101 @@ pub(super) mod tests {
         );
     }
 
+    /// A re-subscribe refused as a rejected key is judged before the routes
+    /// hear the refusal (`SubscribeFailed`), so a session that reads it finds
+    /// the key already standing rejected. Captures the standing, and what the
+    /// route's sink holds, at the hub's own log line for the refusal, which
+    /// `end_connection` writes after `KeyCycle::ended` and before the routes
+    /// hear the end: the key must stand rejected there, and the route must
+    /// not have heard the refusal yet.
+    #[tokio::test(start_paused = true)]
+    async fn resubscribe_refusal_is_judged_before_the_routes_hear() {
+        use tracing_subscriber::layer::SubscriberExt;
+        // With one dispatcher alive, tracing judges a callsite by the
+        // dispatcher of the thread that first reaches it, so a hub test on
+        // another thread could silence the hub's log line for this one;
+        // a second, process-long dispatcher makes every callsite ask each.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        type AtLog = Arc<std::sync::Mutex<Option<(CredentialStanding, usize)>>>;
+        struct Probe {
+            at_log: AtLog,
+            standing: KeyStanding,
+            sink: mpsc::Sender<ProviderEvent>,
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                #[derive(Default)]
+                struct Msg(String);
+                impl tracing::field::Visit for Msg {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut msg = Msg::default();
+                event.record(&mut msg);
+                if msg.0 == FailurePoint::Resubscribe.log_message() {
+                    let queued = self.sink.max_capacity() - self.sink.capacity();
+                    *self.at_log.lock().unwrap() = Some((self.standing.get(), queued));
+                }
+            }
+        }
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let (_settings_tx, sources) = with_watched_settings(sources);
+        let standing = sources.standing.clone();
+        let held_open = FakeUpstream {
+            shut_down: ShutDown::Hangs,
+            ..FakeUpstream::refusing_adds(Refused(StreamFailure::Unauthenticated))
+        };
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(held_open)]);
+        let (sink, mut rx) = mpsc::channel(8);
+        let at_log = AtLog::default();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Probe {
+                at_log: at_log.clone(),
+                standing: standing.clone(),
+                sink: sink.clone(),
+            }));
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect("subscribes on the first connection");
+        control_kinds(&mut rx);
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let heard = control_kinds(&mut rx);
+        let (standing_at_log, queued_at_log) =
+            at_log.lock().unwrap().expect("the hub logged the refusal");
+        let failed_at = heard
+            .iter()
+            .position(|ev| matches!(ev, ProviderEvent::SubscribeFailed { .. }))
+            .expect("the route heard the refused re-subscribe");
+        assert!(
+            queued_at_log <= failed_at,
+            "the route heard SubscribeFailed (an unauthenticated re-subscribe) \
+             before the hub logged the refusal: {heard:?}"
+        );
+        assert_eq!(
+            standing_at_log,
+            CredentialStanding::Rejected,
+            "the key still stood {standing_at_log:?} as the routes were about \
+             to hear the refusal: {heard:?}"
+        );
+    }
+
     /// A failure that is no refusal of the key records nothing.
     #[tokio::test(start_paused = true)]
     async fn a_transient_failure_records_no_refusal() {
@@ -2775,6 +3206,215 @@ pub(super) mod tests {
         );
     }
 
+    /// A connect that succeeds with a watched key supersedes that key's
+    /// recorded refusal, a refused connect retried into it included, so the
+    /// source's owner no longer reads it refused; another key's refusal
+    /// stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_connects_after_a_refusal_is_no_longer_recorded_refused() {
+        let refusals = Refusals::new();
+        let other = KeyIdentity::of(&other_credentials());
+        refusals.record(other, Timestamp(1));
+        let (_creds_tx, sources) = reporting_credentials(&refusals);
+        let mut script = refused_connects(1);
+        script.push(Ok(FakeUpstream::idle()));
+        let connector = FakeConnector::scripted(script);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let key = KeyIdentity::of(&test_credentials());
+        assert!(
+            refusals.refused_at(&key).is_some(),
+            "the refusal is recorded"
+        );
+        tokio::time::sleep(retries_run_out()).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry connected");
+        assert_eq!(refusals.refused_at(&key), None, "the connect superseded it");
+        assert_eq!(refusals.refused_at(&other), Some(Timestamp(1)));
+    }
+
+    /// A parked key given again, the same key, whose connect then fails for
+    /// another reason: the resend stands it accepted and forgets its
+    /// refusal together, so health and `provider-status` agree though no
+    /// connect succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn same_key_resent_while_parked_standing_and_record_agree() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let standing = sources.standing.clone();
+        let mut script = refused_into_the_park();
+        script.push(Err(Refused(StreamFailure::Transient)));
+        let connector = FakeConnector::scripted(script);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        let key = KeyIdentity::of(&test_credentials());
+        assert_eq!(standing.get(), CredentialStanding::Rejected, "parked");
+        assert!(refusals.refused_at(&key).is_some(), "recorded");
+        let parked = connects.load(Ordering::SeqCst);
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert!(
+            connects.load(Ordering::SeqCst) > parked,
+            "the resend tried to connect"
+        );
+        assert_eq!(standing.get(), CredentialStanding::Accepted, "given again");
+        assert_eq!(
+            refusals.refused_at(&key),
+            None,
+            "the record forgets the refusal with the standing"
+        );
+    }
+
+    /// A parked key given again while the provider is disabled: per
+    /// `HubSources::standing` ("accepted once the source gives a key, new or
+    /// the same one again") and `Refusals` (the source giving a key, the
+    /// same one again included, supersedes its refusal), the resend stands
+    /// the key accepted and drops its refusal at once, though the hub stays
+    /// disabled.
+    #[tokio::test(start_paused = true)]
+    async fn same_key_resent_while_disabled_drops_its_refusal() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let (settings_tx, sources) = with_watched_settings(sources);
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(refused_into_the_park());
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        let key = KeyIdentity::of(&test_credentials());
+        assert_eq!(standing.get(), CredentialStanding::Rejected, "parked");
+        assert!(refusals.refused_at(&key).is_some(), "recorded");
+
+        settings_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert_eq!(standing.get(), CredentialStanding::Accepted, "given again");
+        assert_eq!(
+            refusals.refused_at(&key),
+            None,
+            "the record drops the refusal of a key given again"
+        );
+    }
+
+    /// A parked key given again in the same poll as a disable stands
+    /// accepted with its refusal dropped, as it does when the disable lands
+    /// first (`same_key_resent_while_disabled_drops_its_refusal`), whichever
+    /// the parked hub hears first: its `select!` picks a ready arm at
+    /// random, so the race is run several times.
+    #[tokio::test(start_paused = true)]
+    async fn same_key_resent_with_a_disable_drops_its_refusal() {
+        for round in 0..20 {
+            let refusals = Refusals::new();
+            let (creds_tx, sources) = reporting_credentials(&refusals);
+            let (settings_tx, sources) = with_watched_settings(sources);
+            let standing = sources.standing.clone();
+            let connector = FakeConnector::scripted(refused_into_the_park());
+            let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+            tokio::time::sleep(Duration::from_hours(1)).await;
+            let key = KeyIdentity::of(&test_credentials());
+            assert_eq!(standing.get(), CredentialStanding::Rejected, "parked");
+
+            creds_tx.send(Some(test_credentials())).unwrap();
+            settings_tx.send(None).unwrap();
+            tokio::time::sleep(Duration::from_mins(1)).await;
+            assert_eq!(
+                standing.get(),
+                CredentialStanding::Accepted,
+                "round {round}: given again"
+            );
+            assert_eq!(refusals.refused_at(&key), None, "round {round}: dropped");
+        }
+    }
+
+    /// Clearing the source while the hub is disabled stands the key
+    /// rejected at once, the source having no key to give, though the hub
+    /// stays disabled.
+    #[tokio::test(start_paused = true)]
+    async fn credentials_cleared_mid_wait_stand_rejected() {
+        // Disabled.
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let (settings_tx, sources) = with_watched_settings(sources);
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(standing.get(), CredentialStanding::Accepted, "connected");
+        settings_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        creds_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "disabled: the source has no key to give"
+        );
+    }
+
+    /// As `credentials_cleared_mid_wait_stand_rejected`, during a backoff
+    /// after a transient stream failure.
+    #[tokio::test(start_paused = true)]
+    async fn credentials_cleared_mid_backoff_stand_rejected() {
+        // Transient backoff (static_sources: 1 s initial).
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::failing_after(
+            Duration::from_millis(100),
+        ))]);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        creds_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "backing off: the source has no key to give"
+        );
+    }
+
+    /// A key refused on the link, given again during the backoff after the
+    /// link then fails for another reason: judged at once, accepted with
+    /// its refusal dropped, while the backoff still runs to its end.
+    #[tokio::test(start_paused = true)]
+    async fn same_key_resent_during_a_transient_backoff_is_judged_at_once() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let key = KeyIdentity::of(&test_credentials());
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(vec![
+            Ok(FakeUpstream {
+                refuse_add: Some(Refused(StreamFailure::Unauthenticated)),
+                fails_after: Some(Duration::from_millis(100)),
+                ..FakeUpstream::default()
+            }),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let connects = connector.connect_count();
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let (sink, _rx) = mpsc::channel(8);
+        let err = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect_err("the subscribe is refused");
+        assert!(matches!(err, SubscribeError::Unauthenticated { .. }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "backing off");
+        assert_eq!(standing.get(), CredentialStanding::Rejected, "refused");
+        assert!(refusals.refused_at(&key).is_some(), "recorded");
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(standing.get(), CredentialStanding::Accepted, "given again");
+        assert_eq!(refusals.refused_at(&key), None, "its refusal dropped");
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "still backing off");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the backoff ran out");
+        assert_eq!(standing.get(), CredentialStanding::Accepted, "connected");
+    }
+
     /// A key other than [`test_credentials`].
     fn other_credentials() -> AlpacaCredentials {
         AlpacaCredentials {
@@ -2783,10 +3423,11 @@ pub(super) mod tests {
         }
     }
 
-    /// `n` connects refused as a rejected credential.
+    /// `n` connects refused as a rejected or busy credential, the refusal
+    /// the hub retries before it parks.
     fn refused_connects(n: u32) -> Vec<std::result::Result<FakeUpstream, Refused>> {
         (0..n)
-            .map(|_| Err(Refused(StreamFailure::Unauthenticated)))
+            .map(|_| Err(Refused(StreamFailure::RejectedOrBusy)))
             .collect()
     }
 
@@ -2816,15 +3457,17 @@ pub(super) mod tests {
         last_retry_at() + Duration::from_secs(1)
     }
 
-    /// A connect refused as a rejected credential from a watched source is
-    /// retried after a backoff, twice, before the hub parks: the routes hear
-    /// each refusal and a subscribe meanwhile is told the hub retries. The
-    /// refusal is recorded only at the park, and a rotation then connects
-    /// again.
+    /// A connect refused as a rejected or busy credential from a watched
+    /// source is retried after a backoff, [`CONNECT_REFUSALS_BEFORE_PARK`]
+    /// times, before the hub parks: the routes hear each refusal and a
+    /// subscribe meanwhile is told the hub retries. The first refusal
+    /// already rejects the key and is recorded for the source's owner, and a
+    /// rotation after the park connects again.
     #[tokio::test(start_paused = true)]
     async fn a_refused_connect_backs_off_twice_then_parks() {
         let refusals = Refusals::new();
         let (creds_tx, sources) = reporting_credentials(&refusals);
+        let standing = sources.standing.clone();
         let mut script = refused_into_the_park();
         script.push(Ok(FakeUpstream::idle()));
         let connector = FakeConnector::scripted(script);
@@ -2838,6 +3481,14 @@ pub(super) mod tests {
 
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(connects.load(Ordering::SeqCst), 1);
+        let first = refusals
+            .refused_at(&key)
+            .expect("the first refusal is recorded, ahead of its retries");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "the first refusal rejects the key"
+        );
         let refused = subscribe().await;
         assert!(
             matches!(
@@ -2850,9 +3501,10 @@ pub(super) mod tests {
         tokio::time::sleep(Duration::from_millis(last_retry_at_ms() - 20)).await;
         assert_eq!(connects.load(Ordering::SeqCst), 2, "the first retry");
         assert!(
-            refusals.refused_at(&key).is_none(),
-            "a refusal that is retried is not recorded"
+            refusals.refused_at(&key).is_some_and(|at| at >= first),
+            "the retried refusal is recorded too"
         );
+        assert_eq!(standing.get(), CredentialStanding::Rejected);
 
         tokio::time::sleep(Duration::from_hours(1)).await;
         assert_eq!(
@@ -2862,7 +3514,7 @@ pub(super) mod tests {
         );
         assert!(
             refusals.refused_at(&key).is_some(),
-            "the park records the refusal"
+            "the refusal stays recorded at the park"
         );
         let refused = subscribe().await;
         assert!(
@@ -2882,8 +3534,52 @@ pub(super) mod tests {
         );
     }
 
+    /// A connect refused as a clear rejection of a watched key parks at
+    /// once, with no retry, and records the refusal; a rotation then
+    /// connects again.
+    #[tokio::test(start_paused = true)]
+    async fn a_clearly_rejected_connect_parks_without_retrying() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::Unauthenticated)),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let connects = connector.connect_count();
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "parked, not retried");
+        assert!(
+            refusals
+                .refused_at(&KeyIdentity::of(&test_credentials()))
+                .is_some(),
+            "the park records the refusal"
+        );
+        let (sink, _rx) = mpsc::channel(8);
+        let refused = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(SubscribeError::Unauthenticated { ref message, .. })
+                    if message == "waiting for new credentials after auth rejection"
+            ),
+            "{refused:?}"
+        );
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "a rotation connects again"
+        );
+    }
+
     /// A new key starts the retries of a refused connect over: the old key
     /// refused and retried once, then another key refused, retried
+    /// [`CONNECT_REFUSALS_BEFORE_PARK`] times, and parked. Each key's
+    /// refusal is recorded against that key.
     #[tokio::test(start_paused = true)]
     async fn a_new_key_starts_the_connect_retries_over() {
         let refusals = Refusals::new();
@@ -2905,14 +3601,38 @@ pub(super) mod tests {
             refusals
                 .refused_at(&KeyIdentity::of(&other_credentials()))
                 .is_some(),
-            "the new key's park records it"
+            "the new key's refusals are recorded"
         );
         assert!(
             refusals
                 .refused_at(&KeyIdentity::of(&test_credentials()))
-                .is_none(),
-            "the old key never reached a park"
+                .is_some(),
+            "the old key's refusals are recorded, though it never reached a park"
         );
+    }
+
+    /// Under the default policy, whose ladder starts under a second, each
+    /// retry of a connect refused as a rejected or busy key waits at least a
+    /// second,
+    /// time for a socket another connection holds the key on to close.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connect_waits_at_least_a_second_before_each_retry() {
+        let (_creds_tx, sources) = watched_credentials();
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default(),
+            ..sources
+        };
+        let connector = FakeConnector::scripted(refused_into_the_park());
+        let times = connector.connect_times();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+
+        let times = times.lock().expect("connect times poisoned").clone();
+        assert_eq!(times.len(), refused_into_the_park().len(), "{times:?}");
+        for pair in times.windows(2) {
+            let wait = pair[1] - pair[0];
+            assert!(wait >= Duration::from_secs(1), "a retry after {wait:?}");
+        }
     }
 
     /// A connect that fails for any other reason waits its ladder's rung,
@@ -2934,39 +3654,139 @@ pub(super) mod tests {
         assert!(times[1] - times[0] <= Duration::from_millis(500));
     }
 
-    /// A key the source gives where it had none is provisioned, before any
-    /// session asks for anything.
+    /// A key refused on the link (a session's subscribe refused
+    /// as a rejected credential) and then given again, the same key, while
+    /// the hub is connected: per `HubSources::standing` ("accepted once the
+    /// source gives a key, new or the same one again") and `KeyCycle::read`
+    /// ("`changed` says whether the source delivered a value since the last
+    /// read, however the hub came to hear of it") the resend accepts it and
+    /// forgets its refusal. The connect that follows never answers, so no
+    /// connect accepts it either.
     #[tokio::test(start_paused = true)]
-    async fn a_new_key_provisions_the_provider() {
+    async fn same_key_given_again_while_connected_after_refused_on_link_is_accepted() {
+        let refusals = Refusals::new();
+        let (creds_tx, sources) = reporting_credentials(&refusals);
+        let key = KeyIdentity::of(&test_credentials());
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::refusing_adds(Refused(
+            StreamFailure::Unauthenticated,
+        )))]);
+        let connects = connector.connect_count();
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let (sink, _rx) = mpsc::channel(8);
+        let err = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect_err("the subscribe is refused");
+        assert!(matches!(err, SubscribeError::Unauthenticated { .. }));
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "refused on the link"
+        );
+        assert!(refusals.refused_at(&key).is_some(), "recorded");
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the resend reconnects");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the same key given again while connected still reads rejected"
+        );
+        assert_eq!(
+            refusals.refused_at(&key),
+            None,
+            "the same key given again still reads refused"
+        );
+    }
+
+    /// A new key provisioned while the hub sleeps out the backoff before a
+    /// retry of a refused connect is a new key: the provider reports it
+    /// accepted at once, not once the backoff ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_key_during_a_retry_backoff_is_accepted() {
+        let (creds_tx, sources) = watched_credentials();
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::from_secs(20))
+                .with_max(Duration::from_secs(30))
+                .with_jitter(false),
+            ..sources
+        };
+        let standing = sources.standing.clone();
+        let mut script = refused_connects(1);
+        script.push(Ok(FakeUpstream::idle()));
+        let connector = FakeConnector::scripted(script);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "the first connect refused"
+        );
+
+        creds_tx.send(Some(other_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "a new key held for 5 s still reads rejected (connects so far: {})",
+            connects.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A source with no key stands rejected; a key it gives where it had
+    /// none no longer does, before any session asks for anything.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_key_does_not_stand_rejected() {
         let (creds_tx, keys) = watch::channel(None);
         let sources = HubSources {
             credentials: CredentialsSource::watch(keys),
             ..static_sources()
         };
-        let provisioned = sources.provisioned.clone();
+        let standing = sources.standing.clone();
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Untracked,
+            "the hub has not run"
+        );
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
         let (_hub, _cmd_tx) = spawn_hub(connector, sources);
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(provisioned.at(), None, "no key yet");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "no key to connect with"
+        );
 
         creds_tx.send(Some(test_credentials())).unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(provisioned.at().is_some(), "the first key is provisioned");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the first key"
+        );
     }
 
-    /// A rotation to the key already connected with reconnects, but
-    /// provisions nothing: a rejection of that key still stands.
+    /// A rotation to the key already connected with reconnects, and a
+    /// refusal of that connect, though retried, stands rejected.
     #[tokio::test(start_paused = true)]
-    async fn a_rotation_to_the_same_key_provisions_nothing() {
+    async fn a_rotation_to_the_same_key_refused_stands_rejected() {
         let (creds_tx, sources) = watched_credentials();
-        let provisioned = sources.provisioned.clone();
-        let connector =
-            FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(FakeUpstream::idle())]);
+        let standing = sources.standing.clone();
+        let mut script = vec![Ok(FakeUpstream::idle())];
+        script.extend(refused_connects(1));
+        let connector = FakeConnector::scripted(script);
         let connects = connector.connect_count();
         let (_hub, _cmd_tx) = spawn_hub(connector, sources);
         tokio::time::sleep(Duration::from_millis(10)).await;
-        let first = provisioned.at();
-        assert!(first.is_some(), "the first key is provisioned");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the key connected"
+        );
 
         creds_tx.send(Some(test_credentials())).unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2975,7 +3795,107 @@ pub(super) mod tests {
             2,
             "the rotation reconnects"
         );
-        assert_eq!(provisioned.at(), first, "the same key provisions nothing");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "the refusal stands"
+        );
+    }
+
+    /// A connect that succeeds with a key the source gave clears its
+    /// rejection, the key refused before included, whether or not any
+    /// route hears the connect.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_that_succeeds_clears_the_rejection() {
+        let (_creds_tx, sources) = watched_credentials();
+        let standing = sources.standing.clone();
+        let mut script = refused_connects(1);
+        script.push(Ok(FakeUpstream::idle()));
+        let connector = FakeConnector::scripted(script);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "the first connect refused"
+        );
+
+        tokio::time::sleep(retries_run_out()).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry connected");
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the connect cleared it"
+        );
+    }
+
+    /// Credentials cleared and then given again, the same key, no longer
+    /// stand rejected: a source emptied and filled again is a new
+    /// provisioning, so a rejection of that key recorded before it no
+    /// longer stands. The clear itself leaves no key, which stands
+    /// rejected.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_key_given_again_after_a_clear_does_not_stand_rejected() {
+        let (creds_tx, sources) = watched_credentials();
+        let standing = sources.standing.clone();
+        let connector = FakeConnector::scripted(refused_into_the_park());
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        let parked = connects.load(Ordering::SeqCst);
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "parked on the refusal"
+        );
+
+        creds_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "no key after the clear"
+        );
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            parked + 1,
+            "the key given again connects"
+        );
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the key given again is not rejected"
+        );
+    }
+
+    /// The same key given again while the hub is parked on its refusal no
+    /// longer stands rejected: once its other connection has closed, the
+    /// key it held is no longer refused.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_key_given_again_while_parked_does_not_stand_rejected() {
+        let (creds_tx, sources) = watched_credentials();
+        let standing = sources.standing.clone();
+        let mut script = refused_into_the_park();
+        script.push(Ok(FakeUpstream::idle()));
+        let connector = FakeConnector::scripted(script);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "parked on the refusal"
+        );
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the key given again"
+        );
     }
 
     /// A key the source delivers again, the same one, starts the retries of
@@ -3736,8 +4656,9 @@ pub(super) mod tests {
         assert_eq!(connects.load(Ordering::SeqCst), 1, "provisioned: connects");
     }
 
-    /// A rotation that lands during a backoff does not cut the sleep short:
-    /// the next connect comes when the backoff is over.
+    /// A rotation that lands during a backoff after a transient failure
+    /// does not cut the sleep short: the next connect comes when the backoff
+    /// is over.
     #[tokio::test(start_paused = true)]
     async fn a_rotation_during_a_backoff_does_not_end_it() {
         let (creds_tx, sources) = watched_credentials();
@@ -3961,8 +4882,12 @@ pub(super) mod tests {
     /// whatever the failure's class: a refused release is no rejection of
     /// the key.
     #[test]
-    fn a_refused_unsubscribe_is_a_refusal_of_either_class() {
-        for class in [StreamFailure::Transient, StreamFailure::Unauthenticated] {
+    fn a_refused_unsubscribe_is_one_notice_of_any_class() {
+        for class in [
+            StreamFailure::Transient,
+            StreamFailure::RejectedOrBusy,
+            StreamFailure::Unauthenticated,
+        ] {
             let refused = close_refused::<FakeConnector>(&Refused(class));
             assert!(
                 matches!(
@@ -4712,6 +5637,7 @@ pub(super) mod tests {
         cmd_rx: mpsc::Receiver<HubCommand>,
         routes: Routes,
         tails: Tails,
+        keys: KeyCycle,
         conn: Connection<FakeUpstream>,
     }
 
@@ -4723,6 +5649,7 @@ pub(super) mod tests {
                 cmd_rx,
                 routes: HashMap::new(),
                 tails: Tails::new(),
+                keys: KeyCycle::new(KeyStanding::default(), None),
                 conn: Connection::new(FakeUpstream::idle(), Duration::from_secs(30)),
             }
         }
@@ -4738,6 +5665,7 @@ pub(super) mod tests {
             handle_route_command::<FakeConnector>(
                 &mut self.routes,
                 &mut self.tails,
+                &mut self.keys,
                 &mut self.conn,
                 cmd,
             )
@@ -4933,6 +5861,53 @@ pub(super) mod tests {
                 if message.starts_with("add_subscriptions:")),
             "{res:?}"
         );
+    }
+
+    /// A subscribe refused as a rejected key on a connected link rejects
+    /// the key and records its refusal, both written before the session
+    /// hears the refusal; any other refusal leaves the key as it was.
+    #[tokio::test]
+    async fn a_subscribe_refused_as_a_rejected_key_rejects_the_key() {
+        for (failure, standing_after, recorded) in [
+            (
+                StreamFailure::Unauthenticated,
+                CredentialStanding::Rejected,
+                true,
+            ),
+            (
+                StreamFailure::Transient,
+                CredentialStanding::Accepted,
+                false,
+            ),
+        ] {
+            let mut hub = FakeHub::new();
+            let standing = KeyStanding::default();
+            let refusals = Refusals::new();
+            hub.keys = KeyCycle::new(standing.clone(), Some(refusals.clone()));
+            hub.keys
+                .read(&PresentCredentials::Creds(test_credentials()), true);
+            hub.keys.connected();
+            assert_eq!(
+                standing.get(),
+                CredentialStanding::Accepted,
+                "connected with a key the source gave"
+            );
+            hub.conn.upstream.refuse_add = Some(Refused(failure));
+            let (handle, _rx) = hub.handle();
+            let (res, ()) = tokio::join!(
+                async {
+                    let res = handle.subscribe(parsed("AAPL"), StreamedKind::Trades).await;
+                    let key = KeyIdentity::of(&test_credentials());
+                    (
+                        res.is_err(),
+                        standing.get(),
+                        refusals.refused_at(&key).is_some(),
+                    )
+                },
+                hub.serve_one()
+            );
+            assert_eq!(res, (true, standing_after, recorded), "{failure:?}");
+        }
     }
 
     /// Any other refusal stays a provider error.
@@ -6061,6 +7036,81 @@ pub(super) mod tests {
             matches!(answer, Err(SubscribeError::UnsupportedEventKind)),
             "answered {answer:?}, the sink told {:?}",
             by_time(told)
+        );
+    }
+
+    /// Refusals with a transient connect failure between each are not in a
+    /// row (see [`CONNECT_REFUSALS_BEFORE_PARK`]): each failure starts the
+    /// count over, so the third refusal is retried, not parked on, and the
+    /// connect after it succeeds. Each refusal is still recorded, until that
+    /// connect supersedes it.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_not_in_a_row_do_not_park() {
+        let refusals = Refusals::new();
+        let (_creds_tx, sources) = reporting_credentials(&refusals);
+        let script = vec![
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Err(Refused(StreamFailure::Transient)),
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Err(Refused(StreamFailure::Transient)),
+            Err(Refused(StreamFailure::RejectedOrBusy)),
+            Ok(FakeUpstream::idle()),
+        ];
+        let connector = FakeConnector::scripted(script);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        let key = KeyIdentity::of(&test_credentials());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            refusals.refused_at(&key).is_some(),
+            "every refusal is recorded, whether or not it parks"
+        );
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(refusals.refused_at(&key), None, "the connect superseded it");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            6,
+            "parked on the third refusal though none came two in a row"
+        );
+    }
+
+    /// A source cleared while connected stands rejected by the time the
+    /// routes hear the clear, however long the close that follows takes:
+    /// with no key, health reads the provider unauthenticated.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleared_source_stands_rejected_once_the_routes_hear_it() {
+        let (creds_tx, sources) = watched_credentials();
+        let standing = sources.standing.clone();
+        let first = FakeUpstream {
+            shut_down: ShutDown::Hangs,
+            ..FakeUpstream::idle()
+        };
+        let connector = FakeConnector::scripted(vec![Ok(first)]);
+        let (_hub, cmd_tx) = spawn_hub(connector, sources);
+        let (sink, mut rx) = mpsc::channel(8);
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect("subscribes");
+        control_kinds(&mut rx);
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Accepted,
+            "the key connected"
+        );
+
+        creds_tx.send(None).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            disconnect_causes(&mut rx),
+            [DisconnectCause::Unauthenticated],
+            "the routes heard the clear"
+        );
+        assert_eq!(
+            standing.get(),
+            CredentialStanding::Rejected,
+            "the source has no key and the routes heard it"
         );
     }
 }
