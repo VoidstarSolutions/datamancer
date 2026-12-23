@@ -944,6 +944,196 @@ async fn three_failed_rounds_disconnect_every_handle_once() {
     assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
+/// With the network gone, a round ends at its first unanswered fetch: a
+/// long watch list is reported down after three short rounds, each one
+/// request held to the client's limit, not after three rounds of a request
+/// per symbol.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_yahoo_disconnects_in_three_rounds_however_long_the_list() {
+    let interval = 10 * SECOND;
+    let watched: Vec<Instrument> = (0..20)
+        .map(|n| Instrument::new(PROVIDER_ID, format!("S{n:02}")).unwrap())
+        .collect();
+    let mut answers: Vec<_> = watched
+        .iter()
+        .map(|instrument| {
+            let body = answered_for(closed(AAPL), instrument.symbol());
+            (Duration::ZERO, 200, body)
+        })
+        .collect();
+    answers.push((Duration::from_hours(1), 200, AAPL.into()));
+    let mut script = serve_slow_script_until_hang_up(answers).await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &watched).await;
+
+    let first_silent = t0 + interval;
+    let mut polls = Vec::new();
+    for round in 0..3 {
+        held_from(&script, first_silent + round * TIMEOUT).await;
+        tokio::time::advance(TIMEOUT).await;
+        polls.push(served_as(&mut script, "a poll the client gave up on").await);
+    }
+    let mut told = vec![Vec::new(); sessions.len()];
+    in_real_time("every handle told the provider is down", || {
+        for ((_, rx), events) in sessions.iter_mut().zip(&mut told) {
+            events.extend(drain(rx));
+        }
+        let down = told.iter().filter(|e| !disconnects(e).is_empty()).count();
+        if down == told.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{down} of {} told after {} polls",
+                told.len(),
+                polls.len()
+            ))
+        }
+    })
+    .await;
+    for events in &told {
+        assert_eq!(disconnects(events), [DisconnectCause::Error], "{events:?}");
+    }
+    assert!(
+        Instant::now() - first_silent <= 3 * (TIMEOUT + interval) + SECOND,
+        "down {:?} after the first silent poll",
+        Instant::now() - first_silent
+    );
+    assert!(
+        script.served.try_recv().is_err(),
+        "a fourth poll was given up on before the disconnect"
+    );
+    let asked: Vec<_> = polls.iter().map(|poll| poll.asked).collect();
+    assert_eq!(
+        asked,
+        [0, 1, 2].map(|round| first_silent + round * TIMEOUT),
+        "one poll a round"
+    );
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// The network going away partway through a round Yahoo has answered ends
+/// that round at its second silent fetch in a row, so a long watch list is
+/// reported down after three short rounds more, not after a request per
+/// symbol still left in the round.
+#[tokio::test(start_paused = true)]
+async fn an_outage_partway_through_a_round_ends_it_at_two_silent_fetches() {
+    let interval = 10 * SECOND;
+    let watched: Vec<Instrument> = (0..20)
+        .map(|n| Instrument::new(PROVIDER_ID, format!("S{n:02}")).unwrap())
+        .collect();
+    let mut answers: Vec<_> = watched
+        .iter()
+        .map(|instrument| {
+            let body = answered_for(closed(AAPL), instrument.symbol());
+            (Duration::ZERO, 200, body)
+        })
+        .collect();
+    answers.push((Duration::ZERO, 200, answered_for(closed(AAPL), "S00")));
+    answers.push((Duration::from_hours(1), 200, AAPL.into()));
+    let mut script = serve_slow_script_until_hang_up(answers).await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &watched).await;
+
+    let round = t0 + interval;
+    assert_eq!(asked(&request_at(&mut script, round).await), "S00");
+    let first_silent = round + interval / 20;
+    for poll in 0..5 {
+        held_from(&script, first_silent + poll * TIMEOUT).await;
+        tokio::time::advance(TIMEOUT).await;
+        served_as(&mut script, "a poll the client gave up on").await;
+    }
+    let mut told = vec![Vec::new(); sessions.len()];
+    in_real_time("every handle told the provider is down", || {
+        for ((_, rx), events) in sessions.iter_mut().zip(&mut told) {
+            events.extend(drain(rx));
+        }
+        let down = told.iter().filter(|e| !disconnects(e).is_empty()).count();
+        if down == told.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{down} of {} told after five silent polls",
+                told.len()
+            ))
+        }
+    })
+    .await;
+    for events in &told {
+        assert_eq!(disconnects(events), [DisconnectCause::Error], "{events:?}");
+    }
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// A silent fetch in a round Yahoo has answered is that symbol's failure
+/// alone: the round goes on to the symbols after it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_fetch_after_an_answer_does_not_end_the_round() {
+    let interval = 12 * SECOND;
+    let mut script = serve_slow_script_until_hang_up(vec![
+        (Duration::ZERO, 200, closed(AAPL)),
+        (Duration::ZERO, 200, closed(BTC)),
+        (Duration::ZERO, 200, closed(SPY)),
+        (Duration::ZERO, 200, closed(AAPL)),
+        (Duration::from_hours(1), 200, closed(BTC)),
+        (Duration::ZERO, 200, closed(SPY)),
+        (Duration::ZERO, 200, closed(AAPL)),
+    ])
+    .await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &[aapl(), btc(), spy()]).await;
+
+    let spacing = interval / 3;
+    let round = t0 + interval;
+    assert_eq!(asked(&request_at(&mut script, round).await), "AAPL");
+    held_from(&script, round + spacing).await;
+    tokio::time::advance(TIMEOUT).await;
+    served_as(&mut script, "BTC-USD's poll, given up on").await;
+    let after_btc = round + spacing + TIMEOUT;
+    assert_eq!(
+        asked(&request_at(&mut script, after_btc).await),
+        "SPY",
+        "the round asks the symbol after the silent one"
+    );
+    // SPY ended the first round; the next, overdue, starts at once.
+    assert_eq!(
+        asked(&request_at(&mut script, after_btc + MIN_REQUEST_GAP).await),
+        "AAPL"
+    );
+    let told: Vec<_> = sessions.iter_mut().map(|(_, rx)| drain(rx)).collect();
+    assert!(told.iter().all(|e| disconnects(e).is_empty()), "{told:?}");
+    let failed: Vec<_> = told.iter().map(|e| subscribe_failures(e).len()).collect();
+    assert_eq!(failed, [0, 1, 0], "only BTC-USD failed: {told:?}");
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// A live handle on `provider` for each of `instruments`, each subscribed
+/// in turn with its subscribe's request served, and its events drained.
+async fn one_session_each(
+    provider: &YahooProvider,
+    script: &mut Script,
+    instruments: &[Instrument],
+) -> Vec<Session> {
+    let mut sessions = Vec::new();
+    for instrument in instruments {
+        let (handle, mut rx) = live(provider, 64).await;
+        handle.subscribe(instrument.clone(), DAILY).await.unwrap();
+        served(script).await;
+        next_turn().await;
+        drain(&mut rx);
+        sessions.push((handle, rx));
+    }
+    sessions
+}
+
 /// After an outage, the answer that brings the provider back tells every
 /// handle with a route that it is connected and then that each of its pairs
 /// is active again, before any other pair is asked: a session whose pair the

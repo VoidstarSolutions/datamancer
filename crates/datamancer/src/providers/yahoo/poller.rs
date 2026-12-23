@@ -498,6 +498,22 @@ struct Tally {
     /// The rate limit that ended the round early, if one did.
     limit: Option<Limit>,
     last_error: Option<String>,
+    /// The fetches Yahoo gave no answer to since the last it answered.
+    silent_in_a_row: u8,
+}
+
+impl Tally {
+    /// Count a fetch's outcome, answering whether it was silent and ends the
+    /// round: the first while nothing in it was `answered`, the second in a
+    /// row otherwise.
+    fn ends_round(&mut self, silent: bool, answered: bool) -> bool {
+        self.silent_in_a_row = if silent {
+            self.silent_in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        silent && (!answered || self.silent_in_a_row >= 2)
+    }
 }
 
 /// How a rate limit ended a round.
@@ -791,6 +807,13 @@ impl Poller {
     /// stretched the interval (see [`YahooClient::fetch`]); a round without
     /// one eases it back (see
     /// [`Throttle::clean_round`](super::throttle::Throttle::clean_round)).
+    /// A fetch Yahoo gave no answer to ([`FetchError::is_silent`]) ends the
+    /// round too while nothing in it has been answered, so an unreachable
+    /// Yahoo costs a round one request whatever the number of symbols, and
+    /// so does a second such fetch in a row in a round Yahoo did answer, so
+    /// a network lost partway through a round costs it two; the next round
+    /// starts with the symbol after the last one asked. One silent fetch
+    /// after an answer is that symbol's failure alone, and the round goes on.
     /// A round fails when Yahoo answered none of its requests, nor the fetch
     /// of a subscribe made during it, and only
     /// failed rounds count towards the disconnect. A rate limit is an answer,
@@ -847,6 +870,7 @@ impl Poller {
             let still_routed = self.served_by(instrument) == Some(owner);
             match answer {
                 Ok(chart) => {
+                    tally.ends_round(false, true);
                     tally.succeeded = true;
                     if still_routed {
                         self.recovered(instrument);
@@ -866,6 +890,7 @@ impl Poller {
                     let rate_limited = matches!(err, FetchError::RateLimited(_));
                     let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal())
                         || matches!(err, FetchError::Spelling { .. });
+                    let silent = err.is_silent();
                     let text = err.to_string();
                     if still_routed && let Some(route) = self.routes.get_mut(instrument) {
                         route.answer.fetch_failed(err.kind(), text.clone());
@@ -876,6 +901,9 @@ impl Poller {
                     }
                     if rate_limited {
                         tally.limit = Some(Limit::Answered);
+                        break;
+                    }
+                    if tally.ends_round(silent, self.answered_in_round) {
                         break;
                     }
                 }

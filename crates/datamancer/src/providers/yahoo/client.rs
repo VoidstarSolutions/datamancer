@@ -16,7 +16,8 @@ use super::throttle::{HeldBack, Throttle};
 
 /// The generic browser agent Yahoo expects; nothing else identifies us.
 const USER_AGENT: &str = "Mozilla/5.0";
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one request may take, answer read in full, before it fails.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of one answer the client reads. A chart answer is a few
 /// kilobytes.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -108,6 +109,12 @@ pub(crate) enum FailureKind {
 }
 
 impl FetchError {
+    /// Whether Yahoo gave no answer at all: nothing came back to say it is
+    /// there.
+    pub(crate) fn is_silent(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+
     pub(crate) fn kind(&self) -> FailureKind {
         match self {
             Self::Chart(e) => FailureKind::Chart(e.clone()),

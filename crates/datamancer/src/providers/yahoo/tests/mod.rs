@@ -14,9 +14,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::chart::{NANOS_PER_SECOND, SECS_PER_DAY};
+use super::client::TIMEOUT;
 use super::test_support::{
     AAPL, BTC, NOT_FOUND, PINNED_NOW, ROLLOVER, SPY, Script, Served, pinned_clock, serve_script,
-    serve_slow_script,
+    serve_slow_script, serve_slow_script_until_hang_up,
 };
 use super::throttle::MIN_REQUEST_GAP;
 use super::*;

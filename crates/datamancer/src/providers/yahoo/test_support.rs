@@ -133,6 +133,29 @@ pub(crate) async fn serve_script(answers: Vec<(u16, Vec<u8>)>) -> Script {
 /// [`serve_script`], each answer written only once its delay has passed
 /// on the runtime's clock after the request arrived.
 pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) -> Script {
+    serve_held_script(answers, Hold::FullDelay).await
+}
+
+/// [`serve_slow_script`], except that a client hanging up ends the hold on
+/// its request at once, so a client that gave up has its next request read
+/// while the one it abandoned would still be held. The abandoned request
+/// counts as served when the client hangs up.
+pub(crate) async fn serve_slow_script_until_hang_up(
+    answers: Vec<(Duration, u16, Vec<u8>)>,
+) -> Script {
+    serve_held_script(answers, Hold::UntilHangUp).await
+}
+
+/// How long a script server holds a request for its answer's delay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// The whole delay, whatever the client does meanwhile.
+    FullDelay,
+    /// The delay, or until the client hangs up, whichever comes first.
+    UntilHangUp,
+}
+
+async fn serve_held_script(answers: Vec<(Duration, u16, Vec<u8>)>, hold_for: Hold) -> Script {
     assert!(!answers.is_empty(), "a script answers at least once");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -149,7 +172,11 @@ pub(crate) async fn serve_slow_script(answers: Vec<(Duration, u16, Vec<u8>)>) ->
             let asked = tokio::time::Instant::now();
             flight.send_replace(Some(asked));
             if !delay.is_zero() {
-                tokio::time::sleep(*delay).await;
+                let mut rest = [0u8; 1];
+                tokio::select! {
+                    () = tokio::time::sleep(*delay) => {}
+                    _ = stream.read(&mut rest), if hold_for == Hold::UntilHangUp => {}
+                }
             }
             // A client that gave up on the request (a provider disabled while
             // it waited, say) has closed its end; the request still counts
