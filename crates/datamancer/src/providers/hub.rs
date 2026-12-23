@@ -17,6 +17,9 @@
 //! re-subscribe or a later subscribe applies the set with it in; a refused
 //! re-subscribe is each route's failed subscribe, and the hub keeps
 //! re-applying the set on its backoff schedule while the link is up.
+//! Every call on the upstream is bounded: a connect, an add, a removal or a
+//! close the server leaves unanswered ends the connection as a dead link,
+//! never as a refusal of the key.
 //! The hub never waits on a route: each route sends through an [`Outlet`],
 //! so a route whose sink is full stalls no other, and is owed what the
 //! [delivery module](super::delivery#what-a-full-sink-is-owed) says, sent
@@ -745,6 +748,68 @@ impl FailurePoint {
     }
 }
 
+/// The longest the hub waits on any one call to the upstream: a connect,
+/// an add, a removal or a close. The Yahoo client's per-request timeout,
+/// and well inside [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT), so a hung
+/// removal ends its connection before a successor's open gives up on the
+/// teardown.
+const UPSTREAM_CALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// A call the hub makes on the upstream and bounds by
+/// [`UPSTREAM_CALL_LIMIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamCall {
+    Connect,
+    Add,
+    Remove,
+}
+
+impl std::fmt::Display for UpstreamCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connect",
+            Self::Add => "add_subscriptions",
+            Self::Remove => "remove_subscriptions",
+        })
+    }
+}
+
+/// How a bounded upstream call failed: the upstream said no, or said
+/// nothing within [`UPSTREAM_CALL_LIMIT`], which is a dead link, not a
+/// refusal.
+enum CallFailed<F> {
+    Refused(F),
+    Silent(UpstreamCall),
+}
+
+/// Await `fut`, the upstream's `call`, for at most
+/// [`UPSTREAM_CALL_LIMIT`]; past it the call is dropped, and with it
+/// whatever it held of the socket.
+async fn within<T, F>(
+    call: UpstreamCall,
+    fut: impl Future<Output = std::result::Result<T, F>>,
+) -> std::result::Result<T, CallFailed<F>> {
+    match tokio::time::timeout(UPSTREAM_CALL_LIMIT, fut).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(failure)) => Err(CallFailed::Refused(failure)),
+        Err(_) => Err(CallFailed::Silent(call)),
+    }
+}
+
+/// Close `upstream`, giving up after [`UPSTREAM_CALL_LIMIT`]: a close the
+/// server never answers drops the socket instead.
+async fn close<C: Connector>(upstream: C::Upstream) {
+    if tokio::time::timeout(UPSTREAM_CALL_LIMIT, upstream.shut_down())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            provider = %C::PROVIDER_ID,
+            "market-data stream close timed out; dropped the socket"
+        );
+    }
+}
+
 /// Why a connection, or the attempt at one, ended: what the routes are
 /// told and what the hub does next. [`Hub::end_connection`] is where every
 /// ending is told, before the socket closes.
@@ -765,6 +830,9 @@ enum Ending {
         failure: StreamFailure,
         chain: String,
     },
+    /// The server answered no call within [`UPSTREAM_CALL_LIMIT`]: a dead
+    /// link, never a refusal of the key.
+    Silent(UpstreamCall),
 }
 
 impl Ending {
@@ -797,6 +865,10 @@ impl Ending {
                     StreamFailure::Transient => DisconnectCause::Error,
                 },
                 point.reason(chain),
+            ),
+            Self::Silent(call) => (
+                DisconnectCause::Error,
+                format!("{call} timed out after {} s", UPSTREAM_CALL_LIMIT.as_secs()),
             ),
         }
     }
@@ -964,15 +1036,19 @@ impl<C: Connector> Hub<C> {
             }
         };
 
-        let mut conn = match self.connector.connect(&settings, credentials).await {
+        let connect = self.connector.connect(&settings, credentials);
+        let mut conn = match within(UpstreamCall::Connect, connect).await {
             Ok(upstream) => {
                 self.routes_heard = None;
                 tell_connected(&mut self.routes);
                 Connection::new(upstream, self.ladder.steady_after)
             }
-            Err(err) => {
+            Err(CallFailed::Refused(err)) => {
                 let ending = Ending::failed(FailurePoint::Connect, &err);
                 return self.end_connection(None, ending).await;
+            }
+            Err(CallFailed::Silent(call)) => {
+                return self.end_connection(None, Ending::Silent(call)).await;
             }
         };
 
@@ -993,16 +1069,20 @@ impl<C: Connector> Hub<C> {
     /// connection is told it is active. Refused, every route not yet told
     /// so is told its subscribe failed; a refusal as a rejected credential
     /// is returned as the connection's ending, and any other leaves the
-    /// link up, `Ok`, for a later re-apply to retry.
+    /// link up, `Ok`, for a later re-apply to retry. A call the server
+    /// never answers ends the connection too.
     async fn reapply(&mut self, conn: &mut Connection<C::Upstream>) -> Result<(), Ending> {
-        reconcile::<C>(&mut self.routes, conn).await;
+        reconcile::<C>(&mut self.routes, conn)
+            .await
+            .map_err(Ending::Silent)?;
         match add_set::<C>(&self.routes, conn).await {
             Ok(()) => {
                 self.settle(conn);
                 announce_routes(&mut self.routes);
                 Ok(())
             }
-            Err(err) => {
+            Err(CallFailed::Silent(call)) => Err(Ending::Silent(call)),
+            Err(CallFailed::Refused(err)) => {
                 let message = format!("re-subscribe failed: {}", error_chain(&err));
                 for route in self.routes.values_mut() {
                     if let Some(failed) = route.heard.answer.refused(&message) {
@@ -1050,7 +1130,8 @@ impl<C: Connector> Hub<C> {
     /// left to retry (see [`Self::settle`]).
     /// Every route's sink is watched: once one closes, its session gone,
     /// the venue is reconciled, so its pair leaves the venue whether or not
-    /// the session's release reached the hub.
+    /// the session's release reached the hub. A call on the upstream that
+    /// the server never answers ends the connection.
     async fn serve(&mut self, mut conn: Connection<C::Upstream>) -> Next {
         let mut retry_at: Option<Instant> = None;
         loop {
@@ -1062,7 +1143,11 @@ impl<C: Connector> Hub<C> {
             tokio::select! {
                 _ = self.catch_up.tick(), if owed => self.catch_up_all(),
                 () = a_sink_closes(&self.routes), if routed => {
-                    reconcile::<C>(&mut self.routes, &mut conn).await;
+                    if let Err(call) = reconcile::<C>(&mut self.routes, &mut conn).await {
+                        let ending = Ending::Silent(call);
+                        return self.end_connection(Some(conn.upstream), ending).await;
+                    }
+                    self.settle(&conn);
                 }
                 () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
                     if retry_at.is_some() =>
@@ -1073,8 +1158,9 @@ impl<C: Connector> Hub<C> {
                         if let Err(ending) = self.reapply(&mut conn).await {
                             return self.end_connection(Some(conn.upstream), ending).await;
                         }
-                    } else {
-                        reconcile::<C>(&mut self.routes, &mut conn).await;
+                    } else if let Err(call) = reconcile::<C>(&mut self.routes, &mut conn).await {
+                        let ending = Ending::Silent(call);
+                        return self.end_connection(Some(conn.upstream), ending).await;
                     }
                     self.settle(&conn);
                 }
@@ -1084,18 +1170,23 @@ impl<C: Connector> Hub<C> {
                     let Some(cmd) = cmd else {
                         // The provider and every handle are gone; no command
                         // can ever arrive again. Close the websocket and exit.
-                        conn.upstream.shut_down().await;
+                        close::<C>(conn.upstream).await;
                         return Next::Exit;
                     };
-                    let applied = handle_route_command::<C>(
+                    match handle_route_command::<C>(
                         &mut self.routes,
                         &mut self.tails,
                         &mut conn,
                         cmd,
                     )
-                    .await;
-                    if applied {
-                        self.settle(&conn);
+                    .await
+                    {
+                        Ok(true) => self.settle(&conn),
+                        Ok(false) => {}
+                        Err(call) => {
+                            let ending = Ending::Silent(call);
+                            return self.end_connection(Some(conn.upstream), ending).await;
+                        }
                     }
                 }
                 next = conn.upstream.next_events() => {
@@ -1137,8 +1228,8 @@ impl<C: Connector> Hub<C> {
     /// that follows it. A rejected credential from a watched source parks
     /// until the credentials rotate (retrying cannot help, provisioning
     /// can); any other failure backs off (a static source cannot rotate,
-    /// and anything else may clear on its own); every other ending
-    /// reconnects at once.
+    /// and anything else may clear on its own), a silent server among them;
+    /// every other ending reconnects at once.
     async fn end_connection(&mut self, upstream: Option<C::Upstream>, ending: Ending) -> Next {
         let (cause, reason) = ending.announcement();
         if let Ending::Failed {
@@ -1154,6 +1245,8 @@ impl<C: Connector> Hub<C> {
                 "{}",
                 point.log_message()
             );
+        } else if let Ending::Silent(_) = ending {
+            tracing::warn!(provider = %C::PROVIDER_ID, "{reason}");
         } else {
             tracing::info!(provider = %C::PROVIDER_ID, "{reason}; reconnecting");
         }
@@ -1170,12 +1263,14 @@ impl<C: Connector> Hub<C> {
         self.broadcast_disconnected(cause, reason);
         if let Some(upstream) = upstream {
             match ending {
-                // The stream has already failed: nothing to close cleanly.
+                // The stream has already failed, or the server has stopped
+                // answering: nothing to close cleanly.
                 Ending::Failed {
                     point: FailurePoint::Stream,
                     ..
-                } => drop(upstream),
-                _ => upstream.shut_down().await,
+                }
+                | Ending::Silent(_) => drop(upstream),
+                _ => close::<C>(upstream).await,
             }
         }
         match ending {
@@ -1183,7 +1278,7 @@ impl<C: Connector> Hub<C> {
                 failure: StreamFailure::Unauthenticated,
                 ..
             } if self.cred_rx.may_change() => self.idle(Disconnected::RejectedCredentials).await,
-            Ending::Failed { .. } => Next::BackOff(cause),
+            Ending::Failed { .. } | Ending::Silent(_) => Next::BackOff(cause),
             _ => Next::Reconnect,
         }
     }
@@ -1401,10 +1496,15 @@ fn routed_set<C: Connector>(routes: &Routes) -> <C::Upstream as Upstream>::Subs 
 /// The refused set is tried again whole, not split per pair: Alpaca answers
 /// a removal per message, not per symbol, so a refusal says nothing of
 /// which pair it was for.
+///
+/// # Errors
+///
+/// [`UpstreamCall::Remove`] when the server never answers the removal: the
+/// link is dead, and its pairs leave the venue with the connection.
 async fn reconcile<C: Connector>(
     routes: &mut Routes,
     conn: &mut Connection<C::Upstream>,
-) -> Option<FailureOf<C>> {
+) -> std::result::Result<Option<FailureOf<C>>, UpstreamCall> {
     routes.retain(|_, route| !route.outlet.is_closed());
     let mut removal = <C::Upstream as Upstream>::Subs::empty();
     let mut unwanted = HashSet::new();
@@ -1416,21 +1516,22 @@ async fn reconcile<C: Connector>(
     }
     conn.release_refused.retain(|key| unwanted.contains(key));
     if removal.is_empty() {
-        return None;
+        return Ok(None);
     }
-    match conn.upstream.remove(&removal).await {
+    match within(UpstreamCall::Remove, conn.upstream.remove(&removal)).await {
         Ok(()) => {
             conn.applied.retain(|key, _| routes.contains_key(key));
-            None
+            Ok(None)
         }
-        Err(failure) => {
+        Err(CallFailed::Refused(failure)) => {
             tracing::warn!(
                 provider = %C::PROVIDER_ID,
                 error = %error_chain(&failure),
                 "removing the pairs no session wants failed; retrying after a backoff"
             );
-            Some(failure)
+            Ok(Some(failure))
         }
+        Err(CallFailed::Silent(call)) => Err(call),
     }
 }
 
@@ -1440,7 +1541,7 @@ async fn reconcile<C: Connector>(
 async fn add_set<C: Connector>(
     routes: &Routes,
     conn: &mut Connection<C::Upstream>,
-) -> std::result::Result<(), FailureOf<C>> {
+) -> std::result::Result<(), CallFailed<FailureOf<C>>> {
     let subs = routed_set::<C>(routes);
     if subs.is_empty() {
         return Ok(());
@@ -1449,7 +1550,7 @@ async fn add_set<C: Connector>(
         conn.applied
             .insert(key.clone(), (route.symbol.clone(), route.kind));
     }
-    conn.upstream.add(&subs).await
+    within(UpstreamCall::Add, conn.upstream.add(&subs)).await
 }
 
 /// Apply one session's subscribe, unsubscribe or release on the connected
@@ -1458,12 +1559,19 @@ async fn add_set<C: Connector>(
 /// leaves the venue before the add needs its room. Returns whether a
 /// subscribe applied the aggregate set, since a subscribe sends the whole
 /// set and its success is the set applied.
+///
+/// # Errors
+///
+/// The call the server never answered, which ends the connection. The
+/// command is answered first: a subscribe as a fault of the provider, its
+/// route dropped; a close `Ok`, since its pair leaves the venue with the
+/// connection.
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
     tails: &mut Tails,
     conn: &mut Connection<C::Upstream>,
     cmd: HubCommand,
-) -> bool {
+) -> std::result::Result<bool, UpstreamCall> {
     match cmd {
         HubCommand::Subscribe {
             symbol,
@@ -1473,9 +1581,9 @@ async fn handle_route_command<C: Connector>(
             ack,
         } => {
             if sink.is_closed() {
-                reconcile::<C>(routes, conn).await;
+                let reconciled = reconcile::<C>(routes, conn).await;
                 let _ = ack.send(Err(sink_closed_before_subscribe()));
-                return false;
+                return reconciled.map(|_| false);
             }
             let key = route_key(&symbol, kind);
             if let Some(left_behind) =
@@ -1483,16 +1591,18 @@ async fn handle_route_command<C: Connector>(
             {
                 left_behind.end(tails);
             }
-            reconcile::<C>(routes, conn).await;
-            let res = subscribe_route::<C>(routes, conn, &key).await;
+            let (res, link) = match subscribe_route::<C>(routes, conn, &key).await {
+                Ok(res) => (res, Ok(())),
+                Err((refusal, call)) => (Err(refusal), Err(call)),
+            };
             let applied = res.is_ok();
             if ack.send(res).is_err() && applied {
                 // No subscription reached the session, so the pair goes now;
                 // a release that follows for it finds no route.
                 end_route(routes, tails, owner, key);
-                reconcile::<C>(routes, conn).await;
+                reconcile::<C>(routes, conn).await?;
             }
-            applied
+            link.map(|()| applied)
         }
         HubCommand::Unsubscribe {
             symbol,
@@ -1502,14 +1612,17 @@ async fn handle_route_command<C: Connector>(
         } => {
             let key = route_key(&symbol, kind);
             end_route(routes, tails, owner, key.clone());
-            let res = match reconcile::<C>(routes, conn).await {
-                Some(failure) if conn.applied.contains_key(&key) && !routes.contains_key(&key) => {
-                    Err(close_refused::<C>(&failure))
+            let reconciled = reconcile::<C>(routes, conn).await;
+            let res = match &reconciled {
+                Ok(Some(failure))
+                    if conn.applied.contains_key(&key) && !routes.contains_key(&key) =>
+                {
+                    Err(close_refused::<C>(failure))
                 }
                 _ => Ok(()),
             };
             let _ = ack.send(res);
-            false
+            reconciled.map(|_| false)
         }
         HubCommand::Release {
             symbol,
@@ -1517,39 +1630,62 @@ async fn handle_route_command<C: Connector>(
             owner,
         } => {
             end_route(routes, tails, owner, route_key(&symbol, kind));
-            reconcile::<C>(routes, conn).await;
-            false
+            reconcile::<C>(routes, conn).await.map(|_| false)
         }
     }
 }
 
-/// Subscribe upstream the aggregate set of `routes`, the new route on `key`
-/// among them, the venue already reconciled. A route another handle left
-/// behind on `key`, its close never having arrived, has already been told
-/// its subscription ended and gone: the hub's own defence against a caller
-/// that breaks
+/// Reconcile the venue, then subscribe upstream the aggregate set of
+/// `routes`, the new route on `key` among them. A route another handle
+/// left behind on `key`, its close never having arrived, has already been
+/// told its subscription ended and gone: the hub's own defence against a
+/// caller that breaks
 /// [`LiveHandle::subscribe`](datamancer_core::LiveHandle::subscribe)'s
 /// one-subscription-per-pair precondition, not a contract any provider
 /// owes. If the upstream refuses, the new route is dropped again, so a
 /// reconnect does not apply a subscription the server rejected, and the
 /// venue is reconciled again, so a pair the refused add may have applied
 /// leaves it before the refusal is answered.
+///
+/// # Errors
+///
+/// The subscribe's answer and the call the server never answered, the new
+/// route dropped: the link is dead, and the subscribe a fault of the
+/// provider, since a silent server is not one that said no.
 async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
     conn: &mut Connection<C::Upstream>,
     key: &(Instrument, EventKind),
-) -> Result<(), SubscribeError> {
-    if let Err(failure) = add_set::<C>(routes, conn).await {
-        // The new route has been told nothing yet, so it goes as it is.
-        routes.remove(key);
-        reconcile::<C>(routes, conn).await;
-        return Err(subscribe_refused::<C>(&failure));
+) -> std::result::Result<Result<(), SubscribeError>, (SubscribeError, UpstreamCall)> {
+    let failed = match reconcile::<C>(routes, conn).await {
+        Err(call) => CallFailed::Silent(call),
+        Ok(_) => match add_set::<C>(routes, conn).await {
+            Ok(()) => {
+                // The set it applied holds every route, so each one not yet
+                // told the link is up and its subscription active, this one
+                // among them, is told.
+                tell_connected(routes);
+                announce_routes(routes);
+                return Ok(Ok(()));
+            }
+            Err(failed) => failed,
+        },
+    };
+    // The new route has been told nothing yet, so it goes as it is.
+    routes.remove(key);
+    match failed {
+        CallFailed::Refused(failure) => {
+            let refusal = subscribe_refused::<C>(&failure);
+            match reconcile::<C>(routes, conn).await {
+                Ok(_) => Ok(Err(refusal)),
+                Err(call) => Err((refusal, call)),
+            }
+        }
+        CallFailed::Silent(call) => {
+            let message = format!("{call}: timed out");
+            Err((SubscribeError::Provider { message }, call))
+        }
     }
-    // The set it applied holds every route, so each one not yet told the
-    // link is up and its subscription active, this one among them, is told.
-    tell_connected(routes);
-    announce_routes(routes);
-    Ok(())
 }
 
 /// Resolves once the sink of any route has closed, its session gone; pends
@@ -1673,6 +1809,21 @@ pub(super) mod tests {
         }
     }
 
+    /// How a [`FakeUpstream`]'s `shut_down` ends.
+    #[derive(Debug, Clone, Copy, Default)]
+    enum ShutDown {
+        /// At once.
+        #[default]
+        Returns,
+        /// After yielding once, as a real websocket close, network I/O,
+        /// does.
+        Yields,
+        /// Never, as a close the network holds.
+        Hangs,
+        /// In a panic, taking the hub task down with it.
+        Panics,
+    }
+
     /// Records the upstream calls the hub makes; refuses the first `add`
     /// with `refuse_first_add` and every `add` with `refuse_add`, and yields
     /// `events` in order, then pends.
@@ -1690,8 +1841,6 @@ pub(super) mod tests {
         refuse_add: Option<Refused>,
         /// Refuse every `remove` with this.
         refuse_remove: Option<Refused>,
-        /// Whether `shut_down` panics, taking the hub task down with it.
-        panics_on_shut_down: bool,
         /// Refuse the first `add` only, with this.
         refuse_first_add: Option<Refused>,
         /// Refuse the first `remove` only, with this.
@@ -1699,16 +1848,21 @@ pub(super) mod tests {
         /// Refuse the second `remove` only, with this, the first refused by
         /// `refuse_first_remove`.
         refuse_second_remove: Option<Refused>,
+        /// Refuse every `remove` as transient while the test holds this
+        /// `true`.
+        refuses_removes_while: Option<Arc<AtomicBool>>,
         events: VecDeque<std::result::Result<Vec<UpstreamEvent>, Refused>>,
         /// Once `events` runs out, what the test sends here, in order: the
         /// upstream's reports, a pair's state among them, at a moment the
         /// test picks. Without it the upstream reports nothing.
         reports: Option<mpsc::UnboundedReceiver<UpstreamEvent>>,
-        /// Whether `shut_down` yields once before returning, as a real
-        /// websocket close, network I/O, does.
-        yields_on_shut_down: bool,
-        /// Whether `shut_down` never returns, as a close the network holds.
-        hangs_on_shut_down: bool,
+        /// How `shut_down` ends.
+        shut_down: ShutDown,
+        /// Answer this many adds, then never return from another, as a
+        /// server gone silent.
+        silent_after_adds: Option<usize>,
+        /// Whether `remove` never returns, as a server gone silent.
+        hangs_on_remove: bool,
         /// The most pairs the venue holds at once, as an account's symbol
         /// limit: an add that would exceed it is refused whole.
         limit: Option<usize>,
@@ -1774,7 +1928,13 @@ pub(super) mod tests {
         type Failure = Refused;
 
         async fn add(&mut self, subs: &PairSet) -> std::result::Result<(), Refused> {
-            self.adds.fetch_add(1, Ordering::SeqCst);
+            let answered = self.adds.fetch_add(1, Ordering::SeqCst);
+            if self
+                .silent_after_adds
+                .is_some_and(|answers| answered >= answers)
+            {
+                std::future::pending::<()>().await;
+            }
             if let Some(limit) = self.limit {
                 let after: BTreeSet<_> = self.held.union(&subs.0).cloned().collect();
                 if after.len() > limit {
@@ -1794,6 +1954,16 @@ pub(super) mod tests {
                 .lock()
                 .expect("removals poisoned")
                 .push(removal.clone());
+            if self.hangs_on_remove {
+                std::future::pending::<()>().await;
+            }
+            if self
+                .refuses_removes_while
+                .as_ref()
+                .is_some_and(|refusing| refusing.load(Ordering::SeqCst))
+            {
+                return Err(Refused(StreamFailure::Transient));
+            }
             if self.refuse_first_remove.is_none()
                 && self.refuse_second_remove.is_none()
                 && self.refuse_remove.is_none()
@@ -1831,12 +2001,11 @@ pub(super) mod tests {
         }
 
         async fn shut_down(self) {
-            assert!(!self.panics_on_shut_down, "the scripted shut-down panics");
-            if self.hangs_on_shut_down {
-                std::future::pending::<()>().await;
-            }
-            if self.yields_on_shut_down {
-                tokio::task::yield_now().await;
+            match self.shut_down {
+                ShutDown::Returns => {}
+                ShutDown::Yields => tokio::task::yield_now().await,
+                ShutDown::Hangs => std::future::pending::<()>().await,
+                ShutDown::Panics => panic!("the scripted shut-down panics"),
             }
         }
     }
@@ -2119,6 +2288,198 @@ pub(super) mod tests {
         }
     }
 
+    /// The reasons of the `Disconnected` events queued on `rx`, with their
+    /// causes, in order, dropping every other event.
+    fn disconnects(rx: &mut mpsc::Receiver<ProviderEvent>) -> Vec<(DisconnectCause, String)> {
+        control_kinds(rx)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                ProviderEvent::Disconnected { cause, reason } => Some((cause, reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A connect the server never answers is given up after the call bound:
+    /// the routes hear the link is dead, and the hub connects again once
+    /// its backoff elapses.
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_the_server_never_answers_backs_off() {
+        let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![]).await;
+        let start = Instant::now();
+        hub.change_settings().await;
+        assert_eq!(
+            disconnects(&mut hub.rx),
+            [(DisconnectCause::Error, "settings changed".to_string())]
+        );
+        tokio::time::sleep_until(start + Duration::from_millis(9_900)).await;
+        assert_eq!(hub.connects(), 2, "the connect is still waited on");
+        assert!(disconnects(&mut hub.rx).is_empty(), "nothing heard yet");
+
+        tokio::time::sleep_until(start + Duration::from_millis(10_050)).await;
+        assert_eq!(
+            disconnects(&mut hub.rx),
+            [(
+                DisconnectCause::Error,
+                "connect timed out after 10 s".to_string()
+            )]
+        );
+        tokio::time::sleep_until(start + Duration::from_millis(10_900)).await;
+        assert_eq!(hub.connects(), 2, "the hub waits out its backoff");
+        tokio::time::sleep_until(start + Duration::from_millis(11_100)).await;
+        assert_eq!(hub.connects(), 3, "then connects again");
+    }
+
+    /// A subscribe sent while the connect hangs is answered within the call
+    /// bound and a backoff, not held behind the connect for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_waits_no_longer_than_the_bound_behind_a_silent_connect() {
+        let (_hub, cmd_tx) = spawn_hub(FakeConnector::never_connects(), static_sources());
+        let (sink, _rx) = mpsc::channel(8);
+        let handle = fake_handle(cmd_tx, sink);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(11),
+            handle.subscribe(parsed("AAPL"), StreamedKind::Trades),
+        )
+        .await
+        .expect("the subscribe is answered by 11 s");
+        assert!(
+            matches!(
+                answer,
+                Err(SubscribeError::Provider { ref message })
+                    if message == "provider is reconnecting"
+            ),
+            "{answer:?}"
+        );
+    }
+
+    /// An add the server never answers fails that subscribe as timed out
+    /// and ends the connection: the routes hear the link is dead, and the
+    /// next connection applies the set again, without the failed pair.
+    #[tokio::test(start_paused = true)]
+    async fn an_add_the_server_never_answers_ends_the_connection() {
+        let next = FakeUpstream::idle();
+        let adds = next.add_count();
+        let (_hub, mut hub) = ConnectedHub::on(
+            FakeUpstream {
+                silent_after_adds: Some(1),
+                ..FakeUpstream::idle()
+            },
+            vec![Ok(next)],
+        )
+        .await;
+        let (sink, _spy_rx) = mpsc::channel(8);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(11),
+            fake_handle(hub.cmd_tx.clone(), sink).subscribe(parsed("SPY"), StreamedKind::Trades),
+        )
+        .await
+        .expect("the subscribe is answered by 11 s");
+        assert!(
+            matches!(
+                answer,
+                Err(SubscribeError::Provider { ref message })
+                    if message == "add_subscriptions: timed out"
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(
+            disconnects(&mut hub.rx),
+            [(
+                DisconnectCause::Error,
+                "add_subscriptions timed out after 10 s".to_string()
+            )]
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(hub.connects(), 2, "the hub reconnected after its backoff");
+        assert_eq!(adds.load(Ordering::SeqCst), 1, "the set applied again");
+        assert!(
+            control_kinds(&mut hub.rx).contains(&ProviderEvent::Subscription { active: true }),
+            "the existing route is active again"
+        );
+    }
+
+    /// A removal the server never answers ends the connection, the close
+    /// answered `Ok`: the routes left hear the removal timed out, its pair
+    /// leaves the venue with the connection, and the next connection
+    /// applies nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_remove_the_server_never_answers_ends_the_connection() {
+        let next = FakeUpstream::idle();
+        let adds = next.add_count();
+        let (_hub, hub) = ConnectedHub::on(
+            FakeUpstream {
+                hangs_on_remove: true,
+                ..FakeUpstream::idle()
+            },
+            vec![Ok(next)],
+        )
+        .await;
+        let connects = Arc::clone(&hub.connects);
+        let ConnectedHub {
+            subscription,
+            rx: _rx,
+            cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            ..
+        } = hub;
+        // Another session's route stays, to hear how the connection ended.
+        let (sink, mut spy_rx) = mpsc::channel(8);
+        let spy = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("SPY"), StreamedKind::Trades)
+            .await
+            .expect("SPY subscribes");
+        control_kinds(&mut spy_rx);
+        let closed = tokio::time::timeout(Duration::from_secs(11), subscription.close())
+            .await
+            .expect("the close is answered by 11 s");
+        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(
+            disconnects(&mut spy_rx),
+            [(
+                DisconnectCause::Error,
+                format!(
+                    "remove_subscriptions timed out after {} s",
+                    UPSTREAM_CALL_LIMIT.as_secs()
+                )
+            )],
+            "the routes heard the link is dead"
+        );
+        // That session goes too, while the hub backs off.
+        drop(spy);
+        drop(spy_rx);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "the hub reconnected after its backoff"
+        );
+        assert_eq!(adds.load(Ordering::SeqCst), 0, "nothing to subscribe");
+    }
+
+    /// A close the server never answers is given up after the call bound,
+    /// the socket dropped, so a settings change still reconnects.
+    #[tokio::test(start_paused = true)]
+    async fn a_shut_down_the_server_never_answers_drops_the_socket() {
+        let (_hub, hub) = ConnectedHub::on(
+            FakeUpstream {
+                shut_down: ShutDown::Hangs,
+                ..FakeUpstream::idle()
+            },
+            vec![Ok(FakeUpstream::idle())],
+        )
+        .await;
+        let start = Instant::now();
+        hub.settings_tx.send(Some(())).unwrap();
+        tokio::time::sleep_until(start + Duration::from_millis(9_990)).await;
+        assert_eq!(hub.connects(), 1, "the hub waits out the bound");
+        tokio::time::sleep_until(start + Duration::from_millis(10_010)).await;
+        assert_eq!(hub.connects(), 2, "the hub reconnected by 10 s");
+    }
+
     /// A subscribe that lands while the hub sleeps out a backoff is refused
     /// at once as reconnecting rather than queued behind the next connect.
     #[tokio::test(start_paused = true)]
@@ -2240,7 +2601,7 @@ pub(super) mod tests {
         let (creds_tx, sources) = reporting_credentials(&refusals);
         let (_settings_tx, sources) = with_watched_settings(sources);
         let held_open = FakeUpstream {
-            hangs_on_shut_down: true,
+            shut_down: ShutDown::Hangs,
             ..FakeUpstream::refusing_adds(Refused(StreamFailure::Unauthenticated))
         };
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(held_open)]);
@@ -2541,8 +2902,11 @@ pub(super) mod tests {
 
         tokio::time::sleep(Duration::from_mins(3)).await;
         let times = times.lock().expect("connect times poisoned").clone();
+        // The waits after each of the seven scripted links; the connect
+        // after the script runs out hangs until the call bound.
         let waits: Vec<u128> = times
             .windows(2)
+            .take(7)
             .map(|pair| {
                 pair[1]
                     .duration_since(pair[0])
@@ -2864,7 +3228,7 @@ pub(super) mod tests {
     async fn a_disable_undone_during_shut_down_still_tells_the_routes_of_the_gap() {
         let (settings_tx, sources) = with_watched_settings(static_sources());
         let first = FakeUpstream {
-            yields_on_shut_down: true,
+            shut_down: ShutDown::Yields,
             ..FakeUpstream::idle()
         };
         let connector = FakeConnector::scripted(vec![Ok(first), Ok(FakeUpstream::idle())]);
@@ -3555,7 +3919,7 @@ pub(super) mod tests {
     async fn a_panicked_hub_ends_its_sessions_streams() {
         let (settings_tx, sources) = with_watched_settings(static_sources());
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream {
-            panics_on_shut_down: true,
+            shut_down: ShutDown::Panics,
             ..FakeUpstream::idle()
         })]);
         let (hub, cmd_tx) = spawn_hub(connector, sources);
@@ -3584,7 +3948,7 @@ pub(super) mod tests {
     async fn after_the_hub_panicked_a_close_is_closed_and_a_subscribe_a_provider_fault() {
         let (settings_tx, sources) = with_watched_settings(static_sources());
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream {
-            panics_on_shut_down: true,
+            shut_down: ShutDown::Panics,
             ..FakeUpstream::idle()
         })]);
         let (hub, cmd_tx) = spawn_hub(connector, sources);
@@ -3635,7 +3999,7 @@ pub(super) mod tests {
     async fn credentials_cleared_and_restored_during_shut_down_still_show_the_gap() {
         let (_hub, mut hub) = ConnectedHub::on(
             FakeUpstream {
-                yields_on_shut_down: true,
+                shut_down: ShutDown::Yields,
                 ..FakeUpstream::idle()
             },
             vec![Ok(FakeUpstream::idle())],
@@ -3941,7 +4305,8 @@ pub(super) mod tests {
                 &mut self.conn,
                 cmd,
             )
-            .await;
+            .await
+            .expect("the fake upstream answers every call");
         }
     }
 
