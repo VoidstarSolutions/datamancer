@@ -348,7 +348,7 @@ pub(super) enum HubCommand {
     Subscribe {
         symbol: AlpacaInstrument,
         kind: StreamedKind,
-        owner: HandleId,
+        owner: RouteOwner,
         sink: mpsc::Sender<ProviderEvent>,
         ack: oneshot::Sender<Result<(), SubscribeError>>,
     },
@@ -357,7 +357,7 @@ pub(super) enum HubCommand {
     Unsubscribe {
         symbol: AlpacaInstrument,
         kind: StreamedKind,
-        owner: HandleId,
+        owner: RouteOwner,
         ack: oneshot::Sender<Result<(), CloseError>>,
     },
     /// `owner`'s subscription was dropped without a close: remove its pair
@@ -366,16 +366,16 @@ pub(super) enum HubCommand {
     Release {
         symbol: AlpacaInstrument,
         kind: StreamedKind,
-        owner: HandleId,
+        owner: RouteOwner,
     },
 }
 
 /// Which handle a route belongs to, so a handle's commands reach only its
 /// own route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HandleId(u64);
+pub(super) struct RouteOwner(u64);
 
-impl HandleId {
+impl RouteOwner {
     /// An id no other handle has.
     fn next() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -412,7 +412,7 @@ impl SharedLiveHandle {
         symbol: AlpacaInstrument,
         kind: StreamedKind,
     ) -> Result<HubSubscription, SubscribeError> {
-        let owner = HandleId::next();
+        let owner = RouteOwner::next();
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(HubCommand::Subscribe {
@@ -477,13 +477,13 @@ impl HubSubscription {
 /// on, nothing can send it: the hub then lets the pair go once it sees the
 /// session's sink close.
 #[derive(Debug)]
-struct Release(Option<Owed>);
+struct Release(Option<ReleaseTo>);
 
 /// Whom a [`Release`] is owed to, and for what.
 #[derive(Debug)]
-struct Owed {
+struct ReleaseTo {
     cmd_tx: mpsc::Sender<HubCommand>,
-    owner: HandleId,
+    owner: RouteOwner,
     pair: (AlpacaInstrument, StreamedKind),
 }
 
@@ -491,10 +491,10 @@ impl Release {
     /// The release `owner` owes the hub behind `cmd_tx` for `pair`.
     fn arm(
         cmd_tx: mpsc::Sender<HubCommand>,
-        owner: HandleId,
+        owner: RouteOwner,
         pair: (AlpacaInstrument, StreamedKind),
     ) -> Self {
-        Self(Some(Owed {
+        Self(Some(ReleaseTo {
             cmd_tx,
             owner,
             pair,
@@ -514,7 +514,7 @@ impl Release {
         self,
         ack: oneshot::Sender<Result<(), CloseError>>,
     ) -> Result<(), CloseError> {
-        if let Some(Owed {
+        if let Some(ReleaseTo {
             cmd_tx,
             owner,
             pair: (symbol, kind),
@@ -537,7 +537,7 @@ impl Release {
 
 impl Drop for Release {
     fn drop(&mut self) {
-        let Some(Owed {
+        let Some(ReleaseTo {
             cmd_tx,
             owner,
             pair: (symbol, kind),
@@ -566,24 +566,24 @@ impl Drop for Release {
 
 /// A live session's route: the handle it belongs to, its pair as the
 /// upstream takes it, the outlet onto the sink its events go to, and what
-/// that sink was [`Told`] on the current connection.
+/// that sink was [`RouteHeard`] on the current connection.
 ///
 /// The hub never waits on a sink: every event is [`deliver`](Self::deliver)ed
 /// through the route's [`Outlet`], so one session that stops draining its
 /// sink stalls no other route, no command and no read of the upstream.
 pub(super) struct Route {
-    owner: HandleId,
+    owner: RouteOwner,
     symbol: AlpacaInstrument,
     kind: StreamedKind,
     outlet: Outlet,
-    told: Told,
+    heard: RouteHeard,
 }
 
 impl Route {
     /// A route of `owner`'s for `(symbol, kind)` to `sink`, not yet told
     /// anything.
     fn new(
-        owner: HandleId,
+        owner: RouteOwner,
         (symbol, kind): (AlpacaInstrument, StreamedKind),
         sink: mpsc::Sender<ProviderEvent>,
     ) -> Self {
@@ -592,7 +592,7 @@ impl Route {
             symbol,
             kind,
             outlet: Outlet::new(sink),
-            told: Told::default(),
+            heard: RouteHeard::default(),
         }
     }
 
@@ -618,8 +618,8 @@ impl Route {
 /// next connection tells every route the link is up, answers it again and
 /// tells a state it reports again.
 #[derive(Debug, Default)]
-struct Told {
-    link: Link,
+struct RouteHeard {
+    link: LinkHeard,
     answer: Answer,
     state: Option<MarketDataState>,
 }
@@ -627,7 +627,7 @@ struct Told {
 /// Whether a route's sink was told the link is up on the current
 /// connection.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Link {
+enum LinkHeard {
     /// Told nothing of the link on this connection.
     #[default]
     Untold,
@@ -635,14 +635,14 @@ enum Link {
     Connected,
 }
 
-impl Told {
+impl RouteHeard {
     /// The link is up: `Connected`, unless the sink was told so already on
     /// this connection.
     fn connected(&mut self) -> Option<ProviderEvent> {
-        if self.link == Link::Connected {
+        if self.link == LinkHeard::Connected {
             return None;
         }
-        self.link = Link::Connected;
+        self.link = LinkHeard::Connected;
         Some(ProviderEvent::Connected)
     }
 }
@@ -925,7 +925,7 @@ impl<C: Connector> Hub<C> {
             Err(err) => {
                 let message = format!("re-subscribe failed: {}", error_chain(&err));
                 for route in self.routes.values_mut() {
-                    if let Some(failed) = route.told.answer.refused(&message) {
+                    if let Some(failed) = route.heard.answer.refused(&message) {
                         route.deliver(failed);
                     }
                 }
@@ -948,7 +948,7 @@ impl<C: Connector> Hub<C> {
     fn any_failed(&self) -> bool {
         self.routes
             .values()
-            .any(|route| route.told.answer == Answer::Failed)
+            .any(|route| route.heard.answer == Answer::Failed)
     }
 
     /// Whether the venue may hold on `conn` a pair no route wants, its
@@ -1132,7 +1132,7 @@ impl<C: Connector> Hub<C> {
     /// route told a state other than `Unknown` is told `Unknown`, in the
     /// pair's own control, so the end reaches every consumer that holds the
     /// last state per pair, whether or not it hears connection controls. The
-    /// next connection starts from a fresh [`Told`].
+    /// next connection starts from a fresh [`RouteHeard`].
     fn broadcast_disconnected(&mut self, cause: DisconnectCause, reason: String) {
         self.routes_heard = Some(cause);
         broadcast(
@@ -1140,7 +1140,7 @@ impl<C: Connector> Hub<C> {
             &ProviderEvent::Disconnected { reason, cause },
         );
         for route in self.routes.values_mut() {
-            let ended = std::mem::take(&mut route.told);
+            let ended = std::mem::take(&mut route.heard);
             if ended
                 .state
                 .is_some_and(|told| told != MarketDataState::Unknown)
@@ -1281,10 +1281,10 @@ fn tell_state(routes: &mut Routes, key: &(Instrument, EventKind), state: MarketD
     let Some(route) = routes.get_mut(key) else {
         return;
     };
-    if route.told.state == Some(state) {
+    if route.heard.state == Some(state) {
         return;
     }
-    route.told.state = Some(state);
+    route.heard.state = Some(state);
     route.deliver(ProviderEvent::DataState { state });
 }
 
@@ -1487,7 +1487,7 @@ async fn unsubscribe_route<C: Connector>(
     routes: &mut Routes,
     tails: &mut Tails,
     conn: &mut Connection<C::Upstream>,
-    owner: HandleId,
+    owner: RouteOwner,
     key: (Instrument, EventKind),
 ) -> Result<(), CloseError> {
     let res = match routes.get(&key) {
@@ -1528,7 +1528,7 @@ async fn a_sink_closes(routes: &Routes) {
 fn end_route(
     routes: &mut Routes,
     tails: &mut Tails,
-    owner: HandleId,
+    owner: RouteOwner,
     key: (Instrument, EventKind),
 ) {
     if let Entry::Occupied(entry) = routes.entry(key)
@@ -1549,7 +1549,7 @@ fn broadcast(routes: &mut Routes, ev: &ProviderEvent) {
 /// `Connected`, on the connect and for a route subscribed after it.
 fn tell_connected(routes: &mut Routes) {
     for route in routes.values_mut() {
-        if let Some(connected) = route.told.connected() {
+        if let Some(connected) = route.heard.connected() {
             route.deliver(connected);
         }
     }
@@ -1561,7 +1561,7 @@ fn tell_connected(routes: &mut Routes) {
 /// a refused re-apply failed).
 fn announce_routes(routes: &mut Routes) {
     for route in routes.values_mut() {
-        if let Some(active) = route.told.answer.accepted() {
+        if let Some(active) = route.heard.answer.accepted() {
             route.deliver(active);
         }
     }
@@ -3541,11 +3541,11 @@ pub(super) mod tests {
     /// A route of `pair` to `sink`, owned by a handle of its own.
     fn route(pair: (AlpacaInstrument, StreamedKind), sink: mpsc::Sender<ProviderEvent>) -> Route {
         Route {
-            told: Told {
+            heard: RouteHeard {
                 answer: Answer::Acknowledged,
-                ..Told::default()
+                ..RouteHeard::default()
             },
-            ..Route::new(HandleId::next(), pair, sink)
+            ..Route::new(RouteOwner::next(), pair, sink)
         }
     }
 
@@ -4571,7 +4571,7 @@ pub(super) mod tests {
             .send(HubCommand::Subscribe {
                 symbol: parsed("AAPL"),
                 kind: StreamedKind::Trades,
-                owner: HandleId::next(),
+                owner: RouteOwner::next(),
                 sink,
                 ack,
             })
@@ -4664,7 +4664,7 @@ pub(super) mod tests {
             .try_send(HubCommand::Release {
                 symbol: parsed("SPY"),
                 kind: StreamedKind::Trades,
-                owner: HandleId::next(),
+                owner: RouteOwner::next(),
             })
             .is_ok()
         {}
@@ -4716,7 +4716,7 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_late_release_leaves_its_pairs_newer_subscription() {
         let (cmd_tx, held) = venue_hub(None, None);
-        let earlier = HandleId::next();
+        let earlier = RouteOwner::next();
         let (_newer, mut rx) = subscribed(&cmd_tx, ("AAPL", StreamedKind::Trades)).await;
         control_kinds(&mut rx);
 

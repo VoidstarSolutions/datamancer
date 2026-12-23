@@ -131,7 +131,7 @@ impl Outlet {
 #[derive(Debug, Default)]
 pub(super) struct Backlog {
     /// The gap over what the sink lost, owed where the loss began.
-    gap: Option<Owed<GapSpan>>,
+    gap: Option<Stamped<GapSpan>>,
     /// The latest control of each [`Class`].
     controls: Controls,
     /// The stamp the next newly owed event takes.
@@ -141,7 +141,7 @@ pub(super) struct Backlog {
 /// One owed event, stamped when it came to be owed: the backlog sends
 /// lowest stamp first.
 #[derive(Debug)]
-struct Owed<T> {
+struct Stamped<T> {
     stamp: u64,
     what: T,
 }
@@ -167,9 +167,15 @@ enum Class {
 }
 
 /// One owed control slot.
-type Slot = Option<Owed<ProviderEvent>>;
+type Slot = Option<Stamped<ProviderEvent>>;
 
-/// The latest owed control of each [`Class`], a slot per class.
+/// The latest owed control of each [`Class`], a slot per class. A class
+/// with no arm in [`Self::slot`], or a slot not named in the destructure of
+/// [`Self::slots`], does not compile; a slot named there but left out of
+/// the list it returns is an unused binding, which warns, and CI's clippy
+/// runs with warnings denied. The `every_class_has_its_own_slot` test
+/// checks that no two classes share a slot and that [`Self::slots`] yields
+/// one per class.
 #[derive(Debug, Default)]
 struct Controls {
     connected: Slot,
@@ -191,8 +197,8 @@ impl Controls {
         }
     }
 
-    /// Every slot, a slot added to the type being one listed here.
-    fn slots(&self) -> [&Slot; 5] {
+    /// Every slot.
+    fn slots(&self) -> impl Iterator<Item = &Slot> {
         let Self {
             connected,
             disconnected,
@@ -200,11 +206,11 @@ impl Controls {
             data_state,
             error,
         } = self;
-        [connected, disconnected, subscription, data_state, error]
+        [connected, disconnected, subscription, data_state, error].into_iter()
     }
 
-    /// Every slot, mutably, as [`Self::slots`].
-    fn slots_mut(&mut self) -> [&mut Slot; 5] {
+    /// Every slot, mutably.
+    fn slots_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
         let Self {
             connected,
             disconnected,
@@ -212,7 +218,7 @@ impl Controls {
             data_state,
             error,
         } = self;
-        [connected, disconnected, subscription, data_state, error]
+        [connected, disconnected, subscription, data_state, error].into_iter()
     }
 }
 
@@ -242,7 +248,7 @@ fn warn_replaced(owed: &ProviderEvent) {
 impl Backlog {
     /// Whether nothing is owed.
     fn is_empty(&self) -> bool {
-        self.gap.is_none() && self.controls.slots().into_iter().all(Option::is_none)
+        self.gap.is_none() && self.controls.slots().all(Option::is_none)
     }
 
     /// What the sink is owed, oldest first, for a test to read.
@@ -252,7 +258,7 @@ impl Backlog {
             let span = lost.what.clone();
             (lost.stamp, ProviderEvent::Gap { span })
         });
-        let controls = self.controls.slots().into_iter().flatten();
+        let controls = self.controls.slots().flatten();
         let mut owed: Vec<_> = gap
             .chain(controls.map(|owed| (owed.stamp, owed.what.clone())))
             .collect();
@@ -279,7 +285,7 @@ impl Backlog {
         };
         let stamp = self.stamp();
         let slot = self.controls.slot(class);
-        if let Some(replaced) = slot.replace(Owed { stamp, what: ev }) {
+        if let Some(replaced) = slot.replace(Stamped { stamp, what: ev }) {
             warn_replaced(&replaced.what);
         }
     }
@@ -294,7 +300,7 @@ impl Backlog {
             );
         } else {
             let stamp = self.stamp();
-            self.gap = Some(Owed { stamp, what: span });
+            self.gap = Some(Stamped { stamp, what: span });
         }
     }
 
@@ -310,7 +316,6 @@ impl Backlog {
         let oldest_control = self
             .controls
             .slots_mut()
-            .into_iter()
             .filter_map(|slot| Some((slot.as_ref()?.stamp, slot)))
             .min_by_key(|(stamp, _)| *stamp);
         match (self.gap.as_ref().map(|lost| lost.stamp), oldest_control) {
@@ -396,7 +401,7 @@ pub(super) fn leave_tails(tails: Tails) {
 
 #[cfg(test)]
 mod tests {
-    use super::Backlog;
+    use super::{Backlog, Class, Controls, Stamped};
     use datamancer_core::{
         Instrument, Price, ProviderData, ProviderEvent, ProviderId, ProviderTrade, Quantity,
         Timestamp,
@@ -410,6 +415,39 @@ mod tests {
             price: Price::from_f64_round(1.0),
             size: Quantity::from_units(1),
         }))
+    }
+
+    /// Every class indexes a slot of its own.
+    #[test]
+    fn every_class_has_its_own_slot() {
+        let classes = [
+            Class::Connected,
+            Class::Disconnected,
+            Class::Subscription,
+            Class::DataState,
+            Class::Error,
+        ];
+        for class in classes {
+            match class {
+                Class::Connected
+                | Class::Disconnected
+                | Class::Subscription
+                | Class::DataState
+                | Class::Error => {}
+            }
+        }
+        let mut controls = Controls::default();
+        for (stamp, class) in (0..).zip(classes) {
+            let what = ProviderEvent::Connected;
+            assert!(
+                controls
+                    .slot(class)
+                    .replace(Stamped { stamp, what })
+                    .is_none(),
+                "{class:?} has a slot no other class took"
+            );
+        }
+        assert_eq!(controls.slots().flatten().count(), classes.len());
     }
 
     /// A datum a full sink loses is owed a gap that is not empty, at the
