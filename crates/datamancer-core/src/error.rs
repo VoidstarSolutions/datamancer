@@ -317,11 +317,13 @@ pub enum CloseError {
     /// nothing to release.
     #[error("session closed")]
     SessionClosed,
-    /// The provider refused to end the pair, for a fault or for want of
-    /// usable credentials alike. The pair may still be active upstream, but
-    /// its release stays with the provider, which lets it go once nobody
-    /// reads the subscription's sink: the caller owes nothing more, and
-    /// cannot retry, since the close consumed the subscription.
+    /// The provider was refused the pair's release upstream, for a fault or
+    /// for want of usable credentials alike. The subscription has ended all
+    /// the same: its sink is told so, and hears nothing after. The pair may
+    /// still be held upstream for a while, but its release stays with the
+    /// provider, which keeps trying to let it go on its own, whether or not
+    /// anyone still reads the sink: the caller owes nothing more, and cannot
+    /// retry, since the close consumed the subscription.
     #[error("close refused: {message}")]
     Refused {
         /// Provider-defined detail.

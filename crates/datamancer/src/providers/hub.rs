@@ -9,8 +9,9 @@
 //! hub forwards it to that pair's route once per change per connection.
 //! The hub records the pairs the venue may hold on its connection, and after
 //! every command, every session's sink that closes, every retry and every
-//! connect it reconciles them with its routes: a pair no route still wants
-//! is removed upstream, however its route went, and a removal the venue
+//! connect it reconciles them with its routes, which is the one way every
+//! pair leaves the venue: a pair no route still wants is removed upstream,
+//! however its route went, a close included, and a removal the venue
 //! refuses is tried again on the backoff schedule while the link is up.
 //! Each route hears its subscription go active once per connection, when a
 //! re-subscribe or a later subscribe applies the set with it in; a refused
@@ -1324,26 +1325,22 @@ fn routed_set<C: Connector>(routes: &Routes) -> <C::Upstream as Upstream>::Subs 
     subs
 }
 
-/// The set holding the one pair `(symbol, kind)`.
-fn pair_set<C: Connector>(
-    symbol: &AlpacaInstrument,
-    kind: StreamedKind,
-) -> <C::Upstream as Upstream>::Subs {
-    let mut subs = <C::Upstream as Upstream>::Subs::empty();
-    subs.insert(symbol, kind);
-    subs
-}
-
 /// Bring the venue in line with the routes: drop the routes whose sessions
 /// have gone, their sinks closed, then remove upstream every pair the venue
 /// may hold on `conn` that no route still wants. This is how every pair
-/// leaves the venue but a closed session's own (see [`unsubscribe_route`]),
-/// whichever way its route went: a release, a takeover, a refused
-/// subscribe, a sink found closed. A removal the upstream refuses is logged
-/// and its pairs kept, for the hub to try again on its backoff schedule
-/// while the link is up (see [`Hub::serve`]), or sooner at the next
-/// reconcile.
-async fn reconcile<C: Connector>(routes: &mut Routes, conn: &mut Connection<C::Upstream>) {
+/// leaves the venue, whichever way its route went: a close, a release, a
+/// takeover, a refused subscribe, a sink found closed.
+///
+/// Returns the failure of a removal the upstream refused, logged, its pairs
+/// kept in `conn`, for the hub to try again on its backoff schedule while
+/// the link is up (see [`Hub::serve`]), or sooner at the next reconcile.
+/// The refused set is tried again whole, not split per pair: Alpaca answers
+/// a removal per message, not per symbol, so a refusal says nothing of
+/// which pair it was for.
+async fn reconcile<C: Connector>(
+    routes: &mut Routes,
+    conn: &mut Connection<C::Upstream>,
+) -> Option<FailureOf<C>> {
     routes.retain(|_, route| !route.outlet.is_closed());
     let mut removal = <C::Upstream as Upstream>::Subs::empty();
     for (key, (symbol, kind)) in &conn.applied {
@@ -1352,15 +1349,21 @@ async fn reconcile<C: Connector>(routes: &mut Routes, conn: &mut Connection<C::U
         }
     }
     if removal.is_empty() {
-        return;
+        return None;
     }
     match conn.upstream.remove(&removal).await {
-        Ok(()) => conn.applied.retain(|key, _| routes.contains_key(key)),
-        Err(failure) => tracing::warn!(
-            provider = %C::PROVIDER_ID,
-            error = %error_chain(&failure),
-            "removing the pairs no session wants failed; retrying after a backoff"
-        ),
+        Ok(()) => {
+            conn.applied.retain(|key, _| routes.contains_key(key));
+            None
+        }
+        Err(failure) => {
+            tracing::warn!(
+                provider = %C::PROVIDER_ID,
+                error = %error_chain(&failure),
+                "removing the pairs no session wants failed; retrying after a backoff"
+            );
+            Some(failure)
+        }
     }
 }
 
@@ -1383,9 +1386,11 @@ async fn add_set<C: Connector>(
 }
 
 /// Apply one session's subscribe, unsubscribe or release on the connected
-/// socket, answer it, and reconcile the venue with the routes. Returns
-/// whether a subscribe applied the aggregate set, since a subscribe sends
-/// the whole set and its success is the set applied.
+/// socket and answer it: edit the routes, reconcile the venue with them,
+/// then, for a subscribe, add the aggregate set, so a pair no route wants
+/// leaves the venue before the add needs its room. Returns whether a
+/// subscribe applied the aggregate set, since a subscribe sends the whole
+/// set and its success is the set applied.
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
     tails: &mut Tails,
@@ -1400,9 +1405,19 @@ async fn handle_route_command<C: Connector>(
             sink,
             ack,
         } => {
+            if sink.is_closed() {
+                reconcile::<C>(routes, conn).await;
+                let _ = ack.send(Err(sink_closed_before_subscribe()));
+                return false;
+            }
             let key = route_key(&symbol, kind);
-            let route = Route::new(owner, (symbol, kind), sink);
-            let res = subscribe_route::<C>(routes, tails, conn, key.clone(), route).await;
+            if let Some(left_behind) =
+                routes.insert(key.clone(), Route::new(owner, (symbol, kind), sink))
+            {
+                left_behind.end(tails);
+            }
+            reconcile::<C>(routes, conn).await;
+            let res = subscribe_route::<C>(routes, conn, &key).await;
             let applied = res.is_ok();
             if ack.send(res).is_err() && applied {
                 // No subscription reached the session, so the pair goes now;
@@ -1418,8 +1433,14 @@ async fn handle_route_command<C: Connector>(
             owner,
             ack,
         } => {
-            let res =
-                unsubscribe_route::<C>(routes, tails, conn, owner, route_key(&symbol, kind)).await;
+            let key = route_key(&symbol, kind);
+            end_route(routes, tails, owner, key.clone());
+            let res = match reconcile::<C>(routes, conn).await {
+                Some(failure) if conn.applied.contains_key(&key) && !routes.contains_key(&key) => {
+                    Err(close_refused::<C>(&failure))
+                }
+                _ => Ok(()),
+            };
             let _ = ack.send(res);
             false
         }
@@ -1435,36 +1456,25 @@ async fn handle_route_command<C: Connector>(
     }
 }
 
-/// Route `key` as `route` says and subscribe the aggregate set upstream.
-/// A route another handle left behind on `key`, its close never having
-/// arrived, is told its subscription ended and goes: the hub's own defence
-/// against a caller that breaks
+/// Subscribe upstream the aggregate set of `routes`, the new route on `key`
+/// among them, the venue already reconciled. A route another handle left
+/// behind on `key`, its close never having arrived, has already been told
+/// its subscription ended and gone: the hub's own defence against a caller
+/// that breaks
 /// [`LiveHandle::subscribe`](datamancer_core::LiveHandle::subscribe)'s
 /// one-subscription-per-pair precondition, not a contract any provider
-/// owes. The venue is reconciled first, so the pairs of sessions that have
-/// gone leave it. If the upstream refuses, the new route is dropped again,
-/// so a reconnect does not apply a subscription the server rejected, and the
+/// owes. If the upstream refuses, the new route is dropped again, so a
+/// reconnect does not apply a subscription the server rejected, and the
 /// venue is reconciled again, so a pair the refused add may have applied
-/// leaves it.
+/// leaves it before the refusal is answered.
 async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
-    tails: &mut Tails,
     conn: &mut Connection<C::Upstream>,
-    key: (Instrument, EventKind),
-    route: Route,
+    key: &(Instrument, EventKind),
 ) -> Result<(), SubscribeError> {
-    if let Some(left_behind) = routes.insert(key.clone(), route) {
-        left_behind.end(tails);
-    }
-    reconcile::<C>(routes, conn).await;
-    // The route itself went if the session went before its subscribe was
-    // served; subscribe nothing for it.
-    if !routes.contains_key(&key) {
-        return Err(sink_closed_before_subscribe());
-    }
     if let Err(failure) = add_set::<C>(routes, conn).await {
         // The new route has been told nothing yet, so it goes as it is.
-        routes.remove(&key);
+        routes.remove(key);
         reconcile::<C>(routes, conn).await;
         return Err(subscribe_refused::<C>(&failure));
     }
@@ -1473,41 +1483,6 @@ async fn subscribe_route<C: Connector>(
     tell_connected(routes);
     announce_routes(routes);
     Ok(())
-}
-
-/// Remove `owner`'s pair upstream, then drop its route and tell its sink the
-/// subscription ended, and reconcile the venue. A pair routed to another
-/// handle is left to its route; a pair with no route, its session's closed
-/// sink having taken the route out, is left to the reconcile, which removed
-/// it then or removes it now. A refused removal keeps the route, so a
-/// reconnect applies the pair again while its session listens; once the
-/// session has gone, its closed sink takes the route out, and the reconcile
-/// then removes the pair, tried again on the backoff schedule if refused.
-async fn unsubscribe_route<C: Connector>(
-    routes: &mut Routes,
-    tails: &mut Tails,
-    conn: &mut Connection<C::Upstream>,
-    owner: RouteOwner,
-    key: (Instrument, EventKind),
-) -> Result<(), CloseError> {
-    let res = match routes.get(&key) {
-        Some(route) if route.owner == owner => {
-            let removal = pair_set::<C>(&route.symbol, route.kind);
-            match conn.upstream.remove(&removal).await {
-                // Drop the route after the upstream ack so any tail events
-                // still in flight are routable.
-                Ok(()) => {
-                    conn.applied.remove(&key);
-                    end_route(routes, tails, owner, key);
-                    Ok(())
-                }
-                Err(failure) => Err(close_refused::<C>(&failure)),
-            }
-        }
-        _ => Ok(()),
-    };
-    reconcile::<C>(routes, conn).await;
-    res
 }
 
 /// Resolves once the sink of any route has closed, its session gone; pends
@@ -3023,11 +2998,52 @@ pub(super) mod tests {
         );
     }
 
-    /// A close the connected upstream refuses, from a session whose stream
-    /// lives on, is answered with the refusal and leaves the pair applied:
-    /// the session still listens, so the next connect subscribes it.
+    /// A close the venue refuses ends its route at once: the session hears
+    /// its subscription end and nothing after it, and the pair leaves the
+    /// venue on the hub's retries while the link is up, with no later
+    /// command or reconnect to prompt it, though the session still listens.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_close_from_a_live_session_keeps_the_pair() {
+    async fn a_refused_close_ends_the_route_and_leaves_on_the_retry() {
+        let first = FakeUpstream {
+            refuse_first_remove: Some(Refused(StreamFailure::Transient)),
+            refuse_second_remove: Some(Refused(StreamFailure::Transient)),
+            ..FakeUpstream::idle()
+        };
+        let removes = Arc::clone(&first.removes);
+        let (_hub, hub) = ConnectedHub::on(first, vec![]).await;
+        let ConnectedHub {
+            subscription,
+            mut rx,
+            cmd_tx: _cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        assert!(matches!(
+            subscription.close().await,
+            Err(CloseError::Refused { .. })
+        ));
+        assert_eq!(
+            control_kinds(&mut rx),
+            [ProviderEvent::Subscription { active: false }],
+            "the session heard its subscription end at once"
+        );
+        assert_eq!(removes.load(Ordering::SeqCst), 1, "the close's removal");
+
+        tokio::time::sleep(Duration::from_millis(1_010)).await;
+        assert_eq!(removes.load(Ordering::SeqCst), 2, "the first retry");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(removes.load(Ordering::SeqCst), 3, "the second retry");
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(removes.load(Ordering::SeqCst), 3, "the pair left the venue");
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
+        assert!(control_kinds(&mut rx).is_empty(), "nothing after the end");
+    }
+
+    /// A close the venue refuses, from a session whose stream lives on, is
+    /// not applied again on the next connect: its route has ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_close_is_not_applied_on_the_next_connect() {
         let next = FakeUpstream::idle();
         let adds = next.add_count();
         let (_hub, hub) = ConnectedHub::on(
@@ -3053,17 +3069,17 @@ pub(super) mod tests {
         settings_tx.send(Some(())).unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(connects.load(Ordering::SeqCst), 2, "the hub reconnected");
-        assert_eq!(adds.load(Ordering::SeqCst), 1, "the pair is applied again");
+        assert_eq!(adds.load(Ordering::SeqCst), 0, "nothing to subscribe");
     }
 
     /// A close the connected upstream refuses leaves the pair's release with
-    /// the hub: once the session's sink closes, the hub removes the pair
-    /// upstream and drops its route, with no other command or reconnect to
-    /// prompt it.
+    /// the hub: its retry removes the pair upstream on the backoff schedule,
+    /// not at the session's going, with no other command or reconnect to
+    /// prompt it, and the retries stop once the pair has left.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_close_is_released_once_its_session_goes() {
+    async fn a_refused_close_leaves_on_the_retry_after_its_session_goes() {
         let first = FakeUpstream {
-            refuse_remove: Some(Refused(StreamFailure::Transient)),
+            refuse_first_remove: Some(Refused(StreamFailure::Transient)),
             ..FakeUpstream::idle()
         };
         let removes = Arc::clone(&first.removes);
@@ -3085,11 +3101,17 @@ pub(super) mod tests {
 
         // Short of the hub's first retry, a second after the refusal.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            removes.load(Ordering::SeqCst),
+            1,
+            "the session's going prompts no removal: its route had ended"
+        );
+        tokio::time::sleep(Duration::from_hours(1)).await;
         assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
         assert_eq!(
             removes.load(Ordering::SeqCst),
             2,
-            "the hub removed the pair once its session went"
+            "the hub's first retry removed the pair, and the retries stopped"
         );
     }
 
@@ -3165,9 +3187,9 @@ pub(super) mod tests {
         );
     }
 
-    /// A refused close whose later removal, once its session goes, is
-    /// refused too, has the pair leave the venue on the hub's retry, with
-    /// nothing else happening on the connection, and the retries stop.
+    /// A refused close whose first retry is refused too has the pair leave
+    /// the venue on the next retry, with nothing else happening on the
+    /// connection, and the retries stop.
     #[tokio::test(start_paused = true)]
     async fn a_refused_close_whose_removal_is_refused_leaves_on_retry() {
         let first = FakeUpstream {
@@ -3196,7 +3218,7 @@ pub(super) mod tests {
         assert_eq!(
             removed_pairs(&removals),
             vec![(aapl(), EventKind::Trade); 3],
-            "the close, the refused removal once its session went, the retry"
+            "the close, the refused first retry, the second retry"
         );
     }
 
@@ -3657,6 +3679,48 @@ pub(super) mod tests {
         assert!(
             removed.contains(&(aapl(), EventKind::Trade)),
             "AAPL trades were removed upstream: {removed:?}"
+        );
+    }
+
+    /// A close whose pair a successor now routes is answered `Ok` and
+    /// removes nothing of the successor's, though the reconcile it runs is
+    /// refused another pair's removal: the venue holds the pair for the
+    /// successor, not for the close.
+    #[tokio::test]
+    async fn a_close_whose_pair_leaves_in_the_same_reconcile_is_ok() {
+        let symbol = parsed("AAPL");
+        let mut hub = FakeHub::new();
+        let (predecessor, _predecessor_rx) = hub.handle();
+        let (gone, gone_rx) = hub.handle();
+        let (successor, _successor_rx) = hub.handle();
+        let (res, ()) = tokio::join!(
+            predecessor.subscribe(symbol.clone(), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        let predecessor = res.expect("the predecessor subscribes");
+        let (res, ()) = tokio::join!(
+            gone.subscribe(parsed("SPY"), StreamedKind::Trades),
+            hub.serve_one()
+        );
+        let _gone = res.expect("SPY subscribes");
+        drop(gone_rx);
+        hub.conn.upstream.refuse_remove = Some(Refused(StreamFailure::Transient));
+        let (res, ()) = tokio::join!(
+            successor.subscribe(symbol, StreamedKind::Trades),
+            hub.serve_one()
+        );
+        let _successor = res.expect("the successor takes the pair");
+
+        let (res, ()) = tokio::join!(predecessor.close(), hub.serve_one());
+        res.expect("the close answers Ok");
+        assert!(
+            !removed_pairs(&hub.conn.upstream.removals).contains(&(aapl(), EventKind::Trade)),
+            "nothing of the successor's was removed"
+        );
+        assert_eq!(
+            hub.routes.keys().cloned().collect::<Vec<_>>(),
+            [(aapl(), EventKind::Trade)],
+            "the successor's route stays"
         );
     }
 
