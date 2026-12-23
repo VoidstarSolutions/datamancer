@@ -399,11 +399,13 @@ impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
 /// Limitation to know about: at **connect** time `oxidized_alpaca` 0.0.10
 /// (and 0.0.11) collapses every non-`authenticated` auth response into the
 /// payload-less `Error::StreamingAuth` and only logs the envelope, so a 406
-/// there is indistinguishable from a 402 and lands in the park. The hub
-/// itself never opens a second connection, so a connect-time rejection is
-/// treated as the credential case it is in practice; once upstream carries
-/// the `StreamError` on that path, it classifies through the same arm as
-/// the mid-stream case below with no further change here.
+/// there is indistinguishable from a 402. The hub itself never opens a
+/// second connection, so a connect-time rejection is treated as the
+/// credential case it usually is, but the hub retries it a few times
+/// before the park, since a key another connection holds is refused the
+/// same way and clears once that closes; once upstream carries the
+/// `StreamError` on that path, it classifies through the same arm as the
+/// mid-stream case below with no further change here.
 impl Classify for oxidized_alpaca::Error {
     fn classify(&self) -> StreamFailure {
         match self {

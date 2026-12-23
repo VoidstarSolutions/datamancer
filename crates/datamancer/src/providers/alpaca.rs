@@ -58,14 +58,20 @@
 //!   park becomes a backoff). From a static source they back off instead.
 //! - At connect the upstream client cannot tell a connection-limit `406`
 //!   from a rejected key, so any connect-time auth refusal counts as
-//!   rejected credentials, and parks from a watched source
-//!   (<https://github.com/VoidstarSolutions/datamancer/issues/183>).
+//!   rejected credentials; from a watched source the hub backs off and
+//!   retries it a few times before it parks, since a key another
+//!   connection holds clears once that closes
+//!   (<https://github.com/VoidstarSolutions/datamancer/issues/183>). The
+//!   refused key is recorded only at the park. A connect that succeeds, or
+//!   any key the source delivers, the same one again included, starts the
+//!   retries over.
 //! - A subscribe on a [`LiveHandle`], or a close of its subscription,
 //!   refused for its credentials on a live connection parks nothing; the
 //!   refusal is returned to that call as unauthenticated. Session teardown
 //!   logs a refused close as a warning.
 //! - While parked, or backing off after rejected credentials (a static
-//!   source, or a watched one whose sender has gone), a subscribe that opens
+//!   source, a watched one whose sender has gone, or a connect retried
+//!   before the park), a subscribe that opens
 //!   a new `(instrument, kind)` pair is refused as unauthenticated.
 //! - Any other connect or stream failure is transient: back off and
 //!   reconnect, refusing a subscribe meanwhile as a provider error. A
