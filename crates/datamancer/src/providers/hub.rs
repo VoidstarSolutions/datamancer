@@ -50,7 +50,9 @@ use tokio::time::Instant;
 use super::after;
 use super::alpaca_common::{AlpacaInstrument, StreamedKind};
 use super::answer::Answer;
-use super::credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials};
+use super::credentials::{
+    AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials, Provisioned,
+};
 #[cfg(test)]
 use super::delivery::{Backlog, TAIL_AT_EXIT_WAIT};
 use super::delivery::{
@@ -58,7 +60,7 @@ use super::delivery::{
 };
 #[cfg(test)]
 use super::runtime::Spawned;
-use super::runtime::{SettingsSource, Strong, TaskSlot, WatchRead, Watched};
+use super::runtime::{SettingsSource, Strong, TaskSlot, WatchRead, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
@@ -287,6 +289,9 @@ pub(super) struct HubSources<S> {
     pub(super) settings: SettingsSource<S>,
     /// Where the credentials come from; none yet parks the hub.
     pub(super) credentials: CredentialsSource,
+    /// Where the hub records when the source gave it a key it had not
+    /// connected with, for the provider to report.
+    pub(super) provisioned: Provisioned,
     /// The backoff policy between failed connects.
     pub(super) reconnect: ReconnectPolicy,
 }
@@ -1052,6 +1057,7 @@ impl<C: Connector> Hub<C> {
                     .is_some_and(|key| self.last_key != Some(key));
                 if new_key {
                     self.last_key = self.connecting_with;
+                    self.sources.provisioned.set(wall_clock_ts());
                 }
                 (value, new_key)
             }
@@ -2184,6 +2190,7 @@ pub(super) mod tests {
         HubSources {
             settings: SettingsSource::Static(()),
             credentials: CredentialsSource::Env,
+            provisioned: Provisioned::default(),
             reconnect: ReconnectPolicy::default()
                 .with_initial(Duration::from_secs(1))
                 .with_max(Duration::from_secs(30))
@@ -2925,6 +2932,50 @@ pub(super) mod tests {
         let times = times.lock().expect("connect times poisoned").clone();
         assert_eq!(times.len(), 2, "retried within the first rung: {times:?}");
         assert!(times[1] - times[0] <= Duration::from_millis(500));
+    }
+
+    /// A key the source gives where it had none is provisioned, before any
+    /// session asks for anything.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_key_provisions_the_provider() {
+        let (creds_tx, keys) = watch::channel(None);
+        let sources = HubSources {
+            credentials: CredentialsSource::watch(keys),
+            ..static_sources()
+        };
+        let provisioned = sources.provisioned.clone();
+        let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle())]);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(provisioned.at(), None, "no key yet");
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(provisioned.at().is_some(), "the first key is provisioned");
+    }
+
+    /// A rotation to the key already connected with reconnects, but
+    /// provisions nothing: a rejection of that key still stands.
+    #[tokio::test(start_paused = true)]
+    async fn a_rotation_to_the_same_key_provisions_nothing() {
+        let (creds_tx, sources) = watched_credentials();
+        let provisioned = sources.provisioned.clone();
+        let connector =
+            FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(FakeUpstream::idle())]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let first = provisioned.at();
+        assert!(first.is_some(), "the first key is provisioned");
+
+        creds_tx.send(Some(test_credentials())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "the rotation reconnects"
+        );
+        assert_eq!(provisioned.at(), first, "the same key provisions nothing");
     }
 
     /// A key the source delivers again, the same one, starts the retries of

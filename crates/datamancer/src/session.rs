@@ -1207,12 +1207,18 @@ impl Datamancer {
                 // and their connection phases decide the provider's connection
                 // state — derived, so it can never disagree with the streams
                 // reported beside it.
-                let own = sessions.iter().filter(|entry| {
-                    entry.state != SubscriptionState::Ended && entry.instrument.provider() == id
-                });
-                let active = own.clone().count();
-                let connection_state = acc.connection_state(own.map(|entry| entry.connection));
+                let own: Vec<_> = sessions
+                    .iter()
+                    .filter(|entry| {
+                        entry.state != SubscriptionState::Ended && entry.instrument.provider() == id
+                    })
+                    .collect();
+                let active = own.len();
                 let read = acc.errors_and_surfaces();
+                let connection_state = acc.connection_state(
+                    own.iter().map(|entry| entry.connection),
+                    provider.and_then(|p| p.credentials_provisioned_at()),
+                );
                 ProviderSnapshot::new(
                     id.clone(),
                     connection_state,
@@ -3034,7 +3040,8 @@ impl Controller {
             return;
         }
         let change = self.stats.record_connection(ev, at);
-        self.accounting.record_provider_control(ev, change, at);
+        self.accounting
+            .record_provider_control(&self.subscription(), ev, change, at);
     }
 
     /// The tap log to tee a data event to: the live tail's, while the
@@ -3863,7 +3870,10 @@ async fn open_live(
         .start_live(sink)
         .await
         .map_err(|e| OpenFailed::Provider(e.into()))?;
-    accounting.record_subscribe();
+    accounting.record_subscribe(&SubscriptionRef {
+        instrument: instrument.clone(),
+        kind,
+    });
     let live = live
         .subscribe(instrument.clone(), kind)
         .await
@@ -3962,7 +3972,10 @@ async fn release_live(
     kind: EventKind,
     accounting: &ProviderAccounting,
 ) {
-    accounting.record_unsubscribe();
+    accounting.record_unsubscribe(&SubscriptionRef {
+        instrument: instrument.clone(),
+        kind,
+    });
     match live.close().await {
         CloseOutcome::Released => {}
         CloseOutcome::AlreadyClosed => {

@@ -60,7 +60,9 @@ use super::alpaca_common::{
     AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
     SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
-use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
+use super::credentials::{
+    AlpacaCredentials, CredentialsSource, PresentCredentials, Provisioned, Resolved,
+};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
@@ -290,6 +292,8 @@ pub struct AlpacaCryptoProvider {
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
     rest: std::sync::Mutex<RestState>,
+    /// When the hub was last given a key it had not connected with.
+    provisioned: Provisioned,
 }
 
 impl AlpacaCryptoProvider {
@@ -311,17 +315,20 @@ impl AlpacaCryptoProvider {
         };
         state.rebuild(&cfg);
         let rest = std::sync::Mutex::new(state);
+        let provisioned = Provisioned::default();
         Self {
             hub: hub_slot(
                 CryptoConnector,
                 HubSources {
                     settings: cfg.settings.clone(),
                     credentials: cfg.credentials.clone(),
+                    provisioned: provisioned.clone(),
                     reconnect: cfg.reconnect,
                 },
             ),
             cfg,
             rest,
+            provisioned,
         }
     }
 
@@ -349,6 +356,10 @@ impl Provider for AlpacaCryptoProvider {
 
     fn enabled(&self) -> bool {
         self.cfg.settings.current().is_some()
+    }
+
+    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
+        self.provisioned.at()
     }
 
     /// Whether `kind` is served on `surface`, for any instrument: a symbol

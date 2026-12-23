@@ -232,6 +232,18 @@ pub trait Provider: Send + Sync + 'static {
         true
     }
 
+    /// When this provider was last handed a key it had not connected with,
+    /// by the wall clock. A rejection of its credentials recorded before
+    /// then no longer stands: the provider no longer reads
+    /// [`ConnectionState::Unauthenticated`](crate::ConnectionState::Unauthenticated)
+    /// for it.
+    ///
+    /// Default `None`: a provider whose credentials do not change at run
+    /// time is never handed one.
+    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
+        None
+    }
+
     /// One-shot most-recent value for a symbol, for immediate consumer feedback
     /// when a live subscription opens. Cold-boundary, off the per-message hot
     /// path: it is asked when a live session opens, never per message.

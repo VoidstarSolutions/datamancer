@@ -824,8 +824,9 @@ outcome of the newest concluded attempt on it, tagged by `state`:
 `history` is recorded where the daemon joins every `fetch_history` call (queries
 and backfills alike); a fetch refused because the provider is disabled is not an
 attempt and leaves it untouched. `live` follows the open outcomes (an accepted
-subscribe, a refused one, a failed start) and the provider's connects and
-disconnects. Every disconnect but a deliberate disable moves it, so a provider's
+subscribe, a refused one, a failed start), the subscribes the provider later
+acknowledges or refuses, and the provider's connects and disconnects; while any
+of the provider's pairs stays refused, it reads `failing`. Every disconnect but a deliberate disable moves it, so a provider's
 own hot-apply drop (a credential rotation, a settings change) reads `failing`
 until its reconnect lands, as the provider `state` reads `disconnected` for the
 same moment. The disable itself is not an attempt and leaves it untouched, and a

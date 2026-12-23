@@ -172,6 +172,31 @@ impl Refusals {
     }
 }
 
+/// When a provider was last handed a key it had not connected with (wall
+/// clock), shared between the provider's stream, which sets it, and the
+/// provider, which reports it. Cloning shares it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Provisioned(std::sync::Arc<std::sync::Mutex<Option<datamancer_core::Timestamp>>>);
+
+impl Provisioned {
+    /// When a key was last provisioned; `None` before the first.
+    pub(crate) fn at(&self) -> Option<datamancer_core::Timestamp> {
+        *self.slot()
+    }
+
+    /// Record that a key was provisioned at `at`.
+    pub(crate) fn set(&self, at: datamancer_core::Timestamp) {
+        *self.slot() = Some(at);
+    }
+
+    /// A write replaces the value whole, so a poisoned lock is read through.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<datamancer_core::Timestamp>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A key a provider's stream refused, by its identity, and when (wall
 /// clock).
 #[derive(Clone, Debug)]

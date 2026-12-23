@@ -140,10 +140,13 @@ and `SubscribeError`, whose variants are the whole list of what it may answer an
 caller tells apart. Neither names the provider or the pair: its caller reached that provider for
 that pair. A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
 `SubscribeError::into_error` takes the subscription, a `SubscriptionRef` whose instrument names
-the provider, and gives its namesake in `Error`. A close is a release, so
-`CloseError` is informational and has no `Error` namesake: a refused close leaves the pair's
-release with the provider, which lets the pair go once nobody reads the subscription's sink; its
-caller owes nothing more.
+the provider, and gives its namesake in `Error`. A close is a release and cannot fail: it returns
+a `CloseOutcome`, `Released` when it let the pair go or `AlreadyClosed` when the subscription had
+already closed and held nothing to release. A venue that refuses to release the pair does not fail
+the close: the provider tells its sink so as a `ProviderEvent::Error`, a health notice, then sends
+`ProviderEvent::Subscription` with `active: false` and nothing after it, keeps the pair's
+release, letting it go upstream on its own, and returns `Released`. The session relies on this and
+waits for no other end. The caller owes nothing more.
 
 One subscriber that stops reading holds up no other subscription's events, as `LiveHandle`'s
 rustdoc states; data a provider drops for want of room is told with a `Gap` over it, and a

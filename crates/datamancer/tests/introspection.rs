@@ -1049,6 +1049,61 @@ async fn a_refused_subscription_on_a_live_connection_reads_stale_since_it_went_d
     );
 }
 
+/// One pair refused while its connection holds, then another pair
+/// acknowledged: the provider's live surface reads the refusal, beside the
+/// refused stream, and its detail keeps it.
+#[tokio::test]
+async fn a_refused_pair_keeps_the_live_surface_failing_after_another_pairs_ack() {
+    let (provider, ctrl) = LiveProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let mut streams = Vec::new();
+    for symbol in ["AAPL", "MSFT"] {
+        let session = dm
+            .session(
+                inst(symbol),
+                EventKind::Trade,
+                live(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+        let mut stream = session.take_events().await.unwrap();
+        ctrl.push(symbol, connected()).await;
+        ctrl.push_data(symbol, trade(symbol, 1, 1)).await;
+        drain_until_marker(&mut stream, 1).await;
+        streams.push((session, stream));
+    }
+
+    ctrl.push("AAPL", provider_error("AAPL refused")).await;
+    drain_until_state(&mut streams[0].1, |s| s == down_on(DisconnectCause::Error)).await;
+    ctrl.push("MSFT", ProviderEvent::Subscription { active: true })
+        .await;
+    ctrl.push_data("MSFT", trade("MSFT", 2, 2)).await;
+    drain_until_marker(&mut streams[1].1, 2).await;
+
+    let snap = dm.snapshot().await.unwrap();
+    assert!(matches!(
+        auth_snap(&snap, "AAPL").connection,
+        StreamConnection::Up { .. }
+    ));
+    let live = surfaces_of(&snap).live;
+    assert!(
+        matches!(&live, SurfaceOutcome::Failing { error, .. } if error == "AAPL refused"),
+        "{live:?}"
+    );
+    assert_eq!(
+        provider_snap(&snap, "fake").last_error.as_deref(),
+        Some("AAPL refused")
+    );
+    assert_eq!(
+        health_of(&snap).providers[0].detail.as_deref(),
+        Some("AAPL refused")
+    );
+}
+
 fn health_of(snap: &datamancer::SystemSnapshot) -> HealthView {
     HealthView::from_snapshot(snap, HealthView::DEFAULT_QUIET_AFTER_NS)
 }
@@ -1184,6 +1239,119 @@ async fn open_refused_for_another_reason_reads_idle_with_detail() {
     assert_eq!(
         view.providers[0].detail.as_deref(),
         Some("provider fake: provider disabled")
+    );
+}
+
+/// A provider refused for want of credentials, as [`RefusingProvider`],
+/// that reports when it was last handed a key as the test sets it.
+struct ProvisionedProvider {
+    refusing: RefusingProvider,
+    provisioned: Arc<std::sync::Mutex<Option<Timestamp>>>,
+}
+
+#[async_trait]
+impl Provider for ProvisionedProvider {
+    fn id(&self) -> ProviderId {
+        self.refusing.id()
+    }
+    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
+        self.refusing.supports(instrument, kind, surface)
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        self.refusing.start_live(sink).await
+    }
+    async fn fetch_history(
+        &self,
+        request: HistoryRequest,
+        sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        self.refusing.fetch_history(request, sink).await
+    }
+    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
+        *self.provisioned.lock().unwrap()
+    }
+}
+
+const WAITING: &str = "provider fake: unauthenticated: waiting for credentials";
+
+/// A Datamancer over a [`ProvisionedProvider`] whose opens are refused for
+/// want of credentials, and the provider's provisioning time to set.
+fn provisioned_provider() -> (Datamancer, Arc<std::sync::Mutex<Option<Timestamp>>>) {
+    let provisioned = Arc::new(std::sync::Mutex::new(None));
+    let provider = ProvisionedProvider {
+        refusing: RefusingProvider {
+            error: || SubscribeError::Unauthenticated {
+                message: "waiting for credentials".to_string(),
+            },
+        },
+        provisioned: provisioned.clone(),
+    };
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .build()
+        .unwrap();
+    (dm, provisioned)
+}
+
+async fn open_refused(dm: &Datamancer) {
+    let opened = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await;
+    assert!(opened.is_err(), "the open must be refused");
+}
+
+/// Credentials provisioned while nothing is requested clear the rejection
+/// before any open: the provider reads idle and ready, and keeps the
+/// rejection as its detail.
+#[tokio::test]
+async fn provisioned_credentials_clear_a_rejection_with_nothing_requested() {
+    let (dm, provisioned) = provisioned_provider();
+    open_refused(&dm).await;
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(
+        provider_snap(&snap, "fake").connection_state,
+        datamancer::ConnectionState::Unauthenticated
+    );
+
+    *provisioned.lock().unwrap() = Some(wall_now());
+    let snap = dm.snapshot().await.unwrap();
+    let p = provider_snap(&snap, "fake");
+    assert_eq!(p.connection_state, datamancer::ConnectionState::Unknown);
+    assert_eq!(p.last_error.as_deref(), Some(WAITING));
+    let view = health_of(&snap);
+    assert_eq!(view.providers[0].state, ProviderState::Idle);
+    assert_eq!(view.providers[0].detail.as_deref(), Some(WAITING));
+}
+
+/// A key the next open refuses, after the provisioning, reads
+/// unauthenticated again.
+#[tokio::test]
+async fn a_key_refused_after_provisioning_reads_unauthenticated_again() {
+    let (dm, provisioned) = provisioned_provider();
+    open_refused(&dm).await;
+    let at = wall_now();
+    *provisioned.lock().unwrap() = Some(at);
+    while wall_now() <= at {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    open_refused(&dm).await;
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(
+        provider_snap(&snap, "fake").connection_state,
+        datamancer::ConnectionState::Unauthenticated
+    );
+    assert_eq!(
+        health_of(&snap).providers[0].state,
+        ProviderState::Unauthenticated
     );
 }
 
@@ -1833,8 +2001,14 @@ async fn live_surface_follows_the_connect_evidence() {
         "{dropped:?}"
     );
 
-    // A provider error frame is detail, not live-surface evidence.
-    ctrl.push("AAPL", provider_error("boom")).await;
+    // A venue error is detail, not live-surface evidence.
+    ctrl.push(
+        "AAPL",
+        ProviderEvent::Error {
+            message: "boom".to_string(),
+        },
+    )
+    .await;
     ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();

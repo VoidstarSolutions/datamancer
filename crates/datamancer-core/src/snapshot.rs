@@ -122,7 +122,8 @@ pub struct ProviderSnapshot {
     pub bytes: Option<u64>,
     pub gaps_emitted: u64,
     /// The provider's last error, until a newer success on the surface it
-    /// came from clears it.
+    /// came from clears it, or, while one of the provider's pairs stays
+    /// refused, that refusal.
     pub last_error: Option<String>,
     /// Whether the provider is enabled (a daemon `Watch(None)` settings
     /// source parks a compiled-in provider disabled; `Static` embedder
@@ -204,8 +205,9 @@ pub struct ProviderSurfaces {
     /// The newest concluded [`crate::Provider::fetch_history`] call; a fetch
     /// refused because the provider is disabled is not an attempt.
     pub history: SurfaceOutcome,
-    /// The newest concluded attempt on the connect path; a deliberate disable
-    /// is not an attempt.
+    /// The newest concluded attempt on the connect path, an acknowledged
+    /// subscribe among them; reads failing while any of the provider's pairs
+    /// stays refused. A deliberate disable is not an attempt.
     pub live: SurfaceOutcome,
 }
 

@@ -117,7 +117,9 @@ use super::alpaca_common::{
     AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
     SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts, venue_error,
 };
-use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
+use super::credentials::{
+    AlpacaCredentials, CredentialsSource, PresentCredentials, Provisioned, Resolved,
+};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
@@ -417,6 +419,8 @@ pub struct AlpacaProvider {
     /// The one hub task behind every live session (see the module docs);
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
+    /// When the hub was last given a key it had not connected with.
+    provisioned: Provisioned,
 }
 
 impl AlpacaProvider {
@@ -437,10 +441,15 @@ impl AlpacaProvider {
             cred_rx,
             settings_rx,
         });
+        let provisioned = Provisioned::default();
         Self {
-            hub: hub_slot(StockConnector::new(&cfg), hub_sources(&cfg)),
+            hub: hub_slot(
+                StockConnector::new(&cfg),
+                hub_sources(&cfg, provisioned.clone()),
+            ),
             cfg,
             rest,
+            provisioned,
         }
     }
 
@@ -460,10 +469,15 @@ impl AlpacaProvider {
             cred_rx,
             settings_rx,
         });
+        let provisioned = Provisioned::default();
         Self {
-            hub: hub_slot(StockConnector::new(&cfg), hub_sources(&cfg)),
+            hub: hub_slot(
+                StockConnector::new(&cfg),
+                hub_sources(&cfg, provisioned.clone()),
+            ),
             cfg,
             rest,
+            provisioned,
         }
     }
 
@@ -516,6 +530,10 @@ impl Provider for AlpacaProvider {
 
     fn enabled(&self) -> bool {
         self.cfg.settings.current().is_some()
+    }
+
+    fn credentials_provisioned_at(&self) -> Option<Timestamp> {
+        self.provisioned.at()
     }
 
     fn data_notes(&self) -> Vec<DataNote> {
@@ -658,11 +676,13 @@ impl Provider for AlpacaProvider {
 // Hub connector
 // ---------------------------------------------------------------------------
 
-/// What the hub reads from `cfg`.
-fn hub_sources(cfg: &AlpacaProviderConfig) -> HubSources<AlpacaSettings> {
+/// What the hub reads from `cfg`, recording provisioned keys in
+/// `provisioned`.
+fn hub_sources(cfg: &AlpacaProviderConfig, provisioned: Provisioned) -> HubSources<AlpacaSettings> {
     HubSources {
         settings: cfg.settings.clone(),
         credentials: cfg.credentials.clone(),
+        provisioned,
         reconnect: cfg.reconnect,
     }
 }
@@ -2129,7 +2149,10 @@ pub(super) mod tests {
             settings: SettingsSource::Watch(rx),
             ..Default::default()
         });
-        let (hub, spawned) = recorded_hub_slot(StockConnector::new(&p.cfg), hub_sources(&p.cfg));
+        let (hub, spawned) = recorded_hub_slot(
+            StockConnector::new(&p.cfg),
+            hub_sources(&p.cfg, p.provisioned.clone()),
+        );
         let p = AlpacaProvider { hub, ..p };
         let (sink_a, _events_a) = mpsc::channel(8);
         let (sink_b, _events_b) = mpsc::channel(8);
