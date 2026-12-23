@@ -121,7 +121,7 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, ShapedHandle, StreamedKind,
     SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts, venue_error,
 };
 use super::credentials::{
@@ -588,7 +588,7 @@ impl Provider for AlpacaProvider {
         Ok(Box::new(ShapedHandle::new(
             Arc::clone(&self.hub),
             sink,
-            AlpacaInstrument::stock,
+            Feed::Stock,
         )))
     }
 
@@ -600,7 +600,7 @@ impl Provider for AlpacaProvider {
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
             return Err(Error::ProviderRefused {
                 provider: PROVIDER_ID,
-                message: format!("{:?} is not an Alpaca symbol", request.instrument.symbol()),
+                message: Feed::Stock.refusal(request.instrument.symbol()),
             });
         };
         let rest = self.rest_clients().market_data()?;
@@ -1788,7 +1788,14 @@ pub(super) mod tests {
             credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
-        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID, "BTC/USD").await;
+        check_unshaped_live_symbols_refused(
+            std::sync::Arc::new(p),
+            PROVIDER_ID,
+            Feed::Stock,
+            "BTC/USD",
+            "alpaca-crypto",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1851,7 +1858,7 @@ pub(super) mod tests {
                 .await
                 .expect_err("a refused symbol is no history");
             assert!(
-                matches!(&err, Error::ProviderRefused { message, .. } if message.contains("not an Alpaca symbol")),
+                matches!(&err, Error::ProviderRefused { message, .. } if *message == Feed::Stock.refusal(symbol)),
                 "fetch_history({symbol}): {err:?}"
             );
         }

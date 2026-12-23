@@ -266,6 +266,12 @@ pub trait Provider: Send + Sync + 'static {
     /// (test fakes, replay-only sources) leave this alone and the live-seed step
     /// gracefully no-ops.
     ///
+    /// # Arguments
+    ///
+    /// * `instrument` - the instrument of the pair whose latest value is
+    ///   asked; it is one of this provider's.
+    /// * `kind` - the kind of that pair.
+    ///
     /// # Errors
     ///
     /// [`Error::Provider`](crate::Error::Provider),

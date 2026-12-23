@@ -6550,7 +6550,7 @@ pub(super) mod tests {
             Box::new(ShapedHandle::new(
                 Arc::clone(&slot),
                 sink,
-                AlpacaInstrument::stock,
+                crate::providers::alpaca_common::Feed::Stock,
             ))
         };
         let (sink, _rx) = mpsc::channel(8);
@@ -7026,7 +7026,7 @@ pub(super) mod tests {
         let handle = Box::new(ShapedHandle::new(
             Arc::clone(&slot),
             sink,
-            AlpacaInstrument::stock,
+            crate::providers::alpaca_common::Feed::Stock,
         ));
         let kind = EventKind::Bar(BarInterval::OneHour);
         assert!(!SymbolLists::carries(kind), "the stream does not carry it");

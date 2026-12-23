@@ -97,18 +97,54 @@ impl SymbolCache {
 pub(super) struct ShapedHandle {
     hub: Arc<HubSlot>,
     sink: mpsc::Sender<ProviderEvent>,
-    parse: fn(&Instrument) -> Option<AlpacaInstrument>,
+    feed: Feed,
+}
+
+/// Which Alpaca feed a provider serves, and so which symbols it takes and
+/// what it says of one it refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feed {
+    /// Stocks, by symbol such as `AAPL`.
+    Stock,
+    /// Crypto pairs such as `BTC/USD`.
+    Crypto,
+}
+
+impl Feed {
+    /// `instrument` with its symbol parsed as one of this feed's, or `None`
+    /// when it is not one.
+    pub(super) fn parse(self, instrument: &Instrument) -> Option<AlpacaInstrument> {
+        match self {
+            Self::Stock => AlpacaInstrument::stock(instrument),
+            Self::Crypto => AlpacaInstrument::pair(instrument),
+        }
+    }
+
+    /// What a refusal of `symbol`, not of this feed's shape, says: the
+    /// symbol, what the feed expects and which provider serves the other
+    /// shape.
+    pub(super) fn refusal(self, symbol: &str) -> String {
+        format!("{symbol:?} {}", self.shape())
+    }
+
+    /// What a refusal says of a symbol, after the symbol itself.
+    const fn shape(self) -> &'static str {
+        match self {
+            Self::Stock => {
+                "is not an Alpaca stock symbol such as \"AAPL\"; crypto pairs are served by the alpaca-crypto provider"
+            }
+            Self::Crypto => {
+                "is not an Alpaca crypto pair such as \"BTC/USD\"; stocks are served by the alpaca provider"
+            }
+        }
+    }
 }
 
 impl ShapedHandle {
     /// A handle onto `hub` whose events go to `sink`, refusing every
-    /// instrument `parse` refuses.
-    pub(super) fn new(
-        hub: Arc<HubSlot>,
-        sink: mpsc::Sender<ProviderEvent>,
-        parse: fn(&Instrument) -> Option<AlpacaInstrument>,
-    ) -> Self {
-        Self { hub, sink, parse }
+    /// instrument not of `feed`'s shape.
+    pub(super) fn new(hub: Arc<HubSlot>, sink: mpsc::Sender<ProviderEvent>, feed: Feed) -> Self {
+        Self { hub, sink, feed }
     }
 }
 
@@ -119,9 +155,9 @@ impl LiveHandle for ShapedHandle {
         instrument: Instrument,
         kind: EventKind,
     ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
-        let Some(symbol) = (self.parse)(&instrument) else {
+        let Some(symbol) = self.feed.parse(&instrument) else {
             return Err(SubscribeError::ProviderRefused {
-                message: format!("{:?} is not an Alpaca symbol", instrument.symbol()),
+                message: self.feed.refusal(instrument.symbol()),
             });
         };
         let Some(streamed) = StreamedKind::of(kind) else {
@@ -507,8 +543,8 @@ pub(super) mod tests {
     use oxidized_alpaca::streaming::StreamError;
 
     use super::{
-        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, StreamedKind,
-        SymbolCache, alpaca_event_ts,
+        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, Feed,
+        StreamedKind, SymbolCache, alpaca_event_ts,
     };
     use crate::providers::hub::{SubscriptionSet, Upstream, UpstreamEvent};
 
@@ -622,15 +658,18 @@ pub(super) mod tests {
 
     /// Alpaca's streaming wildcard `*`, any symbol that is not
     /// Alpaca-shaped, and `other_shape`, a symbol of the other Alpaca feed's
-    /// shape, are refused by the provider at subscribe, as
-    /// `ProviderRefused`, before `provider` (built with no credentials)
+    /// shape, are refused by the provider of `feed` at subscribe, as
+    /// `ProviderRefused` naming the symbol, the feed's shape and
+    /// `other_provider`, before `provider` (built with no credentials)
     /// connects: a subscribe that reached the hub would answer
-    /// `Unauthenticated` instead. The kind is served live, so routing has
-    /// no reason to refuse it.
+    /// `Unauthenticated` instead. The kind is served live, so routing has no
+    /// reason to refuse it.
     pub(in crate::providers) async fn check_unshaped_live_symbols_refused(
         provider: std::sync::Arc<dyn crate::Provider>,
         provider_id: datamancer_core::ProviderId,
+        feed: Feed,
         other_shape: &'static str,
+        other_provider: &'static str,
     ) {
         let dm = crate::Datamancer::builder()
             .provider_arc(provider)
@@ -650,7 +689,11 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     &err,
-                    crate::Error::ProviderRefused { provider, .. } if *provider == provider_id
+                    crate::Error::ProviderRefused { provider, message }
+                        if *provider == provider_id
+                            && message.contains(&format!("{symbol:?}"))
+                            && message.contains(feed.shape())
+                            && message.contains(other_provider)
                 ),
                 "{symbol}: {err:?}"
             );

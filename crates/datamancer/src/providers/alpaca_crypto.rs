@@ -57,7 +57,7 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, ShapedHandle, StreamedKind,
     SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
 use super::credentials::{
@@ -385,7 +385,7 @@ impl Provider for AlpacaCryptoProvider {
         Ok(Box::new(ShapedHandle::new(
             Arc::clone(&self.hub),
             sink,
-            AlpacaInstrument::pair,
+            Feed::Crypto,
         )))
     }
 
@@ -874,7 +874,14 @@ mod tests {
             credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
-        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID, "AAPL").await;
+        check_unshaped_live_symbols_refused(
+            std::sync::Arc::new(p),
+            PROVIDER_ID,
+            Feed::Crypto,
+            "AAPL",
+            "alpaca",
+        )
+        .await;
     }
 
     #[tokio::test]

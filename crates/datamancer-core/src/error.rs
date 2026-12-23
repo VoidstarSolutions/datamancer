@@ -286,6 +286,12 @@ pub enum SubscribeError {
 impl SubscribeError {
     /// The [`Error`](enum@Error) namesake of this refusal of `subscription`,
     /// naming the provider its instrument names, which returned it.
+    ///
+    /// # Arguments
+    ///
+    /// * `subscription` - the subscription the provider refused. Its
+    ///   instrument names the provider in the error and, for
+    ///   [`SubscribeError::UnsupportedEventKind`], the pair.
     #[must_use]
     pub fn into_error(self, subscription: &crate::SubscriptionRef) -> Error {
         let crate::SubscriptionRef { instrument, kind } = subscription;
