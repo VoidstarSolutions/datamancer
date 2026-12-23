@@ -304,33 +304,6 @@ impl SubscribeError {
     }
 }
 
-/// Why [`LiveSubscription::close`](crate::LiveSubscription::close) did not
-/// end a pair.
-///
-/// A close is a release: either way the caller owes nothing more, so this
-/// error is informational and has no [`Error`](enum@Error) namesake. It names
-/// no provider: its caller reached the provider that returned it.
-#[non_exhaustive]
-#[derive(Debug, Clone, Error)]
-pub enum CloseError {
-    /// The subscription or its provider has already closed and holds
-    /// nothing to release.
-    #[error("session closed")]
-    SessionClosed,
-    /// The provider was refused the pair's release upstream, for a fault or
-    /// for want of usable credentials alike. The subscription has ended all
-    /// the same: its sink is told so, and hears nothing after. The pair may
-    /// still be held upstream for a while, but its release stays with the
-    /// provider, which keeps trying to let it go on its own, whether or not
-    /// anyone still reads the sink: the caller owes nothing more, and cannot
-    /// retry, since the close consumed the subscription.
-    #[error("close refused: {message}")]
-    Refused {
-        /// Provider-defined detail.
-        message: String,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Error, StartError, SubscribeError};

@@ -100,7 +100,7 @@ async fn a_days_last_change_is_not_lost_when_the_next_days_row_appears() {
         partial.close,
         finished.close
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// What Yahoo really answers across 00:00 UTC (fixture `btc_usd_rollover`):
@@ -155,7 +155,7 @@ async fn a_new_day_is_not_sent_until_yahoo_has_split_it_from_the_day_before() {
         sent[1].open,
         datamancer_core::Price::from_f64_round(52800.5)
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// The limit of the half-hour hold: Yahoo has still not split the days 31
@@ -226,7 +226,7 @@ async fn a_day_split_after_the_half_hour_sends_nothing_older_than_the_bar_last_s
         datamancer_core::Price::from_f64_round(52800.5),
         "the new day's bar, now with its own values"
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// A last row is left out after an empty row only within the first half
@@ -274,7 +274,7 @@ async fn todays_bar_is_sent_when_the_day_before_has_no_values_for_good() {
         states(&events),
         latest.source_ts
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// A past range whose last day follows a day Yahoo has no values for:
@@ -350,7 +350,7 @@ async fn a_new_days_row_ahead_of_yahoos_market_time_is_not_sent() {
         sent[0].close,
         datamancer_core::Price::from_f64_round(52750.5)
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// `chart::hold_back`: "Later than that, or in an answer for a past range, a
@@ -440,7 +440,7 @@ async fn a_bar_held_back_at_subscribe_is_sent_once_the_hold_ends_though_nothing_
         "today is {today:?} and the hold is over, yet three polls sent the sink bars for \
          {sent:?}; its last bar is still that of {older_day:?}"
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// The pair's state is judged at the provider's clock, the one the hold-back
@@ -455,7 +455,7 @@ async fn a_pairs_state_is_judged_by_the_providers_clock() {
     handle.subscribe(aapl(), DAILY).await.unwrap();
     served(&mut script).await;
     assert_eq!(states(&drain(&mut rx)), [MarketDataState::Delayed]);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// What a history call says when its range reaches an unsettled day. The

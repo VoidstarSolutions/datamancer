@@ -69,10 +69,10 @@
 //!   a new `(instrument, kind)` pair is refused as unauthenticated.
 //! - Any other connect or stream failure is transient: back off and
 //!   reconnect, refusing a subscribe meanwhile as a provider error. A
-//!   transient refusal of a subscribe, re-subscribe or unsubscribe is
-//!   reported instead (one on a `LiveHandle` or `LiveSubscription` call is
-//!   returned as a provider error, the hub's re-subscribe as each route's
-//!   failed subscribe) and the stream stays up.
+//!   transient refusal of a subscribe or re-subscribe is reported instead
+//!   (one on a `LiveHandle` call is returned as a provider error, the hub's
+//!   re-subscribe as each route's failed subscribe) and the stream stays
+//!   up; a refused unsubscribe is the notice above.
 //!
 //! A parked or backing-off hub still hears a disable, and a session that
 //! closes while the hub is parked or backing off takes its

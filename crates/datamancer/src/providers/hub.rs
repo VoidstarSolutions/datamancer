@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datamancer_core::{
-    CloseError, DisconnectCause, EventKind, Instrument, MarketDataState, ProviderData,
+    CloseOutcome, DisconnectCause, EventKind, Instrument, MarketDataState, ProviderData,
     ProviderEvent, ProviderId, Result, SubscribeError,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -363,7 +363,7 @@ pub(super) enum HubCommand {
         symbol: AlpacaInstrument,
         kind: StreamedKind,
         owner: RouteOwner,
-        ack: oneshot::Sender<Result<(), CloseError>>,
+        ack: oneshot::Sender<()>,
     },
     /// `owner`'s subscription was dropped without a close: remove its pair
     /// as a close would, answering nobody. Ignored when `owner` has no
@@ -462,10 +462,13 @@ impl HubSubscription {
     /// [`LiveSubscription::close`](datamancer_core::LiveSubscription::close)
     /// says. The hub itself is shared; its lifetime is tied to the provider,
     /// not any one session.
-    pub(super) async fn close(self) -> Result<(), CloseError> {
+    pub(super) async fn close(self) -> CloseOutcome {
         let (tx, rx) = oneshot::channel();
-        self.release.unsubscribe(tx).await?;
-        rx.await.map_err(|_| CloseError::SessionClosed)?
+        if self.release.unsubscribe(tx).await && rx.await.is_ok() {
+            CloseOutcome::Released
+        } else {
+            CloseOutcome::AlreadyClosed
+        }
     }
 }
 
@@ -514,18 +517,14 @@ impl Release {
 
     /// Hand the hub the pair's unsubscribe, answered on `ack`, in place of
     /// the release, which stays owed until the unsubscribe is in the
-    /// channel.
-    async fn unsubscribe(
-        self,
-        ack: oneshot::Sender<Result<(), CloseError>>,
-    ) -> Result<(), CloseError> {
+    /// channel. `false` when the hub has gone and took no unsubscribe.
+    async fn unsubscribe(self, ack: oneshot::Sender<()>) -> bool {
         if let Some(ReleaseTo {
             cmd_tx,
             owner,
             pair: (symbol, kind),
         }) = &self.0
-        {
-            cmd_tx
+            && cmd_tx
                 .send(HubCommand::Unsubscribe {
                     symbol: symbol.clone(),
                     kind: *kind,
@@ -533,10 +532,12 @@ impl Release {
                     ack,
                 })
                 .await
-                .map_err(|_| CloseError::SessionClosed)?;
+                .is_err()
+        {
+            return false;
         }
         self.disarm();
-        Ok(())
+        true
     }
 }
 
@@ -1181,8 +1182,7 @@ impl<C: Connector> Hub<C> {
                     )
                     .await
                     {
-                        Ok(true) => self.settle(&conn),
-                        Ok(false) => {}
+                        Ok(()) => self.settle(&conn),
                         Err(call) => {
                             let ending = Ending::Silent(call);
                             return self.end_connection(Some(conn.upstream), ending).await;
@@ -1400,7 +1400,7 @@ impl<C: Connector> Hub<C> {
                     owner,
                     route_key(&symbol, kind),
                 );
-                let _ = ack.send(Ok(()));
+                let _ = ack.send(());
             }
             HubCommand::Release {
                 symbol,
@@ -1468,11 +1468,14 @@ fn subscribe_refused<C: Connector>(failure: &FailureOf<C>) -> SubscribeError {
     }
 }
 
-/// The error an unsubscribe is answered with when the upstream refuses to
-/// remove it.
-fn close_refused<C: Connector>(failure: &FailureOf<C>) -> CloseError {
+/// The notice the routes are told when the upstream refuses to remove a
+/// closing route's pair: a [`ProviderEvent::Error`], told the closing route
+/// ahead of its end and every other route too, since the session closing
+/// may no longer read its sink. The close itself still succeeds, the hub
+/// keeping the pair's release.
+fn close_refused<C: Connector>(failure: &FailureOf<C>) -> ProviderEvent {
     let message = format!("remove_subscriptions: {}", error_chain(failure));
-    CloseError::Refused { message }
+    ProviderEvent::Error { message }
 }
 
 /// The pairs of every route.
@@ -1490,9 +1493,11 @@ fn routed_set<C: Connector>(routes: &Routes) -> <C::Upstream as Upstream>::Subs 
 /// leaves the venue, whichever way its route went: a close, a release, a
 /// takeover, a refused subscribe, a sink found closed.
 ///
-/// Returns the failure of a removal the upstream refused, logged, its pairs
-/// kept in `conn`, for the hub to try again on its backoff schedule while
-/// the link is up (see [`Hub::serve`]), or sooner at the next reconcile.
+/// Returns [`Reconciled::RemovalRefused`] with the failure of a removal the
+/// upstream refused, logged (at warn the first time a pair's release is
+/// refused, at debug as a retry is refused again), its pairs kept in
+/// `conn`, for the hub to try again on its backoff schedule while the link
+/// is up (see [`Hub::serve`]), or sooner at the next reconcile.
 /// The refused set is tried again whole, not split per pair: Alpaca answers
 /// a removal per message, not per symbol, so a refusal says nothing of
 /// which pair it was for.
@@ -1504,7 +1509,7 @@ fn routed_set<C: Connector>(routes: &Routes) -> <C::Upstream as Upstream>::Subs 
 async fn reconcile<C: Connector>(
     routes: &mut Routes,
     conn: &mut Connection<C::Upstream>,
-) -> std::result::Result<Option<FailureOf<C>>, UpstreamCall> {
+) -> std::result::Result<Reconciled<FailureOf<C>>, UpstreamCall> {
     routes.retain(|_, route| !route.outlet.is_closed());
     let mut removal = <C::Upstream as Upstream>::Subs::empty();
     let mut unwanted = HashSet::new();
@@ -1516,23 +1521,52 @@ async fn reconcile<C: Connector>(
     }
     conn.release_refused.retain(|key| unwanted.contains(key));
     if removal.is_empty() {
-        return Ok(None);
+        return Ok(Reconciled::Clean);
     }
     match within(UpstreamCall::Remove, conn.upstream.remove(&removal)).await {
         Ok(()) => {
             conn.applied.retain(|key, _| routes.contains_key(key));
-            Ok(None)
+            Ok(Reconciled::Clean)
         }
         Err(CallFailed::Refused(failure)) => {
-            tracing::warn!(
-                provider = %C::PROVIDER_ID,
-                error = %error_chain(&failure),
-                "removing the pairs no session wants failed; retrying after a backoff"
-            );
-            Ok(Some(failure))
+            const REFUSED: &str =
+                "removing the pairs no session wants failed; retrying after a backoff";
+            let error = error_chain(&failure);
+            if unwanted.is_subset(&conn.release_refused) {
+                tracing::debug!(provider = %C::PROVIDER_ID, %error, "{REFUSED}");
+            } else {
+                tracing::warn!(provider = %C::PROVIDER_ID, %error, "{REFUSED}");
+                conn.release_refused.extend(unwanted);
+            }
+            Ok(Reconciled::RemovalRefused(failure))
         }
         Err(CallFailed::Silent(call)) => Err(call),
     }
+}
+
+/// How a [`reconcile`] that the server answered left the venue.
+enum Reconciled<F> {
+    /// Every pair no route wants has left the venue, or there was none.
+    Clean,
+    /// The upstream refused the removal: its pairs stay on the venue, kept
+    /// in the connection for a later reconcile to try again.
+    RemovalRefused(F),
+}
+
+/// How [`subscribe_route`] answered a subscribe.
+enum Subscribed {
+    /// The aggregate set, the new route among it, is applied.
+    Added,
+    /// The upstream refused the add, the link still up; the new route is
+    /// dropped.
+    Refused(SubscribeError),
+    /// The server never answered a call, so the link is dead: the subscribe
+    /// is answered with `error`, a fault of the provider, its route
+    /// dropped, and `call` ends the connection.
+    LinkDead {
+        error: SubscribeError,
+        call: UpstreamCall,
+    },
 }
 
 /// Send the venue the aggregate set of `routes` with an add, recording each
@@ -1556,22 +1590,20 @@ async fn add_set<C: Connector>(
 /// Apply one session's subscribe, unsubscribe or release on the connected
 /// socket and answer it: edit the routes, reconcile the venue with them,
 /// then, for a subscribe, add the aggregate set, so a pair no route wants
-/// leaves the venue before the add needs its room. Returns whether a
-/// subscribe applied the aggregate set, since a subscribe sends the whole
-/// set and its success is the set applied.
+/// leaves the venue before the add needs its room.
 ///
 /// # Errors
 ///
 /// The call the server never answered, which ends the connection. The
 /// command is answered first: a subscribe as a fault of the provider, its
-/// route dropped; a close `Ok`, since its pair leaves the venue with the
-/// connection.
+/// route dropped; a close as released, since its pair leaves the venue
+/// with the connection.
 async fn handle_route_command<C: Connector>(
     routes: &mut Routes,
     tails: &mut Tails,
     conn: &mut Connection<C::Upstream>,
     cmd: HubCommand,
-) -> std::result::Result<bool, UpstreamCall> {
+) -> std::result::Result<(), UpstreamCall> {
     match cmd {
         HubCommand::Subscribe {
             symbol,
@@ -1583,7 +1615,8 @@ async fn handle_route_command<C: Connector>(
             if sink.is_closed() {
                 let reconciled = reconcile::<C>(routes, conn).await;
                 let _ = ack.send(Err(sink_closed_before_subscribe()));
-                return reconciled.map(|_| false);
+                reconciled?;
+                return Ok(());
             }
             let key = route_key(&symbol, kind);
             if let Some(left_behind) =
@@ -1592,8 +1625,9 @@ async fn handle_route_command<C: Connector>(
                 left_behind.end(tails);
             }
             let (res, link) = match subscribe_route::<C>(routes, conn, &key).await {
-                Ok(res) => (res, Ok(())),
-                Err((refusal, call)) => (Err(refusal), Err(call)),
+                Subscribed::Added => (Ok(()), Ok(())),
+                Subscribed::Refused(error) => (Err(error), Ok(())),
+                Subscribed::LinkDead { error, call } => (Err(error), Err(call)),
             };
             let applied = res.is_ok();
             if ack.send(res).is_err() && applied {
@@ -1602,7 +1636,7 @@ async fn handle_route_command<C: Connector>(
                 end_route(routes, tails, owner, key);
                 reconcile::<C>(routes, conn).await?;
             }
-            link.map(|()| applied)
+            link
         }
         HubCommand::Unsubscribe {
             symbol,
@@ -1611,18 +1645,22 @@ async fn handle_route_command<C: Connector>(
             ack,
         } => {
             let key = route_key(&symbol, kind);
-            end_route(routes, tails, owner, key.clone());
+            let closing = take_route(routes, owner, key.clone());
             let reconciled = reconcile::<C>(routes, conn).await;
-            let res = match &reconciled {
-                Ok(Some(failure))
-                    if conn.applied.contains_key(&key) && !routes.contains_key(&key) =>
+            if let Some(mut route) = closing {
+                if let Ok(Reconciled::RemovalRefused(failure)) = &reconciled
+                    && conn.applied.contains_key(&key)
+                    && !routes.contains_key(&key)
                 {
-                    Err(close_refused::<C>(failure))
+                    let notice = close_refused::<C>(failure);
+                    broadcast(routes, &notice);
+                    route.deliver(notice);
                 }
-                _ => Ok(()),
-            };
-            let _ = ack.send(res);
-            reconciled.map(|_| false)
+                route.end(tails);
+            }
+            let _ = ack.send(());
+            reconciled?;
+            Ok(())
         }
         HubCommand::Release {
             symbol,
@@ -1630,7 +1668,8 @@ async fn handle_route_command<C: Connector>(
             owner,
         } => {
             end_route(routes, tails, owner, route_key(&symbol, kind));
-            reconcile::<C>(routes, conn).await.map(|_| false)
+            reconcile::<C>(routes, conn).await?;
+            Ok(())
         }
     }
 }
@@ -1656,7 +1695,7 @@ async fn subscribe_route<C: Connector>(
     routes: &mut Routes,
     conn: &mut Connection<C::Upstream>,
     key: &(Instrument, EventKind),
-) -> std::result::Result<Result<(), SubscribeError>, (SubscribeError, UpstreamCall)> {
+) -> Subscribed {
     let failed = match reconcile::<C>(routes, conn).await {
         Err(call) => CallFailed::Silent(call),
         Ok(_) => match add_set::<C>(routes, conn).await {
@@ -1666,7 +1705,7 @@ async fn subscribe_route<C: Connector>(
                 // among them, is told.
                 tell_connected(routes);
                 announce_routes(routes);
-                return Ok(Ok(()));
+                return Subscribed::Added;
             }
             Err(failed) => failed,
         },
@@ -1675,15 +1714,16 @@ async fn subscribe_route<C: Connector>(
     routes.remove(key);
     match failed {
         CallFailed::Refused(failure) => {
-            let refusal = subscribe_refused::<C>(&failure);
+            let error = subscribe_refused::<C>(&failure);
             match reconcile::<C>(routes, conn).await {
-                Ok(_) => Ok(Err(refusal)),
-                Err(call) => Err((refusal, call)),
+                Ok(_) => Subscribed::Refused(error),
+                Err(call) => Subscribed::LinkDead { error, call },
             }
         }
         CallFailed::Silent(call) => {
             let message = format!("{call}: timed out");
-            Err((SubscribeError::Provider { message }, call))
+            let error = SubscribeError::Provider { message };
+            Subscribed::LinkDead { error, call }
         }
     }
 }
@@ -1709,10 +1749,21 @@ fn end_route(
     owner: RouteOwner,
     key: (Instrument, EventKind),
 ) {
-    if let Entry::Occupied(entry) = routes.entry(key)
-        && entry.get().owner == owner
-    {
-        entry.remove().end(tails);
+    if let Some(route) = take_route(routes, owner, key) {
+        route.end(tails);
+    }
+}
+
+/// Take `owner`'s route for `key` out of `routes`, not yet told its end;
+/// `None` when `owner` has no route for the pair.
+fn take_route(
+    routes: &mut Routes,
+    owner: RouteOwner,
+    key: (Instrument, EventKind),
+) -> Option<Route> {
+    match routes.entry(key) {
+        Entry::Occupied(entry) if entry.get().owner == owner => Some(entry.remove()),
+        _ => None,
     }
 }
 
@@ -2435,7 +2486,7 @@ pub(super) mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(11), subscription.close())
             .await
             .expect("the close is answered by 11 s");
-        assert!(closed.is_ok(), "{closed:?}");
+        assert_eq!(closed, CloseOutcome::Released);
         assert_eq!(
             disconnects(&mut spy_rx),
             [(
@@ -3522,10 +3573,11 @@ pub(super) mod tests {
         // Well into the one-second backoff, so a sleep the command cut short
         // or restarted would end outside the window checked below.
         tokio::time::sleep(Duration::from_millis(600)).await;
-        subscription
-            .close()
-            .await
-            .expect("a close while backing off is applied");
+        assert_eq!(
+            subscription.close().await,
+            CloseOutcome::Released,
+            "a close while backing off is applied"
+        );
         assert!(
             matches!(
                 control_kinds(&mut rx).as_slice(),
@@ -3574,10 +3626,11 @@ pub(super) mod tests {
             ..
         } = hub;
         control_kinds(&mut rx);
-        subscription
-            .close()
-            .await
-            .expect("a close while parked is applied");
+        assert_eq!(
+            subscription.close().await,
+            CloseOutcome::Released,
+            "a close while parked is applied"
+        );
         assert!(
             matches!(
                 control_kinds(&mut rx).as_slice(),
@@ -3599,8 +3652,9 @@ pub(super) mod tests {
         );
     }
 
-    /// An unsubscribe the upstream refuses is answered with a refusal,
-    /// whatever the failure's class: its caller handles every refusal alike.
+    /// An unsubscribe the upstream refuses is told as the same notice,
+    /// whatever the failure's class: a refused release is no rejection of
+    /// the key.
     #[test]
     fn a_refused_unsubscribe_is_a_refusal_of_either_class() {
         for class in [StreamFailure::Transient, StreamFailure::Unauthenticated] {
@@ -3608,7 +3662,7 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     &refused,
-                    CloseError::Refused { message }
+                    ProviderEvent::Error { message }
                         if message.starts_with("remove_subscriptions: ")
                 ),
                 "{class:?}: {refused:?}"
@@ -3617,7 +3671,7 @@ pub(super) mod tests {
     }
 
     /// A session that closes while the connected upstream refuses its
-    /// unsubscribe hears the refusal from its close, and still leaves the set
+    /// unsubscribe hears its close succeed, and still leaves the set
     /// once its sink is gone: the next connect subscribes nothing for it.
     #[tokio::test(start_paused = true)]
     async fn a_closed_session_whose_unsubscribe_was_refused_leaves_the_set() {
@@ -3638,10 +3692,7 @@ pub(super) mod tests {
             connects,
             ..
         } = hub;
-        assert!(matches!(
-            subscription.close().await,
-            Err(CloseError::Refused { .. })
-        ));
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
         drop(rx);
 
         settings_tx.send(Some(())).unwrap();
@@ -3654,8 +3705,9 @@ pub(super) mod tests {
         );
     }
 
-    /// A close the venue refuses ends its route at once: the session hears
-    /// its subscription end and nothing after it, and the pair leaves the
+    /// A close the venue refuses succeeds and ends its route at once: the
+    /// session hears the refusal as a notice, then its subscription end and
+    /// nothing after it, and the pair leaves the
     /// venue on the hub's retries while the link is up, with no later
     /// command or reconnect to prompt it, though the session still listens.
     #[tokio::test(start_paused = true)]
@@ -3675,14 +3727,17 @@ pub(super) mod tests {
             creds_tx: _creds_tx,
             connects,
         } = hub;
-        assert!(matches!(
-            subscription.close().await,
-            Err(CloseError::Refused { .. })
-        ));
-        assert_eq!(
-            control_kinds(&mut rx),
-            [ProviderEvent::Subscription { active: false }],
-            "the session heard its subscription end at once"
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
+        let told = control_kinds(&mut rx);
+        assert!(
+            matches!(
+                told.as_slice(),
+                [
+                    ProviderEvent::Error { message },
+                    ProviderEvent::Subscription { active: false },
+                ] if message.starts_with("remove_subscriptions: ")
+            ),
+            "the session heard the notice, then its subscription end at once: {told:?}"
         );
         assert_eq!(removes.load(Ordering::SeqCst), 1, "the close's removal");
 
@@ -3694,6 +3749,43 @@ pub(super) mod tests {
         assert_eq!(removes.load(Ordering::SeqCst), 3, "the pair left the venue");
         assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect");
         assert!(control_kinds(&mut rx).is_empty(), "nothing after the end");
+    }
+
+    /// The notice of a refused close reaches the provider's other sessions
+    /// too, since the session closing may no longer read its sink.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_close_is_told_to_the_other_routes() {
+        let (_hub, hub) = ConnectedHub::on(
+            FakeUpstream {
+                refuse_remove: Some(Refused(StreamFailure::Transient)),
+                ..FakeUpstream::idle()
+            },
+            vec![],
+        )
+        .await;
+        let ConnectedHub {
+            subscription,
+            rx: _rx,
+            cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            ..
+        } = hub;
+        let (sink, mut other) = mpsc::channel(8);
+        let _other = fake_handle(cmd_tx, sink)
+            .subscribe(parsed("MSFT"), StreamedKind::Trades)
+            .await
+            .expect("subscribes on the connection");
+        control_kinds(&mut other);
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
+        let told = control_kinds(&mut other);
+        assert!(
+            matches!(
+                told.as_slice(),
+                [ProviderEvent::Error { message }] if message.starts_with("remove_subscriptions: ")
+            ),
+            "{told:?}"
+        );
     }
 
     /// A close the venue refuses, from a session whose stream lives on, is
@@ -3718,10 +3810,7 @@ pub(super) mod tests {
             connects,
             ..
         } = hub;
-        assert!(matches!(
-            subscription.close().await,
-            Err(CloseError::Refused { .. })
-        ));
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
         settings_tx.send(Some(())).unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(connects.load(Ordering::SeqCst), 2, "the hub reconnected");
@@ -3748,10 +3837,7 @@ pub(super) mod tests {
             creds_tx: _creds_tx,
             connects,
         } = hub;
-        assert!(matches!(
-            subscription.close().await,
-            Err(CloseError::Refused { .. })
-        ));
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
         assert_eq!(removes.load(Ordering::SeqCst), 1, "the close's removal");
         drop(rx);
 
@@ -3863,10 +3949,7 @@ pub(super) mod tests {
             creds_tx: _creds_tx,
             connects,
         } = hub;
-        assert!(matches!(
-            subscription.close().await,
-            Err(CloseError::Refused { .. })
-        ));
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
         drop(rx);
 
         tokio::time::sleep(Duration::from_hours(1)).await;
@@ -3875,6 +3958,54 @@ pub(super) mod tests {
             removed_pairs(&removals),
             vec![(aapl(), EventKind::Trade); 3],
             "the close, the refused first retry, the second retry"
+        );
+    }
+
+    /// A refused removal climbs the backoff ladder while the hub retries
+    /// it; once the pair has left the venue with another session's close on
+    /// a link that has held, the ladder starts over, so the next failure
+    /// waits the initial rung rather than the rung the retries climbed to.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_ends_the_retries_starts_the_ladder_over() {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let first = FakeUpstream {
+            refuses_removes_while: Some(Arc::clone(&refusing)),
+            fails_after: Some(Duration::from_secs(100)),
+            ..FakeUpstream::idle()
+        };
+        let start = Instant::now();
+        let (_hub, hub) = ConnectedHub::on(first, vec![Ok(FakeUpstream::idle())]).await;
+        let ConnectedHub {
+            subscription,
+            rx: _rx,
+            cmd_tx,
+            settings_tx: _settings_tx,
+            creds_tx: _creds_tx,
+            connects,
+        } = hub;
+        let (sink, _spy_rx) = mpsc::channel(8);
+        let spy = fake_handle(cmd_tx.clone(), sink)
+            .subscribe(parsed("SPY"), StreamedKind::Trades)
+            .await
+            .expect("SPY subscribes");
+        assert_eq!(subscription.close().await, CloseOutcome::Released);
+
+        // Retried at 1, 3, 7, 15 and 31 s, the ladder climbing to its
+        // maximum, past the link's having held at 30 s.
+        tokio::time::sleep_until(start + Duration::from_secs(40)).await;
+        refusing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            spy.close().await,
+            CloseOutcome::Released,
+            "the close takes both pairs"
+        );
+
+        // The stream fails at 100 s; the reconnect waits the initial rung.
+        tokio::time::sleep_until(start + Duration::from_millis(101_500)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "the reconnect waited the initial rung"
         );
     }
 
@@ -3941,7 +4072,7 @@ pub(super) mod tests {
     }
 
     /// A hub that panicked has closed every handle it had: a subscription
-    /// answers its close with `SessionClosed`, as the `LiveSubscription::close`
+    /// answers its close with `AlreadyClosed`, as the `LiveSubscription::close`
     /// contract says, and a handle not yet subscribed is refused as a fault
     /// of the provider, as `LiveHandle::subscribe`'s contract says.
     #[tokio::test(start_paused = true)]
@@ -3962,11 +4093,7 @@ pub(super) mod tests {
 
         settings_tx.send(Some(())).unwrap();
         assert!(hub.await.expect_err("the hub panicked").is_panic());
-        let routed = routed.close().await;
-        assert!(
-            matches!(routed, Err(CloseError::SessionClosed)),
-            "{routed:?}"
-        );
+        assert_eq!(routed.close().await, CloseOutcome::AlreadyClosed);
         let idle = idle.subscribe(parsed("SPY"), StreamedKind::Trades).await;
         assert!(
             matches!(idle, Err(SubscribeError::Provider { .. })),
@@ -4060,7 +4187,11 @@ pub(super) mod tests {
 
         settings_tx.send(None).unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        predecessor.close().await.expect("close answers Ok");
+        assert_eq!(
+            predecessor.close().await,
+            CloseOutcome::Released,
+            "the close releases"
+        );
         assert_eq!(
             disconnect_causes(&mut rx),
             [DisconnectCause::Disabled],
@@ -4330,7 +4461,7 @@ pub(super) mod tests {
         );
         let _b = res.expect("b subscribes, pruning a's route");
         let (res, ()) = tokio::join!(a.close(), hub.serve_one());
-        res.expect("a's close answers Ok");
+        assert_eq!(res, CloseOutcome::Released, "a's close releases");
         let removed = removed_pairs(&hub.conn.upstream.removals);
         assert!(
             removed.contains(&(aapl(), EventKind::Trade)),
@@ -4338,12 +4469,12 @@ pub(super) mod tests {
         );
     }
 
-    /// A close whose pair a successor now routes is answered `Ok` and
+    /// A close whose pair a successor now routes is answered `Released` and
     /// removes nothing of the successor's, though the reconcile it runs is
     /// refused another pair's removal: the venue holds the pair for the
     /// successor, not for the close.
     #[tokio::test]
-    async fn a_close_whose_pair_leaves_in_the_same_reconcile_is_ok() {
+    async fn a_close_whose_pair_leaves_in_the_same_reconcile_releases() {
         let symbol = parsed("AAPL");
         let mut hub = FakeHub::new();
         let (predecessor, _predecessor_rx) = hub.handle();
@@ -4368,7 +4499,7 @@ pub(super) mod tests {
         let _successor = res.expect("the successor takes the pair");
 
         let (res, ()) = tokio::join!(predecessor.close(), hub.serve_one());
-        res.expect("the close answers Ok");
+        assert_eq!(res, CloseOutcome::Released, "the close releases");
         assert!(
             !removed_pairs(&hub.conn.upstream.removals).contains(&(aapl(), EventKind::Trade)),
             "nothing of the successor's was removed"
@@ -4734,7 +4865,7 @@ pub(super) mod tests {
         let (first, reports) = FakeUpstream::reporting();
         let (_hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
         let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
-        subscription.close().await.expect("closes");
+        assert_eq!(subscription.close().await, CloseOutcome::Released, "closes");
         assert_eq!(
             by_time(drain(&mut rx)),
             ["connected", "active true", "data 1"]
@@ -4772,14 +4903,18 @@ pub(super) mod tests {
             (1..=10).map(|ts| format!("data {ts}")).collect::<Vec<_>>(),
             "the other route hears every trade"
         );
-        tokio::time::timeout(Duration::from_secs(5), other.close())
+        let other = tokio::time::timeout(Duration::from_secs(5), other.close())
             .await
-            .expect("the hub answers")
-            .expect("the close succeeds");
-        tokio::time::timeout(Duration::from_secs(5), stuck.close())
+            .expect("the hub answers");
+        assert_eq!(other, CloseOutcome::Released, "the close releases");
+        let stuck = tokio::time::timeout(Duration::from_secs(5), stuck.close())
             .await
-            .expect("the hub ends a full route without waiting on it")
-            .expect("the full route's close succeeds");
+            .expect("the hub ends a full route without waiting on it");
+        assert_eq!(
+            stuck,
+            CloseOutcome::Released,
+            "the full route's close releases"
+        );
     }
 
     /// The upstream's trade of AAPL.
@@ -5272,7 +5407,7 @@ pub(super) mod tests {
     /// what came before, then check the venue no longer holds AAPL.
     async fn assert_aapl_left_the_venue(cmd_tx: &mpsc::Sender<HubCommand>, held: &VenueHeld) {
         let (spy, _spy_rx) = subscribed(cmd_tx, ("SPY", StreamedKind::Trades)).await;
-        spy.close().await.expect("SPY closes");
+        assert_eq!(spy.close().await, CloseOutcome::Released, "SPY closes");
         assert_aapl_left_once_settled(held).await;
     }
 
@@ -5540,7 +5675,7 @@ pub(super) mod tests {
         assert_aapl_left_once_settled(&held).await;
     }
 
-    /// A close answered `Ok` while its sink was full still ends the
+    /// A close answered `Released` while its sink was full still ends the
     /// subscription on the sink: once the sink has room it hears the gap and
     /// `Subscription { active: false }`, even when the provider and every
     /// other handle go before then, and only then does the sink close.
@@ -5549,7 +5684,7 @@ pub(super) mod tests {
         let (first, reports) = FakeUpstream::reporting();
         let (hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
         let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
-        subscription.close().await.expect("closes");
+        assert_eq!(subscription.close().await, CloseOutcome::Released, "closes");
         drop(cmd_tx);
         tokio::time::timeout(Duration::from_secs(5), hub)
             .await
@@ -5580,7 +5715,7 @@ pub(super) mod tests {
         let (first, reports) = FakeUpstream::reporting();
         let (hub, _settings_tx, cmd_tx) = reconnectable_hub(first, FakeUpstream::idle());
         let (subscription, mut rx) = a_full_session(&cmd_tx, &reports).await;
-        subscription.close().await.expect("closes");
+        assert_eq!(subscription.close().await, CloseOutcome::Released, "closes");
         drop(cmd_tx);
         hub.await.expect("the hub did not panic");
 

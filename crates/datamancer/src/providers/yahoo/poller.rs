@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    CloseError, DisconnectCause, EventKind, Instrument, LiveHandle, LiveSubscription,
+    CloseOutcome, DisconnectCause, EventKind, Instrument, LiveHandle, LiveSubscription,
     MarketDataState, ProviderEvent, Result, StartError, SubscribeError, Timestamp,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -239,7 +239,7 @@ impl LiveHandle for YahooLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for YahooSubscription {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         let (ack, acked) = oneshot::channel();
         // A failed send drops the ack sender with the command, so the wait
         // below ends at once.
@@ -248,8 +248,8 @@ impl LiveSubscription for YahooSubscription {
             ack,
         });
         match acked.await {
-            Ok(true) => Ok(()),
-            Ok(false) | Err(_) => Err(CloseError::SessionClosed),
+            Ok(true) => CloseOutcome::Released,
+            Ok(false) | Err(_) => CloseOutcome::AlreadyClosed,
         }
     }
 }

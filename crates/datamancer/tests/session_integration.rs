@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    BarInterval, CloseError, Control, ControlKind, Datamancer, DisconnectCause, DownCause,
+    BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, DownCause,
     EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketDataState, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
     ProviderQuote, ProviderTrade, ReplayRequest, Result, Scope, Seq, StartError, SubscribeError,
@@ -180,11 +180,11 @@ impl LiveHandle for FakeLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for FakeLiveHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.closed.store(true, Ordering::SeqCst);
         let mut guard = self.state.lock().await;
         guard.sink = None;
-        Ok(())
+        CloseOutcome::Released
     }
 }
 
@@ -2166,8 +2166,8 @@ impl LiveHandle for ErrorOnSubscribeHandle {
 
 #[async_trait]
 impl LiveSubscription for ErrorOnSubscribeHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 

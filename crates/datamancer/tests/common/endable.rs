@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use datamancer::{
-    AuthoritativeSessionSnapshot, CloseError, Datamancer, EventKind, Instrument, LiveHandle,
+    AuthoritativeSessionSnapshot, CloseOutcome, Datamancer, EventKind, Instrument, LiveHandle,
     LiveSubscription, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderState,
     ProviderTrade, Result, StartError, SubscribeError, Surface, SystemSnapshot, Timestamp,
 };
@@ -84,13 +84,13 @@ impl LiveHandle for EndableHandle {
 
 #[async_trait]
 impl LiveSubscription for EndableHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.releases.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
         self.closes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        CloseOutcome::Released
     }
 }
 

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    CloseError, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, LiveSubscription,
+    CloseOutcome, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, LiveSubscription,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
     ProviderTrade, ReplayRequest, Result, Scope, StartError, SubscribeError, TapLog, Timestamp,
 };
@@ -128,7 +128,7 @@ impl LiveHandle for SyntheticLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for SyntheticSubscription {
-    async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         // Stop forwarding before the end, so no trade follows it; the sink
         // drops on return.
         self.emitter.abort();
@@ -137,7 +137,7 @@ impl LiveSubscription for SyntheticSubscription {
             .sink
             .send(ProviderEvent::Subscription { active: false })
             .await;
-        Ok(())
+        CloseOutcome::Released
     }
 }
 

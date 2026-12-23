@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    Adjustment, Bar, BarInterval, CacheKey, CloseError, ControlKind, Datamancer, EventKind,
+    Adjustment, Bar, BarInterval, CacheKey, CloseOutcome, ControlKind, Datamancer, EventKind,
     HistoricalCache, Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions,
     Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, Result, Scope, Seq,
     StartError, SubscribeError, Timestamp,
@@ -178,8 +178,8 @@ impl LiveHandle for NoopLive {
 
 #[async_trait]
 impl LiveSubscription for NoopLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 

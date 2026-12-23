@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    BarInterval, CloseError, EventKind, Instrument, LiveHandle, LiveSubscription, MarketDataState,
-    ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
+    BarInterval, CloseOutcome, EventKind, Instrument, LiveHandle, LiveSubscription,
+    MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::{StreamError, StreamErrorCode};
@@ -140,7 +140,7 @@ impl LiveHandle for ShapedHandle {
 
 #[async_trait]
 impl LiveSubscription for HubSubscription {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         HubSubscription::close(*self).await
     }
 }

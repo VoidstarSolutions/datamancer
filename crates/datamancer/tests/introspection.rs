@@ -12,11 +12,12 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    BarInterval, CloseError, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
-    HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
-    ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
-    SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome, Timestamp,
+    BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
+    GapSpan, HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
+    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError,
+    StreamConnection, SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome,
+    Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
 use futures::StreamExt;
@@ -146,8 +147,8 @@ impl LiveHandle for NoopLive {
 
 #[async_trait]
 impl LiveSubscription for NoopLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 
@@ -449,9 +450,9 @@ struct LiveSubscriptionImpl {
 
 #[async_trait]
 impl LiveSubscription for LiveSubscriptionImpl {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.shared.lock().await.sinks.remove(&self.symbol);
-        Ok(())
+        CloseOutcome::Released
     }
 }
 
@@ -1099,8 +1100,8 @@ impl LiveHandle for RefusingLive {
 
 #[async_trait]
 impl LiveSubscription for RefusingLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 
@@ -1186,17 +1187,16 @@ async fn open_refused_for_another_reason_reads_idle_with_detail() {
     );
 }
 
-/// A provider whose live handle accepts every subscribe and refuses every
-/// close with `error()`; `closed` is notified as the subscription is
-/// closed, before the refusal.
+/// A provider whose live handle accepts every subscribe and answers every
+/// close as already closed; `closed` is notified as the subscription is
+/// closed, before the answer.
 #[derive(Clone)]
-struct RefusesClose {
-    error: fn() -> CloseError,
+struct AlreadyClosed {
     closed: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl Provider for RefusesClose {
+impl Provider for AlreadyClosed {
     fn id(&self) -> ProviderId {
         ProviderId::from_static("fake")
     }
@@ -1219,7 +1219,7 @@ impl Provider for RefusesClose {
 }
 
 #[async_trait]
-impl LiveHandle for RefusesClose {
+impl LiveHandle for AlreadyClosed {
     async fn subscribe(
         self: Box<Self>,
         _i: Instrument,
@@ -1230,21 +1230,21 @@ impl LiveHandle for RefusesClose {
 }
 
 #[async_trait]
-impl LiveSubscription for RefusesClose {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+impl LiveSubscription for AlreadyClosed {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.closed.notify_one();
-        Err((self.error)())
+        CloseOutcome::AlreadyClosed
     }
 }
 
-/// Open a live AAPL trade session on a provider refusing its close with
-/// `error()`, close it, and snapshot once its teardown has closed the
-/// subscription.
-async fn teardown_refused(error: fn() -> CloseError) -> datamancer_core::SystemSnapshot {
+/// A live AAPL trade session on a provider whose close finds the
+/// subscription already closed records nothing against the provider when
+/// its teardown closes it.
+#[tokio::test]
+async fn a_teardown_close_found_already_closed_records_nothing() {
     let closed = Arc::new(tokio::sync::Notify::new());
     let dm = Datamancer::builder()
-        .provider_arc(Arc::new(RefusesClose {
-            error,
+        .provider_arc(Arc::new(AlreadyClosed {
             closed: closed.clone(),
         }))
         .build()
@@ -1262,23 +1262,7 @@ async fn teardown_refused(error: fn() -> CloseError) -> datamancer_core::SystemS
     tokio::time::timeout(Duration::from_secs(2), closed.notified())
         .await
         .expect("teardown never closed the live handle");
-    dm.snapshot().await.unwrap()
-}
-
-#[tokio::test]
-async fn a_teardown_unsubscribe_the_provider_refuses_records_no_error() {
-    let snap = teardown_refused(|| CloseError::Refused {
-        message: "venue said no".to_string(),
-    })
-    .await;
-    let p = provider_snap(&snap, "fake");
-    assert_eq!(p.unsubscribes, 1);
-    assert_eq!(p.last_error, None);
-}
-
-#[tokio::test]
-async fn a_teardown_unsubscribe_refused_as_session_closed_records_nothing() {
-    let snap = teardown_refused(|| CloseError::SessionClosed).await;
+    let snap = dm.snapshot().await.unwrap();
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.unsubscribes, 1);
     assert_eq!(p.last_error, None);
@@ -1896,8 +1880,8 @@ impl LiveHandle for PickyLive {
 
 #[async_trait]
 impl LiveSubscription for PickyLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 

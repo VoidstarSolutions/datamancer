@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer::{
-    CloseError, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription, MarketEvent,
+    CloseOutcome, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
     ReplaySource, Result, Scope, StartError, SubscribeError, Surface, TapLog, Timestamp,
 };
@@ -103,13 +103,13 @@ impl LiveHandle for HubHandle {
 
 #[async_trait]
 impl LiveSubscription for HubHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         let (ack, acked) = oneshot::channel();
         if self.cmd_tx.send(ack).await.is_ok() {
             let _ = acked.await;
         }
         self.closed.notify_one();
-        Ok(())
+        CloseOutcome::Released
     }
 }
 
@@ -256,10 +256,10 @@ struct GrantedPair {
 
 #[async_trait]
 impl LiveSubscription for GrantedPair {
-    async fn close(mut self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(mut self: Box<Self>) -> CloseOutcome {
         self.closed = true;
         self.calls.lock().unwrap().push("close");
-        Ok(())
+        CloseOutcome::Released
     }
 }
 

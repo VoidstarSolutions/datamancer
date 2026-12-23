@@ -135,10 +135,10 @@ does not panic.
 A live handle is given its one pair once: `Provider::start_live` returns the handle,
 `LiveHandle::subscribe` consumes it and returns the `LiveSubscription` that carries the pair, and
 `LiveSubscription::close` ends it. A refused subscribe consumes the handle too; a caller that tries
-again starts another. Each returns its own closed error type, `StartError`, `SubscribeError` and
-`CloseError`, whose variants are the whole list of what it may answer and carry only what a caller
-tells apart. None names the provider or the pair: its caller reached that provider for that pair.
-A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
+again starts another. Start and subscribe each return their own closed error type, `StartError`
+and `SubscribeError`, whose variants are the whole list of what it may answer and carry only what a
+caller tells apart. Neither names the provider or the pair: its caller reached that provider for
+that pair. A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
 `SubscribeError::into_error` takes the subscription, a `SubscriptionRef` whose instrument names
 the provider, and gives its namesake in `Error`. A close is a release, so
 `CloseError` is informational and has no `Error` namesake: a refused close leaves the pair's

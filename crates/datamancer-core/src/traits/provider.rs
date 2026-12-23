@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     DataNote, InstrumentMetadata,
     adjustment::Adjustment,
-    error::{CloseError, Result, StartError, SubscribeError},
+    error::{Result, StartError, SubscribeError},
     event::{EventKind, Surface, Timestamp},
     instrument::{Instrument, ProviderId},
     provider_event::{ProviderData, ProviderEvent},
@@ -316,7 +316,7 @@ pub trait ProviderMetrics: Send + Sync {
 /// ```
 /// use async_trait::async_trait;
 /// use datamancer_core::{
-///     CloseError, EventKind, Instrument, LiveHandle, LiveSubscription, Price, ProviderData,
+///     CloseOutcome, EventKind, Instrument, LiveHandle, LiveSubscription, Price, ProviderData,
 ///     ProviderEvent, ProviderId, ProviderTrade, Quantity, SubscribeError, Timestamp,
 /// };
 /// use tokio::sync::mpsc;
@@ -364,12 +364,12 @@ pub trait ProviderMetrics: Send + Sync {
 ///
 /// #[async_trait]
 /// impl LiveSubscription for Subscription {
-///     async fn close(self: Box<Self>) -> Result<(), CloseError> {
+///     async fn close(self: Box<Self>) -> CloseOutcome {
 ///         // Stop the data before the end, so nothing follows it.
 ///         self.emitter.abort();
 ///         let _ = self.emitter.await;
 ///         let _ = self.sink.send(ProviderEvent::Subscription { active: false }).await;
-///         Ok(()) // `self.sink` drops here: the session sees its stream end.
+///         CloseOutcome::Released // `self.sink` drops here: the session sees its stream end.
 ///     }
 /// }
 ///
@@ -381,7 +381,7 @@ pub trait ProviderMetrics: Send + Sync {
 /// assert!(matches!(events.recv().await, Some(ProviderEvent::Connected)));
 /// assert!(matches!(events.recv().await, Some(ProviderEvent::Subscription { active: true })));
 /// assert!(matches!(events.recv().await, Some(ProviderEvent::Data(_))));
-/// live.close().await.unwrap();
+/// assert_eq!(live.close().await, CloseOutcome::Released);
 /// assert!(matches!(events.recv().await, Some(ProviderEvent::Subscription { active: false })));
 /// assert!(events.recv().await.is_none());
 /// # // Dropped without a close, its receiver gone, a subscription lets its
@@ -482,25 +482,52 @@ pub trait LiveHandle: Send {
 pub trait LiveSubscription: Send {
     /// End the pair upstream and tear the live session down.
     ///
-    /// The end is announced on the sink: after the subscription's last data
-    /// event, close sends [`ProviderEvent::Subscription`] with
-    /// `active: false`, and nothing after it; then the sink drops, after
-    /// final teardown, so the consuming session sees a clean EOF. A provider
-    /// may give up delivering the end to a sink still full after a bounded
-    /// wait, after which the sink closes without it.
+    /// A close that releases the pair, [`CloseOutcome::Released`], announces
+    /// the end on the sink: after the subscription's last data event, close
+    /// sends [`ProviderEvent::Subscription`] with `active: false`, and
+    /// nothing after it; then the sink drops, after final teardown, so the
+    /// consuming session sees a clean EOF. A provider that already told the
+    /// end on that sink, as when it moved the pair to a later subscription,
+    /// sends it no second time and still releases the pair. A provider may
+    /// give up delivering the end to a sink still full after a bounded wait,
+    /// after which the sink closes without it.
+    ///
+    /// A close that finds the pair already ended returns
+    /// [`CloseOutcome::AlreadyClosed`]: the provider ended it before the
+    /// close, its task having stopped or the subscription's sink having
+    /// closed. Such a close sends nothing; the sink has already ended, or
+    /// ends as the close drops it, and the session waits for nothing more.
     ///
     /// A pair's next subscribe waits until this call has returned, as
     /// [`LiveHandle::subscribe`] requires of its caller.
     ///
-    /// # Errors
+    /// A venue that refuses to release the pair does not fail the close: the
+    /// provider tells the sink so as a [`ProviderEvent::Error`], a health
+    /// notice, ahead of the end, keeps the pair's release, letting it go
+    /// upstream on its own, and returns [`CloseOutcome::Released`]. The
+    /// session relies on this and waits for no other end.
     ///
-    /// A [`CloseError`]: the subscription had already closed, or the
-    /// provider refused to end the pair. A close is a release, so the error
-    /// is informational: a refused close leaves the pair's release with the
-    /// provider, which lets the pair go upstream once the sink's receiver is
-    /// gone, as for a subscription dropped without a close, and the caller
-    /// owes nothing more.
-    async fn close(self: Box<Self>) -> Result<(), CloseError>;
+    /// A close cannot fail: it is a release, and whichever
+    /// [`CloseOutcome`] it reports, the caller owes nothing more.
+    async fn close(self: Box<Self>) -> CloseOutcome;
+}
+
+/// What [`LiveSubscription::close`] found when it released its pair.
+///
+/// Neither outcome is a failure: either way the pair is let go and the
+/// caller owes nothing more. The set is closed, so a caller matches it
+/// whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloseOutcome {
+    /// The close released the pair, its end told on the sink once, as
+    /// [`LiveSubscription::close`] describes, a venue's refusal to release
+    /// it included.
+    Released,
+    /// The provider had already ended the pair, its task having stopped or
+    /// the subscription's sink having closed, so there was nothing to
+    /// release and the close sent nothing, as
+    /// [`LiveSubscription::close`] describes.
+    AlreadyClosed,
 }
 
 /// Names the trait only: a handle's state is its provider's own.

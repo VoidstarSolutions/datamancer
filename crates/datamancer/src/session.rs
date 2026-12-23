@@ -64,7 +64,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseError, Control,
+    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseOutcome, Control,
     ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache, HistoryRequest,
     Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveScope, LiveSubscription,
     MarketEvent, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderNotes,
@@ -3955,7 +3955,7 @@ impl Drop for PendingOpen {
     }
 }
 
-/// Close `live`, ending its pair, with a warning if the provider refused.
+/// Close `live`, ending its pair, noting when it had already closed.
 async fn release_live(
     live: Box<dyn LiveSubscription>,
     instrument: &Instrument,
@@ -3964,12 +3964,9 @@ async fn release_live(
 ) {
     accounting.record_unsubscribe();
     match live.close().await {
-        Ok(()) => {}
-        Err(CloseError::SessionClosed) => {
+        CloseOutcome::Released => {}
+        CloseOutcome::AlreadyClosed => {
             tracing::debug!(%instrument, ?kind, "release after the provider closed");
-        }
-        Err(error) => {
-            tracing::warn!(%instrument, ?kind, %error, "provider refused a close");
         }
     }
 }
@@ -5183,23 +5180,18 @@ mod backfill_window_tests {
     #[derive(Default)]
     struct UndoLive {
         closed: Arc<AtomicU64>,
-        refuse_close: bool,
         already_closed: bool,
     }
 
     #[async_trait]
     impl LiveSubscription for UndoLive {
-        async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+        async fn close(self: Box<Self>) -> CloseOutcome {
             self.closed.fetch_add(1, Ordering::SeqCst);
             if self.already_closed {
-                return Err(CloseError::SessionClosed);
+                CloseOutcome::AlreadyClosed
+            } else {
+                CloseOutcome::Released
             }
-            if self.refuse_close {
-                return Err(CloseError::Refused {
-                    message: "venue kept the pair".to_string(),
-                });
-            }
-            Ok(())
         }
     }
 
@@ -5231,21 +5223,11 @@ mod backfill_window_tests {
         assert_eq!(undo(UndoLive::default()).await.unsubscribes(), 1);
     }
 
-    #[tokio::test]
-    async fn an_undo_the_provider_refuses_records_no_error() {
-        let live = UndoLive {
-            refuse_close: true,
-            ..UndoLive::default()
-        };
-        assert_eq!(undo(live).await.last_error(), None);
-    }
-
-    /// One logged event: its level, its message, and its other fields.
+    /// One logged event: its level and its message.
     #[derive(Debug)]
     struct Logged {
         level: tracing::Level,
         message: String,
-        fields: String,
     }
 
     /// Collects every event logged on the thread it is the default for.
@@ -5261,9 +5243,7 @@ mod backfill_window_tests {
             #[derive(Default)]
             struct Visit {
                 message: String,
-                fields: String,
             }
-            use std::fmt::Write as _;
             impl tracing::field::Visit for Visit {
                 fn record_debug(
                     &mut self,
@@ -5272,8 +5252,6 @@ mod backfill_window_tests {
                 ) {
                     if field.name() == "message" {
                         self.message = format!("{value:?}");
-                    } else {
-                        let _ = write!(self.fields, "{}={value:?} ", field.name());
                     }
                 }
             }
@@ -5282,7 +5260,6 @@ mod backfill_window_tests {
             self.0.lock().unwrap().push(Logged {
                 level: *event.metadata().level(),
                 message: visit.message,
-                fields: visit.fields,
             });
         }
     }
@@ -5318,23 +5295,6 @@ mod backfill_window_tests {
     #[tokio::test]
     async fn a_release_nothing_refuses_logs_nothing() {
         assert!(release_logs(UndoLive::default()).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_refused_close_is_one_warning() {
-        let live = UndoLive {
-            refuse_close: true,
-            ..UndoLive::default()
-        };
-        let logged = release_logs(live).await;
-        assert_eq!(
-            at(&logged, tracing::Level::WARN),
-            ["provider refused a close"]
-        );
-        assert!(
-            logged[0].fields.contains("venue kept the pair"),
-            "{logged:?}"
-        );
     }
 
     #[tokio::test]

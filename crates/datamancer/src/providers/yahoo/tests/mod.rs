@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use datamancer_core::{
-    Adjustment, AssetClass, BarInterval, CloseError, DisconnectCause, Error, EventKind,
+    Adjustment, AssetClass, BarInterval, CloseOutcome, DisconnectCause, Error, EventKind,
     HistoryRequest, Instrument, LiveHandle, LiveSubscription, MarketDataState, Provider,
     ProviderBar, ProviderData, ProviderEvent, Quantity, Result, SubscriptionRef, Surface,
     Timestamp,
@@ -255,10 +255,10 @@ impl Live {
 
     /// Close the subscription, as [`LiveSubscription::close`] does; a
     /// handle never subscribed is dropped.
-    async fn close(self) -> Result<(), CloseError> {
+    async fn close(self) -> CloseOutcome {
         match self.0.into_inner().unwrap() {
             Held::Subscription(subscription) => subscription.close().await,
-            Held::Handle(_) | Held::Spent => Ok(()),
+            Held::Handle(_) | Held::Spent => CloseOutcome::AlreadyClosed,
         }
     }
 }

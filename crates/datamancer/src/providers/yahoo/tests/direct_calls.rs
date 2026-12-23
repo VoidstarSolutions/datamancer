@@ -586,7 +586,7 @@ async fn crypto_bars_come_through_with_no_volume() {
     let live = bars(&live);
     assert_eq!(live.len(), 1, "the last bar on subscribe");
     assert_eq!(live[0].volume, Quantity::ZERO);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// The bytes of an answer refused as too large were read all the same.

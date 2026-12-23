@@ -45,7 +45,7 @@ pub use client_session::{ClientSession, Queued};
 pub use datamancer_core::traits;
 pub use datamancer_core::{
     Adjustment, AssetClass, AuthoritativeSessionSnapshot, Bar, BarInterval, CacheCatalogEntry,
-    CacheCoverage, CacheKey, CacheSnapshot, ClientSessionId, ClientSessionSnapshot, CloseError,
+    CacheCoverage, CacheKey, CacheSnapshot, ClientSessionId, ClientSessionSnapshot, CloseOutcome,
     ConnectionState, Control, ControlKind, ControlTag, DaemonHealth, DataNote, DisconnectCause,
     DownCause, Error, EventKind, GapSpan, HealthView, HistoricalCache, HistoryRequest, Instrument,
     InstrumentCapabilities, InstrumentCatalog, InstrumentEntry, InstrumentInfo, InstrumentMetadata,

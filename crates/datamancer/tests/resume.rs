@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Adjustment, CacheKey, CloseError, ControlKind, Datamancer, EventKind, GapSpan, HistoricalCache,
-    Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider,
-    ProviderData, ProviderEvent, ProviderId, ProviderTrade, ReplayRequest, Result, Scope, Seq,
-    StartError, SubscribeError, TapLog, Timestamp, Trade,
+    Adjustment, CacheKey, CloseOutcome, ControlKind, Datamancer, EventKind, GapSpan,
+    HistoricalCache, Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions,
+    Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade, ReplayRequest, Result,
+    Scope, Seq, StartError, SubscribeError, TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -199,9 +199,9 @@ impl LiveHandle for FakeLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for FakeLiveHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.state.lock().await.sink = None;
-        Ok(())
+        CloseOutcome::Released
     }
 }
 
