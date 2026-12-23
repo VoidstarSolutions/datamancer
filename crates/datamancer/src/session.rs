@@ -4012,24 +4012,272 @@ pub(crate) fn wall_clock_ts() -> Timestamp {
 }
 
 // ---------------------------------------------------------------------------
-// Reconnect policy (carried through from the previous shape; consumed by the
-// Alpaca provider's streaming task).
+// Reconnect policy (the backoff a streaming provider's task waits out).
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+/// The backoff a streaming provider waits out between failures: a ladder
+/// that starts at [`initial`](Self::initial), doubles after each failure up
+/// to [`max`](Self::max), and starts over once a connection has stayed up
+/// [`steady_after`](Self::steady_after) with nothing left to retry. A
+/// connection that drops sooner keeps the ladder climbing.
+///
+/// Built from the [`Default`] by setters, each naming the value it sets:
+/// [`with_initial`](Self::with_initial), [`with_max`](Self::with_max),
+/// [`with_jitter`](Self::with_jitter) and
+/// [`with_steady_after`](Self::with_steady_after). Each duration setter
+/// raises its value to [`MIN_BACKOFF`](Self::MIN_BACKOFF), so no wait and no
+/// threshold is shorter. The maximum caps every wait, the first included:
+/// an initial wait above the maximum is read as the maximum, whichever was
+/// set first. The accessors return the values in effect.
+///
+/// ```
+/// use std::time::Duration;
+/// use datamancer::ReconnectPolicy;
+///
+/// let policy = ReconnectPolicy::default()
+///     .with_initial(Duration::ZERO)
+///     .with_max(Duration::from_secs(10))
+///     .with_jitter(false)
+///     .with_steady_after(Duration::from_secs(60));
+/// assert_eq!(policy.initial(), ReconnectPolicy::MIN_BACKOFF);
+/// assert_eq!(policy.max(), Duration::from_secs(10));
+/// assert_eq!(policy.steady_after(), Duration::from_secs(60));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
-    pub initial_backoff_ms: u64,
-    pub max_backoff_ms: u64,
-    pub jitter: bool,
+    /// The initial wait as set, floored; [`Self::initial`] caps it at the
+    /// maximum.
+    initial: Duration,
+    max: Duration,
+    jitter: bool,
+    /// The threshold as set, floored; `None` follows the maximum.
+    steady_after: Option<Duration>,
+}
+
+impl ReconnectPolicy {
+    /// The shortest wait between one failure and the next try: a smaller
+    /// initial wait, maximum or held threshold given to a setter is raised
+    /// to it, and a jittered wait is never below it.
+    pub const MIN_BACKOFF: Duration = Duration::from_millis(100);
+
+    /// The first wait, and the one the ladder starts over at. Raised to
+    /// [`MIN_BACKOFF`](Self::MIN_BACKOFF) when below it; read as the
+    /// maximum while above it, whichever of the two is set first. The
+    /// [`Default`] value unless set.
+    ///
+    /// # Arguments
+    ///
+    /// * `initial` - the first wait.
+    #[must_use]
+    pub fn with_initial(self, initial: Duration) -> Self {
+        Self {
+            initial: initial.max(Self::MIN_BACKOFF),
+            ..self
+        }
+    }
+
+    /// The longest wait, which caps every one, the first included. Raised
+    /// to [`MIN_BACKOFF`](Self::MIN_BACKOFF) when below it. The
+    /// [`Default`] value unless set.
+    ///
+    /// # Arguments
+    ///
+    /// * `max` - the longest wait.
+    #[must_use]
+    pub fn with_max(self, max: Duration) -> Self {
+        Self {
+            max: max.max(Self::MIN_BACKOFF),
+            ..self
+        }
+    }
+
+    /// Whether each wait is a uniform pick between
+    /// [`MIN_BACKOFF`](Self::MIN_BACKOFF) and the ladder's current wait
+    /// rather than the whole of it, so providers that failed together do
+    /// not all retry together. On unless turned off.
+    ///
+    /// # Arguments
+    ///
+    /// * `jitter` - whether each wait is jittered.
+    #[must_use]
+    pub fn with_jitter(self, jitter: bool) -> Self {
+        Self { jitter, ..self }
+    }
+
+    /// How long a connection must stay up, with nothing left to retry,
+    /// before the ladder starts over at the initial wait. The maximum
+    /// unless set: a link that outlives the longest wait has proven itself,
+    /// where a shorter threshold lets a server that drops soon after each
+    /// connect keep the waits near the initial one. A threshold set here
+    /// stays fixed when the maximum changes later; only an unset one
+    /// follows the maximum.
+    ///
+    /// A threshold below [`MIN_BACKOFF`](Self::MIN_BACKOFF), zero included,
+    /// is raised to it, as the waits are: a zero threshold would count
+    /// every connect as held at once and the ladder would never climb.
+    ///
+    /// # Arguments
+    ///
+    /// * `steady_after` - how long a connection must stay up to have held.
+    #[must_use]
+    pub fn with_steady_after(self, steady_after: Duration) -> Self {
+        Self {
+            steady_after: Some(steady_after.max(Self::MIN_BACKOFF)),
+            ..self
+        }
+    }
+
+    /// The first wait, and the one the ladder starts over at: the initial
+    /// wait as set, capped at the maximum.
+    #[must_use]
+    pub fn initial(&self) -> Duration {
+        self.initial.min(self.max)
+    }
+
+    /// The longest wait, which caps every one.
+    #[must_use]
+    pub fn max(&self) -> Duration {
+        self.max
+    }
+
+    /// Whether the waits are jittered; see [`with_jitter`](Self::with_jitter).
+    #[must_use]
+    pub fn jitter(&self) -> bool {
+        self.jitter
+    }
+
+    /// How long a connection must stay up before the ladder starts over;
+    /// see [`with_steady_after`](Self::with_steady_after).
+    #[must_use]
+    pub fn steady_after(&self) -> Duration {
+        self.steady_after.unwrap_or(self.max)
+    }
 }
 
 impl Default for ReconnectPolicy {
+    /// From half a second up to 30 seconds, with jitter, starting over once
+    /// a connection has stayed up 30 seconds.
     fn default() -> Self {
         Self {
-            initial_backoff_ms: 500,
-            max_backoff_ms: 30_000,
+            initial: Duration::from_millis(500),
+            max: Duration::from_secs(30),
             jitter: true,
+            steady_after: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_policy_tests {
+    use super::ReconnectPolicy;
+    use std::time::Duration;
+
+    /// The default is half a second up to 30 seconds, jittered, starting
+    /// over once a link has stayed up the maximum.
+    #[test]
+    fn the_default_policy() {
+        let policy = ReconnectPolicy::default();
+        assert_eq!(policy.initial(), Duration::from_millis(500));
+        assert_eq!(policy.max(), Duration::from_secs(30));
+        assert!(policy.jitter());
+        assert_eq!(policy.steady_after(), Duration::from_secs(30));
+    }
+
+    /// Each wait is raised to the floor by its own setter.
+    #[test]
+    fn each_wait_is_floored_as_it_is_set() {
+        let floor = ReconnectPolicy::MIN_BACKOFF;
+        let floored = ReconnectPolicy::default()
+            .with_initial(Duration::ZERO)
+            .with_max(Duration::ZERO);
+        assert_eq!(floored.initial(), floor);
+        assert_eq!(floored.max(), floor);
+        let below = Duration::from_millis(99);
+        assert_eq!(
+            ReconnectPolicy::default().with_initial(below).initial(),
+            floor
+        );
+        assert_eq!(ReconnectPolicy::default().with_max(below).max(), floor);
+    }
+
+    /// An initial wait above the maximum reads as the maximum, whichever
+    /// is set first, and the unset threshold follows the maximum.
+    #[test]
+    fn the_maximum_caps_the_initial_wait_in_either_setter_order() {
+        let initial_first = ReconnectPolicy::default()
+            .with_initial(Duration::from_secs(5))
+            .with_max(Duration::from_secs(1));
+        let max_first = ReconnectPolicy::default()
+            .with_max(Duration::from_secs(1))
+            .with_initial(Duration::from_secs(5));
+        for policy in [initial_first, max_first] {
+            assert_eq!(policy.initial(), Duration::from_secs(1));
+            assert_eq!(policy.max(), Duration::from_secs(1));
+            assert_eq!(policy.steady_after(), Duration::from_secs(1));
+        }
+        assert_eq!(initial_first, max_first);
+    }
+
+    /// Two policies compare equal exactly when they stay equal through the
+    /// same later setter: equality is over what is stored, not over the
+    /// values in effect, which a later maximum can tell apart.
+    #[test]
+    fn equality_survives_a_later_setter() {
+        let base = ReconnectPolicy::default();
+        let pairs = [
+            (
+                base.with_initial(Duration::from_secs(5))
+                    .with_max(Duration::from_secs(1)),
+                base.with_initial(Duration::from_secs(1))
+                    .with_max(Duration::from_secs(1)),
+                Duration::from_secs(10),
+            ),
+            (
+                base.with_steady_after(Duration::from_secs(30)),
+                base,
+                Duration::from_mins(1),
+            ),
+            (
+                base.with_initial(Duration::from_secs(5))
+                    .with_max(Duration::from_secs(1)),
+                base.with_max(Duration::from_secs(1))
+                    .with_initial(Duration::from_secs(5)),
+                Duration::from_secs(10),
+            ),
+        ];
+        for (a, b, later_max) in pairs {
+            assert_eq!(
+                a == b,
+                a.with_max(later_max) == b.with_max(later_max),
+                "{a:?} and {b:?} through with_max({later_max:?})"
+            );
+        }
+        assert_eq!(pairs[2].0, pairs[2].1);
+    }
+
+    /// A maximum raised after a lower one frees an initial wait it capped:
+    /// the cap is read, not written.
+    #[test]
+    fn a_raised_maximum_frees_the_initial_wait() {
+        let policy = ReconnectPolicy::default()
+            .with_initial(Duration::from_secs(5))
+            .with_max(Duration::from_secs(1))
+            .with_max(Duration::from_secs(10));
+        assert_eq!(policy.initial(), Duration::from_secs(5));
+    }
+
+    /// The held threshold takes the same floor as the waits: zero and
+    /// values below it read back as the floor, others as given.
+    #[test]
+    fn the_held_threshold_is_floored_too() {
+        let base = ReconnectPolicy::default();
+        let floor = ReconnectPolicy::MIN_BACKOFF;
+        assert_eq!(base.with_steady_after(Duration::ZERO).steady_after(), floor);
+        let below = Duration::from_millis(99);
+        assert_eq!(base.with_steady_after(below).steady_after(), floor);
+        assert_eq!(base.with_steady_after(floor).steady_after(), floor);
+        let above = Duration::from_secs(7);
+        assert_eq!(base.with_steady_after(above).steady_after(), above);
     }
 }
 

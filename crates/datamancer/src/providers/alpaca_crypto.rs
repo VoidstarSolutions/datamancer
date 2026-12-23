@@ -197,7 +197,7 @@ pub struct AlpacaCryptoProviderConfig {
     /// `Watch` is the daemon's enable/disable + hot-settings seam (`None` =
     /// disabled: the hub task parks and REST calls fail unavailable).
     pub settings: SettingsSource<AlpacaCryptoSettings>,
-    /// Reconnect/retry policy for the live websocket.
+    /// The live websocket's reconnect backoff; see [`ReconnectPolicy`].
     pub reconnect: ReconnectPolicy,
     /// Where this provider's credentials come from. This — not the
     /// `DatamancerBuilder` — is the library's credential-source API (spec

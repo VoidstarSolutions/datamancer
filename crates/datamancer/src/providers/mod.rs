@@ -42,3 +42,14 @@ pub use oxidized_alpaca::AccountType;
 pub use runtime::SettingsSource;
 #[cfg(feature = "provider-yahoo")]
 pub use yahoo::{YahooProvider, YahooProviderConfig, YahooSettings};
+
+/// How far on an instant the clock cannot represent is taken to be.
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
+const FAR_FUTURE: std::time::Duration = std::time::Duration::from_hours(24 * 365 * 30);
+
+/// `by` after `at`, or [`FAR_FUTURE`] after it when the clock cannot
+/// represent that, so a wait however long never overflows the clock.
+#[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
+fn after(at: tokio::time::Instant, by: std::time::Duration) -> tokio::time::Instant {
+    at.checked_add(by).unwrap_or_else(|| at + FAR_FUTURE)
+}

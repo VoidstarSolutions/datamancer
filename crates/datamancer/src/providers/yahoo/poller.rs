@@ -36,10 +36,11 @@ use tokio::time::Instant;
 
 use super::chart::{Chart, DailyBar};
 use super::client::{FailureKind, FetchError, Range, YahooClient};
-use super::throttle::{MIN_REQUEST_GAP, after};
+use super::throttle::MIN_REQUEST_GAP;
 use super::{
     DAILY, PROVIDER_ID, YahooSettings, bar_data, data_state, require_enabled, served_class,
 };
+use crate::providers::after;
 use crate::providers::delivery::{
     Outlet, Tails, catch_up_interval, catch_up_tails, leave_tails, sink_closed_before_subscribe,
 };

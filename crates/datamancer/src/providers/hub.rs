@@ -30,8 +30,8 @@
 //! [`Upstream`] and [`SubscriptionSet`], and the loop is generic over them,
 //! so the per-message path stays monomorphic.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +44,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::after;
 use super::alpaca_common::{AlpacaInstrument, StreamedKind};
 use super::answer::Answer;
 use super::credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, PresentCredentials};
@@ -136,7 +137,7 @@ impl Disconnected {
             }
             Self::RejectedCredentials => match rx.changed_or_gone().await {
                 Some(_) => Next::Reconnect,
-                None => Next::BackOff,
+                None => Next::BackOff(DisconnectCause::Unauthenticated),
             },
             Self::Reconnecting { until, .. } => {
                 tokio::time::sleep_until(until).await;
@@ -663,15 +664,35 @@ type Applied = HashMap<(Instrument, EventKind), (AlpacaInstrument, StreamedKind)
 struct Connection<U> {
     upstream: U,
     applied: Applied,
+    /// The pairs no route wants whose removal the venue has refused on this
+    /// connection and the hub has warned of, so a retry refused again logs
+    /// at debug.
+    release_refused: HashSet<(Instrument, EventKind)>,
+    /// When the link will have held (see [`Ladder::steady_after`]); `None`
+    /// where that lies past the clock's range, so it never does.
+    steady_at: Option<Instant>,
 }
 
 impl<U> Connection<U> {
-    /// `upstream`, just connected, holding nothing at the venue.
-    fn new(upstream: U) -> Self {
+    /// `upstream`, just connected, holding nothing at the venue, holding
+    /// once it has stayed up `steady_after`.
+    fn new(upstream: U, steady_after: Duration) -> Self {
         Self {
             upstream,
             applied: HashMap::new(),
+            release_refused: HashSet::new(),
+            steady_at: Instant::now().checked_add(steady_after),
         }
+    }
+
+    /// Whether the link has stayed up long enough to have held.
+    fn has_held(&self) -> bool {
+        self.steady_at.is_some_and(|at| at <= Instant::now())
+    }
+
+    /// When the link will have held, while that is still to come.
+    fn holds_at(&self) -> Option<Instant> {
+        self.steady_at.filter(|at| *at > Instant::now())
     }
 }
 
@@ -685,8 +706,9 @@ type SettingsRx<S> = Watched<Option<S>>;
 enum Next {
     /// Resolve the sources again and connect.
     Reconnect,
-    /// Sleep out the current backoff, then connect.
-    BackOff,
+    /// Sleep out the current backoff, after a failure the routes heard as
+    /// this cause, then connect.
+    BackOff(DisconnectCause),
     /// The provider and every handle are gone: exit.
     Exit,
 }
@@ -780,6 +802,65 @@ impl Ending {
     }
 }
 
+/// The shortest wait between one failure and the next try, whatever the
+/// policy: the gap the Yahoo provider's throttle keeps between requests.
+const BACKOFF_FLOOR_MS: u64 = 100;
+
+/// The backoff between failures: it starts at the policy's initial wait,
+/// doubles after each failure up to its maximum, and starts over once a
+/// link has held. It takes the policy's values as they are: the policy's
+/// setters have applied the floor, and its accessors the cap.
+#[derive(Debug, Clone, Copy)]
+struct Ladder {
+    next: Duration,
+    initial: Duration,
+    max: Duration,
+    jitter: bool,
+    /// How long a link stays up before it has held: the policy's
+    /// [`ReconnectPolicy::steady_after`].
+    steady_after: Duration,
+}
+
+impl Ladder {
+    /// The ladder `policy` sets, at its first rung.
+    fn new(policy: &ReconnectPolicy) -> Self {
+        Self {
+            next: policy.initial(),
+            initial: policy.initial(),
+            max: policy.max(),
+            jitter: policy.jitter(),
+            steady_after: policy.steady_after(),
+        }
+    }
+
+    /// The sleep the current rung calls for: the whole of it, or with the
+    /// policy's jitter a uniform pick, in whole milliseconds, between
+    /// [`ReconnectPolicy::MIN_BACKOFF`] and the rung, so no wait is ever
+    /// under the floor. Jitter: with many
+    /// providers reconnecting after a shared upstream blip it avoids
+    /// synchronized retry storms; without it every one retries on the same
+    /// exponential ladder.
+    fn delay(&self) -> Duration {
+        if self.jitter {
+            let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+            let floor = millis(ReconnectPolicy::MIN_BACKOFF);
+            Duration::from_millis(fastrand::u64(floor..=millis(self.next).max(floor)))
+        } else {
+            self.next
+        }
+    }
+
+    /// Double the wait for the next time, up to the maximum.
+    fn climb(&mut self) {
+        self.next = self.next.saturating_mul(2).min(self.max);
+    }
+
+    /// Start over at the initial wait.
+    fn reset(&mut self) {
+        self.next = self.initial;
+    }
+}
+
 /// One hub task: the connector and sources it connects with, the command
 /// channel its handles reach it over, and the state that outlives any one
 /// connection.
@@ -792,14 +873,12 @@ struct Hub<C: Connector> {
     /// function. Their pairs are the aggregate subscription set, the pairs
     /// the hub wants at the venue (see [`reconcile`]).
     routes: Routes,
-    /// The next backoff, doubled after each failed connect and each refused
-    /// retry of the subscription set, up to the policy's maximum, and reset
-    /// once a connection has the set applied.
-    backoff_ms: u64,
+    /// The backoff, climbing after each failed connect and each refused
+    /// retry, started over once a link has held (see [`Hub::settle`]).
+    ladder: Ladder,
     /// The cause the routes last heard a disconnect for, until the next
     /// connect, so a park's cause (a disable, missing credentials) is told
-    /// once however the hub comes to it, and a backoff after a rejected
-    /// credential refuses a subscribe as one.
+    /// once however the hub comes to it.
     routes_heard: Option<DisconnectCause>,
     /// The credentials watch of the current cycle, taken at its read.
     cred_rx: CredentialsRx,
@@ -827,7 +906,7 @@ async fn run_hub<C: Connector>(
     cmd_rx: mpsc::Receiver<HubCommand>,
 ) {
     let mut hub = Hub {
-        backoff_ms: sources.reconnect.initial_backoff_ms,
+        ladder: Ladder::new(&sources.reconnect),
         connector,
         sources,
         cmd_rx,
@@ -843,7 +922,7 @@ async fn run_hub<C: Connector>(
     loop {
         next = match next {
             Next::Reconnect => hub.cycle().await,
-            Next::BackOff => hub.back_off().await,
+            Next::BackOff(cause) => hub.back_off(cause).await,
             Next::Exit => {
                 leave_tails(std::mem::take(&mut hub.tails));
                 return;
@@ -889,7 +968,7 @@ impl<C: Connector> Hub<C> {
             Ok(upstream) => {
                 self.routes_heard = None;
                 tell_connected(&mut self.routes);
-                Connection::new(upstream)
+                Connection::new(upstream, self.ladder.steady_after)
             }
             Err(err) => {
                 let ending = Ending::failed(FailurePoint::Connect, &err);
@@ -909,17 +988,17 @@ impl<C: Connector> Hub<C> {
     }
 
     /// Reconcile the venue with the routes and apply the aggregate
-    /// subscription set on `conn`. Applied, the backoff ladder starts over
-    /// and every route not yet acknowledged on this connection is told it
-    /// is active. Refused, every route not yet told so is told its
-    /// subscribe failed; a refusal as a rejected credential is returned as
-    /// the connection's ending, and any other leaves the link up, `Ok`, for
-    /// a later re-apply to retry.
+    /// subscription set on `conn`. Applied, the hub settles (see
+    /// [`Self::settle`]) and every route not yet acknowledged on this
+    /// connection is told it is active. Refused, every route not yet told
+    /// so is told its subscribe failed; a refusal as a rejected credential
+    /// is returned as the connection's ending, and any other leaves the
+    /// link up, `Ok`, for a later re-apply to retry.
     async fn reapply(&mut self, conn: &mut Connection<C::Upstream>) -> Result<(), Ending> {
         reconcile::<C>(&mut self.routes, conn).await;
         match add_set::<C>(&self.routes, conn).await {
             Ok(()) => {
-                self.reset_backoff();
+                self.settle(conn);
                 announce_routes(&mut self.routes);
                 Ok(())
             }
@@ -967,7 +1046,8 @@ impl<C: Connector> Hub<C> {
     /// may hold a pair no route wants, its removal refused, the hub retries
     /// after each backoff: it reconciles the venue, and re-applies the set
     /// (see [`Self::reapply`]) if a subscribe is failing. The ladder climbs
-    /// with each retry and starts over once nothing is left to retry.
+    /// with each retry and starts over once the link has held with nothing
+    /// left to retry (see [`Self::settle`]).
     /// Every route's sink is watched: once one closes, its session gone,
     /// the venue is reconciled, so its pair leaves the venue whether or not
     /// the session's release reached the hub.
@@ -977,7 +1057,8 @@ impl<C: Connector> Hub<C> {
             let owed = self.owes();
             let routed = !self.routes.is_empty();
             retry_at = (self.any_failed() || self.any_unwanted(&conn))
-                .then(|| retry_at.unwrap_or_else(|| Instant::now() + self.backoff_delay()));
+                .then(|| retry_at.unwrap_or_else(|| after(Instant::now(), self.ladder.delay())));
+            let holds_at = conn.holds_at();
             tokio::select! {
                 _ = self.catch_up.tick(), if owed => self.catch_up_all(),
                 () = a_sink_closes(&self.routes), if routed => {
@@ -987,7 +1068,7 @@ impl<C: Connector> Hub<C> {
                     if retry_at.is_some() =>
                 {
                     retry_at = None;
-                    self.climb_backoff();
+                    self.ladder.climb();
                     if self.any_failed() {
                         if let Err(ending) = self.reapply(&mut conn).await {
                             return self.end_connection(Some(conn.upstream), ending).await;
@@ -995,10 +1076,10 @@ impl<C: Connector> Hub<C> {
                     } else {
                         reconcile::<C>(&mut self.routes, &mut conn).await;
                     }
-                    if !self.any_failed() && !self.any_unwanted(&conn) {
-                        self.reset_backoff();
-                    }
+                    self.settle(&conn);
                 }
+                () = tokio::time::sleep_until(holds_at.unwrap_or_else(Instant::now)),
+                    if holds_at.is_some() => self.settle(&conn),
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         // The provider and every handle are gone; no command
@@ -1014,7 +1095,7 @@ impl<C: Connector> Hub<C> {
                     )
                     .await;
                     if applied {
-                        self.reset_backoff();
+                        self.settle(&conn);
                     }
                 }
                 next = conn.upstream.next_events() => {
@@ -1102,7 +1183,7 @@ impl<C: Connector> Hub<C> {
                 failure: StreamFailure::Unauthenticated,
                 ..
             } if self.cred_rx.may_change() => self.idle(Disconnected::RejectedCredentials).await,
-            Ending::Failed { .. } => Next::BackOff,
+            Ending::Failed { .. } => Next::BackOff(cause),
             _ => Next::Reconnect,
         }
     }
@@ -1122,10 +1203,14 @@ impl<C: Connector> Hub<C> {
         catch_up_tails(&mut self.tails);
     }
 
-    /// Start the backoff ladder over: a fresh connection has its
-    /// subscription set applied, so the next failure is a new one.
-    fn reset_backoff(&mut self) {
-        self.backoff_ms = self.sources.reconnect.initial_backoff_ms;
+    /// Start the backoff ladder over once `conn` has held and nothing on
+    /// it is failing or unwanted: the next failure is then a new one, where
+    /// a link that drops sooner, or still has something to retry, keeps the
+    /// ladder climbing.
+    fn settle(&mut self, conn: &Connection<C::Upstream>) {
+        if conn.has_held() && !self.any_failed() && !self.any_unwanted(conn) {
+            self.ladder.reset();
+        }
     }
 
     /// Tell every route the provider disconnected with `cause`, for
@@ -1181,38 +1266,17 @@ impl<C: Connector> Hub<C> {
         }
     }
 
-    /// The sleep the current backoff calls for: the whole of it, or with
-    /// the policy's jitter a uniform pick in `[0, backoff_ms]`.
-    fn backoff_delay(&self) -> Duration {
-        // Full jitter: with many providers reconnecting after a shared
-        // upstream blip this avoids synchronized retry storms; without it
-        // every one retries on the same exponential ladder.
-        let delay_ms = if self.sources.reconnect.jitter {
-            fastrand::u64(0..=self.backoff_ms)
-        } else {
-            self.backoff_ms
-        };
-        Duration::from_millis(delay_ms)
-    }
-
-    /// Double the backoff for the next time, up to the policy's maximum.
-    fn climb_backoff(&mut self) {
-        self.backoff_ms = self
-            .backoff_ms
-            .saturating_mul(2)
-            .min(self.sources.reconnect.max_backoff_ms);
-    }
-
     /// Sleep out the current backoff, doubling it for the next time, and
     /// answer commands meanwhile without cutting the sleep short: a command
     /// is no reason to try the server again sooner. A settings change is,
     /// being a reconfiguration rather than a retry: it ends the sleep and
     /// the next cycle connects with the new settings, or parks disabled.
-    async fn back_off(&mut self) -> Next {
-        let until = Instant::now() + self.backoff_delay();
-        self.climb_backoff();
-        // Every way into a backoff tells the routes its failure first.
-        let cause = self.routes_heard.unwrap_or(DisconnectCause::Error);
+    ///
+    /// `cause` is how the routes heard the failure that led here, which a
+    /// subscribe meanwhile is refused as.
+    async fn back_off(&mut self, cause: DisconnectCause) -> Next {
+        let until = after(Instant::now(), self.ladder.delay());
+        self.ladder.climb();
         self.idle(Disconnected::Reconnecting { until, cause }).await
     }
 
@@ -1343,11 +1407,14 @@ async fn reconcile<C: Connector>(
 ) -> Option<FailureOf<C>> {
     routes.retain(|_, route| !route.outlet.is_closed());
     let mut removal = <C::Upstream as Upstream>::Subs::empty();
+    let mut unwanted = HashSet::new();
     for (key, (symbol, kind)) in &conn.applied {
         if !routes.contains_key(key) {
             removal.insert(symbol, *kind);
+            unwanted.insert(key.clone());
         }
     }
+    conn.release_refused.retain(|key| unwanted.contains(key));
     if removal.is_empty() {
         return None;
     }
@@ -1647,6 +1714,12 @@ pub(super) mod tests {
         limit: Option<usize>,
         /// The pairs the venue holds.
         held: BTreeSet<(Instrument, EventKind)>,
+        /// Once `events` runs out, fail the stream this long after the
+        /// first `next_events`, as a link the server drops.
+        fails_after: Option<Duration>,
+        /// When the stream fails, fixed at the first `next_events` so a
+        /// call the hub cuts short does not put it off.
+        fails_at: Option<Instant>,
     }
 
     impl FakeUpstream {
@@ -1659,6 +1732,14 @@ pub(super) mod tests {
         fn failing_with(refused: Refused) -> Self {
             Self {
                 events: VecDeque::from([Err(refused)]),
+                ..Self::default()
+            }
+        }
+
+        /// An upstream whose stream fails `after` its first `next_events`.
+        fn failing_after(after: Duration) -> Self {
+            Self {
+                fails_after: Some(after),
                 ..Self::default()
             }
         }
@@ -1735,6 +1816,11 @@ pub(super) mod tests {
             if let Some(next) = self.events.pop_front() {
                 return next;
             }
+            if let Some(after) = self.fails_after {
+                let at = *self.fails_at.get_or_insert_with(|| Instant::now() + after);
+                tokio::time::sleep_until(at).await;
+                return Err(Refused(StreamFailure::Transient));
+            }
             if let Some(reports) = &mut self.reports {
                 return match reports.recv().await {
                     Some(ev) => Ok(vec![ev]),
@@ -1759,6 +1845,8 @@ pub(super) mod tests {
     struct FakeConnector {
         connects: std::sync::Mutex<VecDeque<std::result::Result<FakeUpstream, Refused>>>,
         connect_count: Arc<AtomicUsize>,
+        /// When the hub called `connect`, each time.
+        connect_times: Arc<std::sync::Mutex<Vec<Instant>>>,
         /// Panic on the first `connect`, taking that hub task down with it;
         /// a hub spawned after it connects as scripted.
         panics_once: AtomicBool,
@@ -1773,6 +1861,7 @@ pub(super) mod tests {
             Self {
                 connects: std::sync::Mutex::new(connects.into()),
                 connect_count: Arc::default(),
+                connect_times: Arc::default(),
                 panics_once: AtomicBool::new(false),
                 yields_in_connect: false,
             }
@@ -1796,6 +1885,12 @@ pub(super) mod tests {
         fn connect_count(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.connect_count)
         }
+
+        /// When the hub has called `connect`, readable after the connector
+        /// moves into the hub.
+        fn connect_times(&self) -> Arc<std::sync::Mutex<Vec<Instant>>> {
+            Arc::clone(&self.connect_times)
+        }
     }
 
     /// Static settings, `Env` credentials, and a backoff that starts at one
@@ -1804,11 +1899,10 @@ pub(super) mod tests {
         HubSources {
             settings: SettingsSource::Static(()),
             credentials: CredentialsSource::Env,
-            reconnect: ReconnectPolicy {
-                initial_backoff_ms: 1_000,
-                max_backoff_ms: 30_000,
-                jitter: false,
-            },
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::from_secs(1))
+                .with_max(Duration::from_secs(30))
+                .with_jitter(false),
         }
     }
 
@@ -1851,6 +1945,10 @@ pub(super) mod tests {
                 "the scripted connect panics"
             );
             self.connect_count.fetch_add(1, Ordering::SeqCst);
+            self.connect_times
+                .lock()
+                .expect("connect times poisoned")
+                .push(Instant::now());
             let next = self
                 .connects
                 .lock()
@@ -2188,6 +2286,25 @@ pub(super) mod tests {
         );
     }
 
+    /// A connect that fails for any other reason waits its ladder's rung,
+    /// under a second at the default policy's first.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_connect_failure_waits_the_ladders_rung() {
+        let (_creds_tx, sources) = watched_credentials();
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default(),
+            ..sources
+        };
+        let connector = FakeConnector::scripted(vec![Err(Refused(StreamFailure::Transient))]);
+        let times = connector.connect_times();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let times = times.lock().expect("connect times poisoned").clone();
+        assert_eq!(times.len(), 2, "retried within the first rung: {times:?}");
+        assert!(times[1] - times[0] <= Duration::from_millis(500));
+    }
+
     /// A mid-stream rejection of the credentials parks the hub: it does not
     /// reconnect on its own, however long it waits, until they rotate.
     #[tokio::test(start_paused = true)]
@@ -2366,9 +2483,10 @@ pub(super) mod tests {
 
     /// A session's subscribe applies the whole aggregate set, so one that
     /// succeeds on a fresh connection whose own re-subscribe was refused has
-    /// the set applied after all, and starts the backoff ladder over.
+    /// the set applied after all; once the link has then held for the
+    /// policy's maximum, the backoff ladder starts over.
     #[tokio::test(start_paused = true)]
-    async fn a_subscribe_that_applies_the_set_resets_the_backoff() {
+    async fn an_applied_set_resets_the_ladder_once_the_link_has_held() {
         let (_hub, mut hub) = ConnectedHub::with_later_connects(vec![
             Err(Refused(StreamFailure::Transient)),
             Err(Refused(StreamFailure::Transient)),
@@ -2390,13 +2508,187 @@ pub(super) mod tests {
             .await
             .expect("the subscribe applies the set");
 
-        // The next failed connect sleeps the initial second, not four.
+        // The link holds past the policy's thirty-second maximum, so the
+        // next failed connect sleeps the initial second, not four.
+        tokio::time::sleep(Duration::from_secs(31)).await;
         hub.change_settings().await;
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(
             hub.connects(),
             6,
-            "the ladder started over at the applied set"
+            "the ladder started over once the link held"
+        );
+    }
+
+    /// A link that applies the set and then drops before it has held has
+    /// not succeeded: the waits before each reconnect climb the ladder to
+    /// the maximum instead of starting over at every connect.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_drops_before_it_holds_keeps_climbing_the_ladder() {
+        let connector = FakeConnector::scripted(
+            (0..7)
+                .map(|_| Ok(FakeUpstream::failing_after(Duration::from_secs(5))))
+                .collect(),
+        );
+        let times = connector.connect_times();
+        let (_hub, cmd_tx) = spawn_hub(connector, static_sources());
+        let (sink, _rx) = mpsc::channel(1024);
+        let handle = fake_handle(cmd_tx, sink);
+        let _subscription = handle
+            .subscribe(parsed("AAPL"), StreamedKind::Trades)
+            .await
+            .expect("subscribes on the first connection");
+
+        tokio::time::sleep(Duration::from_mins(3)).await;
+        let times = times.lock().expect("connect times poisoned").clone();
+        let waits: Vec<u128> = times
+            .windows(2)
+            .map(|pair| {
+                pair[1]
+                    .duration_since(pair[0])
+                    .as_millis()
+                    .saturating_sub(5_000)
+            })
+            .collect();
+        assert_eq!(
+            waits,
+            [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000],
+            "each wait after a drop climbs the ladder"
+        );
+    }
+
+    /// A link that stays up the policy's maximum has held: when it then
+    /// fails, the ladder has started over at the initial wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_held_starts_the_ladder_over() {
+        let connector = FakeConnector::scripted(vec![
+            Err(Refused(StreamFailure::Transient)),
+            Err(Refused(StreamFailure::Transient)),
+            Ok(FakeUpstream::failing_after(Duration::from_secs(31))),
+            Ok(FakeUpstream::idle()),
+        ]);
+        let times = connector.connect_times();
+        let (_hub, _cmd_tx) = spawn_hub(connector, static_sources());
+
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        let times = times.lock().expect("connect times poisoned").clone();
+        // Connects at 0, 1 and 3 s climb the ladder to four seconds; the
+        // third lives 31 s, so the fourth comes one second after it fails.
+        assert_eq!(times.len(), 4, "{times:?}");
+        assert_eq!(
+            times[3].duration_since(times[2]),
+            Duration::from_secs(32),
+            "the wait after a link that held is the initial one"
+        );
+    }
+
+    /// A zero initial backoff still waits the floor, so a refused connect
+    /// is not retried in a hot loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_initial_backoff_waits_the_floor() {
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::ZERO)
+                .with_max(Duration::from_secs(30))
+                .with_jitter(false),
+            ..static_sources()
+        };
+        let connector = FakeConnector::scripted(vec![Err(Refused(StreamFailure::Transient))]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+
+        tokio::time::sleep(Duration::from_millis(99)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "no retry inside the floor"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry at the floor");
+    }
+
+    /// With jitter, as with none, a zero initial backoff never waits under
+    /// the floor.
+    #[test]
+    fn a_jittered_wait_is_never_under_the_floor() {
+        let ladder = Ladder::new(
+            &ReconnectPolicy::default()
+                .with_initial(Duration::ZERO)
+                .with_max(Duration::from_secs(30)),
+        );
+        for _ in 0..1_000 {
+            let delay = ladder.delay();
+            assert!(
+                delay >= Duration::from_millis(100),
+                "a jittered wait of {delay:?} is under the floor"
+            );
+        }
+    }
+
+    /// The ladder holds a link as steady after the policy's own threshold,
+    /// the maximum unless set.
+    #[test]
+    fn a_link_holds_after_the_policys_threshold() {
+        let policy = ReconnectPolicy::default()
+            .with_initial(Duration::from_secs(1))
+            .with_max(Duration::from_secs(30));
+        assert_eq!(Ladder::new(&policy).steady_after, Duration::from_secs(30));
+        let policy = policy.with_steady_after(Duration::from_secs(5));
+        assert_eq!(Ladder::new(&policy).steady_after, Duration::from_secs(5));
+    }
+
+    /// The maximum is the caller's promise: one below the initial backoff
+    /// caps every wait, the first included.
+    #[tokio::test(start_paused = true)]
+    async fn a_maximum_below_the_initial_caps_every_wait() {
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::from_secs(5))
+                .with_max(Duration::from_secs(1))
+                .with_jitter(false),
+            ..static_sources()
+        };
+        let connector = FakeConnector::scripted(vec![Err(Refused(StreamFailure::Transient))]);
+        let connects = connector.connect_count();
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+
+        tokio::time::sleep(Duration::from_millis(999)).await;
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "no retry before the cap"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "the retry at the cap");
+    }
+
+    /// A policy built with `Duration::MAX` as its maximum (and so its
+    /// initial wait clamped there) is accepted by `new`, whose doc promises
+    /// only a floor and a cap; the hub must still back off rather than panic
+    /// on `Instant + wait`.
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_maximum_backs_off_without_panicking() {
+        let sources = HubSources {
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::MAX)
+                .with_max(Duration::MAX)
+                .with_jitter(false),
+            ..static_sources()
+        };
+        let connector = FakeConnector::scripted(vec![Err(Refused(StreamFailure::Transient))]);
+        let connects = connector.connect_count();
+        let (hub, _cmd_tx) = spawn_hub(connector, sources);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "connected once");
+        assert!(
+            !hub.is_finished(),
+            "the hub task ended (panicked) backing off: {:?}",
+            if hub.is_finished() {
+                Some(hub.await)
+            } else {
+                None
+            }
         );
     }
 
@@ -3425,11 +3717,10 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_backoff_near_the_top_of_u64_does_not_overflow() {
         let sources = HubSources {
-            reconnect: ReconnectPolicy {
-                initial_backoff_ms: u64::MAX / 2 + 1,
-                max_backoff_ms: u64::MAX,
-                jitter: false,
-            },
+            reconnect: ReconnectPolicy::default()
+                .with_initial(Duration::from_millis(u64::MAX / 2 + 1))
+                .with_max(Duration::from_millis(u64::MAX))
+                .with_jitter(false),
             ..static_sources()
         };
         let (hub, _cmd_tx) = spawn_hub(
@@ -3632,7 +3923,7 @@ pub(super) mod tests {
                 cmd_rx,
                 routes: HashMap::new(),
                 tails: Tails::new(),
-                conn: Connection::new(FakeUpstream::idle()),
+                conn: Connection::new(FakeUpstream::idle(), Duration::from_secs(30)),
             }
         }
 

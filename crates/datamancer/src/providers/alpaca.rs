@@ -310,7 +310,7 @@ pub struct AlpacaProviderConfig {
     pub settings: SettingsSource<AlpacaSettings>,
     /// Which streaming endpoint to connect to.
     pub stream_feed: AlpacaStreamFeed,
-    /// Reconnect/retry policy for the live websocket.
+    /// The live websocket's reconnect backoff; see [`ReconnectPolicy`].
     pub reconnect: ReconnectPolicy,
     /// Where this provider's credentials come from. This — not the
     /// `DatamancerBuilder` — is the library's credential-source API (spec
