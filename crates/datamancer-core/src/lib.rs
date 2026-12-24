@@ -60,4 +60,4 @@ pub use traits::{
     HistoricalCache, HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics,
     PublishOutcome, ReplayRequest, ReplaySource, SinkFailure, TapLog,
 };
-pub use wire::{ControlTag, StateCode};
+pub use wire::{ControlTag, KindCode, StateCode};
