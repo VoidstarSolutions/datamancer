@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use datamancer_core::Instrument;
+use datamancer_core::{Instrument, ProviderHealth, ProviderId};
 
 use crate::row::Row;
 
@@ -14,6 +14,7 @@ use crate::row::Row;
 /// in `changed` with the new row's values, nothing carried over from the old
 /// one (it starts as [`Board::add`](crate::Board::add) gives it), and not in
 /// `removed`.
+/// `providers` is apart from the rows: a change of health lists no row.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BoardDelta {
@@ -21,13 +22,17 @@ pub struct BoardDelta {
     pub changed: Vec<Row>,
     /// Instruments removed since the last call, each once, in removal order.
     pub removed: Vec<Instrument>,
+    /// The health of each provider whose held health changed since the last
+    /// call, each once, with its current value, in the order first changed.
+    pub providers: Vec<ProviderHealth>,
 }
 
 impl BoardDelta {
-    /// True when nothing changed: no rows and no removals.
+    /// True when nothing changed: no rows, no removals and no provider
+    /// health.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.removed.is_empty()
+        self.changed.is_empty() && self.removed.is_empty() && self.providers.is_empty()
     }
 }
 
@@ -72,18 +77,20 @@ impl<T: Clone + Eq + Hash> OrderedSet<T> {
 }
 
 /// Bookkeeping of rows keyed by instrument, so a removal that shifts row
-/// positions cannot misattribute a touch.
+/// positions cannot misattribute a touch, and of providers keyed by id.
 #[derive(Debug, Default)]
 pub(crate) struct Dirty {
     touched: OrderedSet<Instrument>,
     added_since: HashSet<Instrument>,
     removed: OrderedSet<Instrument>,
+    providers: OrderedSet<ProviderId>,
 }
 
 /// What [`Dirty`] tracked, each list in the order first tracked.
 pub(crate) struct Taken {
     pub(crate) touched: Vec<Instrument>,
     pub(crate) removed: Vec<Instrument>,
+    pub(crate) providers: Vec<ProviderId>,
 }
 
 impl Dirty {
@@ -105,12 +112,18 @@ impl Dirty {
         }
     }
 
-    /// The touched and the removed instruments, leaving nothing tracked.
+    pub(crate) fn provider(&mut self, provider: &ProviderId) {
+        self.providers.insert(provider);
+    }
+
+    /// The touched and the removed instruments and the changed providers,
+    /// leaving nothing tracked.
     pub(crate) fn take(&mut self) -> Taken {
         self.added_since.clear();
         Taken {
             touched: self.touched.take(),
             removed: self.removed.take(),
+            providers: self.providers.take(),
         }
     }
 }

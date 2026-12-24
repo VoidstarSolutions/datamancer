@@ -4,9 +4,11 @@
 
 use datamancer_core::{
     AssetClass, Bar, BarInterval, Control, ControlKind, DownCause, EventKind, Instrument,
-    InstrumentEntry, InstrumentMetadata, MarketDataState, MarketEvent, Price, ProviderId, Quantity,
-    Quote, Seq, SubscriptionRef, SubscriptionState, Timestamp, Trade,
+    InstrumentEntry, InstrumentMetadata, MarketDataState, MarketEvent, Price, ProviderHealth,
+    ProviderId, ProviderState, Quantity, Quote, Seq, SubscriptionRef, SubscriptionState, Timestamp,
+    Trade,
 };
+use serde_json::json;
 
 fn instrument(provider: &'static str, symbol: &'static str) -> Instrument {
     Instrument::from_static(ProviderId::from_static(provider), symbol)
@@ -135,4 +137,25 @@ pub fn up(data: MarketDataState) -> SubscriptionState {
 /// The down state for `cause`.
 pub fn down(cause: DownCause) -> SubscriptionState {
     SubscriptionState::Down { cause }
+}
+
+/// The health of `provider`, with `notices` as `(at, text)`, oldest first.
+/// Deserialized, as core offers no constructor.
+pub fn health(
+    provider: &str,
+    state: ProviderState,
+    detail: Option<&str>,
+    notices: &[(i64, &str)],
+) -> ProviderHealth {
+    let notices: Vec<_> = notices
+        .iter()
+        .map(|(at, text)| json!({ "at": at, "text": text }))
+        .collect();
+    serde_json::from_value(json!({
+        "provider": provider,
+        "state": state,
+        "detail": detail,
+        "notices": notices,
+    }))
+    .expect("a provider health")
 }

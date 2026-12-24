@@ -4,20 +4,23 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use datamancer_core::{
-    BarInterval, ControlKind, Instrument, InstrumentEntry, MarketEvent, SubscriptionRef, Timestamp,
+    BarInterval, ControlKind, Instrument, InstrumentEntry, MarketEvent, ProviderHealth,
+    SubscriptionRef, Timestamp,
 };
 
 use crate::delta::{BoardDelta, Dirty};
 use crate::row::{DataKind, DayValue, QuoteValue, Row, Stamped, TradeValue};
 use crate::state::{KindSlot, RowState};
 
-/// Rows of latest values, one per added instrument, in insertion order, and
-/// the age limit past which a `Live` row is stale.
+/// Rows of latest values, one per added instrument, in insertion order, the
+/// age limit past which a `Live` row is stale, and beside the rows each
+/// provider's health.
 #[derive(Debug)]
 pub struct Board {
     rows: Vec<Row>,
     index: HashMap<Instrument, usize>,
     stale_after: Duration,
+    providers: Vec<ProviderHealth>,
     dirty: Dirty,
 }
 
@@ -43,6 +46,7 @@ impl Board {
             rows: Vec::new(),
             index: HashMap::new(),
             stale_after,
+            providers: Vec::new(),
             dirty: Dirty::default(),
         }
     }
@@ -243,6 +247,45 @@ impl Board {
         self.change_row_slot(instrument, kind, |slot| slot.refuse(message))
     }
 
+    /// Holds `health` as its provider's health, replacing what was held for
+    /// that provider.
+    ///
+    /// Returns whether the board changed, marking the provider for the next
+    /// delta if it did: `true` when this differs from what was held, the first
+    /// health of a provider included.
+    ///
+    /// A provider's errors come from its health, not from the stream: its
+    /// `detail` and its `notices`, at most [`ProviderNotice::KEPT`], repeats
+    /// folded before the board sees them. The board holds what it is given
+    /// and touches no row, a subscription's state being its stream's. A
+    /// provider needs no row on the board, and its health stays held when its
+    /// rows are removed.
+    ///
+    /// # Arguments
+    ///
+    /// * `health` - one provider's current health, the whole of it.
+    ///
+    /// [`ProviderNotice::KEPT`]: datamancer_core::ProviderNotice::KEPT
+    pub fn provider(&mut self, health: &ProviderHealth) -> bool {
+        match self
+            .providers
+            .iter_mut()
+            .find(|held| held.provider == health.provider)
+        {
+            Some(held) if held == health => return false,
+            Some(held) => *held = health.clone(),
+            None => self.providers.push(health.clone()),
+        }
+        self.dirty.provider(&health.provider);
+        true
+    }
+
+    /// The health held for each provider given to [`Board::provider`], in the
+    /// order first given.
+    pub fn providers(&self) -> impl Iterator<Item = &ProviderHealth> {
+        self.providers.iter()
+    }
+
     /// Every row, in insertion order, cloned, with the staleness of each
     /// [`RowState::Live`] row decided at `now`.
     ///
@@ -261,8 +304,8 @@ impl Board {
         self.rows().cloned().collect()
     }
 
-    /// The rows touched and the instruments removed since the last call, then
-    /// the board is clean.
+    /// The rows touched, the instruments removed and the providers whose
+    /// health changed since the last call, then the board is clean.
     ///
     /// It first looks at every row at `now`: the `stale` flag of each
     /// [`RowState::Live`] row is set from its [`Row::age`] against the limit
@@ -290,9 +333,16 @@ impl Board {
             .iter()
             .filter_map(|i| self.row(i).cloned())
             .collect();
+        let providers = taken
+            .providers
+            .iter()
+            .filter_map(|p| self.providers.iter().find(|held| held.provider == *p))
+            .cloned()
+            .collect();
         BoardDelta {
             changed,
             removed: taken.removed,
+            providers,
         }
     }
 
