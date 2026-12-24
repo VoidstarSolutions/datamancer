@@ -132,7 +132,7 @@ These are load-bearing design rules — violating them breaks downstream consume
   the normative part; the per-case order the client keeps, which is not
   contract, is on the private types that link back to it (`Lifetime`'s
   variants and `Owed`, `SentTo::owed_again` for a retake, `Backlog`, `Sent`,
-  `EventRing`). Read both before touching the client ring, the
+  `SeamRing`). Read both before touching the client ring, the
   fan-out or the backfill seam. The seam's pending ring holds each state
   where it arrived, so its data goes out under the state it arrived under; a
   state is never evicted, and an evicted control leaves no hole.

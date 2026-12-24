@@ -488,7 +488,7 @@ impl Datamancer {
                     provider,
                     tap_log: self.inner.tap_log.clone(),
                     historical_cache: self.inner.historical_cache.clone(),
-                    sink: Sink::Attached(InProcessSink { tx: events_tx }),
+                    sink: Some(InProcessSink { tx: events_tx }),
                     ring_capacity: self.inner.resume_buffer_events,
                     fetch_locks: self.inner.fetch_locks.clone(),
                     next_seq: 0,
@@ -876,7 +876,7 @@ impl Datamancer {
             provider: provider.clone(),
             tap_log: self.inner.tap_log.clone(),
             historical_cache: self.inner.historical_cache.clone(),
-            sink: Sink::Detached(EventRing::new(1)),
+            sink: None,
             ring_capacity: self.inner.resume_buffer_events,
             fetch_locks: self.inner.fetch_locks.clone(),
             next_seq: 0,
@@ -1743,19 +1743,9 @@ pub const LIVE_TURN_LIMIT: Duration = Duration::from_secs(30);
 /// down under it, before it reports the pair's session as closed.
 const JOIN_ATTEMPTS: usize = 8;
 
-/// Default bound for the detached resume buffer and the backfill pending-live
-/// buffer, in events.
+/// Default bound for each client's resume buffer and the backfill
+/// pending-live buffer, in events.
 const DEFAULT_RESUME_BUFFER_EVENTS: usize = 65_536;
-
-/// The controller's consumer-facing side. `Attached` delivers into the
-/// outstanding [`EventStream`]'s channel (with backpressure); `Detached`
-/// buffers into a bounded [`EventRing`] until the next `take_events`. The
-/// resume buffer is core-side (the `Detached` arm); the [`EventSink`] only
-/// delivers.
-enum Sink {
-    Attached(InProcessSink),
-    Detached(EventRing<MarketEvent>),
-}
 
 /// How a delivered event reached the controller. Only stats and accounting
 /// read it.
@@ -1827,7 +1817,13 @@ struct Controller {
     /// reads [`Upstream`]'s copy.
     tap_log: Option<Arc<dyn TapLog>>,
     historical_cache: Option<Arc<dyn HistoricalCache>>,
-    sink: Sink,
+    /// The consumer-facing side: the outstanding [`EventStream`]'s channel,
+    /// delivered into with backpressure. `None` when there is no consumer: a
+    /// live session, whose fan-out delivers instead, or a historical one whose
+    /// consumer dropped its stream, which a historical session's single
+    /// `take_events` never hands out again, so what it would have delivered is
+    /// dropped.
+    sink: Option<InProcessSink>,
     /// Capacity for rings created on detach (from the builder knob).
     ring_capacity: usize,
     fetch_locks: FetchLocks,
@@ -1900,7 +1896,7 @@ impl Controller {
     ///
     /// What the ring owes goes first: a `Gap` for its loss and the state it
     /// owes, the state first when the loss was raised after it
-    /// ([`EventRing::pop`]), then what it holds, each state where it
+    /// ([`SeamRing::pop`]), then what it holds, each state where it
     /// arrived, so data goes out under the state it arrived under. A state
     /// equal to the one already sent is not sent again. The `Gap` takes no
     /// slot; the lost data's slots stay empty. A provider control the ring
@@ -1915,12 +1911,12 @@ impl Controller {
             if !self.pace(io).await || self.serving(io, std::future::ready(())).await.is_none() {
                 return false;
             }
-            match io.pending.as_deref_mut().and_then(EventRing::pop) {
-                Some(Popped::Loss { span, lost }) => {
+            match io.pending.as_deref_mut().and_then(SeamRing::pop) {
+                Some(SeamPopped::Loss { span, lost }) => {
                     self.emit_gap_of(span).await;
                     self.skip_slots(u64::try_from(lost).unwrap_or(u64::MAX));
                 }
-                Some(Popped::Event(ev)) if !self.already_told(&ev) => self.forward(ev).await,
+                Some(SeamPopped::Event(ev)) if !self.already_told(&ev) => self.forward(ev).await,
                 _ => {}
             }
         }
@@ -2051,7 +2047,7 @@ impl Controller {
         // Wait for the consumer to drain (channel closes on drop). If the
         // consumer already detached, there is nobody left to drain to.
         let tx = match &self.sink {
-            Sink::Attached(s) if !s.tx.is_closed() => s.tx.clone(),
+            Some(s) if !s.tx.is_closed() => s.tx.clone(),
             _ => {
                 self.shutdown().await;
                 return;
@@ -2131,7 +2127,7 @@ impl Controller {
                         io.pending.as_mut().is_some_and(|p| p.push(ev)) | evicted
                     });
                     if evicted
-                        && io.pending.as_deref().is_some_and(EventRing::flush_outrun)
+                        && io.pending.as_deref().is_some_and(SeamRing::flush_outrun)
                         && let Some(fanout) = self.fanout.as_mut()
                     {
                         fanout.stop_pacing_full();
@@ -2554,7 +2550,7 @@ impl Controller {
             .expect("persistence mutex poisoned");
 
         let whole = vec![GapSpan::new(from, edge)];
-        let mut pending = EventRing::new(self.ring_capacity);
+        let mut pending = SeamRing::new(self.ring_capacity);
         // The live lifecycle anchor is the subscriber refcount. Thread the real
         // removal channel through so a referrer that leaves mid-backfill is
         // observed immediately and, when the last one goes, the backfill aborts
@@ -2874,13 +2870,9 @@ impl Controller {
     }
 
     /// Hand a fully-formed event to the sink; on rejection (consumer dropped
-    /// its stream) or while detached, buffer into the resume ring. Does **not**
-    /// stamp — callers stamp (or not) first. Because the stamp happens before
-    /// the ring push, an evicted event is already numbered, so a ring overflow
-    /// is a real `seq` hole reported as `ControlKind::Gap`. While detached there is
-    /// no other producer into the outbound order, so push order == canonical
-    /// delivery order. The event's [`Arrival`] chooses what the per-pair
-    /// stats record.
+    /// its stream) or while detached, drop it, as no stream will read it
+    /// (see [`Self::sink`]). Does **not** stamp — callers stamp (or not) first. The
+    /// event's [`Arrival`] chooses what the per-pair stats record.
     async fn deliver_with(&mut self, ev: MarketEvent, arrival: Arrival) {
         // Live authoritative session: fan the stamped event out to every
         // referrer. Each referrer owns its per-client resume buffer, so there is
@@ -2896,20 +2888,14 @@ impl Controller {
             }
             return;
         }
-        let ev = match &self.sink {
-            Sink::Attached(s) if !s.tx.is_closed() => match s.publish(ev).await {
-                PublishOutcome::Delivered => return,
-                PublishOutcome::Rejected(ev) | PublishOutcome::Failed { event: ev, .. } => ev,
-            },
-            _ => ev,
-        };
-        // Consumer gone (or never attached): buffer until the next take.
-        if matches!(self.sink, Sink::Attached(_)) {
-            self.sink = Sink::Detached(EventRing::new(self.ring_capacity));
+        if let Some(s) = &self.sink
+            && !s.tx.is_closed()
+            && matches!(s.publish(ev).await, PublishOutcome::Delivered)
+        {
+            return;
         }
-        if let Sink::Detached(ring) = &mut self.sink {
-            ring.push(ev);
-        }
+        // The consumer is gone, and no later stream will read what it left.
+        self.sink = None;
     }
 
     /// Stamp data's `seq` at the source, then deliver toward the consumer.
@@ -3136,7 +3122,7 @@ impl Controller {
         // Flush the transport-side buffer of the attached sink (no-op for the
         // in-process sink; forward-compat for buffering transports). Log and
         // swallow — in-process flush cannot fail and shutdown must not stall.
-        if let Sink::Attached(s) = &self.sink
+        if let Some(s) = &self.sink
             && let Err(e) = s.flush().await
         {
             tracing::warn!(error = %e, "event sink flush failed at shutdown");
@@ -3242,7 +3228,7 @@ struct ReplayIo<'a> {
     remove_rx: Option<&'a mut mpsc::UnboundedReceiver<SubscriberId>>,
     /// Live arrivals taken during a backfill, so they splice in after its
     /// output.
-    pending: Option<&'a mut EventRing<Unnumbered>>,
+    pending: Option<&'a mut SeamRing>,
 }
 
 /// Warn of a batch that was delivered but not persisted.
@@ -3351,26 +3337,7 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
     out
 }
 
-/// Bounded FIFO of pending consumer events that owes what an overflow evicts
-/// by the contract of [`crate::resume`].
-struct EventRing<E> {
-    capacity: usize,
-    buf: std::collections::VecDeque<E>,
-    /// States held in `buf`.
-    states: usize,
-    /// The pending loss, once an eviction lost data or a `Gap`, and the
-    /// state evicted ahead of data, or that arrived with nothing held.
-    pending: GapAndState<Loss, Control>,
-    /// How many evicted data events the pending loss covers. Read on the seam path,
-    /// whose data is stamped at the flush: the evicted data consumed no
-    /// `seq` at push, so the flush skips its slots.
-    lost: usize,
-    /// Evicted events the pending loss covers, data and `Gap`s, since the seam
-    /// flush began; `None` before it does.
-    lost_in_flush: Option<usize>,
-}
-
-/// A loss an [`EventRing`] owes its consumer: one `Gap`.
+/// A loss a ring owes its consumer: one `Gap`.
 struct Loss {
     /// The span lost, `None` once any of the loss was of unknown span.
     span: Option<GapSpan>,
@@ -3382,81 +3349,17 @@ impl Widen for Loss {
     }
 }
 
-/// What an [`EventRing`] hands out next.
-enum Popped<E> {
-    /// The loss so far: its span, `None` when not known, and how many data
-    /// events it covers.
-    Loss { span: Option<GapSpan>, lost: usize },
-    /// An event, owed or held.
-    Event(E),
-}
-
-/// What an [`EventRing`] reads of an event it holds: numbered on the resume
-/// path ([`MarketEvent`]), not yet numbered on the seam path ([`Unnumbered`]).
-trait Buffered {
-    /// Whether a ring of these keeps states out of the eviction of data,
-    /// holding each where it arrived (the seam's pending ring).
-    const KEEPS_STATES: bool;
-
+/// What [`SeamRing`] reads of an event it holds.
+impl Unnumbered {
     /// The event's control, if it is one.
-    fn control(&self) -> Option<&ControlKind>;
-    /// A data event's `source_ts`; `None` for a control.
-    fn data_source_ts(&self) -> Option<Timestamp>;
-    /// The event's control, if it is one, taken out of it.
-    fn into_control(self) -> Option<Control>;
-    /// The event that carries `control`.
-    fn from_control(control: Control) -> Self;
-
-    /// The state this event holds, if it is a [`ControlKind::Stream`].
-    fn held_state(&self) -> Option<SubscriptionState> {
-        match self.control()? {
-            ControlKind::Stream { state, .. } => Some(*state),
-            _ => None,
-        }
-    }
-}
-
-impl Buffered for MarketEvent {
-    const KEEPS_STATES: bool = false;
-
-    fn control(&self) -> Option<&ControlKind> {
-        match self {
-            MarketEvent::Control(c) => Some(&c.kind),
-            _ => None,
-        }
-    }
-
-    fn data_source_ts(&self) -> Option<Timestamp> {
-        match self {
-            MarketEvent::Trade(t) => Some(t.source_ts),
-            MarketEvent::Quote(q) => Some(q.source_ts),
-            MarketEvent::Bar(b) => Some(b.source_ts),
-            _ => None,
-        }
-    }
-
-    fn into_control(self) -> Option<Control> {
-        match self {
-            MarketEvent::Control(c) => Some(c),
-            _ => None,
-        }
-    }
-
-    fn from_control(control: Control) -> Self {
-        MarketEvent::Control(control)
-    }
-}
-
-impl Buffered for Unnumbered {
-    const KEEPS_STATES: bool = true;
-
-    fn control(&self) -> Option<&ControlKind> {
+    fn control_kind(&self) -> Option<&ControlKind> {
         match self {
             Unnumbered::Control { kind, .. } => Some(kind),
             Unnumbered::Data(_) => None,
         }
     }
 
+    /// A data event's `source_ts`; `None` for a control.
     fn data_source_ts(&self) -> Option<Timestamp> {
         match self {
             Unnumbered::Data(data) => Some(data.source_ts()),
@@ -3464,6 +3367,7 @@ impl Buffered for Unnumbered {
         }
     }
 
+    /// The event's control, if it is one, taken out of it.
     fn into_control(self) -> Option<Control> {
         match self {
             Unnumbered::Control { at, kind } => Some(Control { at, kind }),
@@ -3471,39 +3375,118 @@ impl Buffered for Unnumbered {
         }
     }
 
-    fn from_control(Control { at, kind }: Control) -> Self {
-        Unnumbered::Control { at, kind }
+    /// The state this event holds, if it is a [`ControlKind::Stream`].
+    fn held_state(&self) -> Option<SubscriptionState> {
+        match self.control_kind()? {
+            ControlKind::Stream { state, .. } => Some(*state),
+            _ => None,
+        }
     }
 }
 
-impl<E: Buffered> EventRing<E> {
+/// A backfill's pending ring: the live arrivals it holds until the seam
+/// flush, by the contract of [`crate::resume`]. It is a bounded FIFO that
+/// evicts its oldest event when full and owes the loss that eviction makes.
+/// It holds each state where it arrived and never evicts one: a state that an eviction of data reaches is
+/// owed ahead of what the ring still holds, so data goes out under the state
+/// it arrived under, and a state is never taken from the stream or from a
+/// later joiner. Its events are numbered
+/// at the flush, which skips the slots of the data it evicted.
+struct SeamRing {
+    capacity: usize,
+    buf: std::collections::VecDeque<Unnumbered>,
+    /// The pending loss, once an eviction lost data or a `Gap`, and the
+    /// state owed ahead of what is held.
+    pending: GapAndState<Loss, Control>,
+    /// States held in the ring; they do not count against its capacity.
+    states: usize,
+    /// How many evicted data events the pending loss covers: the evicted
+    /// data consumed no `seq` at push, so the flush skips its slots.
+    lost: usize,
+    /// Evicted events the pending loss covers, data and `Gap`s, since the
+    /// flush began; `None` before it does.
+    lost_in_flush: Option<usize>,
+}
+
+/// What a [`SeamRing`] hands out next.
+enum SeamPopped {
+    /// The loss so far: its span, `None` when not known, and how many data
+    /// events it covers.
+    Loss { span: Option<GapSpan>, lost: usize },
+    /// An event, owed or held.
+    Event(Unnumbered),
+}
+
+impl SeamRing {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             buf: std::collections::VecDeque::new(),
-            states: 0,
             pending: GapAndState::default(),
+            states: 0,
             lost: 0,
             lost_in_flush: None,
         }
     }
 
     /// Buffer `ev`, evicting the oldest event that is not a state when full.
-    /// Returns whether it did. A ring that keeps states holds one where it
-    /// arrives (see [`Self::hold_state`]) and owes the states it evicts ahead
-    /// of the evicted event; neither counts.
-    fn push(&mut self, ev: E) -> bool {
-        if E::KEEPS_STATES && ev.held_state().is_some() {
+    /// Returns whether it did. A state is held where it arrives (see
+    /// [`Self::hold_state`]); the states evicted ahead of the evicted event
+    /// are owed. Neither counts.
+    fn push(&mut self, ev: Unnumbered) -> bool {
+        if ev.held_state().is_some() {
             self.hold_state(ev);
             return false;
         }
         let full = self.buf.len() - self.states == self.capacity;
         let evicted = if full { self.evict() } else { None };
-        if let Some(evicted) = &evicted {
-            self.note_drop(evicted);
+        let dropped = evicted.is_some();
+        if let Some(evicted) = evicted {
+            self.note_drop(&evicted);
         }
         self.buf.push_back(ev);
-        evicted.is_some()
+        dropped
+    }
+
+    /// Evict the oldest event that is not a state. Each older state comes out
+    /// of the ring and is owed ahead of what it holds rather than lost.
+    fn evict(&mut self) -> Option<Unnumbered> {
+        while let Some(ev) = self.buf.pop_front() {
+            if ev.held_state().is_none() {
+                return Some(ev);
+            }
+            self.states -= 1;
+            if let Some(control) = ev.into_control() {
+                self.pending.owe_state(control);
+            }
+        }
+        None
+    }
+
+    /// Extend the pending loss over an evicted event and count it. Data events
+    /// count via their `source_ts`; an evicted `ControlKind::Gap` contributes
+    /// its embedded span (it carries real loss accounting — eviction must not
+    /// erase it), and one of unknown span makes the whole pending span
+    /// unknown. Other controls are skipped: their wall-clock `source_ts` would
+    /// skew the market-data span.
+    fn note_drop(&mut self, ev: &Unnumbered) {
+        let span = if let Some(ControlKind::Gap { span, .. }) = ev.control_kind() {
+            span.clone()
+        } else {
+            let Some(ts) = ev.data_source_ts() else {
+                return;
+            };
+            self.lost += 1;
+            Some(GapSpan::new(ts, Timestamp(ts.0.saturating_add(1))))
+        };
+        self.pending.owe_gap(Loss { span });
+        self.count_flush_loss();
+    }
+
+    fn count_flush_loss(&mut self) {
+        if let Some(lost) = &mut self.lost_in_flush {
+            *lost += 1;
+        }
     }
 
     /// Hold `ev`, a state, where it arrived ([`crate::resume`]), so the data
@@ -3511,11 +3494,11 @@ impl<E: Buffered> EventRing<E> {
     /// into the next, an `Ended` included (a session never spans an end, so
     /// nothing follows a held `Ended`); a held `Gap` or data after a state
     /// keeps that state.
-    fn hold_state(&mut self, ev: E) {
+    fn hold_state(&mut self, ev: Unnumbered) {
         match self.buf.back_mut() {
             None => {
                 if let Some(control) = ev.into_control() {
-                    self.owe(control);
+                    self.pending.owe_state(control);
                 }
             }
             Some(last) if last.held_state().is_some() => *last = ev,
@@ -3526,60 +3509,40 @@ impl<E: Buffered> EventRing<E> {
         }
     }
 
-    /// Owe `state`, replacing any state owed before it.
-    fn owe(&mut self, state: Control) {
-        self.pending.owe_state(state);
-    }
-
-    /// Evict the oldest event that is not a state, owing the states ahead of
-    /// it. A state is never evicted: one ahead of evicted data is owed, so it
-    /// is never taken from the stream or from a later joiner.
-    fn evict(&mut self) -> Option<E> {
-        while let Some(ev) = self.buf.pop_front() {
-            if E::KEEPS_STATES && ev.held_state().is_some() {
-                self.states -= 1;
-                if let Some(control) = ev.into_control() {
-                    self.owe(control);
-                }
-            } else {
-                return Some(ev);
-            }
-        }
-        None
-    }
-
-    /// Evicted events the dropped span covers.
+    /// Evicted data events the pending loss covers.
     #[cfg(test)]
     fn lost(&self) -> usize {
         self.lost
     }
 
-    /// Start counting the loss of the seam flush.
+    /// Start counting the loss of the flush.
     fn begin_flush(&mut self) {
         self.lost_in_flush = Some(0);
     }
 
-    /// Whether the seam flush has lost a whole ring.
+    /// Whether the flush has lost a whole ring.
     fn flush_outrun(&self) -> bool {
         self.lost_in_flush.is_some_and(|lost| lost >= self.capacity)
     }
 
     /// The next thing to hand out: the loss and the owed state in
     /// [`GapAndState`]'s order, then the oldest event held.
-    fn pop(&mut self) -> Option<Popped<E>> {
+    fn pop(&mut self) -> Option<SeamPopped> {
         match self.pending.take_next() {
             Some(Next::Gap(Loss { span })) => {
                 let lost = std::mem::take(&mut self.lost);
-                return Some(Popped::Loss { span, lost });
+                return Some(SeamPopped::Loss { span, lost });
             }
-            Some(Next::State(owed)) => return Some(Popped::Event(E::from_control(owed))),
+            Some(Next::State(Control { at, kind })) => {
+                return Some(SeamPopped::Event(Unnumbered::Control { at, kind }));
+            }
             None => {}
         }
         let ev = self.buf.pop_front()?;
-        if E::KEEPS_STATES && ev.held_state().is_some() {
+        if ev.held_state().is_some() {
             self.states -= 1;
         }
-        Some(Popped::Event(ev))
+        Some(SeamPopped::Event(ev))
     }
 
     /// No event, no owed state and no loss left to report.
@@ -3587,34 +3550,17 @@ impl<E: Buffered> EventRing<E> {
         self.buf.is_empty() && self.pending.is_empty()
     }
 
-    /// Extend the pending loss over an evicted event. Data events count via
-    /// their `source_ts`; an evicted `ControlKind::Gap` contributes its embedded
-    /// span (it carries real loss accounting — eviction must not erase it),
-    /// and one of unknown span makes the whole pending span unknown. Other
-    /// controls are skipped: their wall-clock `source_ts` would skew the
-    /// market-data span.
-    fn note_drop(&mut self, ev: &E) {
-        let span = if let Some(ControlKind::Gap { span, .. }) = ev.control() {
-            span.clone()
-        } else {
-            let Some(ts) = ev.data_source_ts() else {
-                return;
-            };
-            self.lost += 1;
-            Some(GapSpan::new(ts, Timestamp(ts.0.saturating_add(1))))
-        };
-        if let Some(lost) = &mut self.lost_in_flush {
-            *lost += 1;
-        }
-        self.pending.owe_gap(Loss { span });
-    }
-
     #[cfg(test)]
     #[allow(
         clippy::option_option,
         reason = "the outer `Option` is whether a loss is pending, the inner whether its span is known"
     )]
-    fn into_parts(self) -> (Option<Option<GapSpan>>, std::collections::VecDeque<E>) {
+    fn into_parts(
+        self,
+    ) -> (
+        Option<Option<GapSpan>>,
+        std::collections::VecDeque<Unnumbered>,
+    ) {
         (self.pending.into_gap().map(|loss| loss.span), self.buf)
     }
 }
@@ -4386,8 +4332,8 @@ mod prefix_tests {
 }
 
 #[cfg(test)]
-mod event_ring_tests {
-    use super::{EventRing, Popped, Unnumbered};
+mod ring_tests {
+    use super::{SeamPopped, SeamRing, Unnumbered};
     use datamancer_core::{
         Control, ControlKind, Instrument, MarketEvent, Price, ProviderId, Seq, Timestamp, Trade,
     };
@@ -4428,33 +4374,24 @@ mod event_ring_tests {
         })
     }
 
-    fn tss(events: &std::collections::VecDeque<MarketEvent>) -> Vec<i64> {
-        events
-            .iter()
-            .map(|e| match e {
-                MarketEvent::Trade(t) => t.source_ts.0,
-                MarketEvent::Control(c) => c.at.0,
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect()
-    }
-
     #[test]
     fn under_capacity_keeps_everything_with_no_span() {
-        let mut ring = EventRing::new(4);
+        let mut ring = seam(4);
         for ts in [100, 200, 300] {
-            ring.push(trade(ts));
+            ring.push(un(trade(ts)));
         }
         let (dropped, events) = ring.into_parts();
         assert!(dropped.is_none());
-        assert_eq!(tss(&events), vec![100, 200, 300]);
+        assert_eq!(tags(&events), vec![100, 200, 300]);
     }
 
+    /// The seam ring counts every print it evicts, so its flush skips their
+    /// slots.
     #[test]
-    fn overflow_evicts_oldest_and_tracks_span() {
-        let mut ring = EventRing::new(2);
+    fn a_seam_ring_counts_every_evicted_print() {
+        let mut ring = seam(2);
         for ts in [100, 200, 300, 400] {
-            ring.push(trade(ts));
+            ring.push(un(trade(ts)));
         }
         assert_eq!(ring.lost(), 2, "every evicted print is counted");
         let (dropped, events) = ring.into_parts();
@@ -4462,65 +4399,65 @@ mod event_ring_tests {
         let span = dropped.flatten().expect("overflow must record a span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
-        assert_eq!(tss(&events), vec![300, 400]);
+        assert_eq!(tags(&events), vec![300, 400]);
     }
 
     #[test]
     fn span_covers_out_of_order_source_ts() {
         // Arrival order != source_ts order: span is min..max+1, not first..last+1.
-        let mut ring = EventRing::new(1);
+        let mut ring = seam(1);
         for ts in [300, 100, 200, 50] {
-            ring.push(trade(ts));
+            ring.push(un(trade(ts)));
         }
         let (dropped, events) = ring.into_parts();
         let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100); // min of evicted {300, 100, 200}
         assert_eq!(span.to_source_ts.0, 301); // max of evicted + 1
-        assert_eq!(tss(&events), vec![50]);
+        assert_eq!(tags(&events), vec![50]);
     }
 
     #[test]
     fn evicted_controls_do_not_extend_the_span() {
-        let mut ring = EventRing::new(1);
-        ring.push(control(999));
-        ring.push(trade(100)); // evicts the control
-        ring.push(trade(200)); // evicts trade 100
+        let mut ring = seam(1);
+        ring.push(un(control(999)));
+        ring.push(un(trade(100))); // evicts the control
+        ring.push(un(trade(200))); // evicts trade 100
         let (dropped, events) = ring.into_parts();
         let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 101);
-        assert_eq!(tss(&events), vec![200]);
+        assert_eq!(tags(&events), vec![200]);
     }
 
     #[test]
     fn evicted_gap_control_preserves_its_span() {
-        // A buffered ControlKind::Gap carries real loss accounting (e.g. it was
-        // re-buffered after a failed flush). Evicting it must not erase that
-        // record: its embedded span survives as the ring's dropped span.
-        let mut ring = EventRing::new(1);
-        ring.push(gap_control(999, 100, 201));
-        ring.push(trade(500)); // evicts the gap control
+        // A buffered ControlKind::Gap carries real loss accounting. Evicting
+        // it must not erase that record: its embedded span survives as the
+        // ring's dropped span.
+        let mut ring = seam(1);
+        ring.push(un(gap_control(999, 100, 201)));
+        ring.push(un(trade(500))); // evicts the gap control
         let (dropped, events) = ring.into_parts();
         let span = dropped
             .flatten()
             .expect("evicted gap control must preserve its span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
-        assert_eq!(tss(&events), vec![500]);
+        assert_eq!(tags(&events), vec![500]);
     }
 
     #[test]
     fn evicted_gap_control_span_merges_with_evicted_data() {
-        let mut ring = EventRing::new(1);
-        ring.push(gap_control(999, 100, 201));
-        ring.push(trade(300)); // evicts the gap control
-        ring.push(trade(400)); // evicts trade 300
+        let mut ring = seam(1);
+        ring.push(un(gap_control(999, 100, 201)));
+        ring.push(un(trade(300))); // evicts the gap control
+        ring.push(un(trade(400))); // evicts trade 300
         let (dropped, events) = ring.into_parts();
         let span = dropped.flatten().expect("span");
         // Union of the gap control's [100, 201) and evicted trade's [300, 301).
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 301);
-        assert_eq!(tss(&events), vec![400]);
+        assert_eq!(tags(&events), vec![400]);
     }
 
     fn unknown_gap_control(ts: i64) -> MarketEvent {
@@ -4608,7 +4545,7 @@ mod event_ring_tests {
 
     /// What a seam ring hands out, each event by [`tag`], the loss as
     /// [`LOSS`].
-    fn popped(mut ring: EventRing<Unnumbered>) -> Vec<i64> {
+    fn popped(mut ring: SeamRing) -> Vec<i64> {
         flushed(&mut ring)
     }
 
@@ -4735,10 +4672,10 @@ mod event_ring_tests {
         assert_eq!(popped(ring), vec![2, 300]);
     }
 
-    fn popped_one(ring: &mut EventRing<Unnumbered>) -> Option<i64> {
+    fn popped_one(ring: &mut SeamRing) -> Option<i64> {
         ring.pop().map(|popped| match popped {
-            Popped::Loss { .. } => LOSS,
-            Popped::Event(ev) => tag(&ev),
+            SeamPopped::Loss { .. } => LOSS,
+            SeamPopped::Event(ev) => tag(&ev),
         })
     }
 
@@ -4756,8 +4693,8 @@ mod event_ring_tests {
     }
 
     /// A seam ring: one that keeps states, of events not yet numbered.
-    fn seam(capacity: usize) -> EventRing<Unnumbered> {
-        EventRing::new(capacity)
+    fn seam(capacity: usize) -> SeamRing {
+        SeamRing::new(capacity)
     }
 
     /// `ev` as the seam holds it.
@@ -4823,7 +4760,7 @@ mod event_ring_tests {
             let arrivals: Vec<i64> = got
                 .iter()
                 .filter_map(|popped| match popped {
-                    Popped::Event(Unnumbered::Data(data)) => Some(data.source_ts().0),
+                    SeamPopped::Event(Unnumbered::Data(data)) => Some(data.source_ts().0),
                     _ => None,
                 })
                 .collect();
@@ -4835,7 +4772,7 @@ mod event_ring_tests {
     }
 
     /// What a seam ring hands out until it is drained, as [`popped`].
-    fn flushed(ring: &mut EventRing<Unnumbered>) -> Vec<i64> {
+    fn flushed(ring: &mut SeamRing) -> Vec<i64> {
         std::iter::from_fn(|| popped_one(ring)).collect()
     }
 
@@ -4862,7 +4799,7 @@ mod event_ring_tests {
     #[test]
     fn the_seam_and_the_owed_path_agree_on_end_up_end() {
         use datamancer_core::{MarketDataState, SubscriptionState};
-        let ends = |ring: &mut EventRing<Unnumbered>| {
+        let ends = |ring: &mut SeamRing| {
             ring.push(un(state(1, SubscriptionState::Ended)));
             ring.push(un(state(2, up(MarketDataState::Realtime))));
             ring.push(un(state(3, SubscriptionState::Ended)));
@@ -4879,11 +4816,11 @@ mod event_ring_tests {
 
     #[test]
     fn zero_capacity_is_clamped_to_one() {
-        let mut ring = EventRing::new(0);
-        ring.push(trade(100));
+        let mut ring = seam(0);
+        ring.push(un(trade(100)));
         let (dropped, events) = ring.into_parts();
         assert!(dropped.is_none());
-        assert_eq!(tss(&events), vec![100]);
+        assert_eq!(tags(&events), vec![100]);
     }
 }
 
