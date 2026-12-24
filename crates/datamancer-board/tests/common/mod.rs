@@ -3,8 +3,9 @@
 #![allow(dead_code)]
 
 use datamancer_core::{
-    AssetClass, Bar, BarInterval, Control, ControlKind, Instrument, InstrumentEntry,
-    InstrumentMetadata, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
+    AssetClass, Bar, BarInterval, Control, ControlKind, DownCause, EventKind, Instrument,
+    InstrumentEntry, InstrumentMetadata, MarketDataState, MarketEvent, Price, ProviderId, Quantity,
+    Quote, Seq, SubscriptionRef, SubscriptionState, Timestamp, Trade,
 };
 
 fn instrument(provider: &'static str, symbol: &'static str) -> Instrument {
@@ -96,4 +97,42 @@ pub fn control(kind: ControlKind, at: i64) -> MarketEvent {
         at: Timestamp(at),
         kind,
     })
+}
+
+/// The `Stream` control telling `i`'s subscription of `kind` its `state`.
+pub fn stream(i: &Instrument, kind: EventKind, state: SubscriptionState) -> MarketEvent {
+    control(
+        ControlKind::Stream {
+            subscription: SubscriptionRef {
+                instrument: i.clone(),
+                kind,
+            },
+            state,
+        },
+        0,
+    )
+}
+
+/// A `Gap` of unknown span for `i`'s subscription of `kind`.
+pub fn gap(i: &Instrument, kind: EventKind) -> MarketEvent {
+    control(
+        ControlKind::Gap {
+            subscription: SubscriptionRef {
+                instrument: i.clone(),
+                kind,
+            },
+            span: None,
+        },
+        0,
+    )
+}
+
+/// The up state with data as `data`.
+pub fn up(data: MarketDataState) -> SubscriptionState {
+    SubscriptionState::Up { data }
+}
+
+/// The down state for `cause`.
+pub fn down(cause: DownCause) -> SubscriptionState {
+    SubscriptionState::Down { cause }
 }

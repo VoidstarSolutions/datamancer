@@ -4,6 +4,8 @@ use datamancer_core::{
     AssetClass, BarInterval, EventKind, Instrument, InstrumentEntry, Price, Quantity, Timestamp,
 };
 
+use crate::state::{KindSlots, RowState};
+
 /// The kinds of data a row shows: its last trade ([`Row::last`]), quote
 /// ([`Row::quote`]) and one-day bar ([`Row::day`]).
 ///
@@ -157,6 +159,9 @@ pub struct Row {
     pub(crate) last: Option<Stamped<TradeValue>>,
     pub(crate) quote: Option<Stamped<QuoteValue>>,
     pub(crate) day: Option<Stamped<DayValue>>,
+    pub(crate) state: RowState,
+    /// What the stream told each kind.
+    pub(crate) kinds: KindSlots,
 }
 
 impl Row {
@@ -167,6 +172,8 @@ impl Row {
             last: None,
             quote: None,
             day: None,
+            state: RowState::AwaitingData,
+            kinds: KindSlots::default(),
         }
     }
 
@@ -201,5 +208,12 @@ impl Row {
     #[must_use]
     pub fn day(&self) -> Option<&Stamped<DayValue>> {
         self.day.as_ref()
+    }
+
+    /// The row's state, folded from what the stream told each kind,
+    /// including whether a `Live` row is stale.
+    #[must_use]
+    pub fn state(&self) -> RowState {
+        self.state
     }
 }

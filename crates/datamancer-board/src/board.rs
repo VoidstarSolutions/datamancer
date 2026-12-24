@@ -3,27 +3,40 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use datamancer_core::{BarInterval, Instrument, InstrumentEntry, MarketEvent, Timestamp};
+use datamancer_core::{
+    BarInterval, ControlKind, Instrument, InstrumentEntry, MarketEvent, SubscriptionRef, Timestamp,
+};
 
 use crate::delta::{BoardDelta, Dirty};
-use crate::row::{DayValue, QuoteValue, Row, Stamped, TradeValue};
+use crate::row::{DataKind, DayValue, QuoteValue, Row, Stamped, TradeValue};
+use crate::state::{KindSlot, RowState};
 
-/// Rows of latest values, one per added instrument, in insertion order.
+/// Rows of latest values, one per added instrument, in insertion order, and
+/// the age limit past which a `Live` row is stale.
 #[derive(Debug)]
 pub struct Board {
     rows: Vec<Row>,
     index: HashMap<Instrument, usize>,
-    #[expect(dead_code, reason = "read by the staleness look")]
     stale_after: Duration,
     dirty: Dirty,
 }
 
 impl Board {
-    /// An empty board.
+    /// An empty board whose `Live` rows are stale once their age exceeds
+    /// `stale_after`.
+    ///
+    /// A limit longer than the cap on [`Row::age`] means no row ever goes
+    /// stale. With a zero duration a `Live` row is stale as soon as its age is
+    /// above zero. Staleness is decided at each look, [`Board::take_delta`] or
+    /// [`Board::snapshot`], and recorded in [`RowState::Live`].
+    ///
+    /// The age counts trades and quotes only, of the kinds that read `Live`
+    /// (see [`Row::age`]): a row live only by its day bar is never stale,
+    /// however long its day bar stops updating.
     ///
     /// # Arguments
     ///
-    /// * `stale_after` - the age past which a row's data is stale.
+    /// * `stale_after` - the [`Row::age`] past which a `Live` row is stale.
     #[must_use]
     pub fn new(stale_after: Duration) -> Self {
         Self {
@@ -37,6 +50,16 @@ impl Board {
     /// Adds a row for `entry`'s instrument, holding the entry's asset class.
     ///
     /// Returns whether the board changed: `false` if the row already exists.
+    ///
+    /// Add the row before subscribing its instrument. The board takes each
+    /// kind's state only from the stream, ignores a state told for an
+    /// instrument without a row, and the stream tells a state again only
+    /// when it changes; so a row added after its subscriptions opened reads
+    /// [`RowState::AwaitingData`] until a state changes, and a row removed
+    /// and added again needs its instrument subscribed again.
+    ///
+    /// Take the stream before or while subscribing: a session's buffer can
+    /// overflow before the first read, and the loss arrives as gaps.
     ///
     /// # Arguments
     ///
@@ -80,8 +103,16 @@ impl Board {
     /// row on the board replaces the row's value of that kind ([`Row::last`],
     /// [`Row::quote`] or [`Row::day`]) whatever its `seq`, and marks the row
     /// for the next delta. The board relies on the stream's per-subscription
-    /// order and does not re-order or de-duplicate. Bars of other intervals
-    /// and control events change nothing.
+    /// order and does not re-order or de-duplicate.
+    ///
+    /// A [`ControlKind::Stream`] or [`ControlKind::Gap`] for one of a row's
+    /// kinds feeds the row's [`RowState`], and marks the row only when it
+    /// changes what the row holds for that kind: a state equal to the one
+    /// held, or a second gap with no data between, marks nothing, except an
+    /// `Ended` told again over a gap, which clears the gap. Data of a kind
+    /// clears its gap. Controls for bars of other intervals, bars of
+    /// other intervals themselves and [`ControlKind::SessionClosing`] change
+    /// nothing.
     ///
     /// # Arguments
     ///
@@ -89,7 +120,7 @@ impl Board {
     pub fn apply(&mut self, event: &MarketEvent) {
         match event {
             MarketEvent::Trade(t) => {
-                if let Some(row) = self.admit(&t.instrument) {
+                if let Some(row) = self.admit(&t.instrument, DataKind::Trade) {
                     row.last = Some(Stamped {
                         value: TradeValue {
                             price: t.price,
@@ -100,7 +131,7 @@ impl Board {
                 }
             }
             MarketEvent::Quote(q) => {
-                if let Some(row) = self.admit(&q.instrument) {
+                if let Some(row) = self.admit(&q.instrument, DataKind::Quote) {
                     row.quote = Some(Stamped {
                         value: QuoteValue {
                             bid: q.bid,
@@ -113,7 +144,7 @@ impl Board {
                 }
             }
             MarketEvent::Bar(b) if b.interval == BarInterval::OneDay => {
-                if let Some(row) = self.admit(&b.instrument) {
+                if let Some(row) = self.admit(&b.instrument, DataKind::DayBar) {
                     row.day = Some(Stamped {
                         value: DayValue {
                             open: b.open,
@@ -126,43 +157,133 @@ impl Board {
                     });
                 }
             }
+            MarketEvent::Control(c) => self.apply_control(&c.kind),
             _ => {}
         }
     }
 
-    /// The row for `instrument`, marked for the next delta.
-    fn admit(&mut self, instrument: &Instrument) -> Option<&mut Row> {
+    /// The row for `instrument`, its `kind` slot told that data arrived and
+    /// the row marked for the next delta.
+    fn admit(&mut self, instrument: &Instrument, kind: DataKind) -> Option<&mut Row> {
         let i = *self.index.get(instrument)?;
         self.dirty.touch(instrument);
-        Some(&mut self.rows[i])
+        let row = &mut self.rows[i];
+        row.change_slot(kind, KindSlot::on_data);
+        Some(row)
     }
 
-    /// Every row, in insertion order, cloned. Clears nothing, so what is
-    /// marked for the next delta still comes in it.
+    /// Folds a control into the slot it names.
+    fn apply_control(&mut self, control: &ControlKind) {
+        match control {
+            ControlKind::Stream {
+                subscription,
+                state,
+            } => {
+                self.change_slot(subscription, |slot| slot.on_stream(*state));
+            }
+            ControlKind::Gap { subscription, .. } => {
+                self.change_slot(subscription, KindSlot::on_gap);
+            }
+            ControlKind::SessionClosing => {}
+        }
+    }
+
+    /// Applies `change` to the slot of `subscription`'s row and kind, marking
+    /// the row if the slot changed. Changes nothing when the board has no
+    /// such row or does not show the kind.
+    fn change_slot(
+        &mut self,
+        subscription: &SubscriptionRef,
+        change: impl FnOnce(&mut KindSlot) -> bool,
+    ) {
+        if let Ok(kind) = DataKind::try_from(subscription.kind) {
+            self.change_row_slot(&subscription.instrument, kind, change);
+        }
+    }
+
+    /// As [`Board::change_slot`], by instrument and kind. Returns whether the
+    /// slot changed: `false` when there is no such row.
+    fn change_row_slot(
+        &mut self,
+        instrument: &Instrument,
+        kind: DataKind,
+        change: impl FnOnce(&mut KindSlot) -> bool,
+    ) -> bool {
+        let Some(&i) = self.index.get(instrument) else {
+            return false;
+        };
+        let changed = self.rows[i].change_slot(kind, change);
+        if changed {
+            self.dirty.touch(instrument);
+        }
+        changed
+    }
+
+    /// Records that the host's subscribe call for `instrument`'s `kind` was
+    /// refused before it reached the stream: the kind reads
+    /// `Down { cause: Refused }` with `message` as its [`Row::refusal`],
+    /// until the stream next tells the kind a state.
+    ///
+    /// Returns whether the board changed, marking the row for the next delta
+    /// if it did: `false` when there is no row for `instrument`, and when the
+    /// kind already holds this refusal.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrument` - the row's instrument.
+    /// * `kind` - the refused subscription's kind.
+    /// * `message` - the refusal text, kept exactly as given.
+    pub fn refuse(
+        &mut self,
+        instrument: &Instrument,
+        kind: DataKind,
+        message: impl Into<String>,
+    ) -> bool {
+        let message = message.into();
+        self.change_row_slot(instrument, kind, |slot| slot.refuse(message))
+    }
+
+    /// Every row, in insertion order, cloned, with the staleness of each
+    /// [`RowState::Live`] row decided at `now`.
+    ///
+    /// Like [`Board::take_delta`], it first looks at every row at `now`,
+    /// marking for the next delta each row whose staleness changes; unlike
+    /// it, it clears nothing, so those rows and every row already marked
+    /// still come in the next delta.
     ///
     /// # Arguments
     ///
     /// * `now` - the host's current time, on the same clock as the events'
-    ///   `source_ts`.
+    ///   `source_ts` (see [`Row::age`]).
     #[must_use]
-    pub fn snapshot(&mut self, _now: Timestamp) -> Vec<Row> {
+    pub fn snapshot(&mut self, now: Timestamp) -> Vec<Row> {
+        self.look(now);
         self.rows().cloned().collect()
     }
 
     /// The rows touched and the instruments removed since the last call, then
     /// the board is clean.
     ///
-    /// A row is touched by an applied data event and by [`Board::add`]. Rows
-    /// come in the order first touched, each once, with their current values.
-    /// See [`BoardDelta`] for `removed` and what a removed-then-re-added row
-    /// does.
+    /// It first looks at every row at `now`: the `stale` flag of each
+    /// [`RowState::Live`] row is set from its [`Row::age`] against the limit
+    /// given to [`Board::new`], and a row whose flag changes is touched.
+    /// Staleness moves with time rather than with events, so this look is
+    /// what shows a row going stale with no event for it.
+    ///
+    /// A row is touched by an applied data event, by a control or a
+    /// [`Board::refuse`] that changes what the row holds for a kind, by
+    /// [`Board::add`], and by a look (this one or [`Board::snapshot`]) that
+    /// changes its staleness. Rows come in the order first touched, each
+    /// once, with their current values. See [`BoardDelta`] for `removed` and
+    /// what a removed-then-re-added row does.
     ///
     /// # Arguments
     ///
     /// * `now` - the host's current time, on the same clock as the events'
-    ///   `source_ts`; the crate reads no clock.
+    ///   `source_ts` (see [`Row::age`]); the crate reads no clock.
     #[must_use = "the board is already clean; a dropped delta is lost"]
-    pub fn take_delta(&mut self, _now: Timestamp) -> BoardDelta {
+    pub fn take_delta(&mut self, now: Timestamp) -> BoardDelta {
+        self.look(now);
         let taken = self.dirty.take();
         let changed = taken
             .touched
@@ -175,7 +296,24 @@ impl Board {
         }
     }
 
+    /// Sets the `stale` flag of each `Live` row as of `now`, touching each
+    /// row whose flag changes.
+    fn look(&mut self, now: Timestamp) {
+        for row in &mut self.rows {
+            let aged = row.age(now).is_some_and(|age| age > self.stale_after);
+            if let RowState::Live { stale } = &mut row.state
+                && *stale != aged
+            {
+                *stale = aged;
+                self.dirty.touch(&row.instrument);
+            }
+        }
+    }
+
     /// The row for `instrument`, if present.
+    ///
+    /// A [`RowState::Live`] row's `stale` flag is as of the board's last look,
+    /// [`Board::take_delta`] or [`Board::snapshot`].
     ///
     /// # Arguments
     ///

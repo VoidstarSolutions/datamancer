@@ -2,9 +2,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{day_bar, equity, quote, trade};
-use datamancer_board::{Board, Row};
-use datamancer_core::{Instrument, InstrumentEntry, Price, Timestamp};
+use common::{day_bar, equity, gap, quote, stream, trade, up};
+use datamancer_board::{Board, DataKind, Row, RowState};
+use datamancer_core::{
+    EventKind, Instrument, InstrumentEntry, MarketDataState, Price, SubscriptionState, Timestamp,
+};
 
 fn inst(sym: &'static str) -> InstrumentEntry {
     equity("alpaca", sym)
@@ -178,4 +180,111 @@ fn changed_rows_come_in_the_order_first_touched() {
         .map(|r| r.instrument().clone())
         .collect();
     assert_eq!(order, vec![c.instrument, a.instrument]);
+}
+
+fn realtime() -> SubscriptionState {
+    up(MarketDataState::Realtime)
+}
+
+fn is_stale(r: &Row) -> bool {
+    matches!(r.state(), RowState::Live { stale: true })
+}
+
+/// A board with a 10 ns limit holding `entry`'s row, its trades told up and
+/// one trade at time 10 applied.
+fn live_at_ten(entry: &InstrumentEntry) -> Board {
+    let mut b = Board::new(Duration::from_nanos(10));
+    b.add(entry);
+    b.apply(&stream(&entry.instrument, EventKind::Trade, realtime()));
+    b.apply(&trade(&entry.instrument, 10, 1));
+    b
+}
+
+#[test]
+fn a_state_change_touches_the_row_and_an_equal_repeat_does_not() {
+    let a = inst("AAPL");
+    let mut b = clean(&a);
+    b.apply(&stream(&a.instrument, EventKind::Quote, realtime()));
+    let d = b.take_delta(Timestamp(0));
+    assert_eq!(d.changed.len(), 1);
+    assert_eq!(d.changed[0].subscription(DataKind::Quote), Some(realtime()));
+    b.apply(&stream(&a.instrument, EventKind::Quote, realtime()));
+    assert!(b.take_delta(Timestamp(0)).is_empty());
+}
+
+#[test]
+fn a_gap_touches_once_and_a_repeat_does_not() {
+    let a = inst("AAPL");
+    let mut b = clean(&a);
+    b.apply(&gap(&a.instrument, EventKind::Trade));
+    let d = b.take_delta(Timestamp(0));
+    assert_eq!(d.changed.len(), 1);
+    assert!(d.changed[0].gapped(DataKind::Trade));
+    b.apply(&gap(&a.instrument, EventKind::Trade));
+    assert!(b.take_delta(Timestamp(0)).is_empty());
+}
+
+#[test]
+fn refuse_touches_the_row_and_an_identical_refusal_does_not() {
+    let a = inst("AAPL");
+    let mut b = clean(&a);
+    assert!(b.refuse(&a.instrument, DataKind::Trade, "no"));
+    assert_eq!(b.take_delta(Timestamp(0)).changed.len(), 1);
+    assert!(!b.refuse(&a.instrument, DataKind::Trade, "no"));
+    assert!(b.take_delta(Timestamp(0)).is_empty());
+    assert!(b.refuse(&a.instrument, DataKind::Trade, "still no"));
+    let d = b.take_delta(Timestamp(0));
+    assert_eq!(d.changed.len(), 1);
+    assert_eq!(d.changed[0].refusal(DataKind::Trade), Some("still no"));
+}
+
+#[test]
+fn take_delta_marks_a_row_that_goes_stale_and_again_when_it_is_fresh() {
+    let a = inst("AAPL");
+    let mut b = live_at_ten(&a);
+    let _ = b.take_delta(Timestamp(10));
+
+    let d = b.take_delta(Timestamp(100));
+    assert_eq!(d.changed.len(), 1);
+    assert!(is_stale(&d.changed[0]));
+
+    assert!(b.take_delta(Timestamp(100)).is_empty());
+
+    b.apply(&trade(&a.instrument, 100, 2));
+    let d = b.take_delta(Timestamp(100));
+    assert_eq!(d.changed.len(), 1);
+    assert_eq!(d.changed[0].state(), RowState::Live { stale: false });
+}
+
+#[test]
+fn a_look_changes_only_the_stale_flag() {
+    let a = inst("AAPL");
+    let mut b = live_at_ten(&a);
+    let before = b.snapshot(Timestamp(10));
+    let after = b.take_delta(Timestamp(100)).changed;
+    assert_eq!(before[0].state(), RowState::Live { stale: false });
+    assert!(is_stale(&after[0]));
+    let (old, new) = (&before[0], &after[0]);
+    assert_eq!(new.instrument(), old.instrument());
+    assert_eq!(new.asset_class(), old.asset_class());
+    assert_eq!(new.last(), old.last());
+    assert_eq!(new.quote(), old.quote());
+    assert_eq!(new.day(), old.day());
+    for kind in DataKind::ALL {
+        assert_eq!(new.subscription(kind), old.subscription(kind));
+        assert_eq!(new.gapped(kind), old.gapped(kind));
+        assert_eq!(new.refusal(kind), old.refusal(kind));
+    }
+}
+
+#[test]
+fn snapshot_decides_staleness_and_leaves_the_row_for_the_next_delta() {
+    let a = inst("AAPL");
+    let mut b = live_at_ten(&a);
+    let _ = b.take_delta(Timestamp(10));
+    assert!(is_stale(&b.snapshot(Timestamp(100))[0]));
+    assert!(is_stale(b.row(&a.instrument).unwrap()));
+    let d = b.take_delta(Timestamp(100));
+    assert_eq!(d.changed.len(), 1);
+    assert!(is_stale(&d.changed[0]));
 }
