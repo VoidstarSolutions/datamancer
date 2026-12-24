@@ -3,9 +3,10 @@ mod common;
 use std::time::Duration;
 
 use common::{day_bar, equity, gap, quote, stream, trade, up};
-use datamancer_board::{Board, DataKind, Row, RowState};
+use datamancer_board::{Board, DataKind, HistoryClose, Row, RowState};
 use datamancer_core::{
-    EventKind, Instrument, InstrumentEntry, MarketDataState, Price, SubscriptionState, Timestamp,
+    Adjustment, EventKind, Instrument, InstrumentEntry, MarketDataState, Price, SubscriptionState,
+    Timestamp,
 };
 
 fn inst(sym: &'static str) -> InstrumentEntry {
@@ -270,6 +271,7 @@ fn a_look_changes_only_the_stale_flag() {
     assert_eq!(new.last(), old.last());
     assert_eq!(new.quote(), old.quote());
     assert_eq!(new.day(), old.day());
+    assert_eq!(new.prior_close(), old.prior_close());
     for kind in DataKind::ALL {
         assert_eq!(new.subscription(kind), old.subscription(kind));
         assert_eq!(new.gapped(kind), old.gapped(kind));
@@ -287,4 +289,30 @@ fn snapshot_decides_staleness_and_leaves_the_row_for_the_next_delta() {
     let d = b.take_delta(Timestamp(100));
     assert_eq!(d.changed.len(), 1);
     assert!(is_stale(&d.changed[0]));
+}
+
+fn history_close() -> HistoryClose {
+    HistoryClose::new(Price::from_units(200), Timestamp(0), Adjustment::Raw, "iex")
+}
+
+#[test]
+fn set_prior_close_marks_the_row_and_a_missing_row_does_not() {
+    let a = inst("AAPL");
+    let mut b = clean(&a);
+    assert!(!b.set_prior_close(&inst("MSFT").instrument, "iex", Some(history_close())));
+    assert!(b.take_delta(Timestamp(0)).is_empty());
+    assert!(b.set_prior_close(&a.instrument, "iex", Some(history_close())));
+    let d = b.take_delta(Timestamp(0));
+    assert_eq!(d.changed.len(), 1);
+    assert_eq!(*d.changed[0].instrument(), a.instrument);
+}
+
+#[test]
+fn an_identical_prior_close_does_not_mark_the_row() {
+    let a = inst("AAPL");
+    let mut b = clean(&a);
+    b.set_prior_close(&a.instrument, "iex", Some(history_close()));
+    let _ = b.take_delta(Timestamp(0));
+    assert!(!b.set_prior_close(&a.instrument, "iex", Some(history_close())));
+    assert!(b.take_delta(Timestamp(0)).is_empty());
 }

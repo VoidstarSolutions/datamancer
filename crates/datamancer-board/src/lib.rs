@@ -8,15 +8,19 @@
 //! ever filled from another provider's instrument. Each row's [`RowState`]
 //! folds the state and the gaps the stream tells each of the row's
 //! subscriptions. Each provider's health, given to [`Board::provider`], is
-//! held beside the rows and changes none of them.
+//! held beside the rows and changes none of them. A row's computed values,
+//! such as [`Row::spread`] and [`Row::change`], are plain arithmetic on its
+//! own numbers.
 #![forbid(unsafe_code)]
 
 mod board;
+mod compute;
 mod delta;
 mod row;
 mod state;
 
 pub use board::Board;
+pub use compute::{ChangeUnavailable, HistoryClose, PercentNanos};
 pub use delta::BoardDelta;
-pub use row::{DataKind, DayValue, QuoteValue, Row, Stamped, TradeValue, UnshownKind};
+pub use row::{DataKind, DayValue, PriorClose, QuoteValue, Row, Stamped, TradeValue, UnshownKind};
 pub use state::RowState;
