@@ -494,6 +494,52 @@ impl Board {
     ///
     /// * `now` - the host's current time, on the same clock as the events'
     ///   `source_ts` (see [`Row::age`]); the crate reads no clock.
+    ///
+    /// # Examples
+    ///
+    /// The delta loop of a host: take the delta at the current time, then
+    /// convert it for the page.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use datamancer_board::{Board, WireState, wire_delta};
+    /// use datamancer_core::{
+    ///     Control, ControlKind, EventKind, Instrument, InstrumentEntry, MarketDataState,
+    ///     MarketEvent, Price, ProviderId, Quantity, Seq, SubscriptionRef, SubscriptionState,
+    ///     Timestamp, Trade,
+    /// };
+    ///
+    /// let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+    /// let mut board = Board::new(Duration::from_nanos(10));
+    /// board.add(&InstrumentEntry::bare(aapl.clone()));
+    /// board.apply(&MarketEvent::Control(Control {
+    ///     at: Timestamp(10),
+    ///     kind: ControlKind::Stream {
+    ///         subscription: SubscriptionRef {
+    ///             instrument: aapl.clone(),
+    ///             kind: EventKind::Trade,
+    ///         },
+    ///         state: SubscriptionState::Up {
+    ///             data: MarketDataState::Realtime,
+    ///         },
+    ///     },
+    /// }));
+    /// board.apply(&MarketEvent::Trade(Trade {
+    ///     price: Price::from_units(100),
+    ///     size: Quantity::from_units(1),
+    ///     seq: Seq(1),
+    ///     source_ts: Timestamp(10),
+    ///     rx_ts: Timestamp(10),
+    ///     instrument: aapl,
+    /// }));
+    /// let delta = wire_delta(&board.take_delta(Timestamp(10)));
+    /// assert_eq!(delta.changed[0].state, WireState::Live);
+    ///
+    /// // No event since, and the row is now older than the limit.
+    /// let delta = wire_delta(&board.take_delta(Timestamp(100)));
+    /// assert_eq!(delta.changed[0].state, WireState::Stale);
+    /// ```
     #[must_use = "the board is already clean; a dropped delta is lost"]
     pub fn take_delta(&mut self, now: Timestamp) -> BoardDelta {
         self.look(now);
