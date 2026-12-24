@@ -64,5 +64,9 @@ datamancer-winsec = { path = "../datamancer-winsec", version = "0.11.1", optiona
 name = "backfill_tape"
 required-features = ["iceoryx2"]
 
+[[example]]
+name = "provision_credentials"
+required-features = ["app"]
+
 [lints]
 workspace = true

@@ -167,7 +167,8 @@ pub struct AlpacaCryptoSection {
     pub venue: CryptoVenueCfg,
 }
 
-/// Which environment key pair `oxidized_alpaca` loads.
+/// The provider's environment: the paper or the live endpoint, and the key
+/// stored for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountTypeCfg {
@@ -1405,17 +1406,14 @@ impl Config {
         self.save(path, crate::config_hub::WriteTurn::for_test())
     }
 
-    /// The configured providers as `(provider id, account type)` pairs — the
-    /// exact ids the providers register via `Provider::id()`. This is what
-    /// the credential hub seeds its per-provider watch channels from.
+    /// The ids of the configured providers that take a brokerage's key, in
+    /// the order of the provider entry list (`provider_entries::entries`).
     #[must_use]
-    pub fn configured_providers(&self) -> Vec<(ProviderId, AccountType)> {
+    pub fn keyed_providers(&self) -> Vec<ProviderId> {
         entries(&self.provider)
             .iter()
-            .filter_map(|e| {
-                e.env_fallback_account(&self.provider)
-                    .map(|account| (e.id(), account))
-            })
+            .filter(|e| e.enabled(&self.provider) && e.brokerage().is_some())
+            .map(|e| e.id())
             .collect()
     }
 

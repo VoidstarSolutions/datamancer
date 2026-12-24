@@ -95,7 +95,7 @@ jobs:
           cargo test -p datamancerd --all-features --test scripted_e2e -- --list | grep ': test$' | sort > "$t/all" || true
           found=$(wc -l < "$t/ignored")
           unignored=$(comm -23 "$t/all" "$t/ignored")
-          if [ "$found" -eq 0 ] || [ "$found" -ne "$expected" ] || [ "$unignored" != "a_hermetic_command_pins_the_store_and_scrubs_the_env: test" ]; then
+          if [ "$found" -eq 0 ] || [ "$found" -ne "$expected" ] || [ "$unignored" != "a_daemon_command_pins_the_store_and_scrubs_the_env: test" ]; then
             echo "scripted e2e: $expected #[ignore] attributes, $found ignored tests listed; not ignored: $unignored"
             exit 1
           fi

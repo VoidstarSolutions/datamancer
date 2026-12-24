@@ -1091,10 +1091,10 @@ impl Server {
 
         // Open the credential store and seed watch channels for every
         // compiled-in provider (so set-credentials works before a provider is
-        // enabled). The deprecated env fallback applies only to configured providers.
-        let env_fallback = config.configured_providers();
+        // enabled).
+        let configured = config.keyed_providers();
         let all_ids = crate::config::compiled_provider_ids();
-        let (hub, sources) = CredentialHub::bootstrap(&all_ids, &env_fallback)?;
+        let (hub, sources) = CredentialHub::bootstrap(&all_ids, &configured)?;
         let hub_backend = hub.backend_name();
 
         let (config_hub, seeds) =

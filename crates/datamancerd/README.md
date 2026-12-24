@@ -48,10 +48,7 @@ live/paper choice apart from the real one (see
 Provider credentials are **not** in the config. They live in the daemon-owned
 credential store, provisioned over the control socket with `set-credentials`
 (see [Credentials](#credentials)). The `account_type` selects the paper vs.
-live **trading** endpoints — and, for the deprecated env-var fallback only,
-which environment pair is read at startup
-(`paper` → `ALPACA_PAPER_API_KEY_ID`/`ALPACA_PAPER_API_SECRET_KEY`,
-`live` → `ALPACA_LIVE_API_KEY_ID`/`ALPACA_LIVE_API_SECRET_KEY`). The
+live **trading** endpoints. The
 market-data stream is account-type independent: paper and live keys both
 authenticate on Alpaca's production data host, which the daemon always uses
 (the Broker-API *sandbox* stream host rejects ordinary paper keys).
@@ -1084,8 +1081,7 @@ so no entry's state is merged into another's.
 
 - `held` is the key the entry was last given, which is the key it uses, or
   `null` when it holds none. It is read from the running daemon, never from
-  the credential store, so a key taken from the deprecated `ALPACA_*`
-  variables shows too, and a key appears here once `set-credentials`
+  the credential store, and a key appears here once `set-credentials`
   answers. `key_id` is the key's public name; `environment` is its entry's
   `account_type`, absent for an entry with no config section. It is the
   key's, named apart from the daemon's own switch `mode`.
@@ -1137,7 +1133,25 @@ judged it) until it is checked again.
 
 The daemon is the **one holder** of provider credentials: a single
 daemon-owned credential store, provisioned and read over the control socket.
-Nothing credential-shaped lives in the config file.
+Nothing credential-shaped lives in the config file, and the daemon reads no
+keys from its environment.
+
+To provision a running daemon by hand, the
+[`provision_credentials`](../datamancer-client/examples/provision_credentials.rs)
+example reads the key id and then the secret as two lines of standard input,
+checks them for the given mode with `check-credentials` (one read-only
+provider request), stores an accepted pair with `set-credentials`, and prints
+`stored <provider> (<mode>)`, or the daemon's error code or why the pair was
+not stored (`bash` or `zsh`; `read -s` keeps the secret off the screen):
+
+```bash
+read -r KEY_ID && read -rs SECRET && printf '%s\n%s\n' "$KEY_ID" "$SECRET" |
+  cargo run -p datamancer-client --features app --example provision_credentials -- alpaca paper
+```
+
+It connects to the default control socket, or the one given by
+`--socket <path>`, and starts no daemon. The store holds one pair per
+provider, and the provider's `account_type` selects the endpoints.
 
 - **Store + backend selection.** The store opens at bootstrap: the OS
   keychain where it initializes, else a permissions-locked (`0600`) file at
@@ -1166,12 +1180,9 @@ Nothing credential-shaped lives in the config file.
   key that `check-credentials` would answer `key_unsendable` for (the rule is
   in that op's outcome table, under Key checks and provider status). The message says which part of the rule
   it breaks, and names no part of the key. A key that breaks the rule and
-  reaches the daemon at start anyway, from the store (saved before this
-  refusal existed) or from the deprecated `ALPACA_*` pair, is left out with
-  a warning naming where it came from and why: that provider starts
-  unprovisioned, as with no credentials at start, and a stored key left out
-  is still the store's entry, so the deprecated pair does not stand in
-  for it.
+  is in the store at start anyway (saved before this refusal existed) is left
+  out with a warning naming why: that provider starts unprovisioned, as with
+  no credentials at start.
 - **A rejected key parks the provider.** Each provider holds one upstream
   stream connection that all its live sessions share. When the provider
   rejects the stored keys as the stream connects, without saying whether
@@ -1203,23 +1214,15 @@ Nothing credential-shaped lives in the config file.
   or a request already under way can still finish on the old key. The
   provider stays enabled; disabling it is `remove-provider`. If
   the store cannot be cleared, the reply is an error and the running provider
-  keeps its credentials. If the deprecated `ALPACA_*` environment pair for
-  the provider's account type is set, a provider that is still configured
-  takes it at the next start, because the store is then empty: unset those
-  too.
+  keeps its credentials.
 - **Why `get-credentials` exists.** Consuming apps (e.g. a trading process)
   reuse the same keys for their own provider connections; the daemon's store
   is the single copy they read instead of keeping a second one. It returns
   the stored value, so it is exactly what `set-credentials` persisted.
-- **Env vars are deprecated.** When the store has no entry for a configured
-  provider at startup, the daemon falls back to the provider's
-  `ALPACA_{PAPER,LIVE}_API_*` pair and logs a deprecation warning (naming the
-  provider, never values). Provision via `set-credentials`; the fallback will
-  be removed once the broker is proven.
-- **An unreadable entry counts as present.** When the store fails to read a
-  provider's entry at startup, the daemon logs a warning, the provider starts
-  unprovisioned, and the deprecated pair is not read in its place.
-- **No credentials at start.** With an empty store and no env pair, the
+- **An unreadable entry.** When the store fails to read a provider's entry at
+  startup, the daemon logs a warning with the store's error and the provider
+  starts unprovisioned.
+- **No credentials at start.** With no usable entry in the store, the
   provider starts **parked**: it emits no connectivity control, REST-backed
   ops (`instruments`, historical fetch) fail provider-unavailable, and live
   subscribes fail until `set-credentials` arrives — at which point it
@@ -1229,9 +1232,8 @@ Nothing credential-shaped lives in the config file.
   reachable keychain/secret-service **and** no derivable home directory
   (e.g. a minimal service unit without `HOME`), `open_default` has nowhere
   to put the file fallback and bootstrap fails fast with a
-  `credential store: …` error — even if `ALPACA_*` env vars are set. Give
-  the service a `HOME` (or a secret-service) to restore the pre-0.3 env-only
-  behavior.
+  `credential store: …` error. Give the service a `HOME` (or a
+  secret-service).
 
 ## Config service
 
@@ -1411,10 +1413,10 @@ counterpart to `datamancer`'s in-process `crypto_ticker`.
    port = 9001
    ```
 
-2. Credentials — provision via the broker (`set-credentials`, the supported
-   path). As a bootstrap shortcut the daemon also reads the **deprecated**
-   `ALPACA_PAPER_API_KEY_ID` / `ALPACA_PAPER_API_SECRET_KEY` env vars for a
-   configured provider when its store entry is empty (it logs a warning).
+2. Credentials: once the daemon of step 3 is up, store a paper key pair for
+   `alpaca-crypto` with `set-credentials`, for instance through the
+   `provision_credentials` example (see [Credentials](#credentials)). The
+   store keeps it for later starts.
 
 3. Boot the daemon (built with `ws`), then run the consumer against it:
 

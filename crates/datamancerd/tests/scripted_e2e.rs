@@ -42,19 +42,19 @@ fn spawn_scripted_daemon(dir: &Path, scripted: &str, sections: &str) -> Daemon {
         common::unique_prefix(),
         &format!("[provider.scripted]\n{scripted}"),
         sections,
-        common::hermetic_command,
+        common::daemon_command,
     )
 }
 
-/// The hermetic command pins the credential store beside the config and
+/// The daemon command pins the credential store beside the config and
 /// removes every `ALPACA_*` variable from the daemon's environment.
 #[test]
-fn a_hermetic_command_pins_the_store_and_scrubs_the_env() {
+fn a_daemon_command_pins_the_store_and_scrubs_the_env() {
     use std::ffi::OsStr;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("datamancerd.toml");
-    let command = common::hermetic_command(&config_path);
+    let command = common::daemon_command(&config_path);
     let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
 
     let store = dir.path().join("credentials.json");
@@ -73,6 +73,42 @@ fn a_hermetic_command_pins_the_store_and_scrubs_the_env() {
     for name in common::ALPACA_ENV {
         assert!(envs.contains(&(OsStr::new(name), None)), "{name}: {envs:?}");
     }
+}
+
+/// [`common::daemon_command`] with a paper key pair set in the daemon's
+/// environment.
+fn command_with_env_keys(config_path: &Path) -> std::process::Command {
+    let mut command = common::daemon_command(config_path);
+    command
+        .env("ALPACA_PAPER_API_KEY_ID", "dummy-key-id")
+        .env("ALPACA_PAPER_API_SECRET_KEY", "dummy-secret");
+    command
+}
+
+/// A key pair in the daemon's environment provisions nothing: the credential
+/// store is the only source of keys.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_daemon_given_only_env_keys_holds_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = common::spawn_daemon(
+        dir.path(),
+        common::unique_prefix(),
+        "[provider.alpaca]\n",
+        "",
+        command_with_env_keys,
+    );
+
+    let reply = common::round_trip(daemon.socket(), r#"{"op":"provider-status"}"#);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let brokerage = &reply["brokerages"][0];
+    assert_eq!(brokerage["keys"], "none", "{reply}");
+    assert_eq!(brokerage["entries"][0]["entry"], "alpaca", "{reply}");
+    assert_eq!(
+        brokerage["entries"][0]["held"],
+        serde_json::Value::Null,
+        "{reply}"
+    );
 }
 
 fn now_nanos() -> i64 {
@@ -852,7 +888,7 @@ fn spawn_stall_daemon(dir: &Path, max_queries: usize) -> Daemon {
         &format!("[provider.scripted]\nhistory_delay_ms = 0\nhistory_prints = {STALL_PRINTS}\n"),
         "shutdown_timeout_secs = 2",
         &format!("[iceoryx2]\nmax_queries = {max_queries}\n\n[cache]\nbackend = \"memory\"\n"),
-        common::hermetic_command,
+        common::daemon_command,
     )
 }
 
@@ -1312,7 +1348,7 @@ fn shutdown_exits_with_a_stalled_client_consumer() {
         "[provider.scripted]\nlatest = false\nlive_interval_ms = 1\n",
         "shutdown_timeout_secs = 2",
         "",
-        common::hermetic_command,
+        common::daemon_command,
     );
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
@@ -1744,11 +1780,11 @@ fn ping_answers_while_an_unsubscribe_waits_behind_a_cold_subscribe() {
     );
 }
 
-/// [`common::hermetic_command`] with the daemon's log, at `debug`, written to
+/// [`common::daemon_command`] with the daemon's log, at `debug`, written to
 /// `daemon.log` beside the config.
 fn logged_command(config_path: &Path) -> std::process::Command {
     let log = std::fs::File::create(config_path.with_file_name("daemon.log")).expect("log file");
-    let mut command = common::hermetic_command(config_path);
+    let mut command = common::daemon_command(config_path);
     command
         .env("RUST_LOG", "datamancerd=debug")
         .env("NO_COLOR", "1")
@@ -2143,7 +2179,7 @@ fn a_third_backfill_waits_for_one_of_two_to_finish() {
         "[provider.scripted]\nhistory_prints = 1\nhistory_delay_ms = 1500\nlive_interval_ms = 1000\n",
         "max_concurrent_backfills = 2",
         "",
-        common::hermetic_command,
+        common::daemon_command,
     );
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
@@ -2815,7 +2851,7 @@ fn a_ws_port_already_taken_refuses_boot() {
     // one reads until it exits.
     let out_path = dir.path().join("daemon.out");
     let err_path = dir.path().join("daemon.err");
-    let mut child = common::hermetic_command(&config_path)
+    let mut child = common::daemon_command(&config_path)
         .stdout(std::fs::File::create(&out_path).expect("stdout file"))
         .stderr(std::fs::File::create(&err_path).expect("stderr file"))
         .spawn()

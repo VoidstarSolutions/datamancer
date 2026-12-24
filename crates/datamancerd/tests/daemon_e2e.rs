@@ -9,9 +9,9 @@
 //! cargo test -p datamancerd --test daemon_e2e -- --ignored
 //! ```
 //!
-//! The tests whose `#[ignore]` reason names Alpaca credentials read them from
-//! the environment. The hermetic tests against the scripted provider are in
-//! `scripted_e2e.rs`.
+//! The tests whose `#[ignore]` reason names Alpaca credentials read the paper
+//! pair from their own environment and store it in the daemon. The hermetic
+//! tests against the scripted provider are in `scripted_e2e.rs`.
 
 // This suite talks to the daemon over a Unix-domain control socket and manages
 // the process POSIX-style; the Windows named-pipe harness port is Phase 5 (#29).
@@ -44,6 +44,22 @@ venue = "us"
 /// socket to appear.
 fn spawn_daemon(dir: &Path) -> Daemon {
     spawn_daemon_with_prefix(dir, common::unique_prefix())
+}
+
+/// [`spawn_daemon`] with the paper key pair of the test's environment stored
+/// for both providers.
+fn spawn_provisioned_daemon(dir: &Path) -> Daemon {
+    let daemon = spawn_daemon(dir);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async {
+            for provider in ["alpaca", "alpaca-crypto"] {
+                common::provision_paper(daemon.socket(), provider).await;
+            }
+        });
+    daemon
 }
 
 /// [`spawn_daemon`] with an explicit `[server].service_prefix`, for a test
@@ -316,7 +332,7 @@ fn dump_iceoryx2_state(why: &str) {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn open_query_nobody_attaches_to_is_reaped_after_the_grace() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_daemon(dir.path());
+    let daemon = spawn_provisioned_daemon(dir.path());
 
     let stream = UnixStream::connect(daemon.socket()).expect("connect");
     let mut writer = stream.try_clone().expect("clone");
@@ -401,7 +417,7 @@ fn wait_until_reaped(daemon: &Daemon, id: u64) {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn open_query_delivers_bars_to_a_subscriber_then_closes() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_daemon(dir.path());
+    let daemon = spawn_provisioned_daemon(dir.path());
 
     let stream = UnixStream::connect(daemon.socket()).expect("connect");
     let mut writer = stream.try_clone().expect("clone");
@@ -520,7 +536,7 @@ fn open_query_on_a_disabled_provider_is_refused_at_open_without_a_cache() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_daemon(dir.path());
+    let daemon = spawn_provisioned_daemon(dir.path());
 
     let stale = round_trip(daemon.socket(), r#"{"op":"cancel-query","query":9999}"#);
     assert_eq!(stale["ok"], false);
@@ -580,7 +596,7 @@ fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn dropping_the_control_connection_aborts_its_queries() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_daemon(dir.path());
+    let daemon = spawn_provisioned_daemon(dir.path());
 
     // `round_trip` opens and drops a connection per call, so the query it
     // opens is torn down when it returns.

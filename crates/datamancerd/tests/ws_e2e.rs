@@ -172,6 +172,7 @@ async fn subscribe_reply_echoes_id_and_snapshot_returns() {
     let _daemon = spawn_daemon(dir.path(), port, None);
 
     let mut ws = connect_when_ready(port).await;
+    common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
     // snapshot -> reply echoes id 7 with a snapshot object.
     ws.send(Message::text(r#"{"id":7,"op":"snapshot"}"#))
@@ -222,6 +223,7 @@ async fn graceful_shutdown_closes_live_connection() {
     let mut daemon = spawn_daemon(dir.path(), port, None);
 
     let mut ws = connect_when_ready(port).await;
+    common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
     // Subscribe so the connection holds a live client session before shutdown.
     ws.send(Message::text(
@@ -484,6 +486,9 @@ async fn slow_consumer_overrun_tears_down_connection() {
             Err(e) => panic!("tcp connect never succeeded: {e}"),
         }
     };
+
+    // The listener answered, so the control socket is up too.
+    common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
     // Subscribe to an active paper symbol (same as the subscribe test), then stop
     // reading so events queue and overrun the depth-1 channel.

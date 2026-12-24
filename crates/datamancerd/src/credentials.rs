@@ -2,10 +2,9 @@
 //! configured provider, stable-coded replies. Ops run off-actor (blocking
 //! store I/O behind `spawn_blocking`) and are peer-cred gated same-uid.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use datamancer::providers::AccountType;
 use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
 use datamancer_credentials::{CredentialError, CredentialStore};
 use datamancer_provider::ProviderCredentials;
@@ -87,39 +86,19 @@ fn backend_error(e: &CredentialError) -> Reply {
     refuse(Code::CredentialBackendUnavailable, e.to_string())
 }
 
-/// The deprecated env-var fallback pair for an account type. Reads values;
-/// logs only the provider and variable *names*, never values.
-fn env_credentials(account_type: AccountType) -> Option<AlpacaCredentials> {
-    let (key_var, secret_var) = match account_type {
-        AccountType::Paper => ("ALPACA_PAPER_API_KEY_ID", "ALPACA_PAPER_API_SECRET_KEY"),
-        AccountType::Live => ("ALPACA_LIVE_API_KEY_ID", "ALPACA_LIVE_API_SECRET_KEY"),
-    };
-    match (std::env::var(key_var), std::env::var(secret_var)) {
-        (Ok(key_id), Ok(secret)) => Some(AlpacaCredentials {
-            key_id,
-            secret: datamancer_provider::Secret::new(secret),
-        }),
-        _ => None,
-    }
-}
-
 /// `creds` if a check would send them, else `None` with a warning naming
-/// `provider`, where the key came `from` and why (never the key): a key no
-/// check would send starts its entry keyless rather than reaching a
-/// provider. Boot's own copy of the rule `set-credentials` refuses by.
-fn sendable_at_boot(
-    provider: &ProviderId,
-    from: &str,
-    creds: AlpacaCredentials,
-) -> Option<AlpacaCredentials> {
+/// `provider` and why (never the key): a stored key no check would send
+/// starts its entry keyless rather than reaching a provider. Boot's own copy
+/// of the rule `set-credentials` refuses by.
+fn sendable_at_boot(provider: &ProviderId, creds: AlpacaCredentials) -> Option<AlpacaCredentials> {
     match datamancer::providers::alpaca::unsendable(&creds) {
         None => Some(creds),
         Some(cause) => {
             tracing::warn!(
                 provider = %provider,
-                from,
                 %cause,
-                "a key no check would send was left out at start; provider starts unprovisioned"
+                "a stored key no check would send was left out at start; provider starts \
+                 unprovisioned"
             );
             None
         }
@@ -135,34 +114,17 @@ pub(crate) struct HeldKey {
 }
 
 impl CredentialHub {
-    /// [`Self::from_store`] without the ids the store held, for tests.
-    #[cfg(test)]
+    /// One watch channel per provider id, seeded from the store: `Some` when
+    /// it holds a key a check would send, else `None`, an entry it cannot
+    /// read included. Returns the hub and the per-provider
+    /// [`CredentialsSource`] map for `build_runtime`.
+    ///
+    /// Store reads here are blocking; this runs at boot (and in tests),
+    /// before the async control surface exists.
     pub(crate) fn with_store(
         store: CredentialStore,
         provider_ids: &[ProviderId],
     ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
-        let (hub, sources, _in_store) = Self::from_store(store, provider_ids);
-        (hub, sources)
-    }
-
-    /// The env-free constructor: one watch channel per provider id, seeded
-    /// from the store (`Some` when stored, else `None`). Returns the hub, the
-    /// per-provider [`CredentialsSource`] map for `build_runtime`, and the ids
-    /// the store held an entry for, whether or not that entry seeded its
-    /// watch. An entry the store could not read counts as held: it may be
-    /// there.
-    ///
-    /// Store reads here are blocking; this runs at boot (and in tests),
-    /// before the async control surface exists.
-    fn from_store(
-        store: CredentialStore,
-        provider_ids: &[ProviderId],
-    ) -> (
-        Self,
-        HashMap<ProviderId, CredentialsSource>,
-        HashSet<ProviderId>,
-    ) {
-        let mut in_store = HashSet::new();
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
@@ -171,9 +133,6 @@ impl CredentialHub {
             locks.insert(id.clone(), tokio::sync::Mutex::new(()));
             let seed = match store.get(id.as_str()) {
                 Ok(stored) => stored
-                    .inspect(|_| {
-                        in_store.insert(id.clone());
-                    })
                     .as_ref()
                     .and_then(|stored| {
                         AlpacaCredentials::from_credentials(stored).or_else(|| {
@@ -185,15 +144,13 @@ impl CredentialHub {
                             None
                         })
                     })
-                    .and_then(|creds| sendable_at_boot(id, "the store", creds)),
+                    .and_then(|creds| sendable_at_boot(id, creds)),
                 Err(e) => {
-                    in_store.insert(id.clone());
                     tracing::warn!(
                         provider = %id,
                         error = %e,
                         "credential store read failed at bootstrap; provider starts \
-                         unprovisioned and the deprecated environment pair is not read in \
-                         its place"
+                         unprovisioned"
                     );
                     None
                 }
@@ -219,66 +176,39 @@ impl CredentialHub {
                 refusals,
             },
             sources,
-            in_store,
         )
     }
 
     /// Open the platform-default store and seed one watch channel per
-    /// **compiled-in** provider (`all_ids`) — so `set-credentials` works
-    /// before a provider is enabled — then apply the deprecated env-var
-    /// fallback only to providers with a config section (`env_fallback`):
-    /// stored credentials win, even a key no check would send, which is left
-    /// out, and even an entry that cannot be read; else the provider's
-    /// env-var pair (deprecated — warns); else `None` (the provider parks
-    /// until `set-credentials`).
+    /// **compiled-in** provider (`all_ids`), so `set-credentials` works
+    /// before a provider is enabled. The store is the only source: a
+    /// provider with no usable entry parks until `set-credentials`, and each
+    /// of the `configured` ones says in the log which way it started.
     ///
     /// # Errors
     ///
     /// [`DaemonError::CredentialStore`] when no backend is available.
     pub(crate) fn bootstrap(
         all_ids: &[ProviderId],
-        env_fallback: &[(ProviderId, AccountType)],
+        configured: &[ProviderId],
     ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
         let store = CredentialStore::open_default().map_err(DaemonError::CredentialStore)?;
         tracing::info!(backend = store.backend_name(), "credential store opened");
-        let (hub, sources, in_store) = Self::from_store(store, all_ids);
-        hub.fall_back_to_env(&in_store, env_fallback, env_credentials);
+        let (hub, sources) = Self::with_store(store, all_ids);
+        hub.log_start(configured);
         Ok((Arc::new(hub), sources))
     }
 
-    /// The deprecated env-var fallback, for each provider in `env_fallback`
-    /// whose entry the store neither held nor failed to read (`in_store`):
-    /// the pair `env` reads for its account type, if a check would send it.
-    fn fall_back_to_env(
-        &self,
-        in_store: &HashSet<ProviderId>,
-        env_fallback: &[(ProviderId, AccountType)],
-        env: impl Fn(AccountType) -> Option<AlpacaCredentials>,
-    ) {
-        for (id, account_type) in env_fallback {
-            let Some(sender) = self.senders.get(id) else {
-                continue;
-            };
-            if in_store.contains(id) {
-                if sender.borrow().is_some() {
-                    tracing::info!(provider = %id, "credentials loaded from the store");
-                }
-                continue;
-            }
-            if let Some(env) = env(*account_type)
-                .and_then(|creds| sendable_at_boot(id, "environment variables", creds))
-            {
-                tracing::warn!(
-                    provider = %id,
-                    "credentials loaded from environment variables (deprecated); provision via \
-                     set-credentials — env fallback will be removed once the broker is proven"
-                );
-                sender.send_replace(Some(env));
+    /// Say for each `configured` provider whether it starts with a key.
+    fn log_start(&self, configured: &[ProviderId]) {
+        for id in configured {
+            if self.held(id).is_some() {
+                tracing::info!(provider = %id, "credentials loaded from the store");
             } else {
                 tracing::warn!(
                     provider = %id,
-                    "no credentials at start (store empty, env unset or left out); provider parks \
-                     until set-credentials — subscribes will fail until then"
+                    "no credentials at start; provider parks until set-credentials, and \
+                     subscribes fail until then"
                 );
             }
         }
@@ -453,7 +383,7 @@ mod tests {
     async fn hub_set_hot_applies_and_get_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let (hub, sources) = file_hub(&dir);
-        // Watch seeded None (no stored creds; `with_store` never reads env).
+        // Watch seeded None: nothing is stored yet.
         let src = sources.get(&alpaca::PROVIDER_ID).unwrap().clone();
         let mut rx = match &src {
             datamancer::CredentialsSource::Watch { keys, .. } => keys.clone(),
@@ -607,41 +537,6 @@ mod tests {
         assert!(rx.borrow().is_none(), "no provider is given the key");
     }
 
-    /// A stored key no check would send is the store's entry all the same:
-    /// the deprecated env pair does not stand in for it.
-    #[test]
-    fn a_stored_key_no_check_would_send_lets_no_env_pair_in() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ));
-        store
-            .set(
-                alpaca::PROVIDER_ID.as_str(),
-                &ProviderCredentials::ApiKeyPair {
-                    key_id: "AKID".to_string(),
-                    secret: Secret::new("s3cret\n".to_string()),
-                },
-            )
-            .unwrap();
-        let (hub, _sources, in_store) = CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
-        hub.fall_back_to_env(
-            &in_store,
-            &[(alpaca::PROVIDER_ID, AccountType::Paper)],
-            |_| {
-                Some(AlpacaCredentials {
-                    key_id: "ENVKEY".to_string(),
-                    secret: Secret::new("envsecret".to_string()),
-                })
-            },
-        );
-        assert_eq!(
-            hub.held(&alpaca::PROVIDER_ID).map(|key| key.key_id),
-            None,
-            "the entry starts unprovisioned"
-        );
-    }
-
     /// A subscriber for [`with_captured`](datamancer::test_support::with_captured)
     /// and a reader of what it was given.
     fn log_capture() -> (
@@ -669,31 +564,37 @@ mod tests {
         (subscriber, logged)
     }
 
-    /// An entry the store cannot read may be there: the deprecated env pair
-    /// does not stand in for it.
+    /// With an empty store, a configured provider starts without a key and
+    /// the log says so.
     #[test]
-    fn an_unreadable_store_entry_lets_no_env_pair_in() {
+    fn an_empty_store_starts_a_configured_provider_unprovisioned() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("c.json"), "not json").unwrap();
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ));
         let (subscriber, logged) = log_capture();
         let hub = datamancer::test_support::with_captured(subscriber, || {
-            let (hub, _sources, in_store) =
-                CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
-            hub.fall_back_to_env(
-                &in_store,
-                &[(alpaca::PROVIDER_ID, AccountType::Paper)],
-                |_| {
-                    Some(AlpacaCredentials {
-                        key_id: "ENVKEY".to_string(),
-                        secret: Secret::new("envsecret".to_string()),
-                    })
-                },
-            );
+            let (hub, _sources) = file_hub(&dir);
+            hub.log_start(&[alpaca::PROVIDER_ID]);
             hub
         });
+        assert_eq!(hub.held(&alpaca::PROVIDER_ID), None);
+        let logs = logged();
+        assert!(logs.contains("no credentials at start"), "{logs}");
+        assert!(!logs.contains("environment variables"), "{logs}");
+    }
+
+    /// An entry the store cannot read yields no credentials, and the warning
+    /// names the store's error.
+    #[test]
+    fn an_unreadable_store_entry_yields_no_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.json"), "not json").unwrap();
+        let store_error = datamancer_credentials::CredentialStore::with_backend(Box::new(
+            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
+        ))
+        .get(alpaca::PROVIDER_ID.as_str())
+        .expect_err("the entry is unreadable")
+        .to_string();
+        let (subscriber, logged) = log_capture();
+        let hub = datamancer::test_support::with_captured(subscriber, || file_hub(&dir).0);
         assert_eq!(hub.held(&alpaca::PROVIDER_ID), None);
         let logs = logged();
         let failed: Vec<_> = logs
@@ -702,10 +603,7 @@ mod tests {
             .collect();
         assert_eq!(failed.len(), 1, "{logs}");
         assert!(failed[0].contains("WARN"), "{logs}");
-        assert!(
-            !logs.contains("environment variables (deprecated)"),
-            "{logs}"
-        );
+        assert!(failed[0].contains(&store_error), "{logs}");
     }
 
     /// ADVERSARIAL: a stored entry of a shape alpaca cannot use (Gateway)
@@ -729,19 +627,14 @@ mod tests {
             )
             .unwrap();
         let hub = datamancer::test_support::with_captured(subscriber, || {
-            let (hub, _sources, in_store) =
-                CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
-            hub.fall_back_to_env(
-                &in_store,
-                &[(alpaca::PROVIDER_ID, AccountType::Paper)],
-                |_| None,
-            );
+            let (hub, _sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
+            hub.log_start(&[alpaca::PROVIDER_ID]);
             hub
         });
         assert!(hub.held(&alpaca::PROVIDER_ID).is_none());
         let logs = logged();
         assert!(
-            logs.contains("unprovisioned") || logs.contains("no credentials at start"),
+            logs.contains("unprovisioned") && logs.contains("no credentials at start"),
             "boot left alpaca unprovisioned without saying so; log was: {logs:?}"
         );
     }
