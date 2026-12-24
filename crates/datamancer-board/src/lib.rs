@@ -10,7 +10,9 @@
 //! subscriptions. Each provider's health, given to [`Board::provider`], is
 //! held beside the rows and changes none of them. A row's computed values,
 //! such as [`Row::spread`] and [`Row::change`], are plain arithmetic on its
-//! own numbers.
+//! own numbers. A named arrangement of the board, a [`View`], is kept in one
+//! versioned file through [`ViewFile::load`] and [`ViewFile::save`], the only
+//! I/O in the crate.
 #![forbid(unsafe_code)]
 
 mod board;
@@ -18,9 +20,14 @@ mod compute;
 mod delta;
 mod row;
 mod state;
+mod view;
 
 pub use board::Board;
 pub use compute::{ChangeUnavailable, HistoryClose, PercentNanos};
 pub use delta::BoardDelta;
 pub use row::{DataKind, DayValue, PriorClose, QuoteValue, Row, Stamped, TradeValue, UnshownKind};
 pub use state::RowState;
+pub use view::{
+    ColumnSpec, Filter, FilterOp, InvalidReason, ProviderFilter, SortKey, SymbolChange,
+    VIEW_FILE_VERSION, View, ViewError, ViewFile,
+};

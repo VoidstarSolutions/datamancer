@@ -7,8 +7,8 @@ use datamancer_board::{
     Board, ChangeUnavailable, HistoryClose, PercentNanos, PriorClose, Row, RowState,
 };
 use datamancer_core::{
-    Adjustment, BarInterval, EventKind, Instrument, InstrumentEntry, MarketDataState, MarketEvent,
-    Price, Quantity, Quote, Seq, Timestamp, Trade,
+    Adjustment, BarInterval, EventKind, Instrument, InstrumentEntry, InstrumentMetadata,
+    MarketDataState, MarketEvent, Price, Quantity, Quote, Seq, Timestamp, Trade,
 };
 
 fn aapl() -> InstrumentEntry {
@@ -241,23 +241,34 @@ fn only_a_day_bar_sets_the_day_value() {
 fn a_row_whose_class_rules_out_a_prior_close_has_its_reason_once_added() {
     let bare = entry("alpaca", "MSFT");
     let mut added = Board::new(Duration::from_secs(5));
-    for e in [aapl(), btc(), bare] {
+    for e in [aapl(), btc(), bare.clone()] {
         assert!(added.add(&e));
     }
 
-    let priors: Vec<PriorClose> = added
-        .snapshot(Timestamp(0))
-        .iter()
-        .map(|r| r.prior_close().clone())
-        .collect();
-    assert_eq!(
-        priors,
-        [
-            PriorClose::Unknown,
-            PriorClose::Unavailable(ChangeUnavailable::NoSessionClose),
-            PriorClose::Unavailable(ChangeUnavailable::NoAssetClass),
-        ]
-    );
+    let mut watched = Board::new(Duration::from_secs(5));
+    let next = [aapl().instrument, btc().instrument, bare.instrument.clone()];
+    let _ = watched.watch(&next, |i| {
+        [aapl(), btc()]
+            .into_iter()
+            .find(|e| e.instrument == *i)
+            .map_or_else(InstrumentMetadata::default, |e| e.metadata)
+    });
+
+    for mut b in [added, watched] {
+        let priors: Vec<PriorClose> = b
+            .snapshot(Timestamp(0))
+            .iter()
+            .map(|r| r.prior_close().clone())
+            .collect();
+        assert_eq!(
+            priors,
+            [
+                PriorClose::Unknown,
+                PriorClose::Unavailable(ChangeUnavailable::NoSessionClose),
+                PriorClose::Unavailable(ChangeUnavailable::NoAssetClass),
+            ]
+        );
+    }
 }
 
 #[test]
