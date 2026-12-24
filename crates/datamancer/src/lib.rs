@@ -40,6 +40,9 @@ pub mod providers;
 pub mod resume;
 mod session;
 pub mod storage;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use client_session::{ClientSession, Queued};
 pub use datamancer_core::traits;

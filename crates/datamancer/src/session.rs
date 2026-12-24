@@ -5220,7 +5220,7 @@ mod backfill_window_tests {
         use tracing_subscriber::layer::SubscriberExt;
         let logs = Logs::default();
         let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+            crate::test_support::capture(tracing_subscriber::registry().with(logs.clone()));
         release_live(
             Box::new(live),
             &pair(),

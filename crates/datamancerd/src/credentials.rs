@@ -669,7 +669,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let hub = tracing::subscriber::with_default(subscriber, || {
+        let hub = datamancer::test_support::with_captured(subscriber, || {
             let (hub, _sources, in_store) =
                 CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
             hub.fall_back_to_env(

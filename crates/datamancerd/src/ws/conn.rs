@@ -933,8 +933,6 @@ mod tests {
 
     /// Capture this thread's logs at `level` and above until the guard drops.
     fn capture_logs(level: tracing::Level) -> (Buf, tracing::subscriber::DefaultGuard) {
-        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         let buf = Buf::default();
         let sink_buf = buf.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -942,7 +940,7 @@ mod tests {
             .with_max_level(level)
             .with_ansi(false)
             .finish();
-        (buf, tracing::subscriber::set_default(subscriber))
+        (buf, datamancer::test_support::capture(subscriber))
     }
 
     /// Fails every publish with its cause.

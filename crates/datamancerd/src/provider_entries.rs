@@ -8,6 +8,7 @@
 //! and runtime construction (`Config::build_runtime`, through the seeds)
 //! walk it too.
 
+use std::any::Any;
 use std::marker::PhantomData;
 
 use datamancer::providers::{
@@ -111,24 +112,14 @@ pub(crate) trait ProviderEntry: Send + Sync {
 
 /// The hub's end of one provider's settings watch.
 pub(crate) trait SettingsSlot: Send + Sync {
-    /// The provider id (the hub looks slots up by it in tests).
-    #[cfg(test)]
-    fn id(&self) -> ProviderId;
     /// Push the provider's settings from `p` (or `None` when its section is
     /// absent) when they differ from the watch's value; an equal value wakes
     /// no receiver.
     fn apply(&self, p: &ProviderConfig);
-    /// The watch's current value, `Debug`-formatted.
-    #[cfg(test)]
-    fn applied(&self) -> String;
-    /// Whether the watch woke its receivers since the last call, as a
-    /// receiver of its own sees it.
-    #[cfg(test)]
-    fn woke(&self) -> bool;
 }
 
 /// The runtime's end of one provider's settings watch, consumed to build it.
-pub(crate) trait ProviderSeed: Send {
+pub(crate) trait ProviderSeed: Any + Send {
     /// The provider id.
     fn id(&self) -> ProviderId;
     /// Build the provider on its watch and `credentials`.
@@ -153,6 +144,22 @@ impl IntoIterator for ProviderSeeds {
 pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, ProviderSeeds) {
     let (slots, seeds) = entries(p).iter().map(|e| e.start(p)).unzip();
     (slots, ProviderSeeds(seeds))
+}
+
+/// The receiving end of `P`'s settings watch, as the provider built from its
+/// seed reads it.
+#[cfg(test)]
+pub(crate) fn settings_rx<P: DaemonProvider>(
+    seeds: &ProviderSeeds,
+) -> watch::Receiver<Option<P::Settings>> {
+    let seed = seeds
+        .0
+        .iter()
+        .find(|s| s.id() == P::ID)
+        .unwrap_or_else(|| panic!("no seed for {}", P::ID));
+    let seed: &dyn Any = seed.as_ref();
+    let seed = seed.downcast_ref::<Seed<P>>().expect("the seed of its id");
+    seed.rx.clone()
 }
 
 /// Alpaca equities.
@@ -286,30 +293,16 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
 
     fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {
         let (tx, rx) = watch::channel(P::section(p).map(P::settings));
-        (
-            Box::new(Slot::<P> {
-                #[cfg(test)]
-                observer: std::sync::Mutex::new(tx.subscribe()),
-                tx,
-            }),
-            Box::new(Seed::<P> { rx }),
-        )
+        (Box::new(Slot::<P> { tx }), Box::new(Seed::<P> { rx }))
     }
 }
 
 /// The sender half of a provider's settings watch.
 struct Slot<P: DaemonProvider> {
     tx: watch::Sender<Option<P::Settings>>,
-    #[cfg(test)]
-    observer: std::sync::Mutex<watch::Receiver<Option<P::Settings>>>,
 }
 
 impl<P: DaemonProvider> SettingsSlot for Slot<P> {
-    #[cfg(test)]
-    fn id(&self) -> ProviderId {
-        P::ID
-    }
-
     fn apply(&self, p: &ProviderConfig) {
         let next = P::section(p).map(P::settings);
         self.tx.send_if_modified(|current| {
@@ -319,19 +312,6 @@ impl<P: DaemonProvider> SettingsSlot for Slot<P> {
             }
             changed
         });
-    }
-
-    #[cfg(test)]
-    fn applied(&self) -> String {
-        format!("{:?}", *self.tx.borrow())
-    }
-
-    #[cfg(test)]
-    fn woke(&self) -> bool {
-        let mut observer = self.observer.lock().expect("observer lock");
-        let woke = observer.has_changed().expect("the slot holds the sender");
-        observer.mark_unchanged();
-        woke
     }
 }
 
