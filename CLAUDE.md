@@ -168,8 +168,7 @@ place of `Instrument`. Provider errors are diagnostics-plane only; a
 subscription's state and its gaps ride the data plane. Wire versions: iceoryx2
 `WIRE_VERSION` 6, the WS subprotocol `datamancer.v4`, `HealthView`
 `SCHEMA_VERSION` 5; every JSON name is snake_case, `MarketDataState` and
-`ControlKind` included, except the snapshot's `ConnectionState`, which is
-still PascalCase. Flush/shutdown ordering is load-bearing:
+`ControlKind` included. Flush/shutdown ordering is load-bearing:
 **tap-log flush before sink flush before service drop** — the sink never drops
 samples that `flush` promised, but makes no guarantee a crashed/slow subscriber
 consumed them (same-host best-effort; cross-process backpressure deferred).

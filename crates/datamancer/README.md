@@ -412,9 +412,9 @@ transport or daemon. It composes three things:
   (the live substreams currently requested: this provider's pairs' current
   authoritative sessions at assembly, not one whose subscription the
   provider ended), `connection_state` (**derived** at
-  assembly from those same substreams' `connection` phases — `Connected` while
-  any is up, else `Unauthenticated`/`Disconnected` from their disconnect
-  causes, else `Unknown`; with none active, the provider's history decides —
+  assembly from those same substreams' `connection` phases — `connected` while
+  any is up, else `unauthenticated`/`disconnected` from their disconnect
+  causes, else `unknown`; with none active, the provider's history decides —
   so it can never disagree with the streams reported beside it), `reconnects`
   (substream down→up transitions; a duplicate connect is not one),
   `gaps_emitted`, `last_error`, and `messages` (live data forwarded to
