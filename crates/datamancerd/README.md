@@ -1339,6 +1339,12 @@ max_connections = 64               # hard cap on concurrent clients (must be > 0
 keepalive_secs = 30                # reserved; see caveat below
 ```
 
+A peer has 5 s to complete the WS handshake, and is dropped after that. A
+connection counts against `max_connections` until its socket is done with: one
+whose peer has stopped reading keeps its place until the queued frames are
+sent, TCP fails the socket, or a frame waits 30 s (the library's stall limit,
+`STALL_LIMIT`) to be taken, which ends the connection with a warn.
+
 > **Security:** this surface is mutating (subscribe/unsubscribe/close-client)
 > and, unlike the web UI, may be bound off-loopback. `auth_token`, when set,
 > is checked as a bearer token at the WS handshake

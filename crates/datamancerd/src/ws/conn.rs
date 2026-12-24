@@ -9,12 +9,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datamancer::traits::{EventSink, PublishOutcome};
-use datamancer::transport_ws::{WS_SUBPROTOCOL, WsDataSink, run_writer};
+use datamancer::traits::{EventSink, PublishOutcome, SinkFailure};
+use datamancer::transport_ws::{WS_SUBPROTOCOL, WriterEnd, WsDataSink, run_writer};
 use datamancer::{ClientSession, Datamancer};
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -26,8 +27,17 @@ use crate::server::{REPUBLISH_FIRST_WAIT, REPUBLISH_MAX_WAIT};
 use crate::ws::protocol::{ws_reply_from_library_error, ws_subscribe_refused};
 use crate::ws::{WsHealthPush, WsReply, WsRequest};
 
+/// How long a peer has to complete the WS handshake.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long [`finish`] waits on a closed connection's pump or writer before
+/// noting, at `debug`, that it is still running.
+const DRAIN_NOTICE: Duration = Duration::from_secs(2);
+
 /// Accept the WS handshake (enforcing the bearer token if configured), then run
-/// the bridge until the socket closes or the client session ends.
+/// the bridge until the socket closes or the client session ends. Returns only
+/// once the connection's writer has ended, so whatever the caller holds for the
+/// connection is held as long as its socket is.
 // 9 params: transport + auth + the two health-push inputs + shutdown. Bundling
 // them into a struct would add indirection without added clarity.
 #[allow(clippy::too_many_arguments)]
@@ -42,25 +52,58 @@ pub async fn handle_connection(
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
     sessions: super::WsSessions,
 ) {
-    let ws = match accept_with_auth(tcp, auth_token).await {
-        Ok(ws) => ws,
-        Err(e) => {
-            tracing::warn!(%peer, error = %e, "ws handshake rejected");
-            return;
-        }
+    let Some(ws) = handshake(tcp, peer, auth_token, &mut shutdown).await else {
+        return;
     };
     tracing::info!(%peer, "ws client connected");
 
-    let (write, mut read) = ws.split();
+    let (write, read) = ws.split();
 
     // Single writer: both event frames (via the sink) and control replies enqueue
     // strings on this channel; `run_writer` drains it to the socket.
     let (tx, rx) = mpsc::channel::<String>(channel_depth);
-    let writer = tokio::spawn(run_writer(rx, write));
+    let writer = Unjoined::new(peer, tokio::spawn(run_writer(rx, write)));
+    serve(
+        peer,
+        read,
+        Outbound { tx, writer },
+        dm,
+        stamp,
+        diag_interval,
+        shutdown,
+        sessions,
+    )
+    .await;
+}
 
+/// A connection's way out: the sender of its writer's channel and the
+/// writer draining it to the socket.
+struct Outbound {
+    tx: mpsc::Sender<String>,
+    writer: Unjoined,
+}
+
+/// Run an accepted connection's client over `read` and `outbound` until the
+/// socket closes, the client session ends or the writer gives up on the
+/// peer. Returns only once the writer has ended.
+// 8 params: the connection's two halves, the client's inputs and the two
+// health-push inputs. Bundling them would add indirection without clarity.
+#[allow(clippy::too_many_arguments)]
+async fn serve<R>(
+    peer: SocketAddr,
+    mut read: R,
+    outbound: Outbound,
+    dm: Datamancer,
+    stamp: crate::server::Stamp,
+    diag_interval: Duration,
+    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+    sessions: super::WsSessions,
+) where
+    R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let Outbound { tx, writer } = outbound;
     // Open this connection's client and start pumping its stream into the sink.
     let session = dm.client_session();
-    let sink: Arc<dyn EventSink> = Arc::new(WsDataSink::new(tx.clone()));
     let stream = match session.take_events().await {
         Ok(stream) => stream,
         Err(e) => {
@@ -69,12 +112,13 @@ pub async fn handle_connection(
             // `session.close()` because the stream was never taken — there is no
             // pump/terminal frame to drain, and the session drops cleanly.
             tracing::warn!(%peer, error = %e, "take_events failed");
-            let _ = tx.try_send(
-                serde_json::to_string(&ws_reply_from_library_error(0, &e)).unwrap_or_default(),
-            );
+            let line =
+                serde_json::to_string(&ws_reply_from_library_error(0, &e)).unwrap_or_default();
+            end_unopened(tx, writer, line).await;
             return;
         }
     };
+    let sink: Arc<dyn EventSink> = Arc::new(WsDataSink::new(tx.clone()));
     let session_id = session.id();
     sessions.opened(session_id);
     // Per-connection cancel: the pump signals this when a publish fails, so the
@@ -82,7 +126,8 @@ pub async fn handle_connection(
     // rather than leaving the connection silently stalled. `notify_one` stores a
     // permit, so a `notified()` that races after the signal still completes.
     let cancel = Arc::new(tokio::sync::Notify::new());
-    let pump = spawn_pump(stream, sink, Arc::clone(&cancel));
+    let (closing, closed) = watch::channel(false);
+    let pump = spawn_pump(peer, stream, sink, Arc::clone(&cancel), closed);
 
     // Control loop: read frames, dispatch against the session, reply on `tx`.
     // Also select on the daemon-wide shutdown signal so graceful drain triggers
@@ -102,11 +147,16 @@ pub async fn handle_connection(
             }
             // A publish failed (a consumer that stopped reading, or a writer
             // gone): tear the connection down via the shared teardown path instead of
-            // leaving the client silently stalled.
+            // leaving the client silently stalled. The pump or the writer's
+            // end tells the cause, once.
             () = cancel.notified() => {
-                tracing::warn!(%peer, "ws publish failed; tearing down");
+                tracing::debug!(%peer, "ws publish failed; tearing down");
                 break;
             }
+            // The writer ended: nothing more can reach the peer, so free
+            // the slot now rather than at the next frame. How it ended is
+            // logged once the teardown joins it.
+            () = tx.closed() => break,
             msg = read.next() => match msg {
                 Some(msg) => msg,
                 None => break,
@@ -127,8 +177,8 @@ pub async fn handle_connection(
             // Enqueue the reply, but stay responsive to teardown while doing so.
             // A stalled consumer can fill the shared outbound channel; a bare
             // `tx.send(line).await` would then park here — deaf to both the
-            // pump's failure `cancel` and the daemon `shutdown` — until TCP
-            // eventually errors. Racing the send against those signals preserves
+            // pump's failure `cancel` and the daemon `shutdown` — until the
+            // writer gives up on the peer. Racing the send against those signals preserves
             // the prompt-teardown guarantee for a client that keeps sending
             // control frames while never draining its reads.
             tokio::select! {
@@ -142,7 +192,7 @@ pub async fn handle_connection(
                     break;
                 }
                 () = cancel.notified() => {
-                    tracing::warn!(%peer, "ws publish failed while sending reply; tearing down");
+                    tracing::debug!(%peer, "ws publish failed while sending reply; tearing down");
                     break;
                 }
             }
@@ -165,25 +215,151 @@ pub async fn handle_connection(
 
     // Teardown (shared by every exit: client Close/EOF/error, close-client, and
     // daemon shutdown): close the session (emits terminal `session_closing` on
-    // the stream), let the pump drain under a bound, then drop the writer so
-    // `run_writer` emits the clean WS Close frame once the channel empties.
+    // the stream), let the pump drain, then the writer, which emits the clean
+    // WS Close frame once the channel empties.
     // Abort health-push tasks first: each holds a `tx` clone, so this lets the
     // writer channel close once the pump and control loop release theirs.
     for task in &health_pushers {
         task.abort();
     }
+    closing.send_replace(true);
     let _ = session.close().await;
     sessions.closed(session_id);
-    if tokio::time::timeout(Duration::from_secs(2), pump)
-        .await
-        .is_err()
-    {
-        tracing::warn!(%peer, "ws pump did not drain in time");
-    }
     // Dropping `tx` lets `run_writer` finish once the channel empties.
     drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    finish(pump, writer).await;
     tracing::info!(%peer, closed_by_client, drained, "ws client disconnected");
+}
+
+/// Wait for a closed connection's pump and writer to end, then log how the
+/// writer ended, which is the connection's one warn for a peer that stopped
+/// reading, however the connection ended. A peer still reading gets the tail
+/// of its stream; one that stopped keeps the writer, and so the connection,
+/// until its socket fails or [`run_writer`] gives up on it at its stall
+/// limit. A pump or writer still running past [`DRAIN_NOTICE`] is noted at
+/// `debug` only: what holds it up is told by the writer's end. If this wait
+/// is dropped first (the listener's shutdown drain aborts a connection
+/// still running at its bound), `writer`'s guard tells of the peer instead.
+async fn finish(mut pump: JoinHandle<()>, writer: Unjoined) {
+    let _ = join_noting(writer.peer, "pump", &mut pump).await;
+    join_writer(writer).await;
+}
+
+/// A connection's writer, held from its spawn until its end is told.
+/// Dropped before then (the connection's task aborted), it tells a finished
+/// writer's end by [`log_writer_end`]; one still running it stops, warning
+/// of the peer, since that writer's end will never be told.
+struct Unjoined {
+    peer: SocketAddr,
+    writer: JoinHandle<WriterEnd>,
+    /// [`join_writer`] has told the end, taking it from `writer`.
+    told: bool,
+}
+
+impl Unjoined {
+    fn new(peer: SocketAddr, writer: JoinHandle<WriterEnd>) -> Self {
+        Self {
+            peer,
+            writer,
+            told: false,
+        }
+    }
+}
+
+impl Drop for Unjoined {
+    fn drop(&mut self) {
+        if self.told {
+            return;
+        }
+        if self.writer.is_finished() {
+            // Unconstrained: an exhausted cooperative budget would report a
+            // finished task as pending.
+            if let Some(end) = tokio::task::unconstrained(&mut self.writer).now_or_never() {
+                log_writer_end(self.peer, end);
+            }
+        } else {
+            self.writer.abort();
+            tracing::warn!(
+                peer = %self.peer,
+                "ws connection cut off with its writer still running: the peer did not \
+                 take the tail of its stream"
+            );
+        }
+    }
+}
+
+/// Wait for `writer` to end and log how it ended, once: by
+/// [`log_writer_end`], or by [`Unjoined`]'s drop if this wait is dropped
+/// first.
+async fn join_writer(mut writer: Unjoined) {
+    let end = join_noting(writer.peer, "writer", &mut writer.writer).await;
+    log_writer_end(writer.peer, end);
+    writer.told = true;
+}
+
+/// Wait for `task` to end, noting at `debug` once if it runs past
+/// [`DRAIN_NOTICE`].
+async fn join_noting<T>(
+    peer: SocketAddr,
+    name: &str,
+    task: &mut JoinHandle<T>,
+) -> Result<T, tokio::task::JoinError> {
+    if let Ok(joined) = tokio::time::timeout(DRAIN_NOTICE, &mut *task).await {
+        return joined;
+    }
+    tracing::debug!(%peer, "ws {name} still draining");
+    task.await
+}
+
+/// Log, once, how a connection's writer ended, at the level that end
+/// deserves: a stall is the peer's fault worth a warn, a failed socket is a
+/// peer gone, a drain is the normal end.
+fn log_writer_end(peer: SocketAddr, end: Result<WriterEnd, tokio::task::JoinError>) {
+    match end {
+        Ok(WriterEnd::Drained) => tracing::debug!(%peer, "ws writer drained"),
+        Ok(WriterEnd::SendFailed) => tracing::info!(%peer, "ws send failed; writer ended"),
+        Ok(WriterEnd::Stalled) => {
+            tracing::warn!(%peer, "ws peer stopped reading; writer gave up at the stall limit");
+        }
+        Ok(end) => tracing::warn!(%peer, ?end, "ws writer ended"),
+        Err(error) => tracing::warn!(%peer, %error, "ws writer did not finish"),
+    }
+}
+
+/// End a connection whose client never opened: send `line`, close the
+/// writer's channel, and return once the writer has ended, as
+/// [`handle_connection`] promises.
+async fn end_unopened(tx: mpsc::Sender<String>, writer: Unjoined, line: String) {
+    let _ = tx.try_send(line);
+    drop(tx);
+    join_writer(writer).await;
+}
+
+/// [`accept_with_auth`] within [`HANDSHAKE_LIMIT`], given up at once on
+/// `shutdown`. `None`, with the refusal or timeout logged, when there is no
+/// connection to serve.
+async fn handshake(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    auth_token: Option<Arc<Secret>>,
+    shutdown: &mut tokio::sync::broadcast::Receiver<()>,
+) -> Option<WebSocketStream<TcpStream>> {
+    let accept = tokio::time::timeout(HANDSHAKE_LIMIT, accept_with_auth(tcp, auth_token));
+    let accepted = tokio::select! {
+        accepted = accept => accepted,
+        _ = shutdown.recv() => return None,
+    };
+    match accepted {
+        Ok(Ok(ws)) => Some(ws),
+        Ok(Err(e)) => {
+            tracing::warn!(%peer, error = %e, "ws handshake rejected");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%peer, "ws handshake timed out");
+            None
+        }
+    }
 }
 
 /// Perform the tungstenite server handshake, rejecting the upgrade with 401 if a
@@ -350,12 +526,23 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
 /// when the stream ends or a publish fails. On a failure (a consumer that
 /// stopped reading among them) it signals `cancel` so the read loop runs the
 /// shared teardown path (lossy-on-overrun by disconnection, never silent
-/// drop).
+/// drop). The connection `closing` while an event is refused also ends it:
+/// nobody is left to take the event.
+///
+/// A sink that failed because the writer ended or is ending ([`Closed`] or
+/// [`Stalled`]) is logged at `debug`: the writer's end, which [`finish`]
+/// logs with the peer, is that connection's one warn. Any other failure is
+/// warned of here.
+///
+/// [`Closed`]: SinkFailure::Closed
+/// [`Stalled`]: SinkFailure::Stalled
 fn spawn_pump<S>(
+    peer: SocketAddr,
     mut stream: S,
     sink: Arc<dyn EventSink>,
     cancel: Arc<tokio::sync::Notify>,
-) -> tokio::task::JoinHandle<()>
+    mut closing: watch::Receiver<bool>,
+) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
@@ -372,7 +559,11 @@ where
                         break 'events;
                     }
                 }
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    // A sender gone counts as closing: its connection is gone.
+                    _ = closing.wait_for(|closing| *closing) => break 'events,
+                }
                 wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
             }
         }
@@ -410,9 +601,11 @@ fn spawn_health_push(
 
 #[cfg(test)]
 mod tests {
-    use super::{Code, WsReply, WsRequest, authorized, invalid_frame_reply, parse_frame};
+    use super::{
+        Code, WriterEnd, WsReply, WsRequest, authorized, invalid_frame_reply, parse_frame,
+    };
     use async_trait::async_trait;
-    use datamancer::traits::{EventSink, PublishOutcome};
+    use datamancer::traits::{EventSink, PublishOutcome, SinkFailure};
     use datamancer::{Instrument, MarketEvent, ProviderId};
     use datamancer_core::{Price, Quantity, Seq, Timestamp, Trade};
     use std::sync::Arc;
@@ -440,22 +633,309 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_event_is_published_again() {
-        let trade = MarketEvent::Trade(Trade {
+    fn trade() -> MarketEvent {
+        MarketEvent::Trade(Trade {
             instrument: Instrument::from_static(ProviderId::from_static("alpaca"), "BTC/USD"),
             source_ts: Timestamp(1),
             rx_ts: Timestamp(2),
             seq: Seq(1),
             price: Price(42),
             size: Quantity::from_raw(7),
+        })
+    }
+
+    /// Refuses every publish.
+    struct RefusesAlways;
+
+    #[async_trait]
+    impl EventSink for RefusesAlways {
+        async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
+            PublishOutcome::Rejected(ev)
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pump_holding_a_refused_event_ends_when_the_connection_closes() {
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (closing, closed) = tokio::sync::watch::channel(false);
+        let pump = super::spawn_pump(
+            "127.0.0.1:1".parse().expect("addr"),
+            futures::stream::iter([trade()]),
+            Arc::new(RefusesAlways),
+            cancel,
+            closed,
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!pump.is_finished(), "gave up on an open connection");
+        closing.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(pump.is_finished(), "still publishing after the close");
+    }
+
+    /// Each way a writer ends is logged once, with the peer, at its level:
+    /// a stall warns, a failed send informs, a drain is debug.
+    #[test]
+    fn each_writer_end_is_logged_once_with_its_peer() {
+        let peer: std::net::SocketAddr = "192.0.2.7:4242".parse().expect("addr");
+        for (end, level) in [
+            (WriterEnd::Drained, "DEBUG"),
+            (WriterEnd::SendFailed, "INFO"),
+            (WriterEnd::Stalled, "WARN"),
+        ] {
+            let (buf, _guard) = capture_logs(tracing::Level::TRACE);
+            super::log_writer_end(peer, Ok(end));
+            let lines = buf.lines();
+            assert_eq!(lines.len(), 1, "{end:?}: {lines:#?}");
+            assert!(lines[0].contains(level), "{end:?}: {lines:#?}");
+            assert!(lines[0].contains("192.0.2.7:4242"), "{end:?}: {lines:#?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn teardown_outlasts_its_bounds_until_the_writer_ends() {
+        let peer = "127.0.0.1:1".parse().expect("addr");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            let _ = released.await;
+            WriterEnd::Drained
         });
+        let writer = super::Unjoined::new(peer, writer);
+        let teardown = tokio::spawn(super::finish(tokio::spawn(async {}), writer));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!teardown.is_finished(), "gave up on a writer still running");
+        release.send(()).expect("the writer is waiting");
+        teardown.await.expect("teardown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn teardown_outlasts_its_bounds_until_the_pump_ends() {
+        let peer = "127.0.0.1:1".parse().expect("addr");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let pump = tokio::spawn(async move {
+            let _ = released.await;
+        });
+        let writer = super::Unjoined::new(peer, tokio::spawn(async { WriterEnd::Drained }));
+        let teardown = tokio::spawn(super::finish(pump, writer));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!teardown.is_finished(), "gave up on a pump still running");
+        release.send(()).expect("the pump is waiting");
+        teardown.await.expect("teardown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_whose_client_never_opened_ends_with_its_writer() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (report, reported) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let writer = tokio::spawn(async move {
+            let _ = released.await;
+            let mut written = Vec::new();
+            while let Some(line) = rx.recv().await {
+                written.push(line);
+            }
+            let _ = report.send(written);
+            WriterEnd::Drained
+        });
+        let writer = super::Unjoined::new("127.0.0.1:1".parse().expect("addr"), writer);
+        let ended = tokio::spawn(super::end_unopened(tx, writer, "refused".to_owned()));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!ended.is_finished(), "ended before its writer");
+        release.send(()).expect("the writer is waiting");
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("the writer ends once the line is written")
+            .expect("ended");
+        assert_eq!(reported.await.expect("the writer reports"), ["refused"]);
+    }
+
+    /// A socket whose peer has stopped reading: it takes one frame and never
+    /// gets it out.
+    fn never_flushes()
+    -> impl futures::Sink<tokio_tungstenite::tungstenite::Message, Error = std::io::Error> + Unpin
+    {
+        futures::sink::unfold((), |(), _: tokio_tungstenite::tungstenite::Message| {
+            std::future::pending()
+        })
+    }
+
+    /// A connection whose peer stopped reading with a frame still queued
+    /// and whose peer sends nothing: the future serving it, not yet polled,
+    /// and the sender that shuts it down.
+    async fn stalled_conn() -> (
+        impl std::future::Future<Output = ()>,
+        tokio::sync::broadcast::Sender<()>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+        tx.send("stuck".to_owned())
+            .await
+            .expect("the channel is open");
+        let writer = super::Unjoined::new(
+            "127.0.0.1:1".parse().expect("addr"),
+            tokio::spawn(datamancer::transport_ws::run_writer(rx, never_flushes())),
+        );
+        let (shutdown, signal) = tokio::sync::broadcast::channel(1);
+        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        let conn = super::serve(
+            "127.0.0.1:1".parse().expect("addr"),
+            futures::stream::pending(),
+            super::Outbound { tx, writer },
+            datamancer::Datamancer::builder().build().expect("build"),
+            crate::server::Stamp::new("file", switch),
+            Duration::from_secs(1),
+            signal,
+            crate::ws::WsSessions::default(),
+        );
+        (conn, shutdown)
+    }
+
+    /// A connection whose peer stopped reading with a frame still queued,
+    /// whose stream then goes quiet and whose peer sends nothing, ends when
+    /// its writer gives up at the stall limit, freeing its slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_connection_whose_writer_gave_up_ends_at_the_stall_limit() {
+        let limit = datamancer::STALL_LIMIT;
+        let (conn, _shutdown) = stalled_conn().await;
+        let conn = tokio::spawn(conn);
+        let just_under = limit
+            .checked_sub(Duration::from_millis(1))
+            .expect("the limit is over 1 ms");
+        tokio::time::sleep(just_under).await;
+        assert!(!conn.is_finished(), "ended before the stall limit");
+        tokio::time::timeout(Duration::from_secs(1), conn)
+            .await
+            .expect("still open past the stall limit")
+            .expect("the connection");
+    }
+
+    /// A stalled peer is warned of once even when the daemon shuts down (or
+    /// the client closes) before the writer's stall limit: the teardown's
+    /// wait on the writer adds no warn of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_stall_cut_short_by_a_shutdown_is_told_once() {
+        let (buf, _guard) = capture_logs(tracing::Level::WARN);
+        let (conn, shutdown) = stalled_conn().await;
+        let shut = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = shutdown.send(());
+        };
+        tokio::time::timeout(datamancer::STALL_LIMIT + Duration::from_secs(5), async {
+            tokio::join!(conn, shut)
+        })
+        .await
+        .expect("ends at the stall limit");
+        let warns = buf.lines();
+        assert_eq!(
+            warns.len(),
+            1,
+            "the one stall told more than once: {warns:#?}"
+        );
+    }
+
+    /// A peer still stalled when the listener's shutdown drain gives up on
+    /// its connection is warned of once: the drain's abort must not leave
+    /// the writer's end untold.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_still_stalled_when_the_listener_drain_ends_is_warned_of_once() {
+        let (buf, _guard) = capture_logs(tracing::Level::WARN);
+        let (conn, shutdown) = stalled_conn().await;
+        let mut conns = tokio::task::JoinSet::new();
+        conns.spawn(conn);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        super::super::listener::drain(&shutdown, conns).await;
+        tokio::time::sleep(datamancer::STALL_LIMIT + Duration::from_secs(5)).await;
+        let warns = buf.lines();
+        assert_eq!(
+            warns.len(),
+            1,
+            "a peer stalled at shutdown is warned of once: {warns:#?}"
+        );
+    }
+
+    /// A writer that had already given up on its peer when its connection's
+    /// task was aborted, so was never joined, is still warned of, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_stalled_before_an_abort_is_still_warned_of() {
+        let (buf, _guard) = capture_logs(tracing::Level::WARN);
+        let writer = tokio::spawn(async { WriterEnd::Stalled });
+        while !writer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        drop(super::Unjoined::new(
+            "127.0.0.1:1".parse().expect("addr"),
+            writer,
+        ));
+        let warns = buf.lines();
+        assert_eq!(warns.len(), 1, "the stall is told once: {warns:#?}");
+        assert!(warns[0].contains("stall limit"), "{warns:#?}");
+    }
+
+    /// Log lines written on this thread, from [`capture_logs`].
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buf {
+        fn lines(&self) -> Vec<String> {
+            let logged = String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8");
+            logged.lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// Capture this thread's logs at `level` and above until the guard drops.
+    fn capture_logs(level: tracing::Level) -> (Buf, tracing::subscriber::DefaultGuard) {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let buf = Buf::default();
+        let sink_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink_buf.clone())
+            .with_max_level(level)
+            .with_ansi(false)
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// Fails every publish with its cause.
+    struct Fails(SinkFailure);
+
+    #[async_trait]
+    impl EventSink for Fails {
+        async fn publish(&self, event: MarketEvent) -> PublishOutcome {
+            PublishOutcome::Failed {
+                event,
+                cause: self.0.clone(),
+            }
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_event_is_published_again() {
         let sink = Arc::new(RefusesOnce::default());
         let cancel = Arc::new(tokio::sync::Notify::new());
+        let (_closing, closed) = tokio::sync::watch::channel(false);
         super::spawn_pump(
-            futures::stream::iter([trade]),
+            "127.0.0.1:1".parse().expect("addr"),
+            futures::stream::iter([trade()]),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             Arc::clone(&cancel),
+            closed,
         )
         .await
         .expect("pump");
@@ -466,6 +946,54 @@ mod tests {
                 .is_err(),
             "a refusal must not tear the connection down"
         );
+    }
+
+    /// A connection whose peer has connected and sent nothing, with the
+    /// daemon's shutdown signal and the peer's end of the socket.
+    async fn silent_connection() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::broadcast::Sender<()>,
+        tokio::net::TcpStream,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (tcp, peer) = listener.accept().await.expect("accept");
+        let (shutdown, signal) = tokio::sync::broadcast::channel(1);
+        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        let conn = tokio::spawn(super::handle_connection(
+            tcp,
+            peer,
+            datamancer::Datamancer::builder().build().expect("build"),
+            None,
+            1,
+            crate::server::Stamp::new("file", switch),
+            Duration::from_secs(1),
+            signal,
+            crate::ws::WsSessions::default(),
+        ));
+        (conn, shutdown, client)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_handshake_is_dropped_at_the_limit() {
+        let (conn, _shutdown, _client) = silent_connection().await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!conn.is_finished(), "dropped before the limit");
+        tokio::time::sleep(Duration::from_millis(1001)).await;
+        assert!(conn.is_finished(), "still waiting past the limit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_handshake_ends_at_shutdown() {
+        let (conn, shutdown, _client) = silent_connection().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!conn.is_finished(), "ended before the shutdown");
+        shutdown.send(()).expect("the connection listens");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(conn.is_finished(), "still waiting after the shutdown");
     }
 
     fn reply_to(line: &str) -> WsReply {
