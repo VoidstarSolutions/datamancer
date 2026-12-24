@@ -289,15 +289,16 @@ crashed predecessor's names either, even with the same config (see
 per client** (never shared), so per-client resume/gap accounting stays
 isolated.
 
-A client data service takes one subscriber; a second is refused at open while
-the first is attached, or after it crashed until iceoryx2 cleans up the dead
-node. A full subscriber makes the client's stream wait for it. With no
-subscriber attached the service refuses an event and keeps no history: the
-daemon holds the refused event and publishes it again until a subscriber
-takes it or the client closes, while the client's session holds what follows
-and reports any loss there as a `Gap` per subscription. A subscriber that
-attaches later starts at the held event, with no `seq` hole that has no
-`Gap`.
+A client data service takes one subscriber; a second is refused at open
+while the first is attached, or after it crashed until iceoryx2 cleans up
+the dead node. A full subscriber makes the client's stream wait for it.
+With no subscriber attached the service refuses an event and keeps no
+history: the daemon holds the refused event and publishes it again until a
+subscriber takes it or the client closes, while the client's session holds
+what follows and reports any loss there as a `Gap` per subscription. A
+subscriber that attaches later starts at the held event. Samples a
+subscriber leaves unread when it detaches are lost with no `Gap`, and a
+later subscriber of the same service is told nothing of them.
 
 A graceful `close-client` or a connection **EOF** tears the client down,
 flushing its sink and releasing its authoritative refcounts. `close-client`

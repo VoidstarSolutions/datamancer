@@ -20,11 +20,13 @@
 //! With no subscriber attached, `publish` refuses a sample
 //! ([`PublishOutcome::Rejected`]); a transport fault, or an event this build
 //! cannot encode, fails it ([`PublishOutcome::Failed`]). The service keeps
-//! no history: a subscriber receives only what is published after it attached, so a
-//! caller that holds a refused sample and sends it again leaves no `seq`
-//! hole. A sample reaches a subscriber at most once. After a refusal each
-//! symbol is announced again on its next send, so a subscriber that attaches
-//! later resolves it.
+//! no history: a subscriber receives only what is published after it
+//! attached, so a caller that holds a refused sample and sends it again
+//! leaves no `seq` hole at the refused sample. A sample reaches a subscriber at most once.
+//! Samples a subscriber leaves unread when it detaches are lost with no
+//! `Gap`, and a later subscriber of the same service is told nothing of
+//! them. After a refusal each symbol is announced again on its next send, so
+//! a subscriber that attaches later resolves it.
 
 use std::sync::Mutex;
 use std::time::Duration;
