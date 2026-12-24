@@ -440,7 +440,8 @@ mod tests {
     use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
     use super::{Iceoryx2DataSink, sink_failure};
-    use crate::symbol_table::{SymbolAnnouncement, SymbolDecodeError, SymbolId};
+    use crate::payload::to_pod;
+    use crate::symbol_table::{SymbolAnnouncement, SymbolDecodeError, SymbolId, SymbolTable};
     use crate::{DataServiceName, DataSubscriber, Polled, ServicePrefix, TransportError};
 
     #[test]
@@ -498,12 +499,13 @@ mod tests {
         (sink, subscriber)
     }
 
-    /// A poll that fails on a malformed announcement keeps the data it
-    /// drained: the next poll returns it. No sink sends such an
-    /// announcement, so the test sends one on the sink's service directly.
+    /// A poll that meets a malformed announcement hands out the data it
+    /// drained, and the failure arrives on the next call; the call after
+    /// that carries on past it. No sink sends such an announcement, so the
+    /// test sends one on the sink's service directly.
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
-    async fn a_poll_that_fails_on_an_announcement_keeps_the_data_it_drained() {
+    async fn a_failed_poll_hands_out_its_events_and_fails_on_the_next_call() {
         let node = NodeBuilder::new()
             .create::<ipc_threadsafe::Service>()
             .expect("node");
@@ -513,6 +515,11 @@ mod tests {
         sink.send_announcement(SymbolAnnouncement::from_raw(SymbolId(1), b"p-BAD"))
             .expect("send");
 
+        assert_eq!(
+            trade_seqs(&mut subscriber),
+            vec![0],
+            "the events come first"
+        );
         let failed = subscriber.poll();
         assert!(
             matches!(
@@ -523,7 +530,176 @@ mod tests {
             ),
             "{failed:?}"
         );
+        assert_eq!(
+            subscriber.poll().expect("a later poll carries on"),
+            Polled::Events(Vec::new())
+        );
+    }
+
+    /// A poll that meets a failure and resolves nothing returns the failure
+    /// at once.
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn a_failed_poll_with_nothing_to_hand_out_fails_at_once() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-failed-empty-test");
+        sink.send_announcement(SymbolAnnouncement::from_raw(SymbolId(1), b"p-BAD"))
+            .expect("send");
+        assert!(matches!(
+            subscriber.poll(),
+            Err(TransportError::Announcement(_))
+        ));
+        assert_eq!(
+            subscriber.poll().expect("a later poll carries on"),
+            Polled::Events(Vec::new())
+        );
+    }
+
+    /// A failed poll can have taken in samples of an instrument already
+    /// announced, whose state was already sent. The poll hands those out, so
+    /// what stays held, the count a stream ending at the failure loses, is
+    /// only what awaits an announcement: nothing held resolves on a later
+    /// poll.
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn every_sample_held_at_a_failed_poll_awaits_an_announcement() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-held-unannounced-test");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
+        assert!(matches!(
+            rt.block_on(sink.publish(trade(0))),
+            PublishOutcome::Delivered
+        ));
+        // AAPL is announced and its first trade delivered.
         assert_eq!(trade_seqs(&mut subscriber), vec![0]);
+        let unannounced = SymbolId(99);
+        sink.send_announcement(SymbolAnnouncement::from_raw(unannounced, b"no-separator"))
+            .expect("send");
+        assert!(matches!(
+            rt.block_on(sink.publish(trade(1))),
+            PublishOutcome::Delivered
+        ));
+        // A sample of the symbol whose announcement is malformed: it never
+        // resolves.
+        let mut pod = to_pod(&trade(2), &mut SymbolTable::new()).expect("encodes");
+        pod.symbol = unannounced;
+        assert_eq!(sink.send_data(pod).expect("send"), 1);
+
+        assert_eq!(
+            subscriber
+                .poll()
+                .expect("the failure waits for the next call"),
+            Polled::Events(vec![trade(1)]),
+            "the announced instrument's sample is handed out"
+        );
+        assert_eq!(subscriber.held_len(), 1, "the unannounced one stays held");
+        assert!(subscriber.poll().is_err(), "the stream ends here");
+        let Ok(Polled::Events(resolvable)) = subscriber.poll() else {
+            panic!("a later poll carries on");
+        };
+        assert!(
+            resolvable.is_empty(),
+            "a sample counted as held resolves with no announcement: {resolvable:?}"
+        );
+    }
+
+    /// The failed poll reads past a malformed announcement, so a good one
+    /// queued behind it still resolves the sample it names: the poll hands
+    /// that sample out, counts nothing as held, and the failure follows on
+    /// the next call.
+    #[tokio::test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_sample_whose_announcement_queued_behind_a_malformed_one_is_handed_out() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-ann-behind-bad-test");
+        sink.send_announcement(SymbolAnnouncement::from_raw(SymbolId(99), b"no-separator"))
+            .expect("send");
+        // AAPL's first publish sends its announcement, behind the bad one,
+        // then its data.
+        assert!(matches!(
+            sink.publish(trade(0)).await,
+            PublishOutcome::Delivered
+        ));
+        assert_eq!(
+            subscriber
+                .poll()
+                .expect("the failure waits for the next call"),
+            Polled::Events(vec![trade(0)])
+        );
+        assert_eq!(subscriber.held_len(), 0, "nothing is counted as lost");
+        assert!(
+            matches!(subscriber.poll(), Err(TransportError::Announcement(_))),
+            "the failure follows"
+        );
+    }
+
+    /// A close counts the samples still waiting for an announcement: the
+    /// data is sent on the sink's service directly, so none is announced.
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn a_close_with_held_samples_says_how_many() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, mut subscriber) = sink_and_subscriber(&node, "sink-stranded-test");
+        let mut table = SymbolTable::new();
+        for seq in 0..2 {
+            let pod = to_pod(&trade(seq), &mut table).expect("encodes");
+            assert_eq!(sink.send_data(pod).expect("send"), 1);
+        }
+        assert_eq!(subscriber.poll().expect("poll"), Polled::Events(Vec::new()));
+        let held = subscriber.held_len();
+        assert_eq!(held, 2);
+        drop(sink);
+
+        assert_eq!(
+            subscriber.poll().expect("poll"),
+            Polled::Closed { stranded: held }
+        );
+    }
+
+    /// A subscriber that stays attached but takes nothing (a killed reader
+    /// stays attached until iceoryx2 cleans up its dead node) fills its
+    /// queue; the next publish gives it up after `STALL_LIMIT` with
+    /// `SinkFailure::Stalled`, not before, and does not wait on past it.
+    #[tokio::test(start_paused = true)]
+    #[ignore = "needs the iceoryx2 runtime"]
+    async fn a_publish_to_a_reader_that_takes_nothing_fails_stalled_at_the_limit() {
+        let node = NodeBuilder::new()
+            .create::<ipc_threadsafe::Service>()
+            .expect("node");
+        let (sink, _subscriber) = sink_and_subscriber(&node, "sink-stall-test");
+        let buffer = u64::try_from(super::DATA_SUBSCRIBER_BUFFER).expect("small");
+        for seq in 0..buffer {
+            assert!(matches!(
+                sink.publish(trade(seq)).await,
+                PublishOutcome::Delivered
+            ));
+        }
+        let limit = datamancer_core::STALL_LIMIT;
+        let started = tokio::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(limit + Duration::from_secs(5), sink.publish(trade(buffer))).await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(PublishOutcome::Failed {
+                    cause: SinkFailure::Stalled,
+                    ..
+                })
+            ),
+            "publish still waiting past STALL_LIMIT: {outcome:?}"
+        );
+        assert!(started.elapsed() >= limit, "gave up before the limit");
     }
 
     /// A sample a subscriber received is delivered even when the periodic

@@ -3616,7 +3616,7 @@ mod tests {
         while seqs.len() < 2 && tokio::time::Instant::now() < deadline {
             match sub.poll().expect("poll") {
                 Polled::Events(events) => seqs.extend(events.into_iter().filter_map(|ev| ev.seq())),
-                Polled::Closed => break,
+                Polled::Closed { .. } => break,
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3680,7 +3680,7 @@ mod tests {
         while seen.len() < 2 && tokio::time::Instant::now() < deadline {
             match sub.poll().expect("poll") {
                 Polled::Events(events) => seen.extend(events),
-                Polled::Closed => break,
+                Polled::Closed { .. } => break,
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

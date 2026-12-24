@@ -144,11 +144,60 @@ enum StreamEnd {
 /// stream ended.
 type Forwarded = Result<MarketEvent, StreamEnd>;
 
-/// Forward what `poll` returns into `items` through `wrap`, sleeping
+impl StreamEnd {
+    /// Why the stream ended, for a log line.
+    fn why(&self) -> &'static str {
+        match self {
+            Self::Closed => "a data service closed",
+            Self::Failed(_) => "receiving failed",
+            Self::ControlClosed => "the control connection closed",
+        }
+    }
+}
+
+/// What [`forward_events`] reads a service's stream from.
+trait Feed {
+    /// Poll the service once.
+    fn poll(&mut self) -> Result<Polled, TransportError>;
+
+    /// How many samples are held: what is lost if the stream ends now.
+    fn held(&self) -> usize;
+}
+
+impl Feed for DataSubscriber {
+    fn poll(&mut self) -> Result<Polled, TransportError> {
+        DataSubscriber::poll(self)
+    }
+
+    fn held(&self) -> usize {
+        self.held_len()
+    }
+}
+
+/// Warn of the `stranded` samples lost when the stream ended for `why`, if
+/// there are any: the loss [`Iceoryx2Client`] states no `Gap` tells.
+fn warn_stranded(stranded: usize, why: &str) {
+    if stranded > 0 {
+        tracing::warn!(
+            stranded,
+            "the stream ended ({why}) with samples held back, each awaiting a \
+             symbol announcement or queued behind one that is; they are lost"
+        );
+    }
+}
+
+/// Forward what `feed` polls into `items` through `wrap`, sleeping
 /// `poll_interval` after an empty poll, until `stop` is set, the consumer
-/// drops its receiver, or the service's stream ends. How it ended is forwarded
-/// last; whatever `wrap` maps to `None` is not forwarded. Every `poll` error
-/// ends the stream, [`TransportError::Announcement`] included.
+/// drops its receiver, or the service's stream ends. Whatever `wrap` maps to
+/// `None` is not forwarded. Every poll error ends the stream,
+/// [`TransportError::Announcement`] included; a poll that met one has
+/// already handed out what it resolved, as [`DataSubscriber::poll`] says.
+///
+/// What `feed` still holds when the stream ends is lost, as
+/// [`Iceoryx2Client`] states, and [`warn_stranded`] logs its count. A close
+/// carries that count as [`Polled::Closed`]'s `stranded`; the other ends read
+/// [`Feed::held`], which is the same count. How the stream ended is forwarded
+/// last.
 ///
 /// A killed daemon never ends its service, so the stream also ends once
 /// `control_closed` is set and a poll begun after that comes back empty,
@@ -159,23 +208,23 @@ type Forwarded = Result<MarketEvent, StreamEnd>;
 /// what a daemon still alive publishes after closing the connection for
 /// another reason (a read error on its side, say).
 fn forward_events<T>(
-    mut poll: impl FnMut() -> Result<Polled, TransportError>,
+    feed: &mut impl Feed,
     items: &mpsc::Sender<T>,
     wrap: fn(Forwarded) -> Option<T>,
     stop: &AtomicBool,
     control_closed: &AtomicBool,
     poll_interval: Duration,
 ) {
-    let end = loop {
+    let (end, stranded) = loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         // Acquire pairs with the control task's Release store, so a poll
         // begun after the close was seen also sees what the close followed.
         let closed_before_this_poll = control_closed.load(Ordering::Acquire);
-        match poll() {
+        match feed.poll() {
             Ok(Polled::Events(polled)) if polled.is_empty() && closed_before_this_poll => {
-                break StreamEnd::ControlClosed;
+                break (StreamEnd::ControlClosed, feed.held());
             }
             Ok(Polled::Events(polled)) if polled.is_empty() => {
                 // With no events flowing `blocking_send`'s error can never
@@ -187,19 +236,31 @@ fn forward_events<T>(
                 std::thread::sleep(poll_interval);
             }
             Ok(Polled::Events(polled)) => {
-                for item in polled.into_iter().filter_map(|ev| wrap(Ok(ev))) {
-                    if items.blocking_send(item).is_err() {
-                        return;
-                    }
+                if !send_events(polled, items, wrap) {
+                    return;
                 }
             }
-            Ok(Polled::Closed) => break StreamEnd::Closed,
-            Err(e) => break StreamEnd::Failed(e),
+            Ok(Polled::Closed { stranded }) => break (StreamEnd::Closed, stranded),
+            Err(e) => break (StreamEnd::Failed(e), feed.held()),
         }
     };
+    warn_stranded(stranded, end.why());
     if let Some(item) = wrap(Err(end)) {
         let _ = items.blocking_send(item);
     }
+}
+
+/// Send `events` into `items` through `wrap`, in order. `false` once the
+/// consumer has dropped its receiver.
+fn send_events<T>(
+    events: Vec<MarketEvent>,
+    items: &mpsc::Sender<T>,
+    wrap: fn(Forwarded) -> Option<T>,
+) -> bool {
+    events
+        .into_iter()
+        .filter_map(|ev| wrap(Ok(ev)))
+        .all(|item| items.blocking_send(item).is_ok())
 }
 
 /// Map a control [`Reply`] to the two-layer error model.
@@ -425,7 +486,7 @@ async fn spawn_subscriber<T: Send + 'static>(
             return;
         }
         forward_events(
-            || subscriber.poll(),
+            &mut subscriber,
             &ev_tx,
             wrap,
             &stop,
@@ -518,16 +579,34 @@ impl Drop for QueryStream {
 }
 
 /// A connected same-host client. See [`Client`] for the transport-agnostic
-/// contract; iceoryx2-specific behavior: loss surfaces **in-band** as
-/// `ControlKind::Gap` (the daemon's resume buffer numbers evictions), and the
-/// event stream ends when the daemon drops the per-client services, or, with
-/// no item saying why, on a receive failure or a malformed announcement. It
-/// also ends, again with no item saying why, once the control connection has
-/// closed and what the daemon had published is delivered, so a killed
-/// daemon's stream ends too. The close is seen by a task on the runtime
-/// [`connect`](Client::connect) was called on: while that runtime is not
-/// being driven (a current-thread runtime between two `block_on` calls),
-/// the close is not seen and the streams stay open.
+/// contract; iceoryx2-specific behavior: every loss surfaces **in-band** as
+/// `ControlKind::Gap` (the daemon's resume buffer numbers evictions), with
+/// two exceptions no `Gap` tells:
+///
+/// - Samples still held back when a stream ends, however it ends. Those are
+///   samples whose instrument was never announced and those queued behind
+///   one, a terminal `SessionClosing` included. No `Gap` can name their
+///   subscription (their instrument is not known, and its state was never
+///   sent), so the client sends none; it logs them at `warn` with their
+///   count, the `stranded` of [`Polled::Closed`].
+/// - A reader that takes nothing for
+///   [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) is given up on, as the
+///   WebSocket surface drops a reader that stops: the daemon tears its client
+///   down, the event it stalled on and everything after it are lost, and its
+///   stream ends once it has read what was queued, with no `Gap` and no
+///   `SessionClosing`, while the control connection stays open.
+///
+/// The event stream ends when the daemon drops the per-client services, or,
+/// with no item saying why, on a receive failure or a malformed
+/// announcement, having first delivered every event it can resolve: what it
+/// had received, resolved by announcements received before and after the
+/// failing one. It also ends, again with no item saying why, once the
+/// control connection has closed and what the daemon had published is
+/// delivered, so a killed daemon's stream ends too. The close is seen by a
+/// task on the runtime [`connect`](Client::connect) was called on: while that
+/// runtime is not being driven (a current-thread runtime between two
+/// `block_on` calls), the close is not seen and the streams stay open.
+///
 /// A [`snapshot`](Client::snapshot) asked while another snapshot request on
 /// the daemon's control socket is still being answered gets that request's
 /// answer.
@@ -880,8 +959,8 @@ mod tests {
     use super::Iceoryx2ClientError;
     #[cfg(unix)]
     use super::{
-        ControlConn, ControlHandle, Forwarded, QueryState, QueryStream, StreamEnd, abandon_attach,
-        attach_error, forward_events,
+        ControlConn, ControlHandle, Feed, Forwarded, QueryState, QueryStream, StreamEnd,
+        abandon_attach, attach_error, forward_events,
     };
     #[cfg(unix)]
     use crate::codes::{Code, Refusal, Verdict};
@@ -1201,32 +1280,72 @@ mod tests {
         None
     }
 
-    /// Forward what `polls` yields, in order, through `wrap` into a channel;
-    /// returns what the channel received.
+    /// A scripted [`Feed`]: its polls in order, `during_poll` run while each
+    /// is under way, and how many samples it holds when the stream ends.
+    #[cfg(unix)]
+    struct ScriptFeed<P> {
+        polls: std::vec::IntoIter<Result<Polled, TransportError>>,
+        during_poll: P,
+        held: usize,
+    }
+
+    #[cfg(unix)]
+    impl<P: FnMut()> Feed for ScriptFeed<P> {
+        fn poll(&mut self) -> Result<Polled, TransportError> {
+            (self.during_poll)();
+            self.polls
+                .next()
+                .expect("the forwarding ends within the script")
+        }
+
+        fn held(&self) -> usize {
+            self.held
+        }
+    }
+
+    /// Forward what `polls` yields, in order, through `wrap` into a channel,
+    /// with nothing stranded; returns what the channel received.
     #[cfg(unix)]
     fn forward<T>(
         polls: Vec<Result<Polled, TransportError>>,
         wrap: fn(Forwarded) -> Option<T>,
     ) -> Vec<T> {
-        forward_while(polls, wrap, &AtomicBool::new(false), || ())
+        forward_while(polls, wrap, &AtomicBool::new(false), 0, || ())
     }
 
-    /// [`forward`], with the control connection's closed flag given and
-    /// `during_poll` run while each poll is under way.
+    /// [`forward`], with the control connection's closed flag given, `held`
+    /// samples held when the stream ends and `during_poll` run while each
+    /// poll is under way.
     #[cfg(unix)]
     fn forward_while<T>(
         polls: Vec<Result<Polled, TransportError>>,
         wrap: fn(Forwarded) -> Option<T>,
         control_closed: &AtomicBool,
-        mut during_poll: impl FnMut(),
+        held: usize,
+        during_poll: impl FnMut(),
     ) -> Vec<T> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let mut polls = polls.into_iter();
-        forward_events(
-            || {
-                during_poll();
-                polls.next().expect("the forwarding ends within the script")
+        forward_feed(
+            &mut ScriptFeed {
+                polls: polls.into_iter(),
+                during_poll,
+                held,
             },
+            wrap,
+            control_closed,
+        )
+    }
+
+    /// Forward what `feed` polls through `wrap` into a channel; returns what
+    /// the channel received.
+    #[cfg(unix)]
+    fn forward_feed<T>(
+        feed: &mut impl Feed,
+        wrap: fn(Forwarded) -> Option<T>,
+        control_closed: &AtomicBool,
+    ) -> Vec<T> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        forward_events(
+            feed,
             &tx,
             wrap,
             &AtomicBool::new(false),
@@ -1242,13 +1361,90 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn malformed_announcement() -> TransportError {
+        TransportError::Announcement(SymbolDecodeError::InvalidKey(
+            datamancer_core::Instrument::from_key("no-separator").unwrap_err(),
+        ))
+    }
+
+    /// However the stream ends, samples still held are warned of with their
+    /// count, and no gap tells them: their instrument was never announced,
+    /// so no gap could name their subscription. The end is all that is
+    /// forwarded.
+    #[cfg(unix)]
+    #[test]
+    fn every_end_with_samples_held_warns_and_tells_no_gap() {
+        let malformed = malformed_announcement();
+        let ends = [
+            (Ok(Polled::Closed { stranded: 2 }), false, StreamEnd::Closed),
+            (
+                Ok(Polled::Events(Vec::new())),
+                true,
+                StreamEnd::ControlClosed,
+            ),
+            (
+                Err(TransportError::Receive("receive failed".to_string())),
+                false,
+                StreamEnd::Failed(TransportError::Receive("receive failed".to_string())),
+            ),
+            (Err(malformed.clone()), false, StreamEnd::Failed(malformed)),
+        ];
+        for (last_poll, control_closed, end) in ends {
+            let mut received = Vec::new();
+            let log = logged(|| {
+                received = forward_while(
+                    vec![last_poll],
+                    Some,
+                    &AtomicBool::new(control_closed),
+                    2,
+                    || (),
+                );
+            });
+            assert!(
+                log.contains("WARN") && log.contains("stranded=2"),
+                "{end:?}: no warn with the count: {log:?}"
+            );
+            assert_eq!(received, vec![Err(end)]);
+        }
+    }
+
+    /// The live stream, which carries events only, carries nothing for held
+    /// samples; they are warned of.
+    #[cfg(unix)]
+    #[test]
+    fn the_live_stream_carries_no_gap_for_held_samples() {
+        let mut received = Vec::new();
+        let log = logged(|| {
+            received = forward_while(
+                vec![Ok(Polled::Closed { stranded: 1 })],
+                Result::ok,
+                &AtomicBool::new(false),
+                1,
+                || (),
+            );
+        });
+        assert!(received.is_empty(), "{received:?}");
+        assert!(log.contains("stranded=1"), "no warn: {log:?}");
+    }
+
+    /// Nothing held is nothing lost: no warn.
+    #[cfg(unix)]
+    #[test]
+    fn an_end_with_nothing_held_warns_of_nothing() {
+        let log = logged(|| {
+            forward(vec![Ok(Polled::Closed { stranded: 0 })], Some);
+        });
+        assert!(!log.contains("stranded"), "{log:?}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_closed_service_is_forwarded_after_its_events() {
         let received = forward(
             vec![
                 Ok(Polled::Events(vec![session_closing_event()])),
                 Ok(Polled::Events(Vec::new())),
-                Ok(Polled::Closed),
+                Ok(Polled::Closed { stranded: 0 }),
             ],
             Some,
         );
@@ -1256,6 +1452,20 @@ mod tests {
             received,
             vec![Ok(session_closing_event()), Err(StreamEnd::Closed)]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_close_that_strands_samples_still_ends_the_stream_as_closed() {
+        let mut received = Vec::new();
+        let log = logged(|| {
+            received = forward(vec![Ok(Polled::Closed { stranded: 2 })], Some);
+        });
+        assert!(
+            log.contains("stranded=2"),
+            "the close's own count is not warned: {log:?}"
+        );
+        assert_eq!(received, vec![Err(StreamEnd::Closed)]);
     }
 
     #[cfg(unix)]
@@ -1269,9 +1479,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_malformed_announcement_ends_the_stream_though_poll_could_carry_on() {
-        let malformed = TransportError::Announcement(SymbolDecodeError::InvalidKey(
-            datamancer_core::Instrument::from_key("no-separator").unwrap_err(),
-        ));
+        let malformed = malformed_announcement();
         let received = forward(
             vec![
                 Err(malformed.clone()),
@@ -1282,13 +1490,40 @@ mod tests {
         assert_eq!(received, vec![Err(StreamEnd::Failed(malformed))]);
     }
 
+    /// A stream that ends on a failed poll forwards the events the
+    /// subscriber handed out before the failure, then its end, and warns
+    /// only of the samples still held after them.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_poll_forwards_what_resolves_before_the_end() {
+        let malformed = malformed_announcement();
+        let mut received = Vec::new();
+        let log = logged(|| {
+            received = forward_while(
+                vec![Ok(Polled::Events(vec![trade(1)])), Err(malformed.clone())],
+                Some,
+                &AtomicBool::new(false),
+                1,
+                || (),
+            );
+        });
+        assert_eq!(
+            received,
+            vec![Ok(trade(1)), Err(StreamEnd::Failed(malformed))]
+        );
+        assert!(
+            log.contains("WARN") && log.contains("stranded=1"),
+            "only the held sample is warned of: {log:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_live_stream_carries_events_only() {
         let received = forward(
             vec![
                 Ok(Polled::Events(vec![session_closing_event()])),
-                Ok(Polled::Closed),
+                Ok(Polled::Closed { stranded: 0 }),
             ],
             Result::ok,
         );
@@ -1513,6 +1748,170 @@ mod tests {
         );
     }
 
+    /// What the test's thread logs, as text.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(unix)]
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` and return what it logged on this thread.
+    #[cfg(unix)]
+    fn logged(f: impl FnOnce()) -> String {
+        // With one dispatcher alive, tracing judges a callsite by the thread
+        // that first reaches it; a second makes every callsite ask each.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let buffer = Logged::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// A sink on a service named after `test` and a subscriber to it, with
+    /// `events` sent on the sink's data service directly, so no symbol among
+    /// them is announced. The subscriber has polled and holds them; the
+    /// returned publisher sent them.
+    #[cfg(unix)]
+    fn subscriber_of_unannounced(
+        node: &::iceoryx2::prelude::Node<::iceoryx2::prelude::ipc_threadsafe::Service>,
+        test: &str,
+        events: &[MarketEvent],
+    ) -> (
+        datamancer_transport_iceoryx2::Iceoryx2DataSink,
+        ::iceoryx2::port::publisher::Publisher<
+            ::iceoryx2::prelude::ipc_threadsafe::Service,
+            datamancer_transport_iceoryx2::DataPayload,
+            (),
+        >,
+        datamancer_transport_iceoryx2::DataSubscriber,
+    ) {
+        use datamancer_transport_iceoryx2::{
+            DataPayload, DataServiceName, DataSubscriber, Iceoryx2DataSink, ServicePrefix,
+            SymbolTable, to_pod,
+        };
+
+        let prefix = ServicePrefix::new(test)
+            .unwrap()
+            .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
+            .unwrap();
+        let sink = Iceoryx2DataSink::new(node, DataServiceName::new(&prefix, 1)).unwrap();
+        let mut subscriber = DataSubscriber::open(node, sink.data_service_name()).unwrap();
+        let publisher = node
+            .service_builder(
+                &sink
+                    .data_service_name()
+                    .to_string()
+                    .as_str()
+                    .try_into()
+                    .unwrap(),
+            )
+            .publish_subscribe::<DataPayload>()
+            .open()
+            .unwrap()
+            .publisher_builder()
+            .create()
+            .unwrap();
+        let mut table = SymbolTable::new();
+        for event in events {
+            publisher
+                .loan_uninit()
+                .unwrap()
+                .write_payload(to_pod(event, &mut table).unwrap())
+                .send()
+                .unwrap();
+        }
+        assert_eq!(
+            subscriber.poll().unwrap(),
+            datamancer_transport_iceoryx2::Polled::Events(Vec::new())
+        );
+        (sink, publisher, subscriber)
+    }
+
+    /// Forward what `subscriber` polls, the control connection closed or
+    /// not; return what that logged and forwarded.
+    #[cfg(unix)]
+    fn logged_forwarding(
+        mut subscriber: datamancer_transport_iceoryx2::DataSubscriber,
+        control_closed: bool,
+    ) -> (String, Vec<Forwarded>) {
+        let mut forwarded = Vec::new();
+        let log = logged(|| {
+            forwarded = forward_feed(&mut subscriber, Some, &AtomicBool::new(control_closed));
+        });
+        (log, forwarded)
+    }
+
+    /// A killed daemon never closes its service, so the stream ends on the
+    /// control connection; a sample still held then is warned of, with the
+    /// count, and no gap tells it. No sink sends an unannounced sample, so the test sends one on
+    /// the sink's service directly.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn a_stream_ended_by_the_control_connection_warns_of_held_samples() {
+        let node = ::iceoryx2::prelude::NodeBuilder::new()
+            .create::<::iceoryx2::prelude::ipc_threadsafe::Service>()
+            .unwrap();
+        let (_sink, _publisher, subscriber) =
+            subscriber_of_unannounced(&node, "held-at-control-close", &[trade(0)]);
+        assert_eq!(subscriber.held_len(), 1, "the sample was not held");
+
+        let (log, forwarded) = logged_forwarding(subscriber, true);
+        assert!(
+            log.contains("WARN") && log.contains("stranded=1"),
+            "no warn of the held sample: {log:?}"
+        );
+        assert!(
+            matches!(forwarded.as_slice(), [Err(StreamEnd::ControlClosed)]),
+            "only the end, no gap: {forwarded:?}"
+        );
+    }
+
+    /// The count takes in a `SessionClosing` held behind an unannounced
+    /// sample, so the warn does not call all it counts samples awaiting an
+    /// announcement.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs the iceoryx2 runtime"]
+    fn the_stranded_warning_says_what_it_counts() {
+        let node = ::iceoryx2::prelude::NodeBuilder::new()
+            .create::<::iceoryx2::prelude::ipc_threadsafe::Service>()
+            .unwrap();
+        let (sink, publisher, subscriber) = subscriber_of_unannounced(
+            &node,
+            "held-terminal-control",
+            &[trade(0), session_closing_event()],
+        );
+        drop((sink, publisher));
+
+        let (log, forwarded) = logged_forwarding(subscriber, false);
+        assert!(log.contains("stranded=2"), "both are counted: {log:?}");
+        assert!(
+            matches!(forwarded.as_slice(), [Err(StreamEnd::Closed)]),
+            "only the end, no gap: {forwarded:?}"
+        );
+        assert!(
+            log.contains("awaiting a symbol announcement or queued behind one"),
+            "the warn does not say what it counts: {log:?}"
+        );
+    }
+
     /// Once the control connection has closed, what is already in shared
     /// memory is forwarded, and the first empty poll ends the stream.
     #[cfg(unix)]
@@ -1525,6 +1924,7 @@ mod tests {
             ],
             Some,
             &AtomicBool::new(true),
+            0,
             || (),
         );
         assert_eq!(
@@ -1548,6 +1948,7 @@ mod tests {
             ],
             Some,
             &closed,
+            0,
             // The connection closes while the first poll is under way.
             || closed.store(true, Ordering::Relaxed),
         );
@@ -1856,6 +2257,20 @@ mod tests {
         )
     }
 
+    /// A trade of `fake_instrument`, stamped `seq` in every ordering field.
+    #[cfg(unix)]
+    fn trade(seq: u64) -> MarketEvent {
+        let ts = i64::try_from(seq).unwrap();
+        MarketEvent::Trade(datamancer_core::Trade {
+            instrument: fake_instrument(),
+            source_ts: Timestamp(ts),
+            rx_ts: Timestamp(ts),
+            seq: Seq(seq),
+            price: datamancer_core::Price(100),
+            size: datamancer_core::Quantity::from_raw(1),
+        })
+    }
+
     /// The fake daemon of `closed_connection_run`: answers the open-client
     /// with `live`'s service and the query with `query`'s, publishes `count`
     /// trades on each, and hangs up. The publishers live on with the caller.
@@ -1866,19 +2281,7 @@ mod tests {
         query: Arc<datamancer_transport_iceoryx2::Iceoryx2DataSink>,
         count: u64,
     ) {
-        use datamancer_core::{EventSink as _, Price, PublishOutcome, Quantity, Trade};
-
-        fn trade(seq: u64) -> MarketEvent {
-            let ts = i64::try_from(seq).unwrap();
-            MarketEvent::Trade(Trade {
-                instrument: fake_instrument(),
-                source_ts: Timestamp(ts),
-                rx_ts: Timestamp(ts),
-                seq: Seq(seq),
-                price: Price(100),
-                size: Quantity::from_raw(1),
-            })
-        }
+        use datamancer_core::{EventSink as _, PublishOutcome};
 
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();

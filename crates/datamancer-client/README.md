@@ -122,6 +122,11 @@ for it; removing or renaming one is a breaking change.
 | iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. A reader that takes nothing for `STALL_LIMIT` (30 s) is given up on: the daemon tears its client down and its event stream ends (no `Gap`, no `SessionClosing`), as on WS; the control connection stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
 | WS        | The daemon disconnects a slow consumer; the event stream simply ends (no in-band marker for this case). | Terminal `SessionClosing` frame, then a clean WS close.                          |
 
+**The iceoryx2 losses that are not a `Gap`:** a reader the daemon gave up on
+(above) loses the event it stalled on and everything after it; its stream
+ends once it has read what was queued. And samples stranded at the end of
+the stream are lost: the rule is stated on `Iceoryx2Client`'s rustdoc.
+
 **iceoryx2 close race (known, narrow):** on `Iceoryx2Client::close`, the
 daemon emits the terminal `SessionClosing` sample before dropping the
 per-client service, but `close` also stops this client's background poll

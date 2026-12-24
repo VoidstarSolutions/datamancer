@@ -139,7 +139,7 @@ impl Seen {
 fn arrived(subscriber: &mut DataSubscriber) -> Vec<MarketEvent> {
     match subscriber.poll().expect("poll") {
         Polled::Events(events) => events,
-        Polled::Closed => panic!("the service closed"),
+        Polled::Closed { .. } => panic!("the service closed"),
     }
 }
 
@@ -1495,7 +1495,7 @@ fn saw_session_closing(subscriber: &mut DataSubscriber, budget: Duration) -> boo
                     return true;
                 }
             }
-            Polled::Closed => return false,
+            Polled::Closed { .. } => return false,
         }
         std::thread::sleep(Duration::from_millis(5));
     }

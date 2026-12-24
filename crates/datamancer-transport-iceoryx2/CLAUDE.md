@@ -61,7 +61,7 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
   in `naming.rs`'s rustdoc; read it before changing a name or a payload. A
   consumer opens a data service, never creates it.
 - **The end of a stream is not an error.** `DataSubscriber::poll` returns
-  `Ok(Polled::Events(..))` or `Ok(Polled::Closed)`; an `Err` is never the end
+  `Ok(Polled::Events(..))` or `Ok(Polled::Closed { .. })`; an `Err` is never the end
   of a stream. Its variants, and which ones a later poll carries on past, are
   in `poll`'s `# Errors` rustdoc.
 - **A stalled reader is given up on.** A full subscriber makes the data
