@@ -23,7 +23,7 @@ git_release_enable = false         # default off; re-enabled only for the single
 # The changelog follows the same shape: one version and one tag deserve one
 # changelog, so this crate owns the root `CHANGELOG.md` (the path is relative
 # to the root Cargo.toml) and `changelog_include` folds in the commits of the
-# other eight crates. Pointing all nine packages at the same file would be the
+# other nine crates. Pointing all ten packages at the same file would be the
 # other way to get one changelog, but multiple writers of one path is
 # undocumented in release-plz and risks interleaved or duplicated sections.
 [[package]]
@@ -41,6 +41,7 @@ changelog_include = [
   "datamancer-winsec",
   "datamancer-client",
   "datamancerd",
+  "datamancer-board",
 ]
 
 # `datamancer-provider` joined the workspace after v0.11.1. Under `git_only`
@@ -52,4 +53,12 @@ changelog_include = [
 # is ever made.
 [[package]]
 name = "datamancer-provider"
+git_tag_name = "{{ package }}-v{{ version }}"
+
+# `datamancer-board` joined the workspace after v0.11.1, so it takes a
+# package-scoped tag name no tag uses for the same reason as
+# `datamancer-provider` above: release-plz treats it as an initial release.
+# Tags and releases stay off for it, so no tag of this form is ever made.
+[[package]]
+name = "datamancer-board"
 git_tag_name = "{{ package }}-v{{ version }}"
