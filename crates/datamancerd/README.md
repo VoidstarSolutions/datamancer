@@ -1469,7 +1469,8 @@ subscription, a joiner's included, and is sent again whenever the state
 changes, and only then; hold the last one per subscription.
 `datamancer-client` reads a `data` string it does not know as `"unknown"`.
 
-A full outbound channel (`channel_depth`) holds the stream for up to 30 s. A
+A full outbound channel (`channel_depth`) holds the stream for up to 30 s
+(`STALL_LIMIT`). A
 remote consumer that has still not read is disconnected. One that keeps reading
 but falls behind the live feed stays connected, and what it misses arrives as a
 `gap`.

@@ -412,14 +412,14 @@ async fn correct_bearer_token_is_accepted() {
 
 /// Slow-consumer overrun tears the connection down (I-1). With a tiny
 /// `channel_depth = 1`, subscribing to an active symbol and then NOT reading
-/// fills the bounded outbound channel; the pump's `Rejected` must cancel the
+/// fills the bounded outbound channel; the pump's `Failed` must cancel the
 /// read loop, which runs the shared teardown and closes the socket. The client's
 /// read side must observe a Close / EOF / transport error within a bounded
 /// window — a regression that silently stalls would time out and FAIL.
 ///
 /// MARKET-ACTIVITY DEPENDENCY (read before relying on this test): the daemon's
 /// outbound path is `pump -> bounded mpsc(channel_depth) -> writer -> TCP`. To
-/// force `Rejected`, the mpsc must stay full, which only happens once the
+/// force `Failed`, the mpsc must stay full, which only happens once the
 /// client's TCP receive buffer is also full and back-pressures the writer. We
 /// therefore (a) pin `channel_depth = 1` AND (b) connect with a tiny client
 /// `SO_RCVBUF` so only a handful of un-read event frames are needed to overrun —
@@ -533,7 +533,7 @@ async fn slow_consumer_overrun_tears_down_connection() {
     }
 
     // Deliberately stop reading past the sink's 30 s wait so the pump fills the
-    // depth-1 channel and hits `Rejected`, cancelling the read loop into teardown.
+    // depth-1 channel and hits `Failed`, cancelling the read loop into teardown.
     tokio::time::sleep(Duration::from_mins(1)).await;
 
     // Now the server should be tearing us down: within ~15s the read side must

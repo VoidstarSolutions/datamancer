@@ -96,16 +96,24 @@ pub enum EventFrame {
     },
     /// Data of the subscription of `instrument` and `kind` was lost.
     Gap {
+        /// The instrument of the subscription that lost data.
         instrument: Instrument,
+        /// The event kind of the subscription that lost data.
         kind: EventKind,
+        /// The wall clock when datamancer raised the control.
         at: Timestamp,
+        /// The source time the loss covers, when it is known.
         span: Option<GapSpan>,
     },
     /// The state of the subscription of `instrument` and `kind`.
     Stream {
+        /// The instrument of the subscription.
         instrument: Instrument,
+        /// The event kind of the subscription.
         kind: EventKind,
+        /// The wall clock when datamancer raised the control.
         at: Timestamp,
+        /// The subscription's whole state.
         state: SubscriptionState,
     },
     SessionClosing {

@@ -2268,12 +2268,12 @@ where
 }
 
 /// First wait before a client's pump publishes a refused event again.
-#[cfg(not(windows))]
-const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
 
 /// Longest wait between two publishes of a refused event.
-#[cfg(not(windows))]
-const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
 
 /// The body of [`spawn_pump`]: publish until the stream ends or a publish
 /// fails, holding a refused event until the sink takes it, then flush. A client `closing`

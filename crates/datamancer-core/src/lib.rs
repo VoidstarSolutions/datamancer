@@ -54,7 +54,7 @@ pub use snapshot::{
     ConnectionState, ProviderNotice, ProviderSnapshot, ProviderSurfaces, ResumeBufferSnapshot,
     StreamConnection, SurfaceOutcome, SystemSnapshot,
 };
-pub use subscription::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
+pub use subscription::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use traits::{
     CacheCatalogEntry, CacheCoverage, CacheKey, CloseOutcome, CredentialStanding, EventSink,
     HistoricalCache, HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics,

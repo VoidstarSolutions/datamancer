@@ -82,6 +82,8 @@ pub enum SinkFailure {
     /// from what it sees: the WebSocket sink does, when its writer task has
     /// ended. One that cannot tell reports [`Send`](Self::Send) instead.
     Closed,
+    /// The far end took nothing for the transport's whole wait.
+    Stalled,
     /// The transport cannot encode this event: an event variant newer than
     /// this transport build, or an encoding error.
     ///
@@ -105,6 +107,7 @@ impl std::fmt::Display for SinkFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => f.write_str("the transport is closed"),
+            Self::Stalled => f.write_str("the consumer took nothing within the transport's wait"),
             Self::Unsupported { detail } => write!(f, "event not encodable: {detail}"),
             Self::Send { detail } => write!(f, "send failed: {detail}"),
         }
@@ -120,6 +123,10 @@ mod tests {
     #[test]
     fn each_failure_displays_its_cause() {
         assert_eq!(SinkFailure::Closed.to_string(), "the transport is closed");
+        assert_eq!(
+            SinkFailure::Stalled.to_string(),
+            "the consumer took nothing within the transport's wait"
+        );
         assert_eq!(
             SinkFailure::Unsupported {
                 detail: "new variant".into()

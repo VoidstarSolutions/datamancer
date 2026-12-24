@@ -2190,7 +2190,7 @@ impl Controller {
         while let Some(wait) = self
             .fanout
             .as_mut()
-            .and_then(|fanout| fanout.next_wait(waited, datamancer_core::REPLAY_STALL_LIMIT))
+            .and_then(|fanout| fanout.next_wait(waited, datamancer_core::STALL_LIMIT))
         {
             let started = Instant::now();
             if self.serving(io, wait).await.is_none() {

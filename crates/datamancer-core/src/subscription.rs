@@ -11,7 +11,7 @@ use crate::Timestamp;
 /// consumer and its loss folds into a
 /// [`ControlKind::Gap`](crate::ControlKind::Gap); a WS sink gives the
 /// connection up.
-pub const REPLAY_STALL_LIMIT: Duration = Duration::from_secs(30);
+pub const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a live subscription covers. On the wire it is a `scope` name, then
 /// `"seed":false` under an unseeded live or `backfill_from` under a backfill;

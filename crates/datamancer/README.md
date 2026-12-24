@@ -205,8 +205,9 @@ stops pacing the replay). Three rules pace the replay:
 
 1. The history and the buffered arrivals are sent only when every pacing subscriber has room. The
    session keeps taking commands and live arrivals meanwhile.
-2. A subscriber the replay waits on stops pacing after 30 s in which it takes nothing, or once the
-   waits on it that began with another subscriber already having room reach 30 s, however it reads.
+2. A subscriber the replay waits on stops pacing after 30 s (`STALL_LIMIT`) in which it takes
+   nothing, or once the waits on it that began with another subscriber already having room reach
+   30 s, however it reads.
    Both belong to the subscription: a client that unsubscribes and subscribes again starts new ones.
 3. A subscriber full at the moment the buffered arrivals have lost a whole resume buffer, while they
    are delivered, stops pacing.

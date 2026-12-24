@@ -132,11 +132,11 @@ A subscription's state (`stream`) and its `Gap`s, and the terminal
 ## Backpressure
 
 Each connection's outbound channel is bounded (`[ws].channel_depth`,
-default 1024). A full channel makes `publish` wait up to 30 s, so a replay runs
+default 1024). A full channel makes `publish` wait up to 30 s (`STALL_LIMIT`), so a replay runs
 at the speed the consumer reads. If the channel is still full, `publish` returns
-`PublishOutcome::Rejected` and the connection is **torn down**; so does a
-`PublishOutcome::Failed`, for an event the sink cannot encode or a
-connection whose writer is gone. A consumer that
+`PublishOutcome::Failed` and the connection is **torn down**; so does a
+failure for an event the sink cannot encode or a connection whose writer is
+gone. The sink never returns `PublishOutcome::Rejected`. A consumer that
 keeps reading but falls behind stays connected, and its loss arrives as a `Gap`.
 Frames are never silently dropped. A reconnecting client gets a fresh session
 with no attempt at replay-from-overrun in this crate.
@@ -159,5 +159,5 @@ hardened public endpoint.
 Unit tests cover wire round-trips per frame variant (including every
 subscription state on a `stream` frame, a `gap` with and without its span, and
 a control's `at` and missing `seq`), frame decoding, the sink's
-deliver/reject-on-full-channel behavior, and the writer's string-to-`Message`
+deliver/fail-on-full-channel behavior, and the writer's string-to-`Message`
 framing. They run under normal CI (no live socket required).

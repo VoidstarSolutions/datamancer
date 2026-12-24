@@ -54,9 +54,9 @@ owns the listener and the per-connection orchestrator glue
   interleave partial frames.
 - **Lossy-on-overrun, by disconnection.** The sink's outbound channel is
   bounded; `publish` waits 30 s for room, then returns
-  `PublishOutcome::Rejected` rather than silently dropping. The caller
-  (`datamancerd`'s pump) treats a reject as "stop the pump, tear the
-  connection down." There is no drop-oldest/drop-newest buffering inside this
+  `PublishOutcome::Failed` with `SinkFailure::Stalled` rather than silently
+  dropping. The caller (`datamancerd`'s pump) treats a failure as "stop the
+  pump, tear the connection down." The sink never returns `Rejected`. There is no drop-oldest/drop-newest buffering inside this
   crate. A consumer that keeps reading stays connected, and its loss arrives
   as an upstream `Gap`.
 - **`run_writer` is transport-generic for testability.** It is generic over

@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 
 use crate::control::{Code, refusal, unsubscribe_refusal};
+use crate::server::{REPUBLISH_FIRST_WAIT, REPUBLISH_MAX_WAIT};
 use crate::ws::protocol::{ws_reply_from_library_error, ws_subscribe_refused};
 use crate::ws::{WsHealthPush, WsReply, WsRequest};
 
@@ -76,7 +77,7 @@ pub async fn handle_connection(
     };
     let session_id = session.id();
     sessions.opened(session_id);
-    // Per-connection cancel: the pump signals this on slow-consumer overrun so the
+    // Per-connection cancel: the pump signals this when a publish fails, so the
     // read loop breaks into the shared teardown path (tearing the socket down)
     // rather than leaving the connection silently stalled. `notify_one` stores a
     // permit, so a `notified()` that races after the signal still completes.
@@ -99,11 +100,11 @@ pub async fn handle_connection(
                 drained = true;
                 break;
             }
-            // The pump hit slow-consumer overrun (bounded outbound channel full):
-            // tear the connection down via the shared teardown path instead of
+            // A publish failed (a consumer that stopped reading, or a writer
+            // gone): tear the connection down via the shared teardown path instead of
             // leaving the client silently stalled.
             () = cancel.notified() => {
-                tracing::warn!(%peer, "ws slow consumer overran outbound channel; tearing down");
+                tracing::warn!(%peer, "ws publish failed; tearing down");
                 break;
             }
             msg = read.next() => match msg {
@@ -126,7 +127,7 @@ pub async fn handle_connection(
             // Enqueue the reply, but stay responsive to teardown while doing so.
             // A stalled consumer can fill the shared outbound channel; a bare
             // `tx.send(line).await` would then park here — deaf to both the
-            // pump's overrun `cancel` and the daemon `shutdown` — until TCP
+            // pump's failure `cancel` and the daemon `shutdown` — until TCP
             // eventually errors. Racing the send against those signals preserves
             // the prompt-teardown guarantee for a client that keeps sending
             // control frames while never draining its reads.
@@ -141,7 +142,7 @@ pub async fn handle_connection(
                     break;
                 }
                 () = cancel.notified() => {
-                    tracing::warn!(%peer, "ws slow consumer overran while sending reply; tearing down");
+                    tracing::warn!(%peer, "ws publish failed while sending reply; tearing down");
                     break;
                 }
             }
@@ -343,29 +344,36 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
     (reply, is_close_client, is_watch_health)
 }
 
-/// Pump the client's multiplexed stream into the WS sink, in arrival order.
-/// Stops when the stream ends or the sink rejects (slow-consumer overrun). On
-/// overrun it signals `cancel` so the read loop runs the shared teardown path
-/// (lossy-on-overrun by disconnection, never silent drop).
-fn spawn_pump(
-    mut stream: datamancer::EventStream,
+/// Pump the client's multiplexed stream into the WS sink, in arrival order,
+/// publishing a refused event again after a wait that starts at
+/// [`REPUBLISH_FIRST_WAIT`] and doubles up to [`REPUBLISH_MAX_WAIT`]. Stops
+/// when the stream ends or a publish fails. On a failure (a consumer that
+/// stopped reading among them) it signals `cancel` so the read loop runs the
+/// shared teardown path (lossy-on-overrun by disconnection, never silent
+/// drop).
+fn spawn_pump<S>(
+    mut stream: S,
     sink: Arc<dyn EventSink>,
     cancel: Arc<tokio::sync::Notify>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<()>
+where
+    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
+{
     tokio::spawn(async move {
-        while let Some(ev) = stream.next().await {
-            match sink.publish(ev).await {
-                PublishOutcome::Delivered => {}
-                PublishOutcome::Rejected(_) => {
-                    tracing::warn!("ws sink rejected event (slow consumer); stopping pump");
-                    cancel.notify_one();
-                    break;
+        'events: while let Some(mut ev) = stream.next().await {
+            let mut wait = REPUBLISH_FIRST_WAIT;
+            loop {
+                match sink.publish(ev).await {
+                    PublishOutcome::Delivered => break,
+                    PublishOutcome::Rejected(refused) => ev = refused,
+                    PublishOutcome::Failed { cause, .. } => {
+                        tracing::warn!(%cause, "ws sink failed; stopping pump");
+                        cancel.notify_one();
+                        break 'events;
+                    }
                 }
-                PublishOutcome::Failed { cause, .. } => {
-                    tracing::warn!(%cause, "ws sink failed; stopping pump");
-                    cancel.notify_one();
-                    break;
-                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
             }
         }
         let _ = sink.flush().await;
@@ -403,6 +411,62 @@ fn spawn_health_push(
 #[cfg(test)]
 mod tests {
     use super::{Code, WsReply, WsRequest, authorized, invalid_frame_reply, parse_frame};
+    use async_trait::async_trait;
+    use datamancer::traits::{EventSink, PublishOutcome};
+    use datamancer::{Instrument, MarketEvent, ProviderId};
+    use datamancer_core::{Price, Quantity, Seq, Timestamp, Trade};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Refuses the first publish and takes every later one.
+    #[derive(Default)]
+    struct RefusesOnce {
+        publishes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EventSink for RefusesOnce {
+        async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
+            if self.publishes.fetch_add(1, Ordering::SeqCst) == 0 {
+                PublishOutcome::Rejected(ev)
+            } else {
+                PublishOutcome::Delivered
+            }
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_event_is_published_again() {
+        let trade = MarketEvent::Trade(Trade {
+            instrument: Instrument::from_static(ProviderId::from_static("alpaca"), "BTC/USD"),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(2),
+            seq: Seq(1),
+            price: Price(42),
+            size: Quantity::from_raw(7),
+        });
+        let sink = Arc::new(RefusesOnce::default());
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        super::spawn_pump(
+            futures::stream::iter([trade]),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            Arc::clone(&cancel),
+        )
+        .await
+        .expect("pump");
+        assert_eq!(sink.publishes.load(Ordering::SeqCst), 2);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, cancel.notified())
+                .await
+                .is_err(),
+            "a refusal must not tear the connection down"
+        );
+    }
 
     fn reply_to(line: &str) -> WsReply {
         let error = serde_json::from_str::<WsRequest>(line).expect_err("must not parse");
