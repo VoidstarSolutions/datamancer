@@ -1660,6 +1660,23 @@ account_type = "paper"
         )));
     }
 
+    /// A control socket path that fits a socket address but leaves no room
+    /// for the longer private path boot binds at first is invalid: boot
+    /// could not bind it.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_path_too_long_for_its_private_bind_path_is_invalid() {
+        let path_of = |len: usize| format!("/tmp/{}", "s".repeat(len - "/tmp/".len()));
+        let longest = (6..1024)
+            .take_while(|&len| std::os::unix::net::SocketAddr::from_pathname(path_of(len)).is_ok())
+            .last()
+            .expect("a short path fits a socket address");
+        let config = |path: String| format!("[provider]\n[server]\nadmin_socket = {path:?}\n");
+        assert!(is_invalid(&config(path_of(longest - 4))));
+        // `.<name>.bind/s` is 8 bytes longer, so 8 bytes under still binds.
+        assert!(!is_invalid(&config(path_of(longest - 8))));
+    }
+
     /// An empty control socket path is refused. macOS cannot bind it, and
     /// Linux binds it to an unnamed socket that no client can find.
     #[cfg(unix)]

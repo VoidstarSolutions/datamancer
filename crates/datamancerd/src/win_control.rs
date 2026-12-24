@@ -3,8 +3,9 @@
 //!
 //! # Access-control model (why this differs from Unix, review S4)
 //!
-//! On Unix the control socket is world-openable, so every privileged op is
-//! gated per-request on the peer's uid (`SO_PEERCRED`, see `Peer::of_uid`,
+//! On Unix the control socket is owner-only (0600; see "Control transport" in
+//! the crate README), and every privileged op is also gated per-request on the
+//! peer's uid (`SO_PEERCRED`, see `Peer::of_uid`,
 //! which exists only on Unix). On Windows we instead
 //! restrict the *pipe object itself* with a discretionary ACL that grants
 //! access to exactly one principal: the daemon's own process-token user SID

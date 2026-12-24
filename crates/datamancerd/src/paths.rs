@@ -208,10 +208,10 @@ port = 9001
 # path = "/path/to/taplog.db"
 
 [server]
-# UDS control socket (same-host operator surface; filesystem permissions are
-# the access control). Defaults to the datamancer-owned well-known path
-# ($XDG_RUNTIME_DIR/datamancer/control.sock on Linux,
-# ~/Library/Application Support/datamancer/control.sock on macOS) that
+# UDS control socket (same-host operator surface). It is owner-only (0600);
+# its directory is yours to keep (README, "Control transport"). Defaults to the
+# datamancer-owned well-known path ($XDG_RUNTIME_DIR/datamancer/control.sock on
+# Linux, ~/Library/Application Support/datamancer/control.sock on macOS) that
 # consumers resolve by convention. Uncomment only to override.
 # admin_socket = "/path/to/control.sock"
 

@@ -59,7 +59,9 @@ use datamancer::traits::PublishOutcome;
 use futures::{FutureExt as _, StreamExt as _};
 #[cfg(not(windows))]
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -901,7 +903,8 @@ pub(crate) fn check_service_prefix(configured: &str) -> Result<()> {
     boot_scoped(configured, u64::MAX, u32::MAX).map(drop)
 }
 
-/// Check that `path` is not empty and fits a Unix socket address, so boot
+/// Check that `path` is not empty and that both it and the private path
+/// [`bind_owner_only`] binds at first fit a Unix socket address, so boot
 /// binds a socket a client can find by its path.
 ///
 /// # Errors
@@ -914,10 +917,21 @@ pub(crate) fn check_admin_socket(path: &Path) -> Result<()> {
             "[server].admin_socket is empty".to_owned(),
         ));
     }
-    std::os::unix::net::SocketAddr::from_pathname(path)
+    let invalid = |e: std::io::Error| {
+        DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
+    };
+    std::os::unix::net::SocketAddr::from_pathname(path).map_err(invalid)?;
+    let BindPaths { staged, .. } = BindPaths::beside(path).map_err(invalid)?;
+    std::os::unix::net::SocketAddr::from_pathname(&staged)
         .map(drop)
         .map_err(|e| {
-            DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
+            invalid(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "the private bind path {} does not fit: {e}",
+                    staged.display()
+                ),
+            ))
         })
 }
 
@@ -1480,7 +1494,7 @@ impl Server {
             std::fs::create_dir_all(parent)?;
         }
         self.clear_stale_socket()?;
-        UnixListener::bind(&self.admin_socket).map_err(|e| {
+        bind_owner_only(&self.admin_socket).map_err(|e| {
             DaemonError::from(std::io::Error::new(
                 e.kind(),
                 format!(
@@ -2459,6 +2473,97 @@ async fn pump_query(
     outcome
 }
 
+/// Where [`bind_owner_only`] binds the control socket before linking it to
+/// its path: a private directory beside it, `.<name>.bind`, and the socket
+/// in it, `s`. Boot and [`check_admin_socket`] both take it from here.
+#[cfg(unix)]
+struct BindPaths {
+    /// The private directory.
+    private: std::path::PathBuf,
+    /// The socket's first path, inside `private`.
+    staged: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl BindPaths {
+    /// The private paths for a control socket at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::InvalidInput`] when `path` has no file name.
+    fn beside(path: &Path) -> std::io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path names no file")
+        })?;
+        let mut private_name = std::ffi::OsString::from(".");
+        private_name.push(name);
+        private_name.push(".bind");
+        let private = path.with_file_name(private_name);
+        let staged = private.join("s");
+        Ok(Self { private, staged })
+    }
+}
+
+/// Bind the control socket at `path`, owner-only (`0600`) from the first
+/// instant: it is bound and given its mode inside a private directory beside
+/// `path` (its [`BindPaths`]), then linked into place, which fails if `path`
+/// is taken. The directory `path` sits in is left as it is.
+///
+/// # Errors
+///
+/// Any step failing, with nothing left at `path` or beside it: among them a
+/// taken `path`, and a private path too long for a socket address, which
+/// [`check_admin_socket`] refuses before boot.
+#[cfg(unix)]
+fn bind_owner_only(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let BindPaths { private, staged } = BindPaths::beside(path)?;
+
+    clear_stale_bind_dir(&private, &staged)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+    // The umask masks `mode`, so set it again: one that took the owner's
+    // search bit away would leave the directory unenterable.
+    let bound = std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+        .and_then(|()| bind_and_link(&staged, path));
+    // The listener is reached through `path`, so neither is needed again.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
+    bound
+}
+
+/// Bind at `staged`, make the socket `0600`, and link it to `path`.
+#[cfg(unix)]
+fn bind_and_link(staged: &Path, path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let listener = UnixListener::bind(staged)?;
+    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o600))?;
+    // A link, not a rename: a rename would replace what is at `path`.
+    std::fs::hard_link(staged, path)?;
+    Ok(listener)
+}
+
+/// Remove what an unclean exit left of [`bind_owner_only`]'s private
+/// directory: the socket in it, then the directory, only if that emptied it.
+///
+/// Like [`clear_stale_socket`](Server::clear_stale_socket), this relies
+/// on the global single-instance lock (acquired before `run`): no other
+/// `datamancerd` can be binding there, so what is left is stale.
+#[cfg(unix)]
+fn clear_stale_bind_dir(private: &Path, staged: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+    match std::fs::symlink_metadata(private) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        // Nothing there, or something else, which creating the directory
+        // then refuses.
+        _ => return Ok(()),
+    }
+    if std::fs::symlink_metadata(staged).is_ok_and(|meta| meta.file_type().is_socket()) {
+        std::fs::remove_file(staged)?;
+    }
+    std::fs::remove_dir(private)
+}
+
 /// Accept control connections and spawn a reader per connection.
 #[cfg(unix)]
 async fn accept_loop(
@@ -2774,6 +2879,72 @@ impl TeardownArm {
     }
 }
 
+/// The longest request line a control connection takes, in bytes, its newline
+/// aside; a `\r` before the newline counts.
+const MAX_REQUEST_LINE: usize = 1024 * 1024;
+
+/// What [`read_request_line`] found.
+enum RequestLine {
+    /// One line, without its line ending.
+    Text(String),
+    /// The line runs past [`MAX_REQUEST_LINE`]; the rest of it is unread.
+    TooLong,
+    /// The peer has sent all it will.
+    End,
+}
+
+/// Read one request line of at most [`MAX_REQUEST_LINE`] bytes. `buf` holds
+/// the part of the line read so far: a caller that drops this future keeps it
+/// and passes it to the next call, so the line is still counted whole. It is
+/// left empty by a complete line.
+///
+/// # Errors
+///
+/// A failed read, or `InvalidData` for a line that is not UTF-8.
+async fn read_request_line<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<RequestLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    // One byte past the bound holds the newline of a line exactly at it.
+    let limit = (MAX_REQUEST_LINE + 1).saturating_sub(buf.len());
+    reader.take(limit as u64).read_until(b'\n', buf).await?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    } else if buf.len() > MAX_REQUEST_LINE {
+        return Ok(RequestLine::TooLong);
+    } else if buf.is_empty() {
+        return Ok(RequestLine::End);
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(RequestLine::Text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The request line a connection is to answer, or `None` when it takes no
+/// more: the peer has sent all it will, the read failed, or the line is past
+/// [`MAX_REQUEST_LINE`], which is refused on `write` first.
+async fn line_to_answer<W>(read: std::io::Result<RequestLine>, write: &mut W) -> Option<String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match read {
+        Ok(RequestLine::Text(line)) => Some(line),
+        Ok(RequestLine::TooLong) => {
+            let refusal = refuse(
+                Code::BadRequest,
+                format!("request line longer than {MAX_REQUEST_LINE} bytes"),
+            );
+            // The connection ends whether or not the peer takes this.
+            let _ = write_reply(write, &refusal).await;
+            None
+        }
+        Ok(RequestLine::End) | Err(_) => None,
+    }
+}
+
 /// Serve one control connection over any byte transport: read newline-JSON
 /// requests, dispatch each, write the reply line. Transport-agnostic — Unix
 /// drives it with the two halves of a `UnixStream`, Windows with the two
@@ -2784,8 +2955,10 @@ impl TeardownArm {
 /// is the daemon's owner). It is computed once by the transport arm — Unix from
 /// `SO_PEERCRED`, Windows from the connect-time owner-DACL — because it cannot
 /// change over a connection's life. [`Route`] says which ops it gates and
-/// which are answered here rather than by the actor. On EOF, if this
-/// connection had opened a client, an emergency teardown is signalled.
+/// which are answered here rather than by the actor. A line past
+/// [`MAX_REQUEST_LINE`] is refused and ends the connection. When the
+/// connection ends, if it had opened a client, an emergency teardown is
+/// signalled.
 async fn serve_connection<R, W>(
     read: R,
     mut write: W,
@@ -2798,7 +2971,8 @@ async fn serve_connection<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(read).lines();
+    let mut reader = BufReader::new(read);
+    let mut partial_line = Vec::new();
     let mut opened_client: Option<OpenedClient> = None;
     let mut opened_queries: Vec<QueryId> = Vec::new();
 
@@ -2806,7 +2980,7 @@ async fn serve_connection<R, W>(
         let line = tokio::select! {
             // A request line already received is read before the end signal.
             biased;
-            line = lines.next_line() => line,
+            line = read_request_line(&mut reader, &mut partial_line) => line,
             by_the_daemon = ended(&mut opened_client) => {
                 if by_the_daemon {
                     // In a drain that ran to its end its sink is flushed and
@@ -2819,7 +2993,7 @@ async fn serve_connection<R, W>(
                 continue;
             }
         };
-        let Ok(Some(line)) = line else {
+        let Some(line) = line_to_answer(line, &mut write).await else {
             break;
         };
         if line.trim().is_empty() {
@@ -4245,6 +4419,134 @@ always_on = true
                 other.map(|session| session.is_some())
             ),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_control_socket_is_owner_only_from_bind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let _listener = bind_owner_only(&path).expect("bind");
+        let mode = std::fs::metadata(&path)
+            .expect("socket metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binding_the_control_socket_leaves_only_the_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("c.sock");
+        let names = || -> Vec<_> {
+            std::fs::read_dir(dir.path())
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect()
+        };
+        // What an unclean exit between bind and link leaves behind.
+        let stale = dir.path().join(".c.sock.bind");
+        std::fs::create_dir(&stale).expect("stale dir");
+        drop(std::os::unix::net::UnixListener::bind(stale.join("s")).expect("stale socket"));
+
+        let listener = bind_owner_only(&path).expect("bind");
+        assert_eq!(names(), ["c.sock"]);
+        let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+        client.expect("connect through the final path");
+        accepted.expect("accept");
+
+        let taken = bind_owner_only(&path).expect_err("the path is taken");
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(names(), ["c.sock"]);
+        UnixStream::connect(&path)
+            .await
+            .expect("the first listener still serves");
+    }
+
+    #[tokio::test]
+    async fn a_request_line_over_the_bound_is_refused_and_ends_the_connection() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = vec![b'a'; MAX_REQUEST_LINE + 1];
+        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&line))
+            .await
+            .expect("the line is read")
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an over-long line is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+        assert!(
+            reply.message().unwrap_or_default().contains("1048576"),
+            "{reply:?}"
+        );
+        let next = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the connection ends");
+        assert!(matches!(next, Ok(None)), "{next:?}");
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_line_under_the_bound_is_read() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let mut sent = vec![b' '; MAX_REQUEST_LINE - 1];
+        sent.push(b'\n');
+        sent.extend_from_slice(
+            br#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL "}]}"#,
+        );
+        sent.push(b'\n');
+        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&sent))
+            .await
+            .expect("both lines are read")
+            .expect("write requests");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the line after a long blank one is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+        assert!(
+            reply
+                .message()
+                .unwrap_or_default()
+                .contains("invalid symbol `AAPL `"),
+            "{reply:?}"
+        );
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_request_line_read_in_two_goes_is_bounded_whole() {
+        let (mut peer, server) = tokio::io::duplex(MAX_REQUEST_LINE * 2);
+        let mut reader = BufReader::new(server);
+        let mut partial = Vec::new();
+        peer.write_all(&vec![b'a'; MAX_REQUEST_LINE])
+            .await
+            .expect("write the first part");
+        let cut = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_request_line(&mut reader, &mut partial),
+        )
+        .await;
+        assert!(cut.is_err(), "the line has not ended");
+        assert_eq!(partial.len(), MAX_REQUEST_LINE);
+        peer.write_all(b"a\n").await.expect("write the rest");
+        let line = read_request_line(&mut reader, &mut partial)
+            .await
+            .expect("read");
+        assert!(matches!(line, RequestLine::TooLong));
     }
 
     /// A `capabilities` symbol with outer whitespace fails the request's

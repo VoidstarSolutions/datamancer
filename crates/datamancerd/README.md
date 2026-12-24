@@ -10,7 +10,7 @@ Embedders who want zero hops should keep using the library in-process. Reach for
 sessions (and their recording) and read a single multiplexed stream each.
 
 > **Security:** the control surface is same-host only, guarded by OS access
-> control — a Unix-domain socket with a same-uid peer-cred gate on Unix, or an
+> control — an owner-only (`0600`) Unix-domain socket on Unix, or an
 > **owner-only-DACL named pipe** on Windows (only the daemon's own user can
 > open it). There is no network transport. This is **not** a network-safe
 > surface; run it same-host, single-operator. See
@@ -483,10 +483,20 @@ platform-native, same-host endpoint. The transport differs; the protocol does
 not.
 
 - **Unix — Unix-domain socket.** Bound at `admin_socket` (default
-  `$XDG_RUNTIME_DIR/datamancer/control.sock`). The socket is world-openable, so
-  the privileged ops (credential ops, `configure-provider`/`remove-provider`,
-  `set-mode`, `check-credentials`, `provider-status`, `shutdown`) are gated per-request on the connection's kernel-reported peer uid
-  (`SO_PEERCRED`) matching the daemon's own effective uid.
+  `$XDG_RUNTIME_DIR/datamancer/control.sock`). **Who can use it:** the socket is
+  owner-only (`0600`) from bind. The directory it sits in is the operator's to
+  keep: the daemon creates it if it is missing and leaves its permissions as
+  they are. It binds inside a private `.<name>.bind` directory there and links
+  the socket into place, so `admin_socket` must be at least 8 bytes under the
+  platform's socket path limit; validation refuses one that is not. As a second check, the privileged ops (credential ops,
+  `configure-provider`/`remove-provider`, `set-mode`, `check-credentials`,
+  `provider-status`, `shutdown`) are also gated per-request on the connection's
+  kernel-reported peer uid (`SO_PEERCRED`) matching the daemon's own effective
+  uid.
+
+  `close-client`, `cancel-query` and `list-queries` are not gated: every peer
+  that can connect is the owner, and a uid gate cannot tell one of the owner's
+  connections from another.
 
 - **Windows — owner-only-DACL named pipe.** Bound at `admin_socket` (default
   `\\.\pipe\datamancer\<user>\control`). Access control is the **pipe object's
@@ -531,7 +541,9 @@ not.
 
 ## Control protocol (newline-JSON)
 
-One JSON object per line; one reply line per request.
+One JSON object per line; one reply line per request. A request line longer
+than 1048576 bytes (its newline aside; a `\r` before it counts) is answered
+`bad_request` and ends the connection.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
@@ -1239,7 +1251,7 @@ UI's `PUT` checks). Only a restart picks up a hand edit safely.
   -> {"ok":true}
 ```
 
-- **Gating.** `get-config` is ungated — any local connection can read it,
+- **Gating.** `get-config` is ungated — any connection can read it,
   same posture as `snapshot`/`list-clients`. Credentials never live in the
   config; the one secret-shaped field, `[ws].auth_token`, is redacted
   (replaced with a fixed placeholder) in every `get-config` reply, so

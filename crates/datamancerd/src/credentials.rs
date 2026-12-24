@@ -25,8 +25,9 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    /// The peer of a Unix control connection, where the socket is
-    /// world-openable: the owner only when its uid is the daemon's own.
+    /// The peer of a Unix control connection: the owner only when its uid is
+    /// the daemon's own. A second check behind the owner-only socket (see
+    /// "Control transport" in the crate README).
     /// Unreadable peer credentials are not the owner, never defaulted.
     #[cfg(unix)]
     pub(crate) fn of_uid(peer_uid: Option<u32>, own_euid: u32) -> Self {

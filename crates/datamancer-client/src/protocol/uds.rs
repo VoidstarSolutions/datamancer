@@ -6,8 +6,9 @@
 //! error codes** (the [`codes`](crate::codes) table) — an operator-facing
 //! contract guarded by regression tests.
 //!
-//! Access control is filesystem permissions on the socket path only. This is
-//! **not** a network-safe surface.
+//! The socket is owner-only (0600) and its directory is the operator's to
+//! keep: see "Control transport" in `datamancerd`'s README. This is **not** a
+//! network-safe surface.
 
 use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
