@@ -70,7 +70,15 @@ codes! {
     EventsAlreadyTaken => "events_already_taken",
     /// A storage-layer error.
     Storage => "storage",
-    /// A library configuration error at session construction.
+    /// One of several faults, told apart by the request that was refused:
+    ///
+    /// - a library configuration error at session construction (two
+    ///   providers registered under one id);
+    /// - on `set-mode`, a mode file the daemon could not write;
+    /// - on the daemon web UI's `/api/config` only, which a
+    ///   [`Client`](crate::Client) does not receive: a config the daemon will
+    ///   not accept (`422`), or a failure of the daemon's own, such as a
+    ///   config file it could not read, parse or write (`500`).
     Config => "config",
     /// A provider or I/O fault, or a refusal by a provider that cannot tell
     /// the two apart. A refusal known to be for good is

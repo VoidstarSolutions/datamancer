@@ -1004,8 +1004,8 @@ predates it.
 another uid). The daemon first writes the choice to `mode.toml` in its data
 directory (`~/Library/Application Support/datamancer/mode.toml` on macOS,
 `$XDG_DATA_HOME/datamancer/mode.toml` on Linux), atomically, then applies it,
-and answers the switch as it now stands. A write that fails answers
-`internal` and changes nothing. `DATAMANCER_MODE_FILE`, when set and not
+and answers the switch as it now stands. A mode file that cannot be written
+answers `config` and changes nothing. `DATAMANCER_MODE_FILE`, when set and not
 empty, names the file instead. The daemon reads the file once at start: no
 file means paper (`from: default`); a file it cannot read, or anything at the
 path that is not a regular file of at most 4 KiB (a link whose target has
@@ -1063,7 +1063,7 @@ since Alpaca takes one market-data socket per key.
 | `outcome` | `code` | When |
 |---|---|---|
 | `accepted` | — | The provider accepted the key for `mode`. |
-| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, with any of its characters written as a JSON escape, or split by a control or default-ignorable character. |
+| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, in the reply read with its JSON escapes decoded, or split by a control or default-ignorable character. |
 | `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
 | `unreachable` | `provider_unreachable` | A network or TLS failure, a 429, a 5xx or another status. |
 | `unreachable` | `deadline` | No answer within 10 seconds. |
@@ -1216,6 +1216,9 @@ Nothing credential-shaped lives in the config file.
   `ALPACA_{PAPER,LIVE}_API_*` pair and logs a deprecation warning (naming the
   provider, never values). Provision via `set-credentials`; the fallback will
   be removed once the broker is proven.
+- **An unreadable entry counts as present.** When the store fails to read a
+  provider's entry at startup, the daemon logs a warning, the provider starts
+  unprovisioned, and the deprecated pair is not read in its place.
 - **No credentials at start.** With an empty store and no env pair, the
   provider starts **parked**: it emits no connectivity control, REST-backed
   ops (`instruments`, historical fetch) fail provider-unavailable, and live

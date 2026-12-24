@@ -149,7 +149,8 @@ impl CredentialHub {
     /// from the store (`Some` when stored, else `None`). Returns the hub, the
     /// per-provider [`CredentialsSource`] map for `build_runtime`, and the ids
     /// the store held an entry for, whether or not that entry seeded its
-    /// watch.
+    /// watch. An entry the store could not read counts as held: it may be
+    /// there.
     ///
     /// Store reads here are blocking; this runs at boot (and in tests),
     /// before the async control surface exists.
@@ -186,7 +187,14 @@ impl CredentialHub {
                     })
                     .and_then(|creds| sendable_at_boot(id, "the store", creds)),
                 Err(e) => {
-                    tracing::warn!(provider = %id, error = %e, "credential store read failed at bootstrap; provider starts unprovisioned");
+                    in_store.insert(id.clone());
+                    tracing::warn!(
+                        provider = %id,
+                        error = %e,
+                        "credential store read failed at bootstrap; provider starts \
+                         unprovisioned and the deprecated environment pair is not read in \
+                         its place"
+                    );
                     None
                 }
             };
@@ -220,8 +228,9 @@ impl CredentialHub {
     /// before a provider is enabled — then apply the deprecated env-var
     /// fallback only to providers with a config section (`env_fallback`):
     /// stored credentials win, even a key no check would send, which is left
-    /// out; else the provider's env-var pair (deprecated — warns); else `None`
-    /// (the provider parks until `set-credentials`).
+    /// out, and even an entry that cannot be read; else the provider's
+    /// env-var pair (deprecated — warns); else `None` (the provider parks
+    /// until `set-credentials`).
     ///
     /// # Errors
     ///
@@ -238,8 +247,8 @@ impl CredentialHub {
     }
 
     /// The deprecated env-var fallback, for each provider in `env_fallback`
-    /// whose entry the store did not hold (`in_store`): the pair `env` reads
-    /// for its account type, if a check would send it.
+    /// whose entry the store neither held nor failed to read (`in_store`):
+    /// the pair `env` reads for its account type, if a check would send it.
     fn fall_back_to_env(
         &self,
         in_store: &HashSet<ProviderId>,
@@ -633,11 +642,12 @@ mod tests {
         );
     }
 
-    /// ADVERSARIAL: a stored entry of a shape alpaca cannot use (Gateway)
-    /// leaves the provider unprovisioned; the README promises "The bootstrap
-    /// log states clearly which providers started unprovisioned".
-    #[test]
-    fn a_stored_entry_of_another_shape_is_logged_as_unprovisioned() {
+    /// A subscriber for [`with_captured`](datamancer::test_support::with_captured)
+    /// and a reader of what it was given.
+    fn log_capture() -> (
+        impl tracing::Subscriber + Send + Sync + 'static,
+        impl Fn() -> String,
+    ) {
         #[derive(Clone, Default)]
         struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Buf {
@@ -650,11 +660,60 @@ mod tests {
             }
         }
         let buf = Buf::default();
-        let w = buf.clone();
+        let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || w.clone())
+            .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
+        let logged = move || String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (subscriber, logged)
+    }
+
+    /// An entry the store cannot read may be there: the deprecated env pair
+    /// does not stand in for it.
+    #[test]
+    fn an_unreadable_store_entry_lets_no_env_pair_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.json"), "not json").unwrap();
+        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
+            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
+        ));
+        let (subscriber, logged) = log_capture();
+        let hub = datamancer::test_support::with_captured(subscriber, || {
+            let (hub, _sources, in_store) =
+                CredentialHub::from_store(store, &[alpaca::PROVIDER_ID]);
+            hub.fall_back_to_env(
+                &in_store,
+                &[(alpaca::PROVIDER_ID, AccountType::Paper)],
+                |_| {
+                    Some(AlpacaCredentials {
+                        key_id: "ENVKEY".to_string(),
+                        secret: Secret::new("envsecret".to_string()),
+                    })
+                },
+            );
+            hub
+        });
+        assert_eq!(hub.held(&alpaca::PROVIDER_ID), None);
+        let logs = logged();
+        let failed: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("credential store read failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "{logs}");
+        assert!(failed[0].contains("WARN"), "{logs}");
+        assert!(
+            !logs.contains("environment variables (deprecated)"),
+            "{logs}"
+        );
+    }
+
+    /// ADVERSARIAL: a stored entry of a shape alpaca cannot use (Gateway)
+    /// leaves the provider unprovisioned; the README promises "The bootstrap
+    /// log states clearly which providers started unprovisioned".
+    #[test]
+    fn a_stored_entry_of_another_shape_is_logged_as_unprovisioned() {
+        let (subscriber, logged) = log_capture();
         let dir = tempfile::tempdir().unwrap();
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
@@ -680,7 +739,7 @@ mod tests {
             hub
         });
         assert!(hub.held(&alpaca::PROVIDER_ID).is_none());
-        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let logs = logged();
         assert!(
             logs.contains("unprovisioned") || logs.contains("no credentials at start"),
             "boot left alpaca unprovisioned without saying so; log was: {logs:?}"

@@ -52,6 +52,7 @@ use tokio::task::JoinHandle;
 
 use datamancer::CredentialsSource;
 use datamancer::providers::SettingsSource;
+use datamancer::providers::runtime::wall_clock_ts;
 
 use crate::config::ProviderConfig;
 use crate::error::DaemonError;
@@ -147,14 +148,6 @@ fn trade(instrument: Instrument, source_ts: Timestamp, price: f64) -> ProviderDa
 /// trades of an instrument that names this provider.
 fn serves(instrument: &Instrument, kind: EventKind) -> bool {
     instrument.provider() == &PROVIDER_ID && kind == EventKind::Trade
-}
-
-fn wall_clock() -> Timestamp {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-    Timestamp(nanos)
 }
 
 #[async_trait]
@@ -400,7 +393,7 @@ async fn emit(
         if sink
             .send(ProviderEvent::Data(trade(
                 instrument.clone(),
-                wall_clock(),
+                wall_clock_ts(),
                 price,
             )))
             .await

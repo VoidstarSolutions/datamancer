@@ -9,7 +9,7 @@ use std::sync::Once;
 
 use datamancer_provider::ProviderCredentials;
 
-use crate::{CredentialBackend, CredentialError};
+use crate::{CredentialBackend, CredentialError, ParseKind, parse_error};
 
 const SERVICE: &str = "datamancer";
 
@@ -93,14 +93,13 @@ impl CredentialBackend for KeychainBackend {
 
     fn get(&self, provider: &str) -> Result<Option<ProviderCredentials>, CredentialError> {
         match Self::entry(provider)?.get_password() {
-            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(CredentialError::Backend(e.to_string())),
+            Ok(json) => Ok(Some(serde_json::from_str(&json).map_err(parse_error)?)),
+            Err(e) => read_error(e).map_or(Ok(None), Err),
         }
     }
 
     fn set(&self, provider: &str, creds: &ProviderCredentials) -> Result<(), CredentialError> {
-        let json = serde_json::to_string(creds)?;
+        let json = crate::encode(creds);
         Self::entry(provider)?
             .set_password(&json)
             .map_err(|e| CredentialError::Backend(e.to_string()))
@@ -114,9 +113,33 @@ impl CredentialBackend for KeychainBackend {
     }
 }
 
+/// What a failed read of an entry is: `None` when there is no entry.
+fn read_error(error: keyring::Error) -> Option<CredentialError> {
+    match error {
+        keyring::Error::NoEntry => None,
+        // The stored payload's fault, not the keychain's. The bytes it
+        // carries are the secret: drop them.
+        keyring::Error::BadEncoding(_) => Some(CredentialError::Parse {
+            kind: ParseKind::Syntax,
+            position: None,
+        }),
+        e => Some(CredentialError::Backend(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::KeychainBackend;
+    use super::{KeychainBackend, read_error};
+
+    #[test]
+    fn an_entry_that_is_not_text_is_a_parse_error_without_its_bytes() {
+        let error = read_error(keyring::Error::BadEncoding(vec![0xff, 0xfe])).expect("an error");
+        assert_eq!(error.to_string(), "credential encoding: syntax error");
+        assert_eq!(
+            format!("{error:?}"),
+            "Parse { kind: Syntax, position: None }"
+        );
+    }
 
     /// Real OS keychain — mutates the developer's keyring under the
     /// "datamancer" service (test-prefixed provider ids only) and may prompt.

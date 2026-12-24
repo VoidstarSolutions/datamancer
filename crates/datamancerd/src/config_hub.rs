@@ -501,7 +501,7 @@ fn task_failed(e: &tokio::task::JoinError) -> crate::error::DaemonError {
 }
 
 /// Why `set-mode` kept nothing: the fault and the mode file, and never
-/// more, which its `internal` refusal names.
+/// more, which its refusal names.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ModeNotKept {
     fault: NotKept,
@@ -519,14 +519,15 @@ pub(crate) enum NotKept {
 }
 
 impl ModeNotKept {
-    /// The `internal` refusal the socket answers.
+    /// The refusal the socket answers: `config` for a file that could not be
+    /// written, `internal` for the daemon's own fault.
     pub(crate) fn into_reply(self) -> Reply {
-        let fault = match self.fault {
-            NotKept::Io(kind) => kind.to_string(),
-            NotKept::TaskFailed => "the write task failed".to_owned(),
+        let (code, fault) = match self.fault {
+            NotKept::Io(kind) => (Code::Config, kind.to_string()),
+            NotKept::TaskFailed => (Code::Internal, "the write task failed".to_owned()),
         };
         refuse(
-            Code::Internal,
+            code,
             format!("mode persist failed: {fault} ({})", self.file),
         )
     }
@@ -599,7 +600,7 @@ pub(crate) mod tests {
                 .expect_err("refused")
                 .into_reply();
 
-            assert_eq!(reply.code(), Some(Code::Internal));
+            assert_eq!(reply.code(), Some(Code::Config));
             assert!(
                 reply.message().unwrap_or_default().contains("mode"),
                 "{reply:?}"
