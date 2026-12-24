@@ -1,17 +1,18 @@
 //! The board: rows keyed by instrument.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use datamancer_core::{
-    BarInterval, ControlKind, Instrument, InstrumentEntry, MarketEvent, ProviderHealth,
-    SubscriptionRef, Timestamp,
+    BarInterval, ControlKind, Instrument, InstrumentEntry, InstrumentMetadata, MarketEvent,
+    ProviderHealth, SubscriptionRef, Timestamp,
 };
 
 use crate::compute::HistoryClose;
 use crate::delta::{BoardDelta, Dirty};
 use crate::row::{DataKind, DayValue, PriorClose, QuoteValue, Row, Stamped, TradeValue};
 use crate::state::{KindSlot, RowState};
+use crate::view::SymbolChange;
 
 /// Rows of latest values, one per added instrument, in insertion order, the
 /// age limit past which a `Live` row is stale, and beside the rows each
@@ -92,8 +93,72 @@ impl Board {
         true
     }
 
+    /// Makes the rows those of the `next` instruments, such as a
+    /// [`View::instruments`](crate::View::instruments), and returns the
+    /// [`SymbolChange`] to apply to the stream. This is the call for a view
+    /// switch.
+    ///
+    /// A row whose instrument is in `next` is kept as it is: its place, its
+    /// state, its values and the asset class of the entry it was added with.
+    /// Every other row is removed, as by [`Board::remove`], and a row is
+    /// added, as by [`Board::add`], for each instrument not yet on the board,
+    /// after the rows that stay and in `next` order. An instrument listed
+    /// twice counts once. An added row's prior close starts as
+    /// [`Board::add`] gives it, unavailable already where its asset class
+    /// rules one out.
+    ///
+    /// `lookup` is called once for each row added, in that order, and never
+    /// for a row that is kept.
+    ///
+    /// Subscribe [`SymbolChange::subscribe`], unsubscribe
+    /// [`SymbolChange::unsubscribe`], and leave the subscriptions of the rows
+    /// that stay alone. The rows are already added on return, so subscribing
+    /// afterwards keeps [`Board::add`]'s order. Do not switch views by
+    /// removing rows and adding them again: [`Board::remove`] then
+    /// [`Board::add`] of the same instrument needs a fresh subscribe, without
+    /// which the row reads [`RowState::AwaitingData`] until the stream next
+    /// tells a state.
+    ///
+    /// Costs O(n * m) for `n` rows and `m` removed.
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - every instrument to have on the board afterwards.
+    /// * `lookup` - the catalog metadata of an instrument, or
+    ///   [`InstrumentMetadata::default`] when the host has none.
+    #[must_use = "the stream still has to be told of the change"]
+    pub fn watch(
+        &mut self,
+        next: &[Instrument],
+        mut lookup: impl FnMut(&Instrument) -> InstrumentMetadata,
+    ) -> SymbolChange {
+        let wanted: HashSet<&Instrument> = next.iter().collect();
+        let unsubscribe: Vec<Instrument> = self
+            .rows()
+            .map(|row| &row.instrument)
+            .filter(|instrument| !wanted.contains(instrument))
+            .cloned()
+            .collect();
+        for instrument in &unsubscribe {
+            self.remove(instrument);
+        }
+        let mut subscribe = Vec::new();
+        for instrument in next {
+            if !self.index.contains_key(instrument) {
+                let metadata = lookup(instrument);
+                self.add(&InstrumentEntry::new(instrument.clone(), metadata));
+                subscribe.push(instrument.clone());
+            }
+        }
+        SymbolChange {
+            subscribe,
+            unsubscribe,
+        }
+    }
+
     /// Removes the row for `instrument`, keeping the order of the others.
-    /// Costs O(n) in the row count.
+    /// Costs O(n) in the row count. To switch to another set of instruments
+    /// use [`Board::watch`], which keeps the rows that stay.
     ///
     /// Returns whether the board changed: `false` if there was no such row.
     ///

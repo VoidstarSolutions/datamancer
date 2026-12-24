@@ -2,11 +2,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{day_bar, equity, gap, quote, stream, trade, up};
+use common::{crypto, day_bar, equity, gap, quote, stream, trade, up};
 use datamancer_board::{Board, DataKind, HistoryClose, Row, RowState};
 use datamancer_core::{
-    Adjustment, EventKind, Instrument, InstrumentEntry, MarketDataState, Price, SubscriptionState,
-    Timestamp,
+    Adjustment, AssetClass, EventKind, Instrument, InstrumentEntry, InstrumentMetadata,
+    MarketDataState, Price, SubscriptionState, Timestamp,
 };
 
 fn inst(sym: &'static str) -> InstrumentEntry {
@@ -23,6 +23,11 @@ fn clean(entry: &InstrumentEntry) -> Board {
     b.add(entry);
     let _ = b.take_delta(Timestamp(0));
     b
+}
+
+/// A catalog that knows no instrument's metadata.
+fn bare(_: &Instrument) -> InstrumentMetadata {
+    InstrumentMetadata::default()
 }
 
 fn last_px(r: &Row) -> Price {
@@ -315,4 +320,121 @@ fn an_identical_prior_close_does_not_mark_the_row() {
     let _ = b.take_delta(Timestamp(0));
     assert!(!b.set_prior_close(&a.instrument, "iex", Some(history_close())));
     assert!(b.take_delta(Timestamp(0)).is_empty());
+}
+
+#[test]
+fn watch_keeps_the_live_state_and_values_of_a_row_that_stays() {
+    let (a, bb) = (inst("A"), inst("B"));
+    let mut b = board();
+    b.add(&a);
+    b.apply(&stream(
+        &a.instrument,
+        EventKind::Trade,
+        up(MarketDataState::Realtime),
+    ));
+    b.apply(&trade(&a.instrument, 1, 7));
+    let _ = b.take_delta(Timestamp(1));
+    let before = b.row(&a.instrument).unwrap().clone();
+
+    let next = [bb.instrument.clone(), a.instrument.clone()];
+    let change = b.watch(&next, bare);
+
+    assert_eq!(change.subscribe, vec![bb.instrument.clone()]);
+    assert!(change.unsubscribe.is_empty());
+    assert_eq!(b.row(&a.instrument), Some(&before));
+    assert_eq!(before.state(), RowState::Live { stale: false });
+    let d = b.take_delta(Timestamp(1));
+    assert_eq!(d.changed.len(), 1);
+    assert_eq!(*d.changed[0].instrument(), bb.instrument);
+    assert!(d.removed.is_empty());
+}
+
+#[test]
+fn watch_adds_and_removes_rows_and_returns_that_change() {
+    let (a, bb, c, d) = (inst("A"), inst("B"), inst("C"), inst("D"));
+    let mut b = board();
+    b.add(&a);
+    b.add(&bb);
+    b.add(&c);
+    let _ = b.take_delta(Timestamp(0));
+
+    let next = [
+        d.instrument.clone(),
+        bb.instrument.clone(),
+        d.instrument.clone(),
+    ];
+    let change = b.watch(&next, bare);
+
+    assert_eq!(change.subscribe, vec![d.instrument.clone()]);
+    assert_eq!(
+        change.unsubscribe,
+        vec![a.instrument.clone(), c.instrument.clone()]
+    );
+    let rows: Vec<&Instrument> = b.rows().map(Row::instrument).collect();
+    assert_eq!(rows, [&bb.instrument, &d.instrument]);
+    let delta = b.take_delta(Timestamp(0));
+    assert_eq!(delta.changed.len(), 1);
+    assert_eq!(*delta.changed[0].instrument(), d.instrument);
+    assert_eq!(delta.removed, vec![a.instrument, c.instrument]);
+}
+
+#[test]
+fn watching_the_rows_already_held_changes_nothing() {
+    let a = inst("A");
+    let mut b = clean(&a);
+
+    let change = b.watch(std::slice::from_ref(&a.instrument), bare);
+
+    assert!(change.subscribe.is_empty());
+    assert!(change.unsubscribe.is_empty());
+    assert!(b.take_delta(Timestamp(0)).is_empty());
+}
+
+#[test]
+fn watch_never_looks_up_a_row_that_is_kept() {
+    let (a, bb, c) = (inst("A"), inst("B"), inst("C"));
+    let mut b = board();
+    b.add(&a);
+    b.add(&bb);
+    let mut asked = Vec::new();
+
+    let next = [
+        c.instrument.clone(),
+        bb.instrument.clone(),
+        a.instrument.clone(),
+        c.instrument.clone(),
+    ];
+    let _ = b.watch(&next, |i| {
+        asked.push(i.clone());
+        bare(i)
+    });
+
+    assert_eq!(asked, [c.instrument]);
+}
+
+#[test]
+fn watch_gives_an_added_row_the_asset_class_of_its_lookup() {
+    let a = inst("A");
+    let mut b = board();
+    let btc = crypto("alpaca", "BTC/USD");
+
+    let _ = b.watch(&[a.instrument.clone(), btc.instrument.clone()], |i| {
+        if *i == btc.instrument {
+            btc.metadata.clone()
+        } else {
+            a.metadata.clone()
+        }
+    });
+
+    let classes: Vec<_> = b
+        .rows()
+        .map(|row| (row.instrument().clone(), row.asset_class()))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            (a.instrument.clone(), Some(AssetClass::Equity)),
+            (btc.instrument.clone(), Some(AssetClass::Crypto)),
+        ]
+    );
 }
