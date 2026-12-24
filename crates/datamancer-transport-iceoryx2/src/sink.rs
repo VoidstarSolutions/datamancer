@@ -459,7 +459,7 @@ mod tests {
     ) -> (Iceoryx2DataSink, DataSubscriber) {
         let prefix = ServicePrefix::new(test)
             .expect("prefix")
-            .boot_scoped(0, std::process::id())
+            .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
             .expect("fits");
         let sink = Iceoryx2DataSink::new(node, DataServiceName::new(&prefix, 1)).expect("sink");
         let subscriber = DataSubscriber::open(node, sink.data_service_name()).expect("open");
@@ -544,7 +544,7 @@ mod tests {
             .expect("node");
         let prefix = ServicePrefix::new("sink-refuse-test")
             .expect("prefix")
-            .boot_scoped(0, std::process::id())
+            .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
             .expect("fits");
         let sink = Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 1)).expect("sink");
         for seq in 0..3 {
@@ -586,7 +586,7 @@ mod tests {
             .expect("node");
         let prefix = ServicePrefix::new("sink-attach-test")
             .expect("prefix")
-            .boot_scoped(0, std::process::id())
+            .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
             .expect("fits");
         let sink = Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 1)).expect("sink");
         let attached = Mutex::new(None);

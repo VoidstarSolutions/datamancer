@@ -35,7 +35,7 @@ const PREFIX: &str = "transport-runtime-test";
 fn name(client: u64) -> DataServiceName {
     let prefix = ServicePrefix::new(PREFIX)
         .expect("valid prefix")
-        .boot_scoped(0, std::process::id())
+        .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
         .expect("fits");
     DataServiceName::new(&prefix, client)
 }

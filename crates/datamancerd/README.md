@@ -283,7 +283,7 @@ name: a consumer opens it verbatim and derives the announcement name from it.
 `[server].service_prefix` scopes every per-client service, so two daemons
 with different prefixes never share a service name; the prefix must form a
 valid iceoryx2 service name or the daemon refuses to boot. `{boot_id}` is
-`{unix_secs}-{pid}` of the daemon process, so a daemon never re-creates a
+`{unix_nanos}-{pid}` of the daemon process, so a daemon never re-creates a
 crashed predecessor's names either, even with the same config (see
 "Recovering from a crashed predecessor" below). There is strictly **one sink
 per client** (never shared), so per-client resume/gap accounting stays
@@ -555,7 +555,7 @@ than 1048576 bytes (its newline aside; a `\r` before it counts) is answered
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v6/data/0"}
+  -> {"ok":true,"service":"datamancerd/1729600000123456789-4321/v6/data/0"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
@@ -567,7 +567,7 @@ than 1048576 bytes (its newline aside; a `\r` before it counts) is answered
 {"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
 {"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v6/data/0"}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000123456789-4321/v6/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}

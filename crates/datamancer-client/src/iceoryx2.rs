@@ -1938,7 +1938,7 @@ mod tests {
             .unwrap();
         let prefix = ServicePrefix::new(tag)
             .unwrap()
-            .boot_scoped(0, std::process::id())
+            .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
             .unwrap();
         let live =
             Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 1)).unwrap());

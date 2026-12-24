@@ -285,7 +285,7 @@ pub struct ServerConfig {
     pub admin_socket: PathBuf,
     /// Prefix of every per-client iceoryx2 service this daemon creates
     /// (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}` and
-    /// `.../symbols/{id}`, where `{boot_id}` is `{unix_secs}-{pid}` of the
+    /// `.../symbols/{id}`, where `{boot_id}` is `{unix_nanos}-{pid}` of the
     /// daemon process), advertised verbatim in `open-client` / `open-query`
     /// replies. Daemons with different prefixes never share a service, and a
     /// restart never reuses its predecessor's names. Must be non-empty and
@@ -1706,8 +1706,11 @@ account_type = "paper"
             .take_while(|&n| fits(n))
             .last()
             .expect("a prefix fits");
-        let widest = datamancer::transport::ServicePrefix::new(&"a".repeat(longest))
-            .and_then(|prefix| prefix.boot_scoped(u64::MAX, u32::MAX));
+        let widest =
+            datamancer::transport::ServicePrefix::new(&"a".repeat(longest)).and_then(|prefix| {
+                let latest = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(u64::MAX);
+                prefix.boot_scoped(latest, u32::MAX)
+            });
         assert!(widest.is_ok(), "{longest} chars: {widest:?}");
     }
 

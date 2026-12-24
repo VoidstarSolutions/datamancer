@@ -928,15 +928,12 @@ pub struct Server {
 
 /// The prefix every per-client iceoryx2 service name of this daemon process
 /// starts with: the configured `[server].service_prefix` plus a boot id
-/// (`{service_prefix}/{unix_secs}-{pid}`), so names read
+/// (`{service_prefix}/{unix_nanos}-{pid}`), so names read
 /// `{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}`. Why the boot id
 /// exists, and what it buys after a crash, is on [`BootScopedPrefix`].
 #[cfg(not(windows))]
 fn effective_service_prefix(configured: &str) -> Result<BootScopedPrefix> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    boot_scoped(configured, secs, std::process::id())
+    scoped_at(configured, std::time::SystemTime::now(), std::process::id())
 }
 
 /// Check that `configured` is a prefix every boot of the daemon can scope:
@@ -949,7 +946,8 @@ fn effective_service_prefix(configured: &str) -> Result<BootScopedPrefix> {
 /// when it is not a valid prefix or does not fit.
 #[cfg(not(windows))]
 pub(crate) fn check_service_prefix(configured: &str) -> Result<()> {
-    boot_scoped(configured, u64::MAX, u32::MAX).map(drop)
+    let latest = std::time::UNIX_EPOCH + Duration::from_nanos(u64::MAX);
+    scoped_at(configured, latest, u32::MAX).map(drop)
 }
 
 /// Check that `path` is not empty and that both it and the private path
@@ -984,10 +982,15 @@ pub(crate) fn check_admin_socket(path: &Path) -> Result<()> {
         })
 }
 
+/// The prefix of a daemon process `pid` that booted at `booted_at`.
 #[cfg(not(windows))]
-fn boot_scoped(configured: &str, unix_secs: u64, pid: u32) -> Result<BootScopedPrefix> {
+fn scoped_at(
+    configured: &str,
+    booted_at: std::time::SystemTime,
+    pid: u32,
+) -> Result<BootScopedPrefix> {
     ServicePrefix::new(configured)
-        .and_then(|prefix| prefix.boot_scoped(unix_secs, pid))
+        .and_then(|prefix| prefix.boot_scoped(booted_at, pid))
         .map_err(|e| DaemonError::ConfigInvalid(format!("[server].service_prefix: {e}")))
 }
 
@@ -3533,6 +3536,16 @@ mod tests {
         assert!(empty.contains("[server].service_prefix"), "{empty}");
         assert!(empty.contains("empty"), "{empty}");
         assert!(effective_service_prefix(&"p".repeat(300)).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn two_boots_in_one_second_get_different_prefixes() {
+        let boot = |nanos| {
+            let now = std::time::UNIX_EPOCH + Duration::new(1_729_600_000, nanos);
+            scoped_at("datamancerd", now, 4321).expect("valid prefix")
+        };
+        assert_ne!(boot(1_000), boot(2_000));
     }
 
     #[cfg(not(windows))]
