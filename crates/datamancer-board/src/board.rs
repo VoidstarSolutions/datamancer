@@ -8,8 +8,9 @@ use datamancer_core::{
     SubscriptionRef, Timestamp,
 };
 
+use crate::compute::HistoryClose;
 use crate::delta::{BoardDelta, Dirty};
-use crate::row::{DataKind, DayValue, QuoteValue, Row, Stamped, TradeValue};
+use crate::row::{DataKind, DayValue, PriorClose, QuoteValue, Row, Stamped, TradeValue};
 use crate::state::{KindSlot, RowState};
 
 /// Rows of latest values, one per added instrument, in insertion order, the
@@ -55,6 +56,13 @@ impl Board {
     ///
     /// Returns whether the board changed: `false` if the row already exists.
     ///
+    /// Where the asset class alone rules out a prior close, the new row
+    /// already holds [`PriorClose::Unavailable`] with the reason, by the
+    /// policy [`Board::set_prior_close`] documents, and needs no call to it:
+    /// [`ChangeUnavailable::NoAssetClass`] with no asset class,
+    /// [`ChangeUnavailable::NoSessionClose`] for [`AssetClass::Crypto`]. Any
+    /// other row holds [`PriorClose::Unknown`].
+    ///
     /// Add the row before subscribing its instrument. The board takes each
     /// kind's state only from the stream, ignores a state told for an
     /// instrument without a row, and the stream tells a state again only
@@ -69,6 +77,10 @@ impl Board {
     ///
     /// * `entry` - the instrument's catalog entry, or
     ///   [`InstrumentEntry::bare`] when the host has none.
+    ///
+    /// [`AssetClass::Crypto`]: datamancer_core::AssetClass::Crypto
+    /// [`ChangeUnavailable::NoAssetClass`]: crate::ChangeUnavailable::NoAssetClass
+    /// [`ChangeUnavailable::NoSessionClose`]: crate::ChangeUnavailable::NoSessionClose
     pub fn add(&mut self, entry: &InstrumentEntry) -> bool {
         let instrument = &entry.instrument;
         if self.index.contains_key(instrument) {
@@ -247,6 +259,98 @@ impl Board {
         self.change_row_slot(instrument, kind, |slot| slot.refuse(message))
     }
 
+    /// Sets the prior close of `instrument`'s row, replacing any earlier one,
+    /// by the prior-close policy checked against the row's own
+    /// [`Row::asset_class`], which is the catalog's
+    /// [`InstrumentMetadata::asset_class`] as given to [`Board::add`]: a change
+    /// from the prior close may be computed only against a close from the same
+    /// feed as the live prices, for an asset class that has a session close.
+    ///
+    /// The checks run in this order and the first that applies decides: no
+    /// asset class gives [`ChangeUnavailable::NoAssetClass`] and
+    /// [`AssetClass::Crypto`] gives [`ChangeUnavailable::NoSessionClose`]
+    /// (both whatever `history` holds, since no history could help); no
+    /// `history` gives [`ChangeUnavailable::NoHistory`]; a `history` whose
+    /// feed differs from `live_feed` gives
+    /// [`ChangeUnavailable::FeedMismatch`]. Otherwise the row holds
+    /// [`PriorClose::Known`] with the history's close, bar time and
+    /// adjustment.
+    ///
+    /// [`Board::add`] has already applied the asset-class checks to a new row,
+    /// so this call changes nothing on a row they rule out, and is needed only
+    /// for a row of a class with a session close. It is the only way such a
+    /// row's prior close leaves [`PriorClose::Unknown`].
+    ///
+    /// Returns whether the board changed, marking the row for the next delta
+    /// if it did: `false` if there is no such row, and when the prior close it
+    /// now holds equals the one it held. It never changes the row's
+    /// [`RowState`].
+    ///
+    /// # Arguments
+    ///
+    /// * `instrument` - the row to set; an [`Instrument`] not on the board
+    ///   changes nothing.
+    /// * `live_feed` - the name of the feed the row's live prices come from;
+    ///   compared exactly with [`HistoryClose::feed`].
+    /// * `history` - the previous session's close as fetched, or `None` when
+    ///   the fetch returned none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use datamancer_board::{Board, ChangeUnavailable, HistoryClose, PriorClose};
+    /// use datamancer_core::{
+    ///     Adjustment, AssetClass, Instrument, InstrumentEntry, InstrumentMetadata, Price,
+    ///     ProviderId, Timestamp,
+    /// };
+    ///
+    /// let close =
+    ///     |feed: &str| HistoryClose::new(Price::from_units(200), Timestamp(0), Adjustment::Raw, feed);
+    /// let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+    /// let mut board = Board::new(Duration::from_secs(5));
+    /// board.add(&InstrumentEntry::new(
+    ///     aapl.clone(),
+    ///     InstrumentMetadata::default().with_asset_class(AssetClass::Equity),
+    /// ));
+    ///
+    /// assert!(board.set_prior_close(&aapl, "iex", Some(close("iex"))));
+    /// let prior = board.row(&aapl).unwrap().prior_close();
+    /// assert!(matches!(prior, PriorClose::Known { .. }));
+    ///
+    /// assert!(board.set_prior_close(&aapl, "iex", Some(close("sip"))));
+    /// assert_eq!(
+    ///     board.row(&aapl).unwrap().prior_close(),
+    ///     &PriorClose::Unavailable(ChangeUnavailable::FeedMismatch)
+    /// );
+    /// ```
+    ///
+    /// [`InstrumentMetadata::asset_class`]: datamancer_core::InstrumentMetadata::asset_class
+    /// [`AssetClass::Crypto`]: datamancer_core::AssetClass::Crypto
+    /// [`ChangeUnavailable::NoAssetClass`]: crate::ChangeUnavailable::NoAssetClass
+    /// [`ChangeUnavailable::NoSessionClose`]: crate::ChangeUnavailable::NoSessionClose
+    /// [`ChangeUnavailable::NoHistory`]: crate::ChangeUnavailable::NoHistory
+    /// [`ChangeUnavailable::FeedMismatch`]: crate::ChangeUnavailable::FeedMismatch
+    pub fn set_prior_close(
+        &mut self,
+        instrument: &Instrument,
+        live_feed: &str,
+        history: Option<HistoryClose>,
+    ) -> bool {
+        let Some(&i) = self.index.get(instrument) else {
+            return false;
+        };
+        let row = &mut self.rows[i];
+        let prior = PriorClose::resolve(row.asset_class, live_feed, history);
+        let changed = row.prior_close != prior;
+        if changed {
+            row.prior_close = prior;
+            self.dirty.touch(instrument);
+        }
+        changed
+    }
+
     /// Holds `health` as its provider's health, replacing what was held for
     /// that provider.
     ///
@@ -314,7 +418,8 @@ impl Board {
     /// what shows a row going stale with no event for it.
     ///
     /// A row is touched by an applied data event, by a control or a
-    /// [`Board::refuse`] that changes what the row holds for a kind, by
+    /// [`Board::refuse`] that changes what the row holds for a kind, by a
+    /// [`Board::set_prior_close`] that changes its prior close, by
     /// [`Board::add`], and by a look (this one or [`Board::snapshot`]) that
     /// changes its staleness. Rows come in the order first touched, each
     /// once, with their current values. See [`BoardDelta`] for `removed` and

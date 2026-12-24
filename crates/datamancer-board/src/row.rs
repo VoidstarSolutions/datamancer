@@ -1,9 +1,11 @@
 //! Row types.
 
 use datamancer_core::{
-    AssetClass, BarInterval, EventKind, Instrument, InstrumentEntry, Price, Quantity, Timestamp,
+    Adjustment, AssetClass, BarInterval, EventKind, Instrument, InstrumentEntry, Price, Quantity,
+    Timestamp,
 };
 
+use crate::compute::ChangeUnavailable;
 use crate::state::{KindSlots, RowState};
 
 /// The kinds of data a row shows: its last trade ([`Row::last`]), quote
@@ -148,6 +150,51 @@ pub struct DayValue {
     pub volume: Quantity,
 }
 
+/// The previous session's closing price, when known.
+///
+/// A new row's prior close is [`PriorClose::Unavailable`] where its asset
+/// class alone rules one out (see [`Board::add`]), and otherwise
+/// [`PriorClose::Unknown`] until [`Board::set_prior_close`]. That method
+/// checks the prior-close policy against the row's own asset class, so a known
+/// prior close has always passed it. Outside this crate [`PriorClose::Known`]
+/// can be read and matched with `..` but not constructed:
+///
+/// ```compile_fail
+/// use datamancer_board::PriorClose;
+/// use datamancer_core::{Adjustment, Price, Timestamp};
+///
+/// let _ = PriorClose::Known {
+///     close: Price::from_units(1),
+///     bar_ts: Timestamp(0),
+///     adjustment: Adjustment::Raw,
+/// };
+/// ```
+///
+/// [`Board::add`]: crate::Board::add
+/// [`Board::set_prior_close`]: crate::Board::set_prior_close
+///
+/// The set is closed: a new variant is a breaking change, so that a page fails
+/// to compile rather than miss it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriorClose {
+    /// No prior close has been established.
+    Unknown,
+    /// The previous session's close, from [`Board::set_prior_close`].
+    ///
+    /// [`Board::set_prior_close`]: crate::Board::set_prior_close
+    #[non_exhaustive]
+    Known {
+        /// The closing price.
+        close: Price,
+        /// The source timestamp of the bar the close came from.
+        bar_ts: Timestamp,
+        /// How the historical price is adjusted.
+        adjustment: Adjustment,
+    },
+    /// No meaningful prior close exists, for the stated reason.
+    Unavailable(ChangeUnavailable),
+}
+
 /// One instrument's latest values.
 ///
 /// A row is read through its methods and only the board changes it, so what
@@ -159,6 +206,7 @@ pub struct Row {
     pub(crate) last: Option<Stamped<TradeValue>>,
     pub(crate) quote: Option<Stamped<QuoteValue>>,
     pub(crate) day: Option<Stamped<DayValue>>,
+    pub(crate) prior_close: PriorClose,
     pub(crate) state: RowState,
     /// What the stream told each kind.
     pub(crate) kinds: KindSlots,
@@ -172,6 +220,7 @@ impl Row {
             last: None,
             quote: None,
             day: None,
+            prior_close: PriorClose::of_new_row(entry.metadata.asset_class),
             state: RowState::AwaitingData,
             kinds: KindSlots::default(),
         }
@@ -208,6 +257,12 @@ impl Row {
     #[must_use]
     pub fn day(&self) -> Option<&Stamped<DayValue>> {
         self.day.as_ref()
+    }
+
+    /// The previous session's close.
+    #[must_use]
+    pub fn prior_close(&self) -> &PriorClose {
+        &self.prior_close
     }
 
     /// The row's state, folded from what the stream told each kind,
