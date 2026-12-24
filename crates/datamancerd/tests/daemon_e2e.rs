@@ -501,14 +501,14 @@ fn open_query_rejects_an_inverted_range_and_an_unserved_pair() {
     assert_eq!(inverted["ok"], false);
     assert_eq!(inverted["code"], "bad_request");
 
-    // The equity provider serves no crypto, so routing rejects the pair before
-    // any session opens.
-    let crypto = round_trip(
+    // Alpaca has no history of one-second bars, so routing rejects the pair
+    // before any session opens.
+    let unserved = round_trip(
         daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","symbol":"BTC/USD","kind":"bar1d","from":100,"to":200}"#,
+        r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1s","from":100,"to":200}"#,
     );
-    assert_eq!(crypto["ok"], false);
-    assert_eq!(crypto["code"], "unsupported_event_kind");
+    assert_eq!(unserved["ok"], false, "{unserved}");
+    assert_eq!(unserved["code"], "unsupported_event_kind");
 }
 
 /// `spawn_daemon` configures no `[cache]`, so its query policy degrades to none.

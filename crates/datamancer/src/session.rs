@@ -2911,8 +2911,9 @@ impl Controller {
 
     /// Stamp `seq` at the source, tee the (stamped) data event to the tap log
     /// (when configured for live capture), then deliver it. Stamping **before**
-    /// the tee means the tap log records the source `seq` verbatim, so tap-log
-    /// replay reproduces the delivered stream's `seq`. Replayed/backfill data
+    /// the tee means the tap log records the source `seq` verbatim, so a
+    /// tap-log replay reproduces the logged data's `seq`, with a hole and no
+    /// `Gap` wherever data was not logged. Replayed/backfill data
     /// must not come through here — `stream_segments` emits it directly, so only
     /// the live tail lands in the log (backfill data belongs to the cache).
     async fn forward(&mut self, ev: Unnumbered) {

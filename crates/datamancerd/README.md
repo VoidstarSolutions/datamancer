@@ -75,6 +75,7 @@ lockfile:
 
 - macOS: `~/Library/Application Support/datamancer/datamancerd.lock`
 - Linux: `~/.local/share/datamancer/datamancerd.lock` (`$XDG_DATA_HOME` respected)
+- Windows: `%APPDATA%\datamancer\data\datamancerd.lock`
 
 A second launch while one is running fails fast and exits non-zero with, e.g.:
 
@@ -97,11 +98,14 @@ specific file). When omitted, the daemon resolves the platform-native default:
 
 - macOS: `~/Library/Application Support/datamancer/config.toml`
 - Linux: `~/.config/datamancer/config.toml` (`$XDG_CONFIG_HOME` respected)
+- Windows: `%APPDATA%\datamancer\config\config.toml`
 
 On first run at the **default path only**, if no file exists there, the daemon
 creates the parent directory and atomically writes a commented starter config
-(paper Alpaca provider, web UI enabled on `127.0.0.1:8080`, the control socket
-left at its published default). Subsequent runs load the existing file
+(no provider enabled: `[provider.alpaca]` and `[provider.alpaca_crypto]` are
+left commented out; web UI enabled on `127.0.0.1:8080`; the control socket
+left at its published default; on Windows, a `[ws]` block enabled on
+`127.0.0.1:9001`, the only data transport there). Subsequent runs load the existing file
 unchanged. Config-file writes (scaffolding and UI saves) are atomic: the new
 contents land in a sibling `<path>.tmp` file that is fsynced then renamed over
 the target, so a reader never observes a torn file. The config is read
@@ -1338,6 +1342,8 @@ opens it). It reuses the UDS control vocabulary and `codes` table but is a
 genuinely separate, network-reachable, mutating surface from the loopback
 read-only web UI — treat its security posture independently. Gate it behind
 the `ws` cargo feature (off by default) and `[ws] enabled = true` in config.
+The surface needs a build with `--features ws`, which the release archive is
+not (see [Binary artifacts](../../RELEASING.md#binary-artifacts)).
 It is one of two worked client-transport examples alongside the iceoryx2 data
 plane; see `crates/datamancer-transport-ws/README.md` for the wire format.
 

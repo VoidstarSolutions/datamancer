@@ -120,7 +120,8 @@ let mut session = dm
     .session(instrument, kind, scope, PersistenceOptions::cached())
     .await?;
 
-while let Some(event) = session.events().next().await {
+let mut events = session.take_events().await?;
+while let Some(event) = events.next().await {
     // … one multiplexed, per-pair-deterministic stream of MarketEvent
 }
 ```

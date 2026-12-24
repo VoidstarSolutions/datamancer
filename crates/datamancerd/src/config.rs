@@ -308,7 +308,7 @@ pub struct ServerConfig {
     pub max_concurrent_backfills: usize,
     /// Windows only: when `true`, the control pipe accepts a daemon or client
     /// at any integrity level instead of requiring Medium. Ignored off Windows.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_any_integrity: bool,
 }
 
@@ -1372,7 +1372,6 @@ impl Config {
     /// # Errors
     ///
     /// [`DaemonError::ConfigSerialize`] if serialization fails.
-    #[allow(dead_code)]
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
     }
@@ -2757,6 +2756,7 @@ adjustment = "split"
 admin_socket = "/tmp/dmc/admin.sock"
 service_prefix = "dmc"
 shutdown_timeout_secs = 5
+allow_any_integrity = true
 
 [diagnostics]
 publish_interval_ms = 500
@@ -2868,6 +2868,18 @@ always_on = true
             toml::from_str("admin_socket = \"/tmp/x.sock\"\nallow_any_integrity = true")
                 .expect("parse");
         assert!(set.allow_any_integrity);
+    }
+
+    #[test]
+    fn a_false_allow_any_integrity_is_not_written() {
+        let config = Config::parse("[provider]\n").expect("parse");
+        let text = config.to_toml().expect("serialize");
+        assert!(!text.contains("allow_any_integrity"), "{text}");
+
+        let set = Config::parse("[server]\nallow_any_integrity = true\n").expect("parse");
+        let back = Config::parse(&set.to_toml().expect("serialize")).expect("reparse");
+        assert!(back.server.allow_any_integrity);
+        assert_eq!(back, set);
     }
 
     #[test]

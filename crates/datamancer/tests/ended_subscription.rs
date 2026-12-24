@@ -621,9 +621,9 @@ impl datamancer::TapLog for RecordingTap {
 
 /// `LIVE_TURN_LIMIT`: the pair's next session waits for the previous one
 /// "to finish tearing down (its provider unsubscribe, then its tap-log
-/// flush)"; the tap log persists the source `seq` verbatim "so tap-log
-/// replay reproduces the delivered stream's `seq`", and within a
-/// subscription a delivered `seq` never goes below an earlier one's.
+/// flush)"; the tap log stores the source `seq` verbatim, so a replay of it
+/// reproduces the logged data's `seq`, and within a subscription a delivered
+/// `seq` never goes below an earlier one's.
 ///
 /// A provider ends a backfill session's subscription while its history is
 /// in flight, with live prints buffered for the seam. The pair opens afresh

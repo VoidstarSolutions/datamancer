@@ -138,6 +138,7 @@ adjustment = "split"
 admin_socket = "/tmp/dmc/admin.sock"
 service_prefix = "dmc"
 shutdown_timeout_secs = 5
+allow_any_integrity = true
 
 [diagnostics]
 publish_interval_ms = 500

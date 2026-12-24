@@ -1451,10 +1451,8 @@ impl Server {
 
     /// Spawn the control-surface accept task. Unix: bind the UDS control socket
     /// and accept connections (the peer-cred gate admits exactly the daemon's
-    /// own uid). Windows: the named-pipe control transport and its token-SID
-    /// gate are not yet implemented (#29), so this is a no-op placeholder task
-    /// and the daemon runs without a control surface. Returns a uniform
-    /// `JoinHandle<()>` either way so the drain's `accept.abort()` is shared.
+    /// own uid). Returns a `JoinHandle<()>`, as the Windows named-pipe twin
+    /// does, so the drain's `accept.abort()` is shared.
     ///
     /// # Errors
     ///

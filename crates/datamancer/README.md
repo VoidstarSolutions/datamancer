@@ -97,8 +97,8 @@ back `ClientSession`.
 
 Both expose:
 
-- `events()` — the output stream (`Stream<Item = MarketEvent>`). Multi-shot: dropping and
-  re-taking it is the resume primitive, and events missed in between surface as a
+- `take_events().await?` — the output stream (`Stream<Item = MarketEvent>`). Multi-shot:
+  dropping and re-taking it is the resume primitive, and events missed in between surface as a
   `ControlKind::Gap` rather than vanishing.
 - `close()` — explicit shutdown.
 

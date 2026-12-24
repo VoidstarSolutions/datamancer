@@ -25,12 +25,15 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'run-e2e')
     name: live daemon e2e (iceoryx2 + ws)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The untimed build plus every step's cap, so a wedged suite is named by
+    # its own step timeout rather than by a job cancel.
+    timeout-minutes: 75
     env:
       # Live Alpaca paper credentials, which the suites store in the daemon with
       # `set-credentials`; they soft-gate on quiet feeds. These are the exact
-      # env-var names `oxidized_alpaca`'s `AccountType::Paper` path reads (see oxidized-alpaca/src/env.rs), not the generic
-      # `APCA_API_*` names used elsewhere in the Alpaca ecosystem.
+      # env-var names `oxidized_alpaca`'s `AccountType::Paper` path reads (see
+      # oxidized-alpaca/src/env.rs), not the generic `APCA_API_*` names used
+      # elsewhere in the Alpaca ecosystem.
       ALPACA_PAPER_API_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
       ALPACA_PAPER_API_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
     steps:
@@ -53,7 +56,7 @@ jobs:
       # step's budget on compilation.
       - name: build e2e suites
         run: |
-          cargo test -p datamancerd --all-features --test daemon_e2e --test client_transport_e2e --test health_observability_e2e --no-run
+          cargo test -p datamancerd --all-features --test daemon_e2e --test client_transport_e2e --test health_observability_e2e --test ws_e2e --test credential_broker_e2e --no-run
           cargo test -p datamancer --test alpaca_real --no-run
       # `--nocapture` on every suite: a test that wedges during panic unwind
       # (issue #64 — the tokio runtime drop can block joining a still-running
@@ -81,6 +84,19 @@ jobs:
         env:
           RUST_LOG: datamancerd=debug,datamancer=debug
         run: cargo test -p datamancerd --all-features --test health_observability_e2e -- --ignored --nocapture --test-threads=1
+      # The WebSocket surface, live subscriptions among it; one daemon at a
+      # time, since the daemon takes a per-user lock.
+      - name: ws e2e
+        timeout-minutes: 10
+        env:
+          RUST_LOG: datamancerd=debug,datamancer=debug
+        run: cargo test -p datamancerd --all-features --test ws_e2e -- --ignored --nocapture --test-threads=1
+      # Credentials stored in, read from and cleared from a running daemon.
+      - name: credential broker e2e
+        timeout-minutes: 10
+        env:
+          RUST_LOG: datamancerd=debug,datamancer=debug
+        run: cargo test -p datamancerd --all-features --test credential_broker_e2e -- --ignored --nocapture --test-threads=1
       # The provider against real Alpaca: paper keys on the IEX stream, the
       # shared connection, history and snapshots; one at a time, since they
       # share the one paper connection.

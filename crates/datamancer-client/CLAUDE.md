@@ -57,7 +57,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   aliases `AdminError`/`DataError` (both `Iceoryx2ClientError` on unix; the
   pipe/WS errors on Windows) — unix public signatures are type-identical.
 - **The facade adds no protocol semantics.** Every `AppHandle` method maps to
-  an existing control-surface op (`ping`, `open-client`/`connect`,
+  an existing control-surface op (`ping`, `open-client`/`connect` (a Windows
+  client sends no `open-client`: its WS connect opens it),
   `subscribe`, `unsubscribe`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
   `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,
