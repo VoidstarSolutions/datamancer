@@ -7,7 +7,8 @@
 //! [`datamancer_core::Instrument`], which carries its provider; no value is
 //! ever filled from another provider's instrument. Each row's [`RowState`]
 //! folds the state and the gaps the stream tells each of the row's
-//! subscriptions.
+//! subscriptions. Each provider's health, given to [`Board::provider`], is
+//! held beside the rows and changes none of them.
 #![forbid(unsafe_code)]
 
 mod board;
