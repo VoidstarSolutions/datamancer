@@ -527,6 +527,7 @@ enum ServerCommand {
     },
     /// Tear down the client this key names, if that opening of it is still
     /// the one open: one of its initial subscriptions was refused.
+    #[cfg(not(windows))]
     Disconnect(ClientKey),
     /// The pump of the client this key names failed to publish: tear the
     /// client down, if that opening of it is still the one open, and
@@ -1616,6 +1617,7 @@ impl Server {
                 let _ = reply.send(Reply::ok());
                 return std::ops::ControlFlow::Break(written);
             }
+            #[cfg(not(windows))]
             ServerCommand::Disconnect(key) => {
                 self.teardown_if_open(&key);
             }
@@ -3466,9 +3468,10 @@ fn answer_late(cmd: ServerCommand) {
         ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
             let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
         }
-        ServerCommand::Disconnect(_) => {}
         #[cfg(not(windows))]
-        ServerCommand::PumpFailed(_) | ServerCommand::QueryFinished { .. } => {}
+        ServerCommand::Disconnect(_)
+        | ServerCommand::PumpFailed(_)
+        | ServerCommand::QueryFinished { .. } => {}
         // Queries were already aborted up front in `run`'s drain setup; a late
         // `Hangup` from a connection hitting EOF during drain has nothing
         // left to cancel.
