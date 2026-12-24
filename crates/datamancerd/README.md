@@ -296,13 +296,21 @@ With no subscriber attached the service refuses an event and keeps no
 history: the daemon holds the refused event and publishes it again until a
 subscriber takes it or the client closes, while the client's session holds
 what follows and reports any loss there as a `Gap` per subscription. A
-subscriber that attaches later starts at the held event. Samples a
-subscriber leaves unread when it detaches are lost with no `Gap`, and a
-later subscriber of the same service is told nothing of them.
+subscriber that attaches later starts at the held event and misses nothing
+before it. Samples a subscriber leaves unread when it detaches are lost with
+no `Gap`, and a later subscriber of the same service is told nothing of them.
 
 A graceful `close-client` or a connection **EOF** tears the client down,
-flushing its sink and releasing its authoritative refcounts. `close-client`
-answers at once and the client leaves `list-clients`; the flush and close
+flushing its sink and releasing its authoritative refcounts. A publish to a
+client's data service that fails, rather than finds nobody to take it, tears
+the client down too; the daemon ends it itself, but the control connection
+that opened it stays open (it may hold queries), so the consumer learns of
+the end on the data plane only, as `Polled::Closed { .. }`. While that
+connection stays open and opens no other client, a request that names the
+ended client answers `session_closed` (verdict `relink`), and its
+`close-client` answers `ok`; once the name is opened again, or that
+connection closes or opens another client, the name is `unknown_client`.
+`close-client` answers at once and the client leaves `list-clients`; the flush and close
 run on, and until they finish the client still counts toward `max_clients`.
 An `open-client` refused at the cap meanwhile says so: its
 `service_cap_exceeded` message counts the closed clients still holding slots.
@@ -730,11 +738,12 @@ while its subscriber has stopped reading; a stale/finished/unknown id answers
 `unknown_query`. Two things implicitly cancel every query a connection opened:
 **dropping the `datamancer-client` `QueryStream`** (its `Drop` sends
 `cancel-query` — a client-library courtesy, not something the daemon detects:
-the daemon checks for a subscriber only while it waits for the first one, so
-a raw consumer that just drops its subscriber later leaves the query running
-to completion, and one whose process is killed stays registered until
-iceoryx2's dead-node cleanup, so its query can hold its `max_queries` slot
-until `cancel-query` or EOF on the connection that opened it) and
+every publish needs a subscriber to take it, so a raw consumer that just
+drops its subscriber ends the query at the next event, which nobody takes.
+A query whose subscriber stops reading, a killed process included, ends once
+one event has waited 30 s (`STALL_LIMIT`) to be taken, freeing its service and `max_queries`
+slot; its stream then ends with no `SessionClosing`, so a reader that comes
+back reads it as cut short) and
 **dropping the control connection itself** (EOF on the socket — the daemon
 tracks which in-flight queries each control connection opened and aborts them
 on that connection's teardown, the same way `close-client`/EOF tears down an

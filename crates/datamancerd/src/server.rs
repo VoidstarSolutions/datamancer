@@ -49,7 +49,7 @@ use datamancer::ControlKind;
 // one), so it's imported unconditionally. `QueryId` is a plain `u64` alias
 // (not itself cfg-gated) and now also names the platform-agnostic EOF
 // teardown state (`opened_queries` in `serve_connection`,
-// `ServerCommand::CancelQueries`), so it too is imported unconditionally.
+// `ServerCommand::Hangup`), so it too is imported unconditionally.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
 // pump (`spawn_pump`), which is unix-only (WS has its own pump in `ws/conn.rs`).
@@ -185,8 +185,12 @@ struct ClientEntry {
     /// How the connection that opened this client learns that it is gone.
     /// Dropped unsent, the daemon ended the client itself and the
     /// connection closes: the shutdown drain takes it and drops it after
-    /// the entry. Sent, a `close-client` or the connection's own EOF ended
-    /// the client and the connection stays as it is.
+    /// the entry. Sent, the connection stays as it is: a `close-client` or the
+    /// connection's own EOF ended the client. A failed pump's teardown, which
+    /// the daemon ends itself but tells the consumer on the data plane only
+    /// (`Polled::Closed { .. }`), keeps it unsent in [`Server::finished`], so
+    /// the connection and its queries stay and the client's later requests
+    /// hear `session_closed`.
     ended: Option<oneshot::Sender<()>>,
 }
 
@@ -457,6 +461,10 @@ impl Drop for QueryEntry {
 #[cfg(not(windows))]
 const QUERY_ATTACH_GRACE: Duration = Duration::from_secs(5);
 
+/// How long one publish of a query's event may take before the query ends.
+#[cfg(not(windows))]
+const QUERY_STALL_LIMIT: Duration = datamancer_core::STALL_LIMIT;
+
 /// How a query's pump ended.
 #[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,6 +479,8 @@ enum QueryOutcome {
     Failed,
     /// The pump panicked.
     Panicked,
+    /// A publish was not taken within [`QUERY_STALL_LIMIT`].
+    Stalled,
 }
 
 /// One opening of a client: its name and the data service it was opened
@@ -480,6 +490,26 @@ enum QueryOutcome {
 struct ClientKey {
     name: String,
     service: String,
+}
+
+/// What a client's pump needs to have its client torn down.
+#[cfg(not(windows))]
+struct TearDown {
+    key: ClientKey,
+    cmd_tx: mpsc::Sender<ServerCommand>,
+}
+
+#[cfg(not(windows))]
+impl TearDown {
+    fn new(client: &str, service: &str, cmd_tx: &mpsc::Sender<ServerCommand>) -> Self {
+        Self {
+            key: ClientKey {
+                name: client.to_string(),
+                service: service.to_string(),
+            },
+            cmd_tx: cmd_tx.clone(),
+        }
+    }
 }
 
 /// A command handed to the server actor by a control connection.
@@ -500,21 +530,31 @@ enum ServerCommand {
         written: AwaitReplyWritten,
     },
     /// Tear down the client this key names, if that opening of it is still
-    /// the one open: its control connection hit EOF (emergency teardown) or
-    /// one of its initial subscriptions was refused.
+    /// the one open: one of its initial subscriptions was refused.
     Disconnect(ClientKey),
+    /// The pump of the client this key names failed to publish: tear the
+    /// client down, if that opening of it is still the one open, and
+    /// remember it as finished (see [`Server::finished`]).
+    #[cfg(not(windows))]
+    PumpFailed(ClientKey),
     /// A query's pump ended on its own; reap the entry.
     #[cfg(not(windows))]
     QueryFinished {
         query: QueryId,
         outcome: QueryOutcome,
     },
-    /// A control connection hit EOF; cancel every query it opened. Unconditional
+    /// A control connection ended, sent once for every connection whatever
+    /// it did: tear down the client it still had open (if that opening of
+    /// it is still the one open), cancel every query it opened, and forget
+    /// the finished clients no connection waits on any more. Unconditional
     /// (not `#[cfg(not(windows))]`) because `serve_connection` — the shared,
     /// platform-agnostic connection loop — is what sends it; on Windows
     /// `open-query` always fails, so `queries` is always empty there in
     /// practice, but the variant itself must compile on both platforms.
-    CancelQueries { queries: Vec<QueryId> },
+    Hangup {
+        client: Option<ClientKey>,
+        queries: Vec<QueryId>,
+    },
 }
 
 use reply_written::{AwaitReplyWritten, ReplyWrite};
@@ -813,6 +853,15 @@ pub struct Server {
     /// Startup-session anchors, held for the process lifetime.
     anchors: Vec<Session>,
     clients: HashMap<String, ClientEntry>,
+    /// The clients the daemon ended itself (a failed pump), each with its
+    /// [`ClientEntry::ended`], held unsent while the connection that opened
+    /// the client waits on it. A request that names one hears
+    /// `session_closed`, and its `close-client` answers `ok` and sends the
+    /// signal. One is forgotten when the connection that waits on it ends
+    /// ([`ServerCommand::Hangup`], sent however the connection ended), or
+    /// once its name is opened again, so there are never more than
+    /// connections.
+    finished: HashMap<String, oneshot::Sender<()>>,
     /// Clients torn down whose close is still running.
     closing: Vec<ClosingClient>,
     /// The sessions of the WS surface's connections.
@@ -1082,6 +1131,7 @@ impl Server {
             tap_log,
             anchors,
             clients: HashMap::new(),
+            finished: HashMap::new(),
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -1570,12 +1620,20 @@ impl Server {
                 return std::ops::ControlFlow::Break(written);
             }
             ServerCommand::Disconnect(key) => {
-                if self
-                    .clients
-                    .get(&key.name)
-                    .is_some_and(|entry| entry.service == key.service)
-                {
+                self.teardown_if_open(&key);
+            }
+            #[cfg(not(windows))]
+            ServerCommand::PumpFailed(key) => {
+                if self.is_open(&key) {
+                    let ended = self
+                        .clients
+                        .get_mut(&key.name)
+                        .and_then(|entry| entry.ended.take());
                     self.teardown_client(&key.name);
+                    if let Some(ended) = ended {
+                        self.finished.insert(key.name, ended);
+                    }
+                    self.finished.retain(|_, ended| !ended.is_closed());
                 }
             }
             #[cfg(not(windows))]
@@ -1584,10 +1642,16 @@ impl Server {
                     tracing::debug!(query, service = %entry.service, ?outcome, "query finished");
                 }
             }
-            ServerCommand::CancelQueries { queries } => {
+            ServerCommand::Hangup { client, queries } => {
+                if let Some(key) = client {
+                    self.teardown_if_open(&key);
+                }
                 for query in queries {
                     let _ = self.cancel_query(query);
                 }
+                // The connection has dropped every signal it held, so a
+                // finished client it waited on is closed now.
+                self.finished.retain(|_, ended| !ended.is_closed());
             }
         }
         std::ops::ControlFlow::Continue(())
@@ -1629,6 +1693,8 @@ impl Server {
             ActorRequest::CloseClient { client } => {
                 if self.clients.contains_key(&client) {
                     self.teardown_client(&client);
+                    Reply::ok()
+                } else if self.forget_finished(&client) {
                     Reply::ok()
                 } else {
                     unknown_client(&client)
@@ -1727,10 +1793,11 @@ impl Server {
             }
         };
         let (closing, _) = watch::channel(false);
+        let tear_down = TearDown::new(&client, &service, cmd_tx);
         let pump = if subscriptions.is_empty() {
-            spawn_pump(stream, sink.clone(), closing.subscribe())
+            spawn_pump(stream, sink.clone(), closing.subscribe(), tear_down)
         } else {
-            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe())
+            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe(), tear_down)
         };
         let sink = sink as Arc<dyn EventSink>;
         let opened = Arc::new(AtomicBool::new(subscriptions.is_empty()));
@@ -1756,7 +1823,7 @@ impl Server {
         entry.session = Some(session);
 
         self.next_client_id += 1;
-        self.clients.insert(client.clone(), entry);
+        self.insert_client(client.clone(), entry);
         if initial.is_empty() {
             let _ = reply.send(Reply::from_service(service));
             return;
@@ -1997,8 +2064,56 @@ impl Server {
         let entry = self
             .clients
             .get(client)
-            .ok_or_else(|| Box::new(unknown_client(client)))?;
+            .ok_or_else(|| Box::new(self.not_open(client)))?;
         Ok((entry, entry.open_session()?))
+    }
+
+    /// Whether `key` names the opening of its client that is open.
+    fn is_open(&self, key: &ClientKey) -> bool {
+        self.clients
+            .get(&key.name)
+            .is_some_and(|entry| entry.service == key.service)
+    }
+
+    /// Tear down the client `key` names, if that opening of it is still the
+    /// one open.
+    fn teardown_if_open(&mut self, key: &ClientKey) {
+        if self.is_open(key) {
+            self.teardown_client(&key.name);
+        }
+    }
+
+    /// The refusal for a request naming `client`, which is not open:
+    /// `session_closed` if the daemon ended it and its connection still waits
+    /// on it, `unknown_client` otherwise.
+    fn not_open(&self, client: &str) -> Reply {
+        if self
+            .finished
+            .get(client)
+            .is_some_and(|ended| !ended.is_closed())
+        {
+            refuse(
+                Code::SessionClosed,
+                format!("client {client:?} was ended by the daemon"),
+            )
+        } else {
+            unknown_client(client)
+        }
+    }
+
+    /// Put `entry` in as the open `client`, which is no longer finished.
+    #[cfg(not(windows))]
+    fn insert_client(&mut self, client: String, entry: ClientEntry) {
+        self.forget_finished(&client);
+        self.clients.insert(client, entry);
+    }
+
+    /// Forget `client` as finished and tell its connection it is gone, which
+    /// keeps that connection open. Whether a connection still waited on it.
+    fn forget_finished(&mut self, client: &str) -> bool {
+        self.finished
+            .remove(client)
+            .is_some_and(|ended| ended.send(()).is_ok())
     }
 
     /// Remove `client` and flush and close it on a task of its own, which
@@ -2009,8 +2124,9 @@ impl Server {
         if let Some(mut entry) = self.clients.remove(client) {
             tracing::info!(client, service = %entry.service, "tearing down client");
             entry.closing.send_replace(true);
-            // Asked for, so the opening connection stays open: it may hold
-            // queries, or open another client.
+            // Asked for: the opening connection stays open, as it may hold
+            // queries or open another client. A failed pump's signal was
+            // taken first, for `finished`.
             if let Some(ended) = entry.ended.take() {
                 let _ = ended.send(());
             }
@@ -2268,17 +2384,19 @@ pub(crate) fn reject_keys_not_round_tripped(
 /// the sink takes it or the client is `closing`. Meanwhile the pump reads
 /// nothing more, so the client session holds what follows and tells its own
 /// loss there, as a `Gap` per subscription. A publish that fails, rather than
-/// is refused, is a broken transport: the pump logs it and stops.
+/// is refused, is a broken transport: the pump logs it, asks the actor through
+/// `tear_down` to tear its client down, and stops.
 #[cfg(not(windows))]
 fn spawn_pump<S>(
     stream: S,
     sink: Arc<dyn EventSink>,
     closing: watch::Receiver<bool>,
+    tear_down: TearDown,
 ) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    tokio::spawn(pump(stream, sink, closing))
+    tokio::spawn(pump(stream, sink, closing, tear_down))
 }
 
 /// First wait before a client's pump publishes a refused event again.
@@ -2289,39 +2407,79 @@ pub(crate) const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
 #[cfg(any(not(windows), feature = "ws"))]
 pub(crate) const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
 
+/// How [`publish_held`] left one event.
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) enum Held {
+    /// The sink took it.
+    Delivered,
+    /// The client was closing while the sink refused it.
+    Closing,
+    /// The publish failed: the transport is broken.
+    Failed(datamancer::traits::SinkFailure),
+}
+
+/// Publish `ev`, holding a refused event and publishing it again after a wait
+/// that starts at [`REPUBLISH_FIRST_WAIT`] and doubles up to
+/// [`REPUBLISH_MAX_WAIT`], until the sink takes it, the publish fails or the
+/// client is `closing`.
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) async fn publish_held(
+    sink: &dyn EventSink,
+    mut ev: datamancer::MarketEvent,
+    closing: &mut watch::Receiver<bool>,
+) -> Held {
+    let mut wait = REPUBLISH_FIRST_WAIT;
+    loop {
+        match sink.publish(ev).await {
+            datamancer::traits::PublishOutcome::Delivered => return Held::Delivered,
+            datamancer::traits::PublishOutcome::Rejected(refused) => {
+                if wait == REPUBLISH_FIRST_WAIT {
+                    tracing::debug!("sink refused an event; holding it until it is taken");
+                }
+                ev = refused;
+            }
+            datamancer::traits::PublishOutcome::Failed { cause, .. } => return Held::Failed(cause),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            // A sender gone counts as closing: its client is gone.
+            _ = closing.wait_for(|closing| *closing) => {
+                tracing::debug!("client closing with an event refused; stopping pump");
+                return Held::Closing;
+            }
+        }
+        wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
+    }
+}
+
 /// The body of [`spawn_pump`]: publish until the stream ends or a publish
-/// fails, holding a refused event until the sink takes it, then flush. A client `closing`
-/// while an event is refused ends the pump: nobody is left to take it.
+/// fails, holding a refused event until the sink takes it, then flush. A
+/// client `closing` while an event is refused ends the pump: nobody is left to
+/// take it.
 #[cfg(not(windows))]
-async fn pump<S>(mut stream: S, sink: Arc<dyn EventSink>, mut closing: watch::Receiver<bool>)
-where
+async fn pump<S>(
+    mut stream: S,
+    sink: Arc<dyn EventSink>,
+    mut closing: watch::Receiver<bool>,
+    tear_down: TearDown,
+) where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    'events: while let Some(mut ev) = stream.next().await {
-        let mut wait = REPUBLISH_FIRST_WAIT;
-        loop {
-            match sink.publish(ev).await {
-                PublishOutcome::Delivered => break,
-                PublishOutcome::Rejected(refused) => {
-                    if wait == REPUBLISH_FIRST_WAIT {
-                        tracing::debug!("sink refused an event; holding it until it is taken");
-                    }
-                    ev = refused;
+    while let Some(ev) = stream.next().await {
+        match publish_held(sink.as_ref(), ev, &mut closing).await {
+            Held::Delivered => {}
+            Held::Closing => break,
+            Held::Failed(cause) => {
+                tracing::warn!(%cause, "sink failed; stopping pump");
+                if !*closing.borrow() {
+                    // The actor gone, there is no client left to tear down.
+                    let _ = tear_down
+                        .cmd_tx
+                        .send(ServerCommand::PumpFailed(tear_down.key))
+                        .await;
                 }
-                PublishOutcome::Failed { cause, .. } => {
-                    tracing::warn!(%cause, "sink failed; stopping pump");
-                    break 'events;
-                }
+                break;
             }
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                // A sender gone counts as closing: its client is gone.
-                _ = closing.wait_for(|closing| *closing) => {
-                    tracing::debug!("client closing with an event refused; stopping pump");
-                    break 'events;
-                }
-            }
-            wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
         }
     }
     if let Err(e) = sink.flush().await {
@@ -2343,6 +2501,7 @@ fn spawn_pump_after_attach<S>(
     stream: S,
     sink: Arc<Iceoryx2DataSink>,
     mut closing: watch::Receiver<bool>,
+    tear_down: TearDown,
 ) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
@@ -2360,7 +2519,7 @@ where
             // A sender gone counts as closing: its client is gone.
             _ = closing.wait_for(|closing| *closing) => {}
         }
-        pump(stream, sink, closing).await;
+        pump(stream, sink, closing, tear_down).await;
     })
 }
 
@@ -2424,6 +2583,21 @@ fn spawn_reporting(
 }
 
 /// Publish a query's stream into `sink` once a subscriber has attached.
+#[cfg(not(windows))]
+async fn pump_query(
+    stream: datamancer::EventStream,
+    sink: Arc<Iceoryx2DataSink>,
+    query: QueryId,
+) -> QueryOutcome {
+    if !sink.wait_for_subscriber(QUERY_ATTACH_GRACE).await {
+        return QueryOutcome::Expired;
+    }
+    publish_query(stream, sink.as_ref(), query).await
+}
+
+/// The body of [`pump_query`], once a subscriber has attached: publish until
+/// the terminal `SessionClosing`, a publish the sink does not take, or one it
+/// has not taken within [`QUERY_STALL_LIMIT`], then flush.
 ///
 /// # Why this stops at `SessionClosing` rather than reading to `None`
 ///
@@ -2436,21 +2610,22 @@ fn spawn_reporting(
 /// `max_queries` slot. So the pump publishes the terminal control and returns,
 /// dropping the stream, which lets the controller finish.
 #[cfg(not(windows))]
-async fn pump_query(
-    mut stream: datamancer::EventStream,
-    sink: Arc<Iceoryx2DataSink>,
-    query: QueryId,
-) -> QueryOutcome {
-    if !sink.wait_for_subscriber(QUERY_ATTACH_GRACE).await {
-        return QueryOutcome::Expired;
-    }
+async fn publish_query<S>(mut stream: S, sink: &dyn EventSink, query: QueryId) -> QueryOutcome
+where
+    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin,
+{
     let mut outcome = QueryOutcome::Completed;
     while let Some(ev) = stream.next().await {
         let terminal = matches!(
             &ev,
             datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing
         );
-        match sink.publish(ev).await {
+        // Dropping a publish that timed out ends the sink's wait.
+        let Ok(published) = tokio::time::timeout(QUERY_STALL_LIMIT, sink.publish(ev)).await else {
+            outcome = QueryOutcome::Stalled;
+            break;
+        };
+        match published {
             PublishOutcome::Delivered => {}
             PublishOutcome::Rejected(_) => {
                 outcome = QueryOutcome::Rejected;
@@ -3125,26 +3300,23 @@ async fn ended(opened_client: &mut Option<OpenedClient>) -> bool {
     }
 }
 
-/// EOF emergency teardown for one control connection: abort whatever this
-/// connection leaves live — its client's stream and any query it opened — so
-/// a dropped connection (e.g. a crashed backtest) never keeps running unread,
-/// burning provider rate limit in the client case or the query cap in the
-/// query case.
+/// EOF emergency teardown for one control connection, sent however it
+/// ended: abort whatever this connection leaves live — its client's stream
+/// and any query it opened — so a dropped connection (e.g. a crashed
+/// backtest) never keeps running unread, burning provider rate limit in the
+/// client case or the query cap in the query case, and let the actor forget
+/// a finished client this connection was the last to wait on.
 async fn emergency_teardown(
     cmd_tx: &mpsc::Sender<ServerCommand>,
     opened_client: Option<ClientKey>,
     opened_queries: Vec<QueryId>,
 ) {
-    if let Some(key) = opened_client {
-        let _ = cmd_tx.send(ServerCommand::Disconnect(key)).await;
-    }
-    if !opened_queries.is_empty() {
-        let _ = cmd_tx
-            .send(ServerCommand::CancelQueries {
-                queries: opened_queries,
-            })
-            .await;
-    }
+    let _ = cmd_tx
+        .send(ServerCommand::Hangup {
+            client: opened_client,
+            queries: opened_queries,
+        })
+        .await;
 }
 
 /// Spawn the diagnostics ticker: assemble the snapshot on cadence and publish
@@ -3295,11 +3467,11 @@ fn answer_late(cmd: ServerCommand) {
         }
         ServerCommand::Disconnect(_) => {}
         #[cfg(not(windows))]
-        ServerCommand::QueryFinished { .. } => {}
+        ServerCommand::PumpFailed(_) | ServerCommand::QueryFinished { .. } => {}
         // Queries were already aborted up front in `run`'s drain setup; a late
-        // `CancelQueries` from a connection hitting EOF during drain has
-        // nothing left to cancel.
-        ServerCommand::CancelQueries { .. } => {}
+        // `Hangup` from a connection hitting EOF during drain has nothing
+        // left to cancel.
+        ServerCommand::Hangup { .. } => {}
     }
 }
 
@@ -3419,6 +3591,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
+            no_tear_down(),
         );
         tx.send(print(0)).await.expect("queued");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3473,6 +3646,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             closed,
+            no_tear_down(),
         );
         // The acknowledgement is ready well before the consumer attaches.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3524,6 +3698,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             closed,
+            no_tear_down(),
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         closing.send_replace(true);
@@ -3554,6 +3729,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             entry.closing.subscribe(),
+            no_tear_down(),
         );
         let _consumer = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
 
@@ -3584,6 +3760,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             entry.closing.subscribe(),
+            no_tear_down(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
@@ -3620,7 +3797,7 @@ mod tests {
                 })
             }));
             let (_closing, closed) = watch::channel(false);
-            let pump = spawn_pump(events, sink as Arc<dyn EventSink>, closed);
+            let pump = spawn_pump(events, sink as Arc<dyn EventSink>, closed, no_tear_down());
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(
                 !pump.is_finished(),
@@ -3653,12 +3830,22 @@ mod tests {
         }
     }
 
-    /// A sink whose transport has failed: every publish fails, and none is a
-    /// refusal for want of a consumer.
+    /// A sink that fails every publish for `cause`, and none as a refusal
+    /// for want of a consumer.
     #[cfg(not(windows))]
-    #[derive(Default)]
     struct FailingSink {
+        cause: datamancer::traits::SinkFailure,
         publishes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(not(windows))]
+    impl FailingSink {
+        fn new(cause: datamancer::traits::SinkFailure) -> Self {
+            Self {
+                cause,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -3668,13 +3855,267 @@ mod tests {
             self.publishes.fetch_add(1, Ordering::SeqCst);
             datamancer::traits::PublishOutcome::Failed {
                 event: ev,
-                cause: datamancer::traits::SinkFailure::Closed,
+                cause: self.cause.clone(),
             }
         }
 
         async fn flush(&self) -> datamancer::Result<()> {
             Ok(())
         }
+    }
+
+    /// A pump's way to have its client torn down, with nothing listening.
+    #[cfg(not(windows))]
+    fn no_tear_down() -> TearDown {
+        TearDown {
+            key: ClientKey {
+                name: "c".to_string(),
+                service: "s".to_string(),
+            },
+            cmd_tx: mpsc::channel(1).0,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn one_trade() -> datamancer::MarketEvent {
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
+
+        datamancer::MarketEvent::Trade(Trade {
+            instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(1),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })
+    }
+
+    /// Run a pump over one event into a [`FailingSink`] to its end, and
+    /// answer what it asked of the actor.
+    #[cfg(not(windows))]
+    async fn asked_by_a_failing_pump(
+        events: impl futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
+        closing: bool,
+    ) -> Option<ServerCommand> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (_closing, closed) = watch::channel(closing);
+        let tear_down = TearDown {
+            cmd_tx,
+            ..no_tear_down()
+        };
+        spawn_pump(
+            events,
+            Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
+            closed,
+            tear_down,
+        );
+        tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("the pump ends")
+    }
+
+    /// A pump whose sink fails asks the actor to tear its client down.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_failed_pump_tears_its_client_down() {
+        let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
+
+        let asked = asked_by_a_failing_pump(events, false).await;
+
+        let Some(ServerCommand::PumpFailed(key)) = asked else {
+            panic!("the pump asked for no teardown");
+        };
+        assert_eq!(key, no_tear_down().key);
+    }
+
+    /// A pump whose stream ends, or whose client is already closing, asks
+    /// for nothing.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_pump_that_ends_or_is_closing_asks_for_no_teardown() {
+        let ended = asked_by_a_failing_pump(futures::stream::empty(), false).await;
+        assert!(ended.is_none(), "a stream that ends");
+
+        let closing = asked_by_a_failing_pump(futures::stream::iter([one_trade()]), true).await;
+        assert!(closing.is_none(), "a client that is closing");
+    }
+
+    /// Put `request` to `server` and wait for its reply.
+    #[cfg(not(windows))]
+    async fn answer_of(server: &mut Server, request: ActorRequest) -> Reply {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (reply, answer) = oneshot::channel();
+        let _ = server
+            .handle(
+                ServerCommand::Request {
+                    request,
+                    reply,
+                    ended: None,
+                },
+                &cmd_tx,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    }
+
+    /// A client the daemon ended itself, its pump's sink having failed, is
+    /// finished, not unknown, while the connection that opened it stays
+    /// open: a request that names it hears `relink`, and its `close-client`
+    /// answers `ok` and lets that connection go on without it. Once that
+    /// connection is gone, the name is unknown again.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_client_the_daemon_ended_is_told_to_relink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let key = no_tear_down().key;
+        let subscribe = || ActorRequest::Subscribe {
+            client: key.name.clone(),
+            spec: serde_json::from_str(r#"{"provider":"fake","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec"),
+        };
+        let fail_pump = || async {
+            let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
+            asked_by_a_failing_pump(events, false)
+                .await
+                .expect("the pump asks for a teardown")
+        };
+        let open = |server: &mut Server| open_ready_client(server, &key.name, &key.service);
+
+        let mut gone = open(&mut server);
+        let _ = server.handle(fail_pump().await, &cmd_tx).await;
+
+        let subscribed = answer_of(&mut server, subscribe()).await;
+        assert_eq!(
+            subscribed.code(),
+            Some(Code::SessionClosed),
+            "{subscribed:?}"
+        );
+        assert_eq!(
+            subscribed.verdict(),
+            Some(Verdict::Relink),
+            "{subscribed:?}"
+        );
+        assert!(
+            matches!(gone.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the connection is neither closed nor told the client is gone"
+        );
+        let closed = answer_of(
+            &mut server,
+            ActorRequest::CloseClient {
+                client: key.name.clone(),
+            },
+        )
+        .await;
+        assert!(closed.is_ok(), "{closed:?}");
+        assert!(
+            gone.try_recv().is_ok(),
+            "the connection goes on without the client"
+        );
+        let again = answer_of(&mut server, subscribe()).await;
+        assert_eq!(again.code(), Some(Code::UnknownClient), "{again:?}");
+
+        let gone = open(&mut server);
+        let _ = server.handle(fail_pump().await, &cmd_tx).await;
+        drop(gone);
+        let after = answer_of(&mut server, subscribe()).await;
+        assert_eq!(after.code(), Some(Code::UnknownClient), "{after:?}");
+        assert_eq!(after.verdict(), Some(Verdict::Refused), "{after:?}");
+    }
+
+    /// A finished client is forgotten when the connection that waited on it
+    /// ends, whatever else that connection did: here each one opens a second
+    /// client after the daemon ended its first, closes it with
+    /// `close-client`, and hangs up with no client open. Its hang-up alone
+    /// prunes the entry, so there are never more entries than connections.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_finished_client_is_forgotten_when_its_connection_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        // Three connections each open a client whose pump's sink fails.
+        let mut waiting = Vec::new();
+        for round in 0..3 {
+            let failed = format!("failed-{round}");
+            let gone_failed = open_ready_client(&mut server, &failed, &format!("s-{failed}"));
+            let _ = server
+                .handle(
+                    ServerCommand::PumpFailed(ClientKey {
+                        name: failed.clone(),
+                        service: format!("s-{failed}"),
+                    }),
+                    &cmd_tx,
+                )
+                .await;
+            waiting.push(gone_failed);
+        }
+        for (round, gone_failed) in waiting.into_iter().enumerate() {
+            let other = format!("other-{round}");
+            // It opens `other`: `apply` replaces its `opened_client`,
+            // dropping the receiver of `failed`.
+            let mut gone_other = open_ready_client(&mut server, &other, &format!("s-{other}"));
+            drop(gone_failed);
+            // It closes `other`: its `ended` resolves `Ok`, `opened_client`
+            // becomes `None`.
+            let closed = answer_of(&mut server, ActorRequest::CloseClient { client: other }).await;
+            assert!(closed.is_ok(), "{closed:?}");
+            assert!(gone_other.try_recv().is_ok());
+            // It hangs up with no client open, as `emergency_teardown`
+            // tells it.
+            drop(gone_other);
+            let _ = server
+                .handle(
+                    ServerCommand::Hangup {
+                        client: None,
+                        queries: Vec::new(),
+                    },
+                    &cmd_tx,
+                )
+                .await;
+        }
+        assert!(
+            server.finished.is_empty(),
+            "{} finished entries held with no connection open",
+            server.finished.len()
+        );
+    }
+
+    /// A sink whose publish never returns, as one does whose reader stopped.
+    #[cfg(not(windows))]
+    struct HungSink;
+
+    #[cfg(not(windows))]
+    #[async_trait]
+    impl EventSink for HungSink {
+        async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            std::future::pending().await
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_whose_reader_stops_ends_stalled_after_the_limit() {
+        let publishing = publish_query(futures::stream::iter([one_trade()]), &HungSink, 7);
+        tokio::pin!(publishing);
+
+        tokio::time::timeout(Duration::from_secs(29), &mut publishing)
+            .await
+            .expect_err("still waiting on the reader");
+        let outcome = tokio::time::timeout(Duration::from_secs(1), &mut publishing)
+            .await
+            .expect("the query ends at the limit");
+        assert_eq!(outcome, QueryOutcome::Stalled);
     }
 
     /// A sink that fails, rather than refuses, ends its client's pump at
@@ -3696,7 +4137,7 @@ mod tests {
                 size: Quantity::from_units(1),
             })
         };
-        let sink = Arc::new(FailingSink::default());
+        let sink = Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed));
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         tx.send(trade(0)).await.expect("queued");
         tx.send(trade(1)).await.expect("queued");
@@ -3705,6 +4146,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
+            no_tear_down(),
         );
         tokio::time::timeout(Duration::from_secs(2), pump)
             .await
@@ -3745,6 +4187,17 @@ mod tests {
             reclaimed: false,
             ended: None,
         }
+    }
+
+    /// Insert a connected client named `name` on `service` whose sink is
+    /// ready, returning the receiver its connection waits on.
+    #[cfg(not(windows))]
+    fn open_ready_client(server: &mut Server, name: &str, service: &str) -> oneshot::Receiver<()> {
+        let (mut entry, gone) = connected_entry(Arc::new(ReadySink));
+        entry.name = name.to_string();
+        entry.service = service.to_string();
+        server.clients.insert(name.to_string(), entry);
+        gone
     }
 
     /// [`closing_entry`] opened by a connection, and what that connection
@@ -3837,7 +4290,7 @@ mod tests {
         let stream = session.take_events().await.expect("stream");
         let sink: Arc<dyn EventSink> = Arc::new(ReadySink);
         let (closing, closed) = watch::channel(false);
-        let pump = spawn_pump(stream, sink.clone(), closed);
+        let pump = spawn_pump(stream, sink.clone(), closed, no_tear_down());
         let mut entry = ClientEntry {
             name: "closing".to_string(),
             session: None,
@@ -4074,6 +4527,7 @@ mod tests {
             tap_log: None,
             anchors: Vec::new(),
             clients: HashMap::new(),
+            finished: HashMap::new(),
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -4714,9 +5168,21 @@ always_on = true
         drop(replies);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.try_recv().is_err(),
+            !reached_actor(&mut cmd_rx),
             "a frame that does not parse never reaches the actor"
         );
+    }
+
+    /// Whether anything but the connection's hang-up with nothing to tear
+    /// down reached the actor's command channel. Call once the connection's
+    /// task has joined.
+    fn reached_actor(cmd_rx: &mut mpsc::Receiver<ServerCommand>) -> bool {
+        std::iter::from_fn(|| cmd_rx.try_recv().ok()).any(|cmd| {
+            !matches!(
+                cmd,
+                ServerCommand::Hangup { client: None, ref queries } if queries.is_empty()
+            )
+        })
     }
 
     /// A connection's EOF tears down the client it opened, naming the
@@ -4734,14 +5200,18 @@ always_on = true
         drop(replies);
         task.await.expect("serve_connection task joins");
         match cmd_rx.recv().await {
-            Some(ServerCommand::Disconnect(ClientKey {
-                name: client,
-                service,
-            })) => {
+            Some(ServerCommand::Hangup {
+                client:
+                    Some(ClientKey {
+                        name: client,
+                        service,
+                    }),
+                ..
+            }) => {
                 assert_eq!(client, "exec-1");
                 assert_eq!(service, "svc-1");
             }
-            _ => panic!("EOF sends no Disconnect"),
+            _ => panic!("EOF names no client to tear down"),
         }
     }
 
@@ -4797,7 +5267,7 @@ always_on = true
         assert_eq!(closed, None);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.recv().await.is_none(),
+            !reached_actor(&mut cmd_rx),
             "a teardown was asked for a client already gone"
         );
     }
@@ -4908,7 +5378,7 @@ always_on = true
         assert_eq!(closed, None);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.recv().await.is_none(),
+            !reached_actor(&mut cmd_rx),
             "a teardown was asked for a client already gone"
         );
     }
@@ -5005,7 +5475,7 @@ always_on = true
             size: Quantity::from_units(1),
         })])
         .chain(futures::stream::pending());
-        entry.pump = spawn_pump(events, sink, entry.closing.subscribe());
+        entry.pump = spawn_pump(events, sink, entry.closing.subscribe(), no_tear_down());
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let draining = spawn_drain_of(entry, Duration::from_millis(100));
@@ -5078,6 +5548,7 @@ always_on = true
             })]),
             sink,
             entry.closing.subscribe(),
+            no_tear_down(),
         );
 
         let recorder = DrainRecorder::default();
@@ -5226,7 +5697,8 @@ always_on = true
     }
 
     /// Send each request on one connection and return its replies, in order,
-    /// and whether anything reached the actor's command channel. A request
+    /// and whether anything but its hang-up reached the actor's command
+    /// channel. A request
     /// the actor would answer gets no reply here, since no actor runs, so each
     /// read is bounded: a mis-route fails rather than hangs.
     async fn exchange(peer: Peer, requests: &[Request]) -> (Vec<serde_json::Value>, bool) {
@@ -5251,7 +5723,7 @@ always_on = true
         drop(c_write);
         drop(lines);
         task.await.expect("serve_connection task joins");
-        (replies, cmd_rx.try_recv().is_ok())
+        (replies, reached_actor(&mut cmd_rx))
     }
 
     /// Read a control line as the connection loop does: decode, then refuse

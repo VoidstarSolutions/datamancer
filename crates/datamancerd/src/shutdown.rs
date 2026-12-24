@@ -199,6 +199,7 @@ async fn flush_tap_log(recorder: &DrainRecorder, tap_log: Option<&Arc<dyn TapLog
 mod tests {
     use super::*;
     use datamancer::{MarketEvent, Result as LibResult};
+    use tokio::sync::Notify;
 
     struct FakeClient {
         name: String,
@@ -207,6 +208,8 @@ mod tests {
         stuck: bool,
         /// It reports waiting on a provider.
         waits: bool,
+        /// Its close returns once this is notified.
+        returns_on: Option<Arc<Notify>>,
     }
 
     impl FakeClient {
@@ -216,6 +219,7 @@ mod tests {
                 recorder: recorder.clone(),
                 stuck,
                 waits: stuck,
+                returns_on: None,
             })
         }
 
@@ -227,6 +231,23 @@ mod tests {
                 recorder: recorder.clone(),
                 stuck: true,
                 waits: false,
+                returns_on: None,
+            })
+        }
+
+        /// A client waiting on its provider, whose close returns once
+        /// `returns_on` is notified.
+        fn waiting(
+            name: &str,
+            recorder: &DrainRecorder,
+            returns_on: Arc<Notify>,
+        ) -> Box<dyn DrainClient> {
+            Box::new(Self {
+                name: name.to_string(),
+                recorder: recorder.clone(),
+                stuck: false,
+                waits: true,
+                returns_on: Some(returns_on),
             })
         }
     }
@@ -239,6 +260,9 @@ mod tests {
         async fn close(&mut self) {
             if self.stuck {
                 std::future::pending::<()>().await;
+            }
+            if let Some(returns_on) = &self.returns_on {
+                returns_on.notified().await;
             }
             self.recorder
                 .record(format!("session-closed:{}", self.name));
@@ -281,6 +305,8 @@ mod tests {
 
     struct FakeTapLog {
         recorder: DrainRecorder,
+        /// Notified by the first flush.
+        on_first_flush: Option<Arc<Notify>>,
     }
 
     #[async_trait]
@@ -290,6 +316,10 @@ mod tests {
         }
         async fn flush(&self) -> LibResult<()> {
             self.recorder.record("taplog-flushed");
+            if let Some(notify) = &self.on_first_flush {
+                // One permit is kept, and only one close takes it.
+                notify.notify_one();
+            }
             Ok(())
         }
         fn as_replay_source(&self) -> Box<dyn datamancer::ReplaySource> {
@@ -318,6 +348,7 @@ mod tests {
         }];
         let tap_log: Arc<dyn TapLog> = Arc::new(FakeTapLog {
             recorder: recorder.clone(),
+            on_first_flush: None,
         });
 
         let r = recorder.clone();
@@ -385,6 +416,7 @@ mod tests {
         ];
         let tap_log: Arc<dyn TapLog> = Arc::new(FakeTapLog {
             recorder: recorder.clone(),
+            on_first_flush: None,
         });
 
         let started = tokio::time::Instant::now();
@@ -438,6 +470,7 @@ mod tests {
         let clients = vec![FakeClient::stalled("stalled", &recorder)];
         let tap_log: Arc<dyn TapLog> = Arc::new(FakeTapLog {
             recorder: recorder.clone(),
+            on_first_flush: None,
         });
 
         drain(
@@ -463,6 +496,55 @@ mod tests {
                 .count(),
             2,
             "the tap log is flushed again after the cut-off close: {entries:?}"
+        );
+    }
+
+    /// A close that waits on its provider can end after the first tap-log
+    /// flush and well inside the limit; what it released is covered by the
+    /// second.
+    #[tokio::test]
+    async fn a_waiting_close_that_ends_after_the_first_flush_is_covered_by_the_second() {
+        let recorder = DrainRecorder::default();
+        let flushed = Arc::new(Notify::new());
+        let clients = vec![FakeClient::waiting(
+            "subscribing",
+            &recorder,
+            Arc::clone(&flushed),
+        )];
+        let tap_log: Arc<dyn TapLog> = Arc::new(FakeTapLog {
+            recorder: recorder.clone(),
+            on_first_flush: Some(flushed),
+        });
+
+        drain(
+            &recorder,
+            || {},
+            || {},
+            clients,
+            Duration::from_secs(5),
+            Vec::<AnchorGuard>::new(),
+            Some(tap_log),
+        )
+        .await;
+
+        let entries = recorder.entries();
+        assert!(
+            !entries.contains(&"client-close-timeout".to_string()),
+            "{entries:?}"
+        );
+        let order: Vec<&str> = entries
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| ["taplog-flushed", "session-closed:subscribing"].contains(entry))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "taplog-flushed",
+                "session-closed:subscribing",
+                "taplog-flushed"
+            ],
+            "{entries:?}"
         );
     }
 }

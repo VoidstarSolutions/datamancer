@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datamancer::traits::{EventSink, PublishOutcome, SinkFailure};
+use datamancer::traits::{EventSink, SinkFailure};
 use datamancer::transport_ws::{WS_SUBPROTOCOL, WriterEnd, WsDataSink, run_writer};
 use datamancer::{ClientSession, Datamancer};
 use futures::{FutureExt as _, StreamExt as _};
@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 
 use crate::control::{Code, refusal, unsubscribe_refusal};
-use crate::server::{REPUBLISH_FIRST_WAIT, REPUBLISH_MAX_WAIT};
+use crate::server::{Held, publish_held};
 use crate::ws::protocol::{ws_reply_from_library_error, ws_subscribe_refused};
 use crate::ws::{WsHealthPush, WsReply, WsRequest};
 
@@ -521,8 +521,7 @@ async fn dispatch(session: &ClientSession, dm: &Datamancer, line: &str) -> (WsRe
 }
 
 /// Pump the client's multiplexed stream into the WS sink, in arrival order,
-/// publishing a refused event again after a wait that starts at
-/// [`REPUBLISH_FIRST_WAIT`] and doubles up to [`REPUBLISH_MAX_WAIT`]. Stops
+/// holding a refused event as [`publish_held`] does. Stops
 /// when the stream ends or a publish fails. On a failure (a consumer that
 /// stopped reading among them) it signals `cancel` so the read loop runs the
 /// shared teardown path (lossy-on-overrun by disconnection, never silent
@@ -547,24 +546,23 @@ where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
     tokio::spawn(async move {
-        'events: while let Some(mut ev) = stream.next().await {
-            let mut wait = REPUBLISH_FIRST_WAIT;
-            loop {
-                match sink.publish(ev).await {
-                    PublishOutcome::Delivered => break,
-                    PublishOutcome::Rejected(refused) => ev = refused,
-                    PublishOutcome::Failed { cause, .. } => {
-                        tracing::warn!(%cause, "ws sink failed; stopping pump");
-                        cancel.notify_one();
-                        break 'events;
-                    }
+        while let Some(ev) = stream.next().await {
+            match publish_held(sink.as_ref(), ev, &mut closing).await {
+                Held::Delivered => {}
+                Held::Closing => break,
+                // The WS sink's channel has one reader, the writer: closed,
+                // it has ended; stalled, it has waited on one send at least
+                // as long, so its own stall limit ends it now.
+                Held::Failed(cause @ (SinkFailure::Closed | SinkFailure::Stalled)) => {
+                    tracing::debug!(%peer, %cause, "ws sink failed; stopping pump");
+                    cancel.notify_one();
+                    break;
                 }
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    // A sender gone counts as closing: its connection is gone.
-                    _ = closing.wait_for(|closing| *closing) => break 'events,
+                Held::Failed(cause) => {
+                    tracing::warn!(%peer, %cause, "ws sink failed; stopping pump");
+                    cancel.notify_one();
+                    break;
                 }
-                wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
             }
         }
         let _ = sink.flush().await;
@@ -609,29 +607,7 @@ mod tests {
     use datamancer::{Instrument, MarketEvent, ProviderId};
     use datamancer_core::{Price, Quantity, Seq, Timestamp, Trade};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-
-    /// Refuses the first publish and takes every later one.
-    #[derive(Default)]
-    struct RefusesOnce {
-        publishes: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl EventSink for RefusesOnce {
-        async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
-            if self.publishes.fetch_add(1, Ordering::SeqCst) == 0 {
-                PublishOutcome::Rejected(ev)
-            } else {
-                PublishOutcome::Delivered
-            }
-        }
-
-        async fn flush(&self) -> datamancer::Result<()> {
-            Ok(())
-        }
-    }
 
     fn trade() -> MarketEvent {
         MarketEvent::Trade(Trade {
@@ -644,13 +620,32 @@ mod tests {
         })
     }
 
-    /// Refuses every publish.
-    struct RefusesAlways;
+    /// Refuses its first `refusals` publishes and takes every later one,
+    /// noting when each publish came.
+    struct RefusesFirst {
+        refusals: usize,
+        at: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    }
+
+    impl RefusesFirst {
+        fn new(refusals: usize) -> Arc<Self> {
+            Arc::new(Self {
+                refusals,
+                at: std::sync::Mutex::default(),
+            })
+        }
+    }
 
     #[async_trait]
-    impl EventSink for RefusesAlways {
+    impl EventSink for RefusesFirst {
         async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
-            PublishOutcome::Rejected(ev)
+            let mut at = self.at.lock().expect("lock");
+            at.push(tokio::time::Instant::now());
+            if at.len() <= self.refusals {
+                PublishOutcome::Rejected(ev)
+            } else {
+                PublishOutcome::Delivered
+            }
         }
 
         async fn flush(&self) -> datamancer::Result<()> {
@@ -665,7 +660,7 @@ mod tests {
         let pump = super::spawn_pump(
             "127.0.0.1:1".parse().expect("addr"),
             futures::stream::iter([trade()]),
-            Arc::new(RefusesAlways),
+            RefusesFirst::new(usize::MAX),
             cancel,
             closed,
         );
@@ -811,6 +806,26 @@ mod tests {
             .expect("the connection");
     }
 
+    /// Adversarial: a writer that gave up on a stalled peer is the one end
+    /// of the connection, and `log_writer_end` promises to tell it once. The
+    /// pump, publishing the teardown's `SessionClosing` into the channel the
+    /// writer already dropped, must not tell the same end a second time as a
+    /// failed sink.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_stall_is_told_once() {
+        let (buf, _guard) = capture_logs(tracing::Level::WARN);
+        let (conn, _shutdown) = stalled_conn().await;
+        tokio::time::timeout(datamancer::STALL_LIMIT + Duration::from_secs(5), conn)
+            .await
+            .expect("ends at the stall limit");
+        let warns = buf.lines();
+        assert_eq!(
+            warns.len(),
+            1,
+            "the one stall told more than once: {warns:#?}"
+        );
+    }
+
     /// A stalled peer is warned of once even when the daemon shuts down (or
     /// the client closes) before the writer's stall limit: the teardown's
     /// wait on the writer adds no warn of its own.
@@ -852,6 +867,28 @@ mod tests {
             warns.len(),
             1,
             "a peer stalled at shutdown is warned of once: {warns:#?}"
+        );
+    }
+
+    /// A connection aborted before its teardown reaches `finish` (by the
+    /// listener's supervisor or its shutdown drain) still stops its writer
+    /// and warns of the stalled peer, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_stalled_when_its_connection_is_aborted_before_teardown_is_warned_of() {
+        let (buf, _guard) = capture_logs(tracing::Level::WARN);
+        let (conn, _shutdown) = stalled_conn().await;
+        let conn = tokio::spawn(conn);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // As a JoinSet dropped by an aborted listener does.
+        conn.abort();
+        let _ = conn.await;
+        // Past the writer's own stall limit: nothing tells it later either.
+        tokio::time::sleep(datamancer::STALL_LIMIT + Duration::from_secs(5)).await;
+        let warns = buf.lines();
+        assert_eq!(
+            warns.len(),
+            1,
+            "a peer stalled when its connection is cut off is warned of once: {warns:#?}"
         );
     }
 
@@ -925,9 +962,46 @@ mod tests {
         }
     }
 
+    /// A pump whose sink stalled or closed stops and tears the connection
+    /// down without a warn: the writer, stalled on the same peer, ends at its
+    /// own stall limit and tells it once. Any other failure the pump warns of.
+    #[tokio::test]
+    async fn a_pump_leaves_a_writer_end_to_the_writer_to_tell() {
+        for (cause, told) in [
+            (SinkFailure::Stalled, 0),
+            (SinkFailure::Closed, 0),
+            (
+                SinkFailure::Unsupported {
+                    detail: "new".to_owned(),
+                },
+                1,
+            ),
+        ] {
+            let (buf, _guard) = capture_logs(tracing::Level::WARN);
+            let cancel = Arc::new(tokio::sync::Notify::new());
+            let (_closing, closed) = tokio::sync::watch::channel(false);
+            super::spawn_pump(
+                "127.0.0.1:1".parse().expect("addr"),
+                futures::stream::iter([trade()]),
+                Arc::new(Fails(cause.clone())),
+                Arc::clone(&cancel),
+                closed,
+            )
+            .await
+            .expect("pump");
+            assert!(
+                tokio::time::timeout(Duration::ZERO, cancel.notified())
+                    .await
+                    .is_ok(),
+                "{cause:?}: the connection was not torn down"
+            );
+            assert_eq!(buf.lines().len(), told, "{cause:?}: {:#?}", buf.lines());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_refused_event_is_published_again() {
-        let sink = Arc::new(RefusesOnce::default());
+        let sink = RefusesFirst::new(1);
         let cancel = Arc::new(tokio::sync::Notify::new());
         let (_closing, closed) = tokio::sync::watch::channel(false);
         super::spawn_pump(
@@ -939,13 +1013,39 @@ mod tests {
         )
         .await
         .expect("pump");
-        assert_eq!(sink.publishes.load(Ordering::SeqCst), 2);
+        assert_eq!(sink.at.lock().expect("lock").len(), 2);
         assert!(
             tokio::time::timeout(Duration::ZERO, cancel.notified())
                 .await
                 .is_err(),
             "a refusal must not tear the connection down"
         );
+    }
+
+    /// The wait between two publishes of a refused event doubles from the
+    /// first wait and stops growing at the longest.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_event_is_published_again_after_doubling_waits_up_to_a_cap() {
+        use crate::server::{REPUBLISH_FIRST_WAIT, REPUBLISH_MAX_WAIT};
+        let mut expected = vec![REPUBLISH_FIRST_WAIT];
+        while expected.len() < 3 || expected[expected.len() - 2] < REPUBLISH_MAX_WAIT {
+            let next = (*expected.last().expect("one wait") * 2).min(REPUBLISH_MAX_WAIT);
+            expected.push(next);
+        }
+        let sink = RefusesFirst::new(expected.len());
+        let (_closing, closed) = tokio::sync::watch::channel(false);
+        super::spawn_pump(
+            "127.0.0.1:1".parse().expect("addr"),
+            futures::stream::iter([trade()]),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            Arc::new(tokio::sync::Notify::new()),
+            closed,
+        )
+        .await
+        .expect("pump");
+        let at = sink.at.lock().expect("lock");
+        let waits: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(waits, expected);
     }
 
     /// A connection whose peer has connected and sent nothing, with the
