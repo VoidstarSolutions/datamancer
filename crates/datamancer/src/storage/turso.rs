@@ -25,8 +25,8 @@
 //! Segments are a JSON `[[from,to],…]` column. Schema version rides
 //! `PRAGMA user_version`; a file written by an older cache version, or
 //! left unstamped by one, is rebuilt empty at open (its data is refetched
-//! from providers), and one from a newer version, or from another store,
-//! is refused.
+//! from providers), and one from a newer version, from another store, or
+//! unstamped and holding a table no store writes, is refused.
 //!
 //! # Writes
 //!
@@ -47,8 +47,9 @@ use tokio::sync::Mutex;
 
 use super::coverage::CoverageDoc;
 use super::turso_common::{
-    ALL_KINDS, DbLocation, connect, event_columns, execute_retry, open_database,
-    preflight_user_version, query_rows, read_user_version, stamp_user_version,
+    CACHE_COVERAGE_TABLE, DbLocation, Store, cache_event_table, connect, create_stamped,
+    event_columns, execute_retry, in_transaction, open_database, own_unstamped_tables, query_rows,
+    read_user_version, version_mismatch,
 };
 
 /// `PRAGMA user_version` for this cache's schema. Fresh lineage (no carry-over
@@ -99,7 +100,8 @@ impl TursoCache {
     /// `Error::Storage` if the engine fails to open, schema creation fails,
     /// or the file's `user_version` is neither this build's nor an older
     /// cache's (a cache written by an older version is rebuilt empty), or
-    /// the file is unstamped and holds a tap log's tables.
+    /// the file is unstamped and holds a tap log's tables or tables no cache
+    /// owns.
     pub async fn open(cfg: TursoCacheConfig) -> Result<Self> {
         let location = match cfg {
             TursoCacheConfig::Memory => DbLocation::Memory,
@@ -107,38 +109,22 @@ impl TursoCache {
         };
         let db = open_database(&location).await?;
         let write = connect(&db).await?;
-        // Version preflight BEFORE any DDL: a tap-log file (or a
-        // wrong-generation cache) is refused without polluting it with this
-        // store's tables. Stamp only after the schema exists.
-        let fresh = preflight_cache(&write).await?;
-        for kind in ALL_KINDS {
-            let table = Self::table_for(kind);
-            let cols = event_columns(kind);
-            execute_retry(
-                &write,
-                &format!(
-                    "CREATE TABLE IF NOT EXISTS {table} (\
-                       provider TEXT NOT NULL, symbol TEXT NOT NULL, \
-                       adjustment TEXT NOT NULL, source_ts INTEGER NOT NULL, \
-                       ord INTEGER NOT NULL, rx_ts INTEGER NOT NULL, {cols}, \
-                       PRIMARY KEY (provider, symbol, adjustment, source_ts, ord))"
-                ),
-                (),
-            )
-            .await?;
-        }
-        execute_retry(
-            &write,
-            "CREATE TABLE IF NOT EXISTS coverage (\
-               provider TEXT NOT NULL, symbol TEXT NOT NULL, \
-               kind TEXT NOT NULL, adjustment TEXT NOT NULL, \
-               segments TEXT NOT NULL, event_count INTEGER NOT NULL, \
-               PRIMARY KEY (provider, symbol, kind, adjustment))",
-            (),
-        )
-        .await?;
-        if fresh {
-            stamp_user_version(&write, CACHE_SCHEMA_VERSION).await?;
+        // Preflight BEFORE any DDL: a file that is not this cache's is
+        // refused without polluting it with this store's tables.
+        match preflight_cache(&write).await? {
+            Preflight::Create => {
+                create_stamped(&write, CACHE_SCHEMA_VERSION, &create_statements()).await?;
+            }
+            Preflight::Rebuild { from } => {
+                let mut statements = drop_statements();
+                statements.extend(create_statements());
+                create_stamped(&write, CACHE_SCHEMA_VERSION, &statements).await?;
+                tracing::info!(
+                    from,
+                    to = CACHE_SCHEMA_VERSION,
+                    "history cache rebuilt for a new schema; its history is fetched again"
+                );
+            }
         }
         Ok(Self {
             db,
@@ -146,10 +132,9 @@ impl TursoCache {
         })
     }
 
-    /// The table holding `kind`'s rows, named from core's kind text
-    /// (`events_trade`, `events_bar1m`).
+    /// The table holding `kind`'s rows.
     pub(crate) fn table_for(kind: EventKind) -> String {
-        format!("events_{kind}")
+        cache_event_table(kind)
     }
 
     /// Logical bytes per stored row (fixed numeric fields only) — same
@@ -258,27 +243,7 @@ impl HistoricalCache for TursoCache {
 
     async fn store(&self, key: &CacheKey, events: &[MarketEvent]) -> Result<()> {
         let write = self.write.lock().await;
-        execute_retry(&write, "BEGIN", ()).await?;
-        let res = store_in_tx(&write, key, events).await;
-        match res {
-            Ok(()) => match execute_retry(&write, "COMMIT", ()).await {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    // A failed COMMIT can still leave the transaction open on
-                    // the shared write connection; every later BEGIN would
-                    // then fail until the process restarts. Best-effort
-                    // rollback so the connection is usable again — the
-                    // original COMMIT error is still the story.
-                    let _ = write.execute("ROLLBACK", ()).await;
-                    Err(e)
-                }
-            },
-            Err(e) => {
-                // Best-effort rollback; the original error is the story.
-                let _ = write.execute("ROLLBACK", ()).await;
-                Err(e)
-            }
-        }
+        in_transaction(&write, store_in_tx(&write, key, events)).await
     }
 
     async fn gaps(&self, key: &CacheKey) -> Result<Vec<GapSpan>> {
@@ -372,70 +337,74 @@ impl HistoricalCache for TursoCache {
     }
 }
 
-/// The cache's version preflight: [`preflight_user_version`], except that a
-/// file written by an older cache version is rebuilt: its event tables and
-/// coverage are dropped and it reads as fresh, so the caller recreates the
-/// schema and stamps it. A file at `user_version` 0 that already holds a
-/// cache table was left unstamped by an older build (the stamp runs last),
-/// so it is rebuilt the same way; one that holds a tap log's tables is
-/// refused. Dropping is idempotent, so a rebuild cut short is finished at
-/// the next open. Returns `true` when the schema must be created and
-/// stamped.
-async fn preflight_cache(conn: &::turso::Connection) -> Result<bool> {
-    let version = read_user_version(conn).await?;
-    if version == 0 {
-        return preflight_unstamped(conn).await;
-    }
-    if !(CACHE_BAND_FLOOR..CACHE_SCHEMA_VERSION).contains(&version) {
-        return preflight_user_version(conn, CACHE_SCHEMA_VERSION, "cache").await;
-    }
-    rebuild(conn, version).await?;
-    Ok(true)
+/// What [`TursoCache::open`] must do to a file it accepts.
+enum Preflight {
+    /// Holds no table, or is stamped with this build's version: create every
+    /// table it lacks, so a new kind's table appears in an existing file.
+    Create,
+    /// Written under `from` (0: left unstamped): drop the cache's tables and
+    /// create them again.
+    Rebuild { from: i64 },
 }
 
-/// The preflight of a file at `user_version` 0: fresh when it holds no
-/// table, rebuilt when it holds a cache table an older build left
-/// unstamped, refused when it holds a tap log's (`meta`, `streams`).
-async fn preflight_unstamped(conn: &::turso::Connection) -> Result<bool> {
-    let tables = query_rows(
-        conn,
-        "SELECT name FROM sqlite_master WHERE type = 'table'",
-        (),
-        |row| row.get::<String>(0),
-    )
-    .await?;
-    if tables.iter().any(|t| t == "meta" || t == "streams") {
-        return Err(Error::Storage(
-            "cache: the file at schema version 0 holds a tap log's tables; \
-             open it as a tap log or delete the file"
-                .to_string(),
-        ));
+/// The cache's version preflight: a file at this build's version opens, one
+/// written by an older cache version is rebuilt, and any other version is
+/// refused. A file at `user_version` 0 is judged by [`preflight_unstamped`].
+async fn preflight_cache(conn: &::turso::Connection) -> Result<Preflight> {
+    match read_user_version(conn).await? {
+        0 => preflight_unstamped(conn).await,
+        CACHE_SCHEMA_VERSION => Ok(Preflight::Create),
+        older if (CACHE_BAND_FLOOR..CACHE_SCHEMA_VERSION).contains(&older) => {
+            Ok(Preflight::Rebuild { from: older })
+        }
+        other => Err(version_mismatch("cache", other, CACHE_SCHEMA_VERSION)),
     }
-    let cache_tables: Vec<String> = ALL_KINDS
-        .into_iter()
+}
+
+/// The preflight of a file at `user_version` 0: refused when it holds a tap
+/// log's tables or a table no store writes, rebuilt when it holds a cache
+/// table an older build left unstamped, else created.
+async fn preflight_unstamped(conn: &::turso::Connection) -> Result<Preflight> {
+    let tables = own_unstamped_tables(conn, Store::Cache).await?;
+    if tables.is_empty() {
+        Ok(Preflight::Create)
+    } else {
+        Ok(Preflight::Rebuild { from: 0 })
+    }
+}
+
+/// The DDL dropping every cache table.
+fn drop_statements() -> Vec<String> {
+    EventKind::enumerate()
         .map(TursoCache::table_for)
-        .chain(["coverage".to_string()])
-        .collect();
-    if tables.iter().any(|t| cache_tables.contains(t)) {
-        rebuild(conn, 0).await?;
-    }
-    Ok(true)
+        .chain([CACHE_COVERAGE_TABLE.to_string()])
+        .map(|table| format!("DROP TABLE IF EXISTS {table}"))
+        .collect()
 }
 
-/// Drop the cache's event tables and coverage, written under `from`, so the
-/// caller recreates them for this build's schema.
-async fn rebuild(conn: &::turso::Connection, from: i64) -> Result<()> {
-    for kind in ALL_KINDS {
-        let table = TursoCache::table_for(kind);
-        execute_retry(conn, &format!("DROP TABLE IF EXISTS {table}"), ()).await?;
-    }
-    execute_retry(conn, "DROP TABLE IF EXISTS coverage", ()).await?;
-    tracing::info!(
-        from,
-        to = CACHE_SCHEMA_VERSION,
-        "history cache rebuilt for a new schema; its history is fetched again"
-    );
-    Ok(())
+/// The cache's schema: one event table per kind, and coverage.
+fn create_statements() -> Vec<String> {
+    let mut statements: Vec<String> = EventKind::enumerate()
+        .map(|kind| {
+            let table = TursoCache::table_for(kind);
+            let cols = event_columns(kind);
+            format!(
+                "CREATE TABLE IF NOT EXISTS {table} (\
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   adjustment TEXT NOT NULL, source_ts INTEGER NOT NULL, \
+                   ord INTEGER NOT NULL, rx_ts INTEGER NOT NULL, {cols}, \
+                   PRIMARY KEY (provider, symbol, adjustment, source_ts, ord))"
+            )
+        })
+        .collect();
+    statements.push(format!(
+        "CREATE TABLE IF NOT EXISTS {CACHE_COVERAGE_TABLE} (\
+           provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+           kind TEXT NOT NULL, adjustment TEXT NOT NULL, \
+           segments TEXT NOT NULL, event_count INTEGER NOT NULL, \
+           PRIMARY KEY (provider, symbol, kind, adjustment))"
+    ));
+    statements
 }
 
 /// The body of `store`, run inside the write transaction. Replaces the
@@ -728,7 +697,7 @@ impl ReplaySource for TursoCacheReplaySource {
 #[cfg(test)]
 mod tests {
     use super::super::turso_common::{
-        DbLocation, connect, open_database, query_rows, read_user_version,
+        DbLocation, connect, open_database, query_rows, read_user_version, table_names,
     };
     use super::super::turso_tap_log::{TursoTapLog, TursoTapLogConfig};
     use super::{CACHE_SCHEMA_VERSION, TursoCache, TursoCacheConfig};
@@ -1047,5 +1016,71 @@ mod tests {
         .unwrap();
         assert_eq!(tables, ["meta", "streams"]);
         assert_eq!(user_version(&conn).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_file_holding_a_foreign_table_is_refused_as_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute("CREATE TABLE orders (id INTEGER)", ())
+                .await
+                .unwrap();
+        }
+
+        let Err(err) = TursoCache::open(TursoCacheConfig::embedded(&path)).await else {
+            panic!("a file of foreign tables must refuse to open as a cache");
+        };
+        assert!(
+            err.to_string().contains("tables no cache owns (orders)"),
+            "unexpected error: {err}"
+        );
+
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        assert_eq!(table_names(&conn).await, ["orders"]);
+        assert_eq!(user_version(&conn).await, 0);
+    }
+
+    /// A current file that lacks a kind's table, as one written before the
+    /// kind existed does, gains it at open.
+    #[tokio::test]
+    async fn a_current_cache_file_gains_a_missing_kind_table_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        drop(
+            TursoCache::open(TursoCacheConfig::embedded(&path))
+                .await
+                .unwrap(),
+        );
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute("DROP TABLE events_bar1m", ()).await.unwrap();
+            assert_eq!(user_version(&conn).await, CACHE_SCHEMA_VERSION);
+        }
+
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        let MarketEvent::Bar(bar) = bar_1m(10) else {
+            unreachable!()
+        };
+        let key = CacheKey {
+            instrument: bar.instrument.clone(),
+            kind: EventKind::Bar(BarInterval::OneMinute),
+            from: Timestamp(0),
+            to: Timestamp(100),
+            adjustment: Adjustment::default(),
+        };
+        cache.store(&key, &[bar_1m(10)]).await.unwrap();
+        let coverage = cache.lookup(&key).await.unwrap().unwrap();
+        assert_eq!(coverage.event_count, 1);
     }
 }

@@ -5,8 +5,11 @@
 //! strictly monotonic append ordinal unique across shards and process
 //! lifetimes (`ord INTEGER PRIMARY KEY` on every shard table).
 //!
-//! # Schema (one file per log; `PRAGMA user_version` = 20 — the `2x` band,
-//! disjoint from the cache's `1x` band, so opening the wrong file type refuses)
+//! # Schema (one file per log; `PRAGMA user_version` = `TAP_SCHEMA_VERSION`)
+//!
+//! That version sits in the `2x` band, disjoint from the cache's `1x` band, so
+//! opening the wrong file type refuses, as does an unstamped file holding a
+//! table no tap log writes.
 //!
 //! - `meta` — one row: `next_shard`, `next_ord`, upserted inside **every**
 //!   commit, so a crash resumes the counters exactly (tighter than the
@@ -37,8 +40,9 @@ use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
 use super::turso_common::{
-    DbLocation, connect, event_columns, execute_retry, open_database, preflight_user_version,
-    query_rows, stamp_user_version,
+    DbLocation, Store, TAP_SHARD_PREFIX, connect, create_stamped, event_columns, execute_retry,
+    is_shard_table, open_database, own_unstamped_tables, preflight_user_version, query_rows,
+    unstamped_tables,
 };
 
 /// `PRAGMA user_version` for the tap log's schema. Deliberately disjoint from
@@ -95,14 +99,6 @@ fn registry_id(instrument: &Instrument, kind: EventKind) -> String {
     id
 }
 
-/// A persisted shard name must be exactly the generated `tap_` + digits form
-/// before it is interpolated into SQL as an identifier — `streams.shard_table`
-/// is data, and a tampered or corrupted row must not become executable SQL.
-fn is_valid_shard_name(name: &str) -> bool {
-    name.strip_prefix("tap_")
-        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Per-shard INSERT statement, formatted **once per shard** (cached in the
 /// writer's shard map) rather than per event — the write path runs on every
 /// live market event.
@@ -142,16 +138,11 @@ fn event_seq(ev: &MarketEvent) -> u64 {
 /// that actually exist: reusing a live ordinal would point two registry rows
 /// at one shard table and cross-attribute their events on replay.
 async fn recompute_next_shard(conn: &::turso::Connection, persisted: u64) -> Result<u64> {
-    let names: Vec<String> = query_rows(
-        conn,
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'tap_%'",
-        (),
-        |row| row.get(0),
-    )
-    .await?;
+    let names = unstamped_tables(conn).await?;
     Ok(names
         .iter()
-        .filter_map(|name| name.strip_prefix("tap_")?.parse::<u64>().ok())
+        .filter(|name| is_shard_table(name))
+        .filter_map(|name| name.strip_prefix(TAP_SHARD_PREFIX)?.parse::<u64>().ok())
         .fold(persisted, |floor, n| floor.max(n.saturating_add(1))))
 }
 
@@ -177,7 +168,9 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
         let Ok(kind) = kind_tag_s.parse::<EventKind>() else {
             continue;
         };
-        if !is_valid_shard_name(&shard_table) {
+        // `shard_table` is data that is interpolated into SQL as an identifier:
+        // a tampered or corrupted row must not become executable SQL.
+        if !is_shard_table(&shard_table) {
             tracing::warn!(provider = %provider, symbol = %symbol,
                 shard_table = %shard_table,
                 "skipping streams row whose shard_table is not a generated tap_N name");
@@ -201,6 +194,31 @@ async fn load_registry(conn: &::turso::Connection) -> Result<Vec<(Instrument, Ev
     Ok(registry)
 }
 
+/// The tap log's preflight: `true` when the schema must be created, `false`
+/// when the file is stamped with this build's version. A file at
+/// `user_version` 0 is refused when it holds a cache's tables or a table no
+/// store writes.
+async fn preflight_tap_log(conn: &::turso::Connection) -> Result<bool> {
+    if !preflight_user_version(conn, TAP_SCHEMA_VERSION, "tap log").await? {
+        return Ok(false);
+    }
+    own_unstamped_tables(conn, Store::TapLog).await?;
+    Ok(true)
+}
+
+/// The tap log's fixed schema; shard tables are created as streams appear.
+fn create_statements() -> [String; 2] {
+    [
+        "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK (id = 0), \
+         next_shard INTEGER NOT NULL, next_ord INTEGER NOT NULL)"
+            .to_string(),
+        "CREATE TABLE IF NOT EXISTS streams (id TEXT PRIMARY KEY, \
+         provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+         kind_tag TEXT NOT NULL, shard_table TEXT NOT NULL)"
+            .to_string(),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Writer command channel
 // ---------------------------------------------------------------------------
@@ -222,7 +240,8 @@ impl TursoTapLog {
     /// # Errors
     ///
     /// Returns `Error::Storage` if the engine fails to open, schema creation
-    /// fails, or the file's `user_version` does not match this build.
+    /// fails, the file's `user_version` does not match this build, or the file
+    /// is unstamped and holds a cache's tables or tables no tap log owns.
     pub async fn open(cfg: TursoTapLogConfig) -> Result<Self> {
         let location = match cfg {
             TursoTapLogConfig::Memory => DbLocation::Memory,
@@ -230,27 +249,10 @@ impl TursoTapLog {
         };
         let db = open_database(&location).await?;
         let conn = connect(&db).await?;
-        // Version preflight BEFORE any DDL: a cache file (or a
-        // wrong-generation tap log) is refused without polluting it with
-        // `meta`/`streams`. Stamp only after the schema exists.
-        let fresh = preflight_user_version(&conn, TAP_SCHEMA_VERSION, "tap log").await?;
-        execute_retry(
-            &conn,
-            "CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK (id = 0), \
-             next_shard INTEGER NOT NULL, next_ord INTEGER NOT NULL)",
-            (),
-        )
-        .await?;
-        execute_retry(
-            &conn,
-            "CREATE TABLE IF NOT EXISTS streams (id TEXT PRIMARY KEY, \
-             provider TEXT NOT NULL, symbol TEXT NOT NULL, \
-             kind_tag TEXT NOT NULL, shard_table TEXT NOT NULL)",
-            (),
-        )
-        .await?;
-        if fresh {
-            stamp_user_version(&conn, TAP_SCHEMA_VERSION).await?;
+        // Preflight BEFORE any DDL: a file that is not this tap log's is
+        // refused without polluting it with `meta`/`streams`.
+        if preflight_tap_log(&conn).await? {
+            create_stamped(&conn, TAP_SCHEMA_VERSION, &create_statements()).await?;
         }
 
         // Load counters + registry (shard tables persist across reopen; no
@@ -503,7 +505,7 @@ impl Writer {
         self.commit_if_open().await?;
         let ordinal = self.next_shard;
         self.next_shard += 1;
-        let name = format!("tap_{ordinal:06}");
+        let name = format!("{TAP_SHARD_PREFIX}{ordinal:06}");
         // A crash anywhere between here and the next batch commit leaves
         // `meta.next_shard` stale; reopen recomputes the counter from
         // `sqlite_master` (see `open`), so the ordinal is never reused — a
@@ -700,7 +702,9 @@ mod tests {
     };
 
     use super::super::turso::{TursoCache, TursoCacheConfig};
-    use super::super::turso_common::{DbLocation, connect, open_database, query_rows};
+    use super::super::turso_common::{
+        DbLocation, connect, open_database, query_rows, read_user_version, table_names,
+    };
     use super::{TursoTapLog, TursoTapLogConfig};
 
     fn inst() -> Instrument {
@@ -898,5 +902,54 @@ mod tests {
             ],
             "the stale counter must not hand tap_000000 to a second stream"
         );
+    }
+
+    /// Creates `sql`'s tables in an unstamped file at `path`, asserts the tap
+    /// log refuses it with `refusal`, and that the file is left as it was.
+    async fn assert_unstamped_file_refused(sql: &[&str], tables: &[&str], refusal: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            for statement in sql {
+                conn.execute(*statement, ()).await.unwrap();
+            }
+        }
+
+        let Err(err) = TursoTapLog::open(TursoTapLogConfig::embedded(&path)).await else {
+            panic!("the file must refuse to open as a tap log");
+        };
+        assert!(err.to_string().contains(refusal), "unexpected error: {err}");
+
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        assert_eq!(table_names(&conn).await, tables);
+        assert_eq!(read_user_version(&conn).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_cache_file_is_refused_before_any_tap_log_ddl() {
+        assert_unstamped_file_refused(
+            &[
+                "CREATE TABLE events_trade (source_ts INTEGER)",
+                "CREATE TABLE coverage (segments TEXT)",
+            ],
+            &["coverage", "events_trade"],
+            "a cache's tables",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_file_holding_a_foreign_table_is_refused_as_a_tap_log() {
+        assert_unstamped_file_refused(
+            &["CREATE TABLE orders (id INTEGER)"],
+            &["orders"],
+            "tables no tap log owns (orders)",
+        )
+        .await;
     }
 }
