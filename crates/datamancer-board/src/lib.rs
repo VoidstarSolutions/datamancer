@@ -13,6 +13,26 @@
 //! own numbers. A named arrangement of the board, a [`View`], is kept in one
 //! versioned file through [`ViewFile::load`] and [`ViewFile::save`], the only
 //! I/O in the crate.
+//! [`wire_row`], [`wire_delta`] and [`wire_provider`] give the JSON shapes a
+//! page reads.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::time::Duration;
+//!
+//! use datamancer_board::{Board, wire_delta};
+//! use datamancer_core::{Instrument, InstrumentEntry, ProviderId, Timestamp};
+//!
+//! let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+//! let mut board = Board::new(Duration::from_secs(5));
+//! board.add(&InstrumentEntry::bare(aapl));
+//!
+//! let json = serde_json::to_value(wire_delta(&board.take_delta(Timestamp(0))))?;
+//! assert_eq!(json["changed"][0]["key"], "alpaca:AAPL");
+//! assert_eq!(json["changed"][0]["state"], "awaiting_data");
+//! # Ok::<(), serde_json::Error>(())
+//! ```
 #![forbid(unsafe_code)]
 
 mod board;
@@ -21,6 +41,7 @@ mod delta;
 mod row;
 mod state;
 mod view;
+mod wire;
 
 pub use board::Board;
 pub use compute::{ChangeUnavailable, HistoryClose, PercentNanos};
@@ -30,4 +51,7 @@ pub use state::RowState;
 pub use view::{
     ColumnSpec, Filter, FilterOp, InvalidReason, ProviderFilter, SortKey, SymbolChange,
     VIEW_FILE_VERSION, View, ViewError, ViewFile,
+};
+pub use wire::{
+    WireDelta, WireNotice, WireProvider, WireRow, WireState, wire_delta, wire_provider, wire_row,
 };
