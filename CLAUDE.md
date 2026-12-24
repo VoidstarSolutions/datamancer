@@ -137,10 +137,13 @@ These are load-bearing design rules — violating them breaks downstream consume
   where it arrived, so its data goes out under the state it arrived under; a
   state is never evicted, and an evicted control leaves no hole.
   The iceoryx2 sink refuses a sample when no subscriber is attached, and the
-  daemon holds it until a consumer attaches; a transport failure stops that
-  client's pump with a warn.
+  daemon holds it until a consumer attaches; an attached subscriber that
+  takes nothing is given up on at the stall limit `EventSink::publish`
+  states (its "Stall limit" rustdoc is the one rule for every sink). A transport
+  failure, a stall included, stops that client's pump with a warn and tears
+  the client down.
 - **No timestamp re-sort.** Events emit in arrival order, not re-sorted by `source_ts`. Consumers needing strict timestamp ordering buffer themselves.
-- **Replay drains as fast as the consumer reads.** No wall-clock pacing. A live session's backfill sends only when every pacing subscriber has room; a subscriber stops pacing after 30 s without freeing a slot, after the waits on it that began with another subscriber already having room reach 30 s, or when it is full as a seam flush loses a whole ring, and gets a `Gap`.
+- **Replay drains as fast as the consumer reads.** No wall-clock pacing. A live session's backfill sends only when every pacing subscriber has room; a subscriber stops pacing after `STALL_LIMIT` (30 s; the rule is `EventSink::publish`'s "Stall limit") without freeing a slot, after the waits on it that began with another subscriber already having room reach 30 s, or when it is full as a seam flush loses a whole ring, and gets a `Gap`.
 - **`Instrument` is `(provider, symbol)`.** The provider's canonical symbol, qualified by its provider; one text form, `Instrument::key` (`"provider:symbol"`). Asset class is catalog metadata (`InstrumentMetadata::asset_class`, held by an `InstrumentEntry` and by a catalog row `InstrumentInfo`), not identity. Further structured fields (exchange, contract spec) only when a real use case demands them.
 - **Trait dispatch boundary.** `Provider`/`LiveHandle`/`LiveSubscription` are dyn-dispatched at the cold session boundary (a `LiveHandle` subscribes one pair, once, becoming its `LiveSubscription`); per-message decode loops inside each provider stay monomorphic. A provider sends `ProviderEvent`/`ProviderData` and never builds a `MarketEvent`; after every connect it acknowledges, fails or ends each live subscription.
 

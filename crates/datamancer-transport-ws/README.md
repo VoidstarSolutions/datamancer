@@ -23,7 +23,15 @@ theoretical.
   outbound control replies both enqueue JSON strings onto one bounded channel;
   one writer task (`run_writer`) drains it to the socket. This guarantees
   frames never interleave mid-write and that reply/event ordering on the wire
-  is deterministic (whatever order they were enqueued in).
+  is deterministic (whatever order they were enqueued in). A send the socket
+  does not take within the library's stall limit (`STALL_LIMIT`, 30 s, the
+  bound `EventSink::publish` states) ends the
+  writer and closes its channel. The writer logs nothing: it returns how it
+  ended as a `WriterEnd` (drained, a send failed, or a send or the closing
+  handshake stalled) for its caller to tell. A caller that watches the
+  channel's `closed()` (as `datamancerd` does) then ends the connection, so a
+  peer that stops reading but keeps its connection open is cut off rather
+  than held for ever.
 
 ## Inbound control: `WsRequest`
 

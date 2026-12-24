@@ -119,7 +119,7 @@ for it; removing or renaming one is a breaking change.
 
 | Transport | Overrun / backpressure                                          | Graceful close                                                                 |
 |-----------|------------------------------------------------------------------|---------------------------------------------------------------------------------|
-| iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
+| iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. A reader that takes nothing for `STALL_LIMIT` (30 s) is given up on: the daemon tears its client down and its event stream ends (no `Gap`, no `SessionClosing`), as on WS; the control connection stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
 | WS        | The daemon disconnects a slow consumer; the event stream simply ends (no in-band marker for this case). | Terminal `SessionClosing` frame, then a clean WS close.                          |
 
 **iceoryx2 close race (known, narrow):** on `Iceoryx2Client::close`, the

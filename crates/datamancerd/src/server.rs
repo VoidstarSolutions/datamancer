@@ -461,10 +461,6 @@ impl Drop for QueryEntry {
 #[cfg(not(windows))]
 const QUERY_ATTACH_GRACE: Duration = Duration::from_secs(5);
 
-/// How long one publish of a query's event may take before the query ends.
-#[cfg(not(windows))]
-const QUERY_STALL_LIMIT: Duration = datamancer_core::STALL_LIMIT;
-
 /// How a query's pump ended.
 #[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,7 +475,7 @@ enum QueryOutcome {
     Failed,
     /// The pump panicked.
     Panicked,
-    /// A publish was not taken within [`QUERY_STALL_LIMIT`].
+    /// A publish was not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT).
     Stalled,
 }
 
@@ -2600,7 +2596,7 @@ async fn pump_query(
 
 /// The body of [`pump_query`], once a subscriber has attached: publish until
 /// the terminal `SessionClosing`, a publish the sink does not take, or one it
-/// has not taken within [`QUERY_STALL_LIMIT`], then flush.
+/// has not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT), then flush.
 ///
 /// # Why this stops at `SessionClosing` rather than reading to `None`
 ///
@@ -2623,18 +2619,22 @@ where
             &ev,
             datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing
         );
-        // Dropping a publish that timed out ends the sink's wait.
-        let Ok(published) = tokio::time::timeout(QUERY_STALL_LIMIT, sink.publish(ev)).await else {
-            outcome = QueryOutcome::Stalled;
-            break;
-        };
-        match published {
-            PublishOutcome::Delivered => {}
-            PublishOutcome::Rejected(_) => {
+        // Bounds a sink that does not keep the publish stall limit.
+        match tokio::time::timeout(datamancer_core::STALL_LIMIT, sink.publish(ev)).await {
+            Ok(PublishOutcome::Delivered) => {}
+            Err(_)
+            | Ok(PublishOutcome::Failed {
+                cause: datamancer::traits::SinkFailure::Stalled,
+                ..
+            }) => {
+                outcome = QueryOutcome::Stalled;
+                break;
+            }
+            Ok(PublishOutcome::Rejected(_)) => {
                 outcome = QueryOutcome::Rejected;
                 break;
             }
-            PublishOutcome::Failed { cause, .. } => {
+            Ok(PublishOutcome::Failed { cause, .. }) => {
                 tracing::warn!(query, %cause, "query sink failed; stopping pump");
                 outcome = QueryOutcome::Failed;
                 break;
@@ -4128,6 +4128,17 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(1), &mut publishing)
             .await
             .expect("the query ends at the limit");
+        assert_eq!(outcome, QueryOutcome::Stalled);
+    }
+
+    /// A query whose sink reports its reader stalled ends stalled, as one
+    /// whose publish the daemon timed out does.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_whose_sink_gives_up_on_its_reader_ends_stalled() {
+        let sink = FailingSink::new(datamancer::traits::SinkFailure::Stalled);
+
+        let outcome = publish_query(futures::stream::iter([one_trade()]), &sink, 7).await;
         assert_eq!(outcome, QueryOutcome::Stalled);
     }
 

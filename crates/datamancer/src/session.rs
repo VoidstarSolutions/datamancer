@@ -1792,6 +1792,9 @@ impl DataPath {
 /// hands back a rejected event (consumer dropped its stream) so the controller
 /// can divert it to the resume buffer. `flush` is a no-op — the channel has no
 /// transport-side buffer to drain.
+///
+/// The exception to [`EventSink::publish`]'s stall limit: `publish` waits
+/// until the consumer takes the event or drops its stream, with no bound.
 struct InProcessSink {
     tx: mpsc::Sender<MarketEvent>,
 }

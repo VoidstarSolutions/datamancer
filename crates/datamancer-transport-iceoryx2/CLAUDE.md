@@ -64,6 +64,12 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
   `Ok(Polled::Events(..))` or `Ok(Polled::Closed)`; an `Err` is never the end
   of a stream. Its variants, and which ones a later poll carries on past, are
   in `poll`'s `# Errors` rustdoc.
+- **A stalled reader is given up on.** A full subscriber makes the data
+  sink's `publish` wait and send again, within the stall limit
+  `EventSink::publish` states (its "Stall limit" rustdoc is the rule); a
+  subscriber that stays attached but takes nothing, a killed one included
+  (it stays attached until iceoryx2 cleans up its dead node), is given up
+  on that way. With no subscriber attached `publish` refuses at once.
 - **Two services, no mutual order.** Data and announcement services have no
   delivery-order guarantee; a data sample can outrun its `SymbolId`
   announcement. `HoldBuffer` holds unresolved samples and replays them on

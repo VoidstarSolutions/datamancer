@@ -288,7 +288,13 @@ isolated.
 
 A client data service takes one subscriber; a second is refused at open
 while the first is attached, or after it crashed until iceoryx2 cleans up
-the dead node. A full subscriber makes the client's stream wait for it.
+the dead node. A full subscriber makes the client's stream wait for it, for
+up to 30 s (`STALL_LIMIT`, the bound `EventSink::publish` states for every
+transport sink): a same-host app that stays attached but takes
+nothing for that long, a killed process included (it stays attached until
+iceoryx2 cleans up its dead node), is disconnected: its pump stops with a
+warn and its client is torn down, as the WebSocket surface does for a
+remote consumer that stops reading.
 With no subscriber attached the service refuses an event and keeps no
 history: the daemon holds the refused event and publishes it again until a
 subscriber takes it or the client closes, while the client's session holds

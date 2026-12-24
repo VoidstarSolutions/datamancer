@@ -15,7 +15,11 @@
 //! service disables safe overflow, a sample a full subscriber cannot take is
 //! not delivered, and `publish` sends it again after a short sleep until the
 //! subscriber has room. The wait is an async sleep, so it holds no thread and
-//! dropping the future ends it.
+//! dropping the future ends it. The wait keeps the bound the "Stall limit"
+//! section of [`EventSink::publish`]
+//! states. A subscriber that stays attached but takes nothing is given up
+//! on that way, a killed reader included: it stays attached until iceoryx2
+//! cleans up its dead node.
 //!
 //! With no subscriber attached, `publish` refuses a sample
 //! ([`PublishOutcome::Rejected`]); a transport fault, or an event this build
@@ -32,7 +36,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult, SinkFailure};
+use datamancer_core::{
+    EventSink, MarketEvent, PublishOutcome, Result as CoreResult, STALL_LIMIT, SinkFailure,
+};
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::prelude::{BackpressureStrategy, Node, ipc_threadsafe};
 use iceoryx2::service::port_factory::{PortFactory as _, publish_subscribe::PortFactory};
@@ -74,6 +80,17 @@ const RESEND_FIRST_WAIT: Duration = Duration::from_millis(1);
 /// Longest wait between two sends of a refused data sample; the wait doubles
 /// from [`RESEND_FIRST_WAIT`] up to this.
 const RESEND_MAX_WAIT: Duration = Duration::from_millis(20);
+
+/// How [`Iceoryx2DataSink::deliver`] left one sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// The subscriber took it.
+    Delivered,
+    /// No subscriber is attached: the caller keeps it, to send again.
+    Refused,
+    /// The attached subscriber took nothing for [`STALL_LIMIT`].
+    Stalled,
+}
 
 /// Mutable interning state shared behind the sink's lock. `announced` tracks
 /// which interned ids have had their announcement published, so a new symbol is
@@ -238,15 +255,16 @@ impl Iceoryx2DataSink {
     }
 
     /// Convert to POD (interning + announce-if-new), then publish on the data
-    /// plane. Returns `Ok(true)` if delivered, `Ok(false)` if no subscriber
-    /// received it (the caller keeps it, to send again).
+    /// plane, saying how the sample was left.
     ///
     /// While a subscriber is connected and refuses the sample because its
     /// queue is full, the same sample is sent again after a sleep that starts
-    /// at [`RESEND_FIRST_WAIT`] and doubles up to [`RESEND_MAX_WAIT`]. With
-    /// no subscriber connected the sample is sent once and dropped: the
-    /// service keeps no history, so no subscriber receives it.
-    async fn deliver(&self, ev: &MarketEvent) -> Result<bool> {
+    /// at [`RESEND_FIRST_WAIT`] and doubles up to [`RESEND_MAX_WAIT`], for at
+    /// most [`STALL_LIMIT`] after the first send; past it the subscriber is
+    /// [`Delivery::Stalled`]. With no subscriber connected the sample is sent
+    /// once and dropped ([`Delivery::Refused`]): the service keeps no
+    /// history, so no subscriber receives it.
+    async fn deliver(&self, ev: &MarketEvent) -> Result<Delivery> {
         self.deliver_observed(ev, || {}).await
     }
 
@@ -256,7 +274,7 @@ impl Iceoryx2DataSink {
         &self,
         ev: &MarketEvent,
         after_first_send: impl FnOnce() + Send,
-    ) -> Result<bool> {
+    ) -> Result<Delivery> {
         let (pod, pending_announcement) = {
             let mut state = self.state.lock().expect("sink state poisoned");
             let Some(pod) = to_pod(ev, &mut state.table) else {
@@ -297,9 +315,14 @@ impl Iceoryx2DataSink {
         // reached none: sending it again cannot give one a second copy.
         let mut received = self.send_data(pod)?;
         after_first_send();
+        let give_up = tokio::time::Instant::now() + STALL_LIMIT;
         let mut wait = RESEND_FIRST_WAIT;
         while received == 0 && self.has_data_subscriber() {
-            tokio::time::sleep(wait).await;
+            let now = tokio::time::Instant::now();
+            if now >= give_up {
+                return Ok(Delivery::Stalled);
+            }
+            tokio::time::sleep(wait.min(give_up - now)).await;
             wait = (wait * 2).min(RESEND_MAX_WAIT);
             received = self.send_data(pod)?;
         }
@@ -333,7 +356,11 @@ impl Iceoryx2DataSink {
                 .announced
                 .clear();
         }
-        Ok(received > 0)
+        Ok(if received > 0 {
+            Delivery::Delivered
+        } else {
+            Delivery::Refused
+        })
     }
 
     /// Republish the entire symbol table (idempotent upserts) — used on flush so
@@ -362,28 +389,33 @@ fn sink_failure(e: &TransportError) -> SinkFailure {
     }
 }
 
+/// The [`PublishOutcome`] of `event`, which `deliver` left as `delivery`.
+fn outcome(delivery: Result<Delivery>, event: impl FnOnce() -> MarketEvent) -> PublishOutcome {
+    match delivery {
+        Ok(Delivery::Delivered) => PublishOutcome::Delivered,
+        Ok(Delivery::Refused) => PublishOutcome::Rejected(event()),
+        Ok(Delivery::Stalled) => PublishOutcome::Failed {
+            event: event(),
+            cause: SinkFailure::Stalled,
+        },
+        Err(e) => PublishOutcome::Failed {
+            event: event(),
+            cause: sink_failure(&e),
+        },
+    }
+}
+
+/// `publish` waits for an attached subscriber's room within the bound the
+/// "Stall limit" section of [`EventSink::publish`] states.
 #[async_trait]
 impl EventSink for Iceoryx2DataSink {
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
-        match self.deliver(&ev).await {
-            Ok(true) => PublishOutcome::Delivered,
-            Ok(false) => PublishOutcome::Rejected(ev),
-            Err(e) => PublishOutcome::Failed {
-                event: ev,
-                cause: sink_failure(&e),
-            },
-        }
+        let delivery = self.deliver(&ev).await;
+        outcome(delivery, || ev)
     }
 
     async fn publish_borrowed(&self, ev: &MarketEvent) -> PublishOutcome {
-        match self.deliver(ev).await {
-            Ok(true) => PublishOutcome::Delivered,
-            Ok(false) => PublishOutcome::Rejected(ev.clone()),
-            Err(e) => PublishOutcome::Failed {
-                event: ev.clone(),
-                cause: sink_failure(&e),
-            },
-        }
+        outcome(self.deliver(ev).await, || ev.clone())
     }
 
     async fn flush(&self) -> CoreResult<()> {
@@ -399,10 +431,11 @@ impl EventSink for Iceoryx2DataSink {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use datamancer_core::{
-        EventSink, Instrument, MarketEvent, ParseInstrumentError, Price, ProviderId, Quantity, Seq,
-        Timestamp, Trade,
+        EventSink, Instrument, MarketEvent, ParseInstrumentError, Price, ProviderId,
+        PublishOutcome, Quantity, Seq, SinkFailure, Timestamp, Trade,
     };
     use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
@@ -412,7 +445,6 @@ mod tests {
 
     #[test]
     fn a_transport_error_maps_to_its_sink_failure() {
-        use datamancer_core::SinkFailure;
         assert_eq!(
             sink_failure(&TransportError::Unsupported("new variant".into())),
             SinkFailure::Unsupported {
@@ -597,7 +629,7 @@ mod tests {
             })
             .await
             .expect("deliver");
-        assert!(delivered);
+        assert_eq!(delivered, super::Delivery::Delivered);
         sink.publish(trade(1)).await;
         // Republish the announcement the subscriber attached after.
         sink.flush().await.expect("flush");
