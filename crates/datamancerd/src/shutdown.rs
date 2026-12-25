@@ -80,10 +80,11 @@ pub trait DrainClient: Send {
     /// Flush the per-client sink so buffered events (incl. the terminal ones
     /// drained above) reach subscribers. Called after the tap-log flush.
     async fn flush_sink(&self);
-    /// Whether the client has a command waiting on a provider, or was taken
-    /// back from a teardown that had not finished: the drain then flushes the
-    /// tap log without waiting for its [`close`](Self::close).
-    fn waits_on_provider(&self) -> bool;
+    /// Whether the client's [`close`](Self::close) runs beside the anchor drop
+    /// and the first tap-log flush, which then do not wait for it: the client
+    /// has a command in flight, or was taken back from a teardown that had
+    /// not finished.
+    fn closes_beside_flush(&self) -> bool;
     /// Stop whatever a close cut off by the time limit left running, and
     /// wait until it has let go of the client's sink.
     async fn abort(&mut self);
@@ -99,8 +100,9 @@ pub type ConnectionHold = Box<dyn Send>;
 /// Run the ordered drain. `stop_accept` and `stop_diagnostics` are run first
 /// (closing the listener and halting the ticker); then every client is
 /// closed, all under `close_limit`; the anchors are dropped and the tap log
-/// flushed once every client that does not wait on a provider has closed;
-/// then each sink is flushed.
+/// flushed once every client that does not close beside that flush
+/// ([`DrainClient::closes_beside_flush`]) has closed; then each sink is
+/// flushed.
 ///
 /// `anchors` is an opaque list whose `Drop` releases the last authoritative
 /// refcounts — the daemon passes its held `Session` anchors here.
@@ -123,15 +125,15 @@ pub async fn drain<A: Send>(
     // event the close emits) is delivered into the sink rather than severed by an
     // immediate pump abort.
     let close_deadline = tokio::time::Instant::now() + close_limit;
-    let (mut waiting, mut ready): (Vec<_>, Vec<_>) = clients
+    let (mut beside, mut ready): (Vec<_>, Vec<_>) = clients
         .into_iter()
-        .partition(|client| client.waits_on_provider());
-    for client in ready.iter().chain(&waiting) {
+        .partition(|client| client.closes_beside_flush());
+    for client in ready.iter().chain(&beside) {
         recorder.record(format!("client-close:{}", client.name()));
     }
-    let waiting_closes = tokio::time::timeout_at(
+    let beside_closes = tokio::time::timeout_at(
         close_deadline,
-        join_all(waiting.iter_mut().map(|client| client.close())),
+        join_all(beside.iter_mut().map(|client| client.close())),
     );
     let durable = async {
         let cut_off = tokio::time::timeout_at(
@@ -155,15 +157,15 @@ pub async fn drain<A: Send>(
         // remaining best-effort steps stall, the durable record is already safe.
         flush_tap_log(recorder, tap_log.as_ref()).await;
     };
-    let ((), waited) = tokio::join!(durable, waiting_closes);
-    if waited.is_err() {
+    let ((), all_closed) = tokio::join!(durable, beside_closes);
+    if all_closed.is_err() {
         recorder.record("client-close-timeout");
         tracing::warn!(
             "a client with a command in flight, or already closing, did not close within the time limit during shutdown"
         );
     }
     let mut clients = ready;
-    clients.append(&mut waiting);
+    clients.append(&mut beside);
     for client in &mut clients {
         client.abort().await;
     }
@@ -208,8 +210,8 @@ mod tests {
         recorder: DrainRecorder,
         /// Its close never returns.
         stuck: bool,
-        /// It reports waiting on a provider.
-        waits: bool,
+        /// It closes beside the first tap-log flush.
+        beside_flush: bool,
         /// Its close returns once this is notified.
         returns_on: Option<Arc<Notify>>,
     }
@@ -220,26 +222,26 @@ mod tests {
                 name: name.to_string(),
                 recorder: recorder.clone(),
                 stuck,
-                waits: stuck,
+                beside_flush: stuck,
                 returns_on: None,
             })
         }
 
-        /// A client that does not report waiting on a provider, whose close
-        /// never returns.
+        /// A client the first tap-log flush waits for, whose close never
+        /// returns.
         fn stalled(name: &str, recorder: &DrainRecorder) -> Box<dyn DrainClient> {
             Box::new(Self {
                 name: name.to_string(),
                 recorder: recorder.clone(),
                 stuck: true,
-                waits: false,
+                beside_flush: false,
                 returns_on: None,
             })
         }
 
-        /// A client waiting on its provider, whose close returns once
-        /// `returns_on` is notified.
-        fn waiting(
+        /// A client that closes beside the first tap-log flush, whose close
+        /// returns once `returns_on` is notified.
+        fn beside_flush(
             name: &str,
             recorder: &DrainRecorder,
             returns_on: Arc<Notify>,
@@ -248,7 +250,7 @@ mod tests {
                 name: name.to_string(),
                 recorder: recorder.clone(),
                 stuck: false,
-                waits: true,
+                beside_flush: true,
                 returns_on: Some(returns_on),
             })
         }
@@ -272,8 +274,8 @@ mod tests {
         async fn flush_sink(&self) {
             self.recorder.record(format!("sink-flushed:{}", self.name));
         }
-        fn waits_on_provider(&self) -> bool {
-            self.waits
+        fn closes_beside_flush(&self) -> bool {
+            self.beside_flush
         }
         async fn abort(&mut self) {
             self.recorder.record(format!("aborted:{}", self.name));
@@ -407,10 +409,11 @@ mod tests {
         );
     }
 
-    /// A client waiting on its provider does not hold up the anchor drop or
-    /// the tap-log flush, and the drain stops it at the time limit.
+    /// A client that closes beside the flush, as one with a command in flight
+    /// does, holds up neither the anchor drop nor the tap-log flush, and the
+    /// drain stops it at the time limit.
     #[tokio::test]
-    async fn a_client_waiting_on_its_provider_does_not_hold_the_tap_log_flush() {
+    async fn a_client_closing_beside_the_flush_does_not_hold_it_up() {
         let recorder = DrainRecorder::default();
         let clients = vec![
             FakeClient::boxed("subscribing", &recorder, true),
@@ -501,14 +504,13 @@ mod tests {
         );
     }
 
-    /// The close of a client waiting on its provider can end after the first
-    /// tap-log flush and well inside the limit; what it released is covered
-    /// by the second.
+    /// A close that runs beside the first tap-log flush can end after it and
+    /// well inside the limit; what it released is covered by the second.
     #[tokio::test]
-    async fn a_waiting_close_that_ends_after_the_first_flush_is_covered_by_the_second() {
+    async fn a_close_that_ends_after_the_flush_beside_it_is_covered_by_the_second() {
         let recorder = DrainRecorder::default();
         let flushed = Arc::new(Notify::new());
-        let clients = vec![FakeClient::waiting(
+        let clients = vec![FakeClient::beside_flush(
             "subscribing",
             &recorder,
             Arc::clone(&flushed),
