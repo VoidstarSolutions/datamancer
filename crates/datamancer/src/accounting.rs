@@ -21,12 +21,13 @@
 //! snapshot is diagnostic, and determinism is per pair, so a few-nanosecond
 //! skew across counters is acceptable.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datamancer_core::{
-    ConnectionState, Control, ControlKind, DisconnectCause, Error, MarketEvent, ProviderEvent,
-    ProviderNotice, ProviderSurfaces, StreamConnection, Surface, SurfaceOutcome, Timestamp,
+    ConnectionState, Control, ControlKind, CredentialStanding, DisconnectCause, Error, MarketEvent,
+    ProviderEvent, ProviderNotice, ProviderSurfaces, StreamConnection, SubscriptionRef, Surface,
+    SurfaceOutcome, Timestamp,
 };
 
 use crate::client_session::ConnectionChange;
@@ -52,9 +53,12 @@ pub(crate) struct ProviderAccounting {
     /// The provider's errors and its surfaces' outcomes, behind one mutex
     /// (cold, set rarely) so one read sees them together.
     outcomes: std::sync::Mutex<Outcomes>,
-    /// Set when a disconnect carried `DisconnectCause::Unauthenticated`;
-    /// cleared on the next successful connect. Sticky so a provider whose last
-    /// substream has gone keeps reporting the rejection.
+    /// Whether the provider's credentials were rejected: a disconnect
+    /// that carried `DisconnectCause::Unauthenticated`, or an open refused
+    /// as [`Error::Unauthenticated`]; cleared on the next successful
+    /// connect. Sticky so a provider whose last substream has gone keeps
+    /// reporting the rejection. Read only for a provider that does not
+    /// track its key ([`Self::connection_state`]).
     auth_failed: std::sync::atomic::AtomicBool,
 }
 
@@ -95,14 +99,29 @@ impl ProviderAccounting {
         self.live_starts.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One upstream `subscribe` call (call count, not active-subscription delta).
-    pub(crate) fn record_subscribe(&self) {
+    /// One upstream `subscribe` call for `subscription` (call count, not
+    /// active-subscription delta). A new subscription of the pair starts
+    /// with no refusal standing.
+    pub(crate) fn record_subscribe(&self, subscription: &SubscriptionRef) {
         self.subscribes.fetch_add(1, Ordering::Relaxed);
+        self.forget_refusal(subscription);
     }
 
-    /// One upstream `unsubscribe` call.
-    pub(crate) fn record_unsubscribe(&self) {
+    /// One upstream `unsubscribe` call for `subscription`, which ends it,
+    /// and its refusal with it. A session lets its provider side go only
+    /// through this call, having stopped reading what the provider sends,
+    /// so no refusal of the subscription is recorded after it.
+    pub(crate) fn record_unsubscribe(&self, subscription: &SubscriptionRef) {
         self.unsubscribes.fetch_add(1, Ordering::Relaxed);
+        self.forget_refusal(subscription);
+    }
+
+    /// Drop the refusal standing for `subscription`, if any: it has ended,
+    /// or a new subscription of its pair has begun.
+    fn forget_refusal(&self, subscription: &SubscriptionRef) {
+        if let Ok(mut outcomes) = self.outcomes.lock() {
+            outcomes.refused.remove(subscription);
+        }
     }
 
     /// Fold one forwarded event into the throughput counters. `live` is true
@@ -129,16 +148,20 @@ impl ProviderAccounting {
     }
 
     /// Fold one event **received from the provider** (before any buffering
-    /// or delivery), together with the phase transition the owning substream
-    /// recorded for it, stamped with its receipt `at`.
+    /// or delivery) by the session of `subscription`, together with the phase
+    /// transition that substream recorded for it, stamped with its receipt
+    /// `at`.
     /// Connect/disconnect counters move only on a real transition — a
     /// duplicate connect is `ConnectionChange::None` and counts nothing —
     /// while the auth classification and the error text are taken from every
-    /// event that carries them. The live surface moves on every connect and
-    /// on every disconnect but a deliberate `Disabled` drop; an error leaves
-    /// it alone.
+    /// event that carries them. The live surface moves on every connect, on
+    /// every disconnect but a deliberate `Disabled` drop, on a refused
+    /// subscribe and on an acknowledged one; a venue error leaves it alone.
+    /// A refused subscribe stands for `subscription` until it is
+    /// acknowledged, disconnected or ended.
     pub(crate) fn record_provider_control(
         &self,
+        subscription: &SubscriptionRef,
         ev: &ProviderEvent,
         change: ConnectionChange,
         at: Timestamp,
@@ -150,27 +173,45 @@ impl ProviderAccounting {
                 self.reconnects.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if matches!(
+            ev,
+            ProviderEvent::Subscription { .. } | ProviderEvent::Disconnected { .. }
+        ) {
+            self.forget_refusal(subscription);
+        }
         match ev {
-            ProviderEvent::Connected => {
+            ProviderEvent::Connected | ProviderEvent::Subscription { active: true } => {
                 self.record_live_outcome(SurfaceOutcome::ok(at));
             }
             ProviderEvent::Disconnected { reason, cause } => {
                 if *cause == DisconnectCause::Unauthenticated {
-                    self.auth_failed.store(true, Ordering::Relaxed);
+                    self.record_auth_failure();
                     self.record_error(Surface::Live, at, reason);
                 }
                 if *cause != DisconnectCause::Disabled {
                     self.record_live_outcome(SurfaceOutcome::failing(at, reason.clone()));
                 }
             }
-            ProviderEvent::Error { message } | ProviderEvent::SubscribeFailed { message } => {
+            ProviderEvent::SubscribeFailed { message } => {
+                if let Ok(mut outcomes) = self.outcomes.lock() {
+                    outcomes.record_error(Surface::Live, at, message);
+                    outcomes.record_refusal(subscription, at, message);
+                    outcomes.record_outcome(Surface::Live, SurfaceOutcome::failing(at, message));
+                }
+            }
+            ProviderEvent::Error { message } => {
                 self.record_error(Surface::Live, at, message);
             }
             ProviderEvent::Data(_)
-            | ProviderEvent::Subscription { .. }
+            | ProviderEvent::Subscription { active: false }
             | ProviderEvent::DataState { .. }
             | ProviderEvent::Gap { .. } => {}
         }
+    }
+
+    /// Record a rejection of the provider's credentials.
+    fn record_auth_failure(&self) {
+        self.auth_failed.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn record_history_outcome(&self, outcome: SurfaceOutcome) {
@@ -182,10 +223,11 @@ impl ProviderAccounting {
     }
 
     /// Record `outcome` on `surface`; a success hides the last error when it
-    /// came from that surface no later than the success.
+    /// came from that surface before the success, or in its instant and
+    /// arrived first.
     fn record_outcome(&self, surface: Surface, outcome: SurfaceOutcome) {
         if let Ok(mut outcomes) = self.outcomes.lock() {
-            outcomes.surface_mut(surface).record(outcome);
+            outcomes.record_outcome(surface, outcome);
         }
     }
 
@@ -203,14 +245,14 @@ impl ProviderAccounting {
     /// Record a failed live open (`start_live`/`subscribe` returned `Err`, so
     /// no controller and no substream exist to carry the evidence). The error
     /// text becomes `last_error` and the live surface's error; an
-    /// [`Error::Unauthenticated`] also sets the sticky auth-rejection flag, so
+    /// [`Error::Unauthenticated`] also records the sticky auth rejection, so
     /// a provider that never connected because it has no usable credentials
     /// reads `Unauthenticated`, not `Unknown`. [`Error::ProviderDisabled`] is
     /// no attempt and records nothing.
     pub(crate) fn record_open_failure(&self, error: &Error, at: Timestamp) {
         match error {
             Error::ProviderDisabled { .. } => return,
-            Error::Unauthenticated { .. } => self.auth_failed.store(true, Ordering::Relaxed),
+            Error::Unauthenticated { .. } => self.record_auth_failure(),
             _ => {}
         }
         let message = error.to_string();
@@ -227,27 +269,43 @@ impl ProviderAccounting {
 #[derive(Debug, Default)]
 struct Outcomes {
     /// The newest error recorded; the last error unless a success on its
-    /// surface at or after it is recorded ([`Self::last_error`]).
+    /// surface after it is recorded ([`Self::last_error`]).
     newest_error: Option<NewestError>,
+    /// The refused subscribe standing for each subscription, until it is
+    /// acknowledged, disconnected or ended, which the live surface reads
+    /// ([`Self::read`]).
+    refused: HashMap<SubscriptionRef, Refusal>,
+    /// How many errors and outcomes have been recorded: the arrival of the
+    /// next, which orders those of one instant.
+    arrivals: u64,
     history: SurfaceRecord,
     live: SurfaceRecord,
     notices: VecDeque<ProviderNotice>,
 }
 
-/// One surface's newest outcome and the time of its newest success.
+/// When a record was made: its time, then its arrival among the records
+/// of that time. A later `at`, or the same `at` and a later arrival, is
+/// newer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Recorded {
+    at: Timestamp,
+    arrival: u64,
+}
+
+/// One surface's newest outcome and when its newest success was recorded.
 #[derive(Debug, Default)]
 struct SurfaceRecord {
     outcome: SurfaceOutcome,
-    newest_ok: Option<Timestamp>,
+    newest_ok: Option<Recorded>,
 }
 
 impl SurfaceRecord {
-    /// Record `outcome`: a success is the newest success unless a newer one
-    /// is recorded, and the outcome is held unless it is older than the one
-    /// held.
-    fn record(&mut self, outcome: SurfaceOutcome) {
+    /// Record `outcome`, arrived as `arrival`: a success is the newest
+    /// success unless a newer one is recorded, and the outcome is held
+    /// unless it is older than the one held.
+    fn record(&mut self, outcome: SurfaceOutcome, arrival: u64) {
         if let SurfaceOutcome::Ok { at, .. } = outcome {
-            self.newest_ok = self.newest_ok.max(Some(at));
+            self.newest_ok = self.newest_ok.max(Some(Recorded { at, arrival }));
         }
         replace_unless_older(&mut self.outcome, outcome);
     }
@@ -257,6 +315,13 @@ impl SurfaceRecord {
 #[derive(Debug)]
 struct NewestError {
     surface: Surface,
+    recorded: Recorded,
+    text: String,
+}
+
+/// A refused subscribe: when, and the venue's words.
+#[derive(Debug)]
+struct Refusal {
     at: Timestamp,
     text: String,
 }
@@ -282,6 +347,33 @@ impl Outcomes {
             .with_live(self.live.outcome.clone())
     }
 
+    /// The arrival the next record takes.
+    fn arrive(&mut self) -> u64 {
+        let arrival = self.arrivals;
+        self.arrivals += 1;
+        arrival
+    }
+
+    /// Record `outcome` on `surface`.
+    fn record_outcome(&mut self, surface: Surface, outcome: SurfaceOutcome) {
+        let arrival = self.arrive();
+        self.surface_mut(surface).record(outcome, arrival);
+    }
+
+    /// Record a refused subscribe of `subscription` at `at`, unless a newer
+    /// one is recorded for it.
+    fn record_refusal(&mut self, subscription: &SubscriptionRef, at: Timestamp, text: &str) {
+        if self
+            .refused
+            .get(subscription)
+            .is_none_or(|standing| standing.at <= at)
+        {
+            let text = text.to_string();
+            self.refused
+                .insert(subscription.clone(), Refusal { at, text });
+        }
+    }
+
     /// Record `text` on `surface` at `at`. It is the newest error unless an
     /// error newer than it is already recorded. Its notice goes in by time;
     /// a notice of a kept notice's text folds into it, at the later of the
@@ -289,14 +381,18 @@ impl Outcomes {
     /// error, which every subscription's session records at its own pace,
     /// are one notice however they interleave with another error's copies.
     fn record_error(&mut self, surface: Surface, at: Timestamp, text: &str) {
+        let recorded = Recorded {
+            at,
+            arrival: self.arrive(),
+        };
         if self
             .newest_error
             .as_ref()
-            .is_none_or(|newest| newest.at <= at)
+            .is_none_or(|newest| newest.recorded.at <= at)
         {
             self.newest_error = Some(NewestError {
                 surface,
-                at,
+                recorded,
                 text: text.to_string(),
             });
         }
@@ -316,16 +412,39 @@ impl Outcomes {
     }
 
     /// The provider's last error: the newest error, unless a success on its
-    /// surface at or after it is recorded.
+    /// surface newer than it is recorded: a later one, or one in its own
+    /// instant that arrived after it.
     fn last_error(&self) -> Option<String> {
         self.newest_error
             .as_ref()
             .filter(|newest| {
                 self.surface(newest.surface)
                     .newest_ok
-                    .is_none_or(|ok| ok < newest.at)
+                    .is_none_or(|ok| ok < newest.recorded)
             })
             .map(|newest| newest.text.clone())
+    }
+
+    /// The last error, the surfaces and the notices. While a subscription
+    /// stays refused, another's success shows no recovery: the live surface
+    /// reads failing, with the newest standing refusal unless it already
+    /// reads a failure, and the last error is that refusal unless another
+    /// error stands.
+    fn read(&self) -> ErrorsAndSurfaces {
+        let mut surfaces = self.surfaces();
+        let mut last_error = self.last_error();
+        let standing = self.refused.values().max_by_key(|refusal| refusal.at);
+        if let Some(refusal) = standing {
+            if !matches!(surfaces.live, SurfaceOutcome::Failing { .. }) {
+                surfaces = surfaces.with_live(SurfaceOutcome::failing(refusal.at, &refusal.text));
+            }
+            last_error = last_error.or_else(|| Some(refusal.text.clone()));
+        }
+        ErrorsAndSurfaces {
+            last_error,
+            surfaces,
+            notices: self.notices.iter().cloned().collect(),
+        }
     }
 }
 
@@ -393,12 +512,15 @@ impl ProviderAccounting {
     /// disagree with them: `Connected` while any is `Up`; otherwise
     /// `Unauthenticated` if any is down on an auth rejection; otherwise
     /// `Disconnected` if any is down; otherwise (all still `Pending`) `Unknown`,
-    /// a connect in flight. With no active substream the sticky facts decide:
-    /// the last rejection (`Unauthenticated`), ever having connected
-    /// (`Disconnected`), else `Unknown`.
+    /// a connect in flight. With no active substream: a rejected key
+    /// (`Unauthenticated`), then ever having connected (`Disconnected`), else
+    /// `Unknown`. Whether the key stands rejected is the provider's
+    /// `standing` when it tracks its key, and this record's last rejection
+    /// otherwise.
     pub(crate) fn connection_state(
         &self,
         streams: impl IntoIterator<Item = StreamConnection>,
+        standing: CredentialStanding,
     ) -> ConnectionState {
         let (mut any, mut up, mut down, mut unauthenticated) = (false, false, false, false);
         for phase in streams {
@@ -416,7 +538,7 @@ impl ProviderAccounting {
         }
         if up {
             ConnectionState::Connected
-        } else if unauthenticated || (!any && self.auth_failed.load(Ordering::Relaxed)) {
+        } else if unauthenticated || (!any && self.key_rejected(standing)) {
             ConnectionState::Unauthenticated
         } else if down || (!any && self.ever_connected.load(Ordering::Relaxed)) {
             ConnectionState::Disconnected
@@ -425,17 +547,24 @@ impl ProviderAccounting {
         }
     }
 
+    /// Whether the provider's key stands rejected: as the provider reports
+    /// it, or, for one that does not track its key, as this record has it.
+    fn key_rejected(&self, standing: CredentialStanding) -> bool {
+        match standing {
+            CredentialStanding::Accepted => false,
+            CredentialStanding::Rejected => true,
+            // `Untracked`, and any standing a future core adds
+            // (`non_exhaustive`).
+            _ => self.auth_failed.load(Ordering::Relaxed),
+        }
+    }
+
     /// The provider's last error, its surfaces and its notices, read under
-    /// one lock so they never disagree within one snapshot.
+    /// one lock so they never disagree within one snapshot. A refusal
+    /// standing for one subscription stands whatever the others recorded
+    /// after it.
     pub(crate) fn errors_and_surfaces(&self) -> ErrorsAndSurfaces {
-        self.outcomes
-            .lock()
-            .map(|o| ErrorsAndSurfaces {
-                last_error: o.last_error(),
-                surfaces: o.surfaces(),
-                notices: o.notices.iter().cloned().collect(),
-            })
-            .unwrap_or_default()
+        self.outcomes.lock().map(|o| o.read()).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -457,11 +586,20 @@ impl ProviderAccounting {
 #[cfg(test)]
 mod tests {
     use super::{ConnectionChange, ProviderAccounting};
+    use datamancer_core::CredentialStanding;
     use datamancer_core::{
-        ConnectionState, Control, ControlKind, DisconnectCause, GapSpan, Instrument, MarketEvent,
-        Price, ProviderEvent, ProviderId, ProviderNotice, ProviderSurfaces, Seq, StreamConnection,
-        Surface, SurfaceOutcome, Timestamp, Trade,
+        ConnectionState, Control, ControlKind, DisconnectCause, EventKind, GapSpan, Instrument,
+        MarketEvent, Price, ProviderEvent, ProviderId, ProviderNotice, ProviderSurfaces, Seq,
+        StreamConnection, SubscriptionRef, Surface, SurfaceOutcome, Timestamp, Trade,
     };
+
+    /// The trades subscription of `symbol`.
+    fn pair(symbol: &'static str) -> SubscriptionRef {
+        SubscriptionRef {
+            instrument: Instrument::from_static(ProviderId::from_static("p"), symbol),
+            kind: EventKind::Trade,
+        }
+    }
 
     fn trade() -> MarketEvent {
         MarketEvent::Trade(Trade {
@@ -488,8 +626,8 @@ mod tests {
         a.record_history_fetch();
         a.record_history_fetch_coalesced();
         a.record_live_start();
-        a.record_subscribe();
-        a.record_unsubscribe();
+        a.record_subscribe(&pair("X"));
+        a.record_unsubscribe(&pair("X"));
         assert_eq!(a.history_fetches(), 2);
         assert_eq!(a.history_fetch_coalesced(), 1);
         assert_eq!(a.live_starts(), 1);
@@ -533,31 +671,43 @@ mod tests {
     fn connection_state_is_derived_from_the_active_substreams() {
         let a = ProviderAccounting::default();
         // Nothing active, never connected: Unknown.
-        assert_eq!(a.connection_state([]), ConnectionState::Unknown);
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown
+        );
         // A connect in flight: still Unknown (Connecting), not Disconnected.
         assert_eq!(
-            a.connection_state([StreamConnection::Pending]),
+            a.connection_state([StreamConnection::Pending], CredentialStanding::Untracked),
             ConnectionState::Unknown
         );
         // Any Up wins, whatever the others are doing.
         assert_eq!(
-            a.connection_state([
-                down(DisconnectCause::Error),
-                up(),
-                StreamConnection::Pending
-            ]),
+            a.connection_state(
+                [
+                    down(DisconnectCause::Error),
+                    up(),
+                    StreamConnection::Pending
+                ],
+                CredentialStanding::Untracked
+            ),
             ConnectionState::Connected
         );
         // All down: Disconnected; an auth rejection among them wins.
         assert_eq!(
-            a.connection_state([down(DisconnectCause::Error), StreamConnection::Pending]),
+            a.connection_state(
+                [down(DisconnectCause::Error), StreamConnection::Pending],
+                CredentialStanding::Untracked
+            ),
             ConnectionState::Disconnected
         );
         assert_eq!(
-            a.connection_state([
-                down(DisconnectCause::Error),
-                down(DisconnectCause::Unauthenticated),
-            ]),
+            a.connection_state(
+                [
+                    down(DisconnectCause::Error),
+                    down(DisconnectCause::Unauthenticated),
+                ],
+                CredentialStanding::Untracked
+            ),
             ConnectionState::Unauthenticated
         );
     }
@@ -566,20 +716,28 @@ mod tests {
     fn reconnects_count_transitions_only() {
         let a = ProviderAccounting::default();
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: false },
             Timestamp(1),
         );
         assert_eq!(a.reconnects(), 0, "a first connect is not a reconnect");
         // A duplicate connect while already up is no transition: nothing moves.
-        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(1));
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(1),
+        );
         assert_eq!(a.reconnects(), 0);
         a.record_provider_control(
+            &pair("X"),
             &disconnected("ws closed", DisconnectCause::Error),
             ConnectionChange::Disconnected,
             Timestamp(1),
         );
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: true },
             Timestamp(1),
@@ -592,32 +750,47 @@ mod tests {
         let a = ProviderAccounting::default();
         // Rejected credentials, then the substream is gone: still Unauthenticated.
         a.record_provider_control(
+            &pair("X"),
             &disconnected("auth rejected", DisconnectCause::Unauthenticated),
             ConnectionChange::Disconnected,
             Timestamp(1),
         );
-        assert_eq!(a.connection_state([]), ConnectionState::Unauthenticated);
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unauthenticated
+        );
         assert_eq!(a.last_error(), Some("auth rejected".to_string()));
         // A successful connect clears the rejection; once that substream is
         // gone too the provider reads Disconnected (it has connected before).
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: true },
             Timestamp(1),
         );
-        assert_eq!(a.connection_state([up()]), ConnectionState::Connected);
-        assert_eq!(a.connection_state([]), ConnectionState::Disconnected);
+        assert_eq!(
+            a.connection_state([up()], CredentialStanding::Untracked),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Disconnected
+        );
     }
 
     #[test]
     fn plain_disconnect_does_not_mark_unauthenticated() {
         let a = ProviderAccounting::default();
         a.record_provider_control(
+            &pair("X"),
             &disconnected("ws closed", DisconnectCause::Error),
             ConnectionChange::Disconnected,
             Timestamp(1),
         );
-        assert_eq!(a.connection_state([]), ConnectionState::Unknown);
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown
+        );
         assert_eq!(a.last_error(), None);
     }
 
@@ -654,6 +827,7 @@ mod tests {
         assert_eq!(a.surfaces().live, failing(20, "same instant"));
         a.record_live_outcome(ok(30));
         a.record_provider_control(
+            &pair("X"),
             &disconnected("stale", DisconnectCause::Error),
             ConnectionChange::Disconnected,
             Timestamp(25),
@@ -686,42 +860,280 @@ mod tests {
         assert_eq!(s.history, SurfaceOutcome::Unknown);
         // A connect clears it.
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: false },
             Timestamp(6),
         );
         assert_eq!(a.surfaces().live, ok(6));
         // A duplicate connect is still a successful attempt.
-        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(7));
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(7),
+        );
         assert_eq!(a.surfaces().live, ok(7));
         // A fault disconnect fails it with the reason.
         a.record_provider_control(
+            &pair("X"),
             &disconnected("ws closed", DisconnectCause::Error),
             ConnectionChange::Disconnected,
             Timestamp(8),
         );
         assert_eq!(a.surfaces().live, failing(8, "ws closed"));
-        // A provider error frame is not an outcome on either surface.
+        // A venue error is not an outcome on either surface.
         a.record_provider_control(
-            &ProviderEvent::SubscribeFailed {
-                message: "boom".to_string(),
-            },
+            &pair("X"),
+            &venue_error("boom"),
             ConnectionChange::None,
             Timestamp(9),
         );
         assert_eq!(a.surfaces().live, failing(8, "ws closed"));
         // A deliberate disable is not an attempt: untouched.
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: true },
             Timestamp(10),
         );
         a.record_provider_control(
+            &pair("X"),
             &disconnected("disabled", DisconnectCause::Disabled),
             ConnectionChange::Disconnected,
             Timestamp(11),
         );
         assert_eq!(a.surfaces().live, ok(10));
+    }
+
+    fn subscribe_failed(message: &str) -> ProviderEvent {
+        ProviderEvent::SubscribeFailed {
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_refused_subscribe_fails_the_live_surface() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::Connected { reconnect: false },
+            Timestamp(4),
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &subscribe_failed("refused"),
+            ConnectionChange::None,
+            Timestamp(5),
+        );
+        assert_eq!(a.surfaces().live, failing(5, "refused"));
+    }
+
+    #[test]
+    fn an_acknowledged_subscription_clears_it() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::Connected { reconnect: false },
+            Timestamp(4),
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &subscribe_failed("refused"),
+            ConnectionChange::None,
+            Timestamp(5),
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &ProviderEvent::Subscription { active: true },
+            ConnectionChange::None,
+            Timestamp(6),
+        );
+        assert_eq!(a.surfaces().live, ok(6));
+        assert_eq!(a.last_error(), None);
+    }
+
+    /// A reconnect's refused re-subscribe arrives in the same instant as its
+    /// connect: the refusal is the newer word.
+    #[test]
+    fn a_refusal_at_the_connects_own_instant_still_reads_failing() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::Connected { reconnect: true },
+            Timestamp(4),
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &subscribe_failed("refused"),
+            ConnectionChange::None,
+            Timestamp(4),
+        );
+        assert_eq!(a.surfaces().live, failing(4, "refused"));
+    }
+
+    /// One pair refused at 5, another acknowledged at 6, recorded in
+    /// either order: until the refused pair ends, the live surface reads
+    /// its refusal and the detail keeps it.
+    #[test]
+    fn a_refused_pair_keeps_the_live_surface_failing_beside_another_pairs_ack() {
+        let refusal = (pair("A"), subscribe_failed("A refused"), Timestamp(5));
+        let ack = (
+            pair("B"),
+            ProviderEvent::Subscription { active: true },
+            Timestamp(6),
+        );
+        for order in [[&refusal, &ack], [&ack, &refusal]] {
+            let a = ProviderAccounting::default();
+            a.record_provider_control(
+                &pair("B"),
+                &connected(),
+                ConnectionChange::Connected { reconnect: false },
+                Timestamp(4),
+            );
+            for (pair, ev, at) in order {
+                a.record_provider_control(pair, ev, ConnectionChange::None, *at);
+            }
+            let read = a.errors_and_surfaces();
+            assert_eq!(read.surfaces.live, failing(5, "A refused"));
+            assert_eq!(read.last_error.as_deref(), Some("A refused"));
+            a.record_unsubscribe(&pair("A"));
+            let recovered = a.errors_and_surfaces();
+            assert_eq!(recovered.surfaces.live, ok(6), "once the refused pair ends");
+            assert_eq!(recovered.last_error, None);
+        }
+    }
+
+    /// A pair's refusal stands until the pair is acknowledged or ends, and
+    /// a new subscription of the pair starts with none.
+    #[test]
+    fn a_pairs_refusal_ends_with_its_ack_or_its_end() {
+        let refused = |a: &ProviderAccounting| {
+            a.record_provider_control(
+                &pair("A"),
+                &subscribe_failed("refused"),
+                ConnectionChange::None,
+                Timestamp(5),
+            );
+            a.record_live_outcome(ok(6));
+        };
+        let a = ProviderAccounting::default();
+        refused(&a);
+        assert_eq!(a.errors_and_surfaces().surfaces.live, failing(5, "refused"));
+        a.record_provider_control(
+            &pair("A"),
+            &ProviderEvent::Subscription { active: true },
+            ConnectionChange::None,
+            Timestamp(7),
+        );
+        assert_eq!(a.errors_and_surfaces().surfaces.live, ok(7), "acknowledged");
+        refused(&a);
+        a.record_unsubscribe(&pair("A"));
+        assert_eq!(a.errors_and_surfaces().surfaces.live, ok(7), "ended");
+        refused(&a);
+        a.record_subscribe(&pair("A"));
+        assert_eq!(
+            a.errors_and_surfaces().surfaces.live,
+            ok(7),
+            "subscribed anew"
+        );
+    }
+
+    /// A refused pair that went down with its connection is not refused:
+    /// the recorded outcome stands.
+    #[test]
+    fn a_stream_down_with_its_connection_is_not_a_refusal() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &pair("A"),
+            &subscribe_failed("refused"),
+            ConnectionChange::None,
+            Timestamp(5),
+        );
+        a.record_provider_control(
+            &pair("A"),
+            &disconnected("ws closed", DisconnectCause::Error),
+            ConnectionChange::Disconnected,
+            Timestamp(5),
+        );
+        a.record_live_outcome(ok(6));
+        let read = a.errors_and_surfaces();
+        assert_eq!(read.surfaces.live, ok(6));
+        assert_eq!(read.last_error, None);
+    }
+
+    /// An error and a success in one instant: the one that arrived last
+    /// decides the detail.
+    #[test]
+    fn in_one_instant_the_later_arrival_decides_the_detail() {
+        let a = ProviderAccounting::default();
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(4),
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &ProviderEvent::Error {
+                message: "refused".to_string(),
+            },
+            ConnectionChange::None,
+            Timestamp(4),
+        );
+        assert_eq!(a.last_error().as_deref(), Some("refused"), "error last");
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(4),
+        );
+        assert_eq!(a.last_error(), None, "success last");
+    }
+
+    /// A provider that does not track its key reads unauthenticated from
+    /// the rejection this record saw; one that does is read as it reports,
+    /// whatever this record saw: accepted clears a recorded rejection, and
+    /// rejected stands with none recorded.
+    #[test]
+    fn the_provider_that_tracks_its_key_decides_whether_it_stands_rejected() {
+        let a = ProviderAccounting::default();
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unknown,
+            "no rejection recorded"
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Rejected),
+            ConnectionState::Unauthenticated,
+            "the provider reports its key rejected, with nothing recorded"
+        );
+        a.record_provider_control(
+            &pair("X"),
+            &disconnected("auth rejected", DisconnectCause::Unauthenticated),
+            ConnectionChange::Disconnected,
+            Timestamp(5),
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Untracked),
+            ConnectionState::Unauthenticated
+        );
+        assert_eq!(
+            a.connection_state([], CredentialStanding::Accepted),
+            ConnectionState::Unknown,
+            "the provider reports its key accepted"
+        );
+        assert_eq!(
+            a.connection_state(
+                [down(DisconnectCause::Unauthenticated)],
+                CredentialStanding::Accepted
+            ),
+            ConnectionState::Unauthenticated,
+            "an open subscription reads its own stream"
+        );
     }
 
     #[test]
@@ -740,6 +1152,7 @@ mod tests {
         assert_eq!(a.gaps_emitted(), 1);
         assert_eq!(a.last_error(), None);
         a.record_provider_control(
+            &pair("X"),
             &ProviderEvent::SubscribeFailed {
                 message: "boom".to_string(),
             },
@@ -763,6 +1176,7 @@ mod tests {
     fn a_providers_error_is_a_notice_with_its_time() {
         let a = ProviderAccounting::default();
         a.record_provider_control(
+            &pair("X"),
             &venue_error("HTTP 403"),
             ConnectionChange::None,
             Timestamp(7),
@@ -798,7 +1212,12 @@ mod tests {
             (7, "other"),
             (8, "HTTP 403"),
         ] {
-            a.record_provider_control(&venue_error(text), ConnectionChange::None, Timestamp(at));
+            a.record_provider_control(
+                &pair("X"),
+                &venue_error(text),
+                ConnectionChange::None,
+                Timestamp(at),
+            );
         }
         assert_eq!(
             texts(&a),
@@ -812,7 +1231,12 @@ mod tests {
     fn interleaved_copies_of_two_venue_errors_are_two_notices() {
         let a = ProviderAccounting::default();
         for (at, text) in [(5, "A"), (6, "B"), (7, "A"), (8, "B")] {
-            a.record_provider_control(&venue_error(text), ConnectionChange::None, Timestamp(at));
+            a.record_provider_control(
+                &pair("X"),
+                &venue_error(text),
+                ConnectionChange::None,
+                Timestamp(at),
+            );
         }
         assert_eq!(texts(&a), vec![(7, "A".to_string()), (8, "B".to_string())]);
     }
@@ -823,7 +1247,8 @@ mod tests {
     fn a_newer_success_on_its_surface_clears_the_detail() {
         let a = ProviderAccounting::default();
         a.record_provider_control(
-            &ProviderEvent::SubscribeFailed {
+            &pair("X"),
+            &ProviderEvent::Error {
                 message: "refused".to_string(),
             },
             ConnectionChange::None,
@@ -831,9 +1256,19 @@ mod tests {
         );
         a.record_history_outcome(ok(9));
         assert_eq!(a.last_error(), Some("refused".to_string()), "other surface");
-        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(4));
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(4),
+        );
         assert_eq!(a.last_error(), Some("refused".to_string()), "older success");
-        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(6));
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(6),
+        );
         assert_eq!(a.last_error(), None, "a connect after it");
         assert_eq!(texts(&a), vec![(5, "refused".to_string())]);
 
@@ -854,11 +1289,13 @@ mod tests {
     fn a_connect_after_a_rejection_or_failed_open_clears_the_detail() {
         let a = ProviderAccounting::default();
         a.record_provider_control(
+            &pair("X"),
             &disconnected("auth rejected", DisconnectCause::Unauthenticated),
             ConnectionChange::Disconnected,
             Timestamp(1),
         );
         a.record_provider_control(
+            &pair("X"),
             &connected(),
             ConnectionChange::Connected { reconnect: true },
             Timestamp(2),
@@ -872,7 +1309,12 @@ mod tests {
             Timestamp(3),
         );
         assert!(a.last_error().is_some());
-        a.record_provider_control(&connected(), ConnectionChange::None, Timestamp(4));
+        a.record_provider_control(
+            &pair("X"),
+            &connected(),
+            ConnectionChange::None,
+            Timestamp(4),
+        );
         assert_eq!(a.last_error(), None);
         assert_eq!(a.notices().len(), 2);
     }

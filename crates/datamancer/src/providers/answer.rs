@@ -15,7 +15,7 @@ use datamancer_core::ProviderEvent;
 pub(crate) enum Answer {
     /// Told nothing yet on this connection.
     #[default]
-    Owed,
+    Untold,
     /// Told it is active on this connection.
     Acknowledged,
     /// Told on this connection that it is failing.
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn an_accepted_subscription_is_acknowledged_once() {
-        for mut answer in [Answer::Owed, Answer::Failed] {
+        for mut answer in [Answer::Untold, Answer::Failed] {
             assert_eq!(answer.accepted(), Some(ACTIVE));
             assert_eq!(answer, Answer::Acknowledged);
             assert_eq!(answer.accepted(), None);

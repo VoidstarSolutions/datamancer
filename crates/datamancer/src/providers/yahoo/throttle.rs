@@ -7,13 +7,12 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{PROVIDER_ID, YahooSettings};
+use crate::providers::after;
 use crate::providers::runtime::SettingsSource;
 
 /// The shortest time between the starts of two requests to Yahoo, whoever
 /// makes them.
 pub(crate) const MIN_REQUEST_GAP: Duration = Duration::from_millis(100);
-/// How far on an instant the clock cannot represent is taken to be.
-const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
 
 /// A request was not started: a rate limit holds every request back until
 /// `until`.
@@ -178,10 +177,4 @@ impl Throttle {
             tracing::info!(provider = %PROVIDER_ID, "rate limit over; polling restored");
         }
     }
-}
-
-/// `by` after `at`, or [`FAR_FUTURE`] after it when the clock cannot
-/// represent that.
-pub(super) fn after(at: Instant, by: Duration) -> Instant {
-    at.checked_add(by).unwrap_or_else(|| at + FAR_FUTURE)
 }

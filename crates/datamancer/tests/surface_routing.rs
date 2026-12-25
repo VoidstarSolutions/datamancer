@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use common::joined_as;
 use datamancer::{
-    CloseError, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription,
-    PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId, Result, Scope,
-    StartError, SubscribeError, Subscribed, Surface, Timestamp,
+    CloseOutcome, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope,
+    LiveSubscription, PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId,
+    Result, Scope, StartError, SubscribeError, Subscribed, Surface, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -47,8 +47,8 @@ impl LiveHandle for NoopHandle {
 
 #[async_trait]
 impl LiveSubscription for NoopHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 

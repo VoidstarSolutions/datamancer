@@ -64,13 +64,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseError, Control,
-    ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache, HistoryRequest,
-    Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveScope, LiveSubscription,
-    MarketEvent, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderNotes,
-    ProviderQuote, ProviderSnapshot, ProviderTrade, PublishOutcome, Quote, ReplayRequest, Result,
-    Seq, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome,
-    SystemSnapshot, TapLog, Timestamp, Trade,
+    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseOutcome, Control,
+    ControlKind, CredentialStanding, Error, EventKind, EventSink, GapSpan, HealthView,
+    HistoricalCache, HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry,
+    InstrumentInfo, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData,
+    ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade,
+    PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef,
+    SubscriptionState, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -1207,12 +1207,18 @@ impl Datamancer {
                 // and their connection phases decide the provider's connection
                 // state — derived, so it can never disagree with the streams
                 // reported beside it.
-                let own = sessions.iter().filter(|entry| {
-                    entry.state != SubscriptionState::Ended && entry.instrument.provider() == id
-                });
-                let active = own.clone().count();
-                let connection_state = acc.connection_state(own.map(|entry| entry.connection));
+                let own: Vec<_> = sessions
+                    .iter()
+                    .filter(|entry| {
+                        entry.state != SubscriptionState::Ended && entry.instrument.provider() == id
+                    })
+                    .collect();
+                let active = own.len();
                 let read = acc.errors_and_surfaces();
+                let connection_state = acc.connection_state(
+                    own.iter().map(|entry| entry.connection),
+                    provider.map_or(CredentialStanding::Untracked, |p| p.credential_standing()),
+                );
                 ProviderSnapshot::new(
                     id.clone(),
                     connection_state,
@@ -3034,7 +3040,8 @@ impl Controller {
             return;
         }
         let change = self.stats.record_connection(ev, at);
-        self.accounting.record_provider_control(ev, change, at);
+        self.accounting
+            .record_provider_control(&self.subscription(), ev, change, at);
     }
 
     /// The tap log to tee a data event to: the live tail's, while the
@@ -3863,7 +3870,10 @@ async fn open_live(
         .start_live(sink)
         .await
         .map_err(|e| OpenFailed::Provider(e.into()))?;
-    accounting.record_subscribe();
+    accounting.record_subscribe(&SubscriptionRef {
+        instrument: instrument.clone(),
+        kind,
+    });
     let live = live
         .subscribe(instrument.clone(), kind)
         .await
@@ -3955,21 +3965,21 @@ impl Drop for PendingOpen {
     }
 }
 
-/// Close `live`, ending its pair, with a warning if the provider refused.
+/// Close `live`, ending its pair, noting when it had already closed.
 async fn release_live(
     live: Box<dyn LiveSubscription>,
     instrument: &Instrument,
     kind: EventKind,
     accounting: &ProviderAccounting,
 ) {
-    accounting.record_unsubscribe();
+    accounting.record_unsubscribe(&SubscriptionRef {
+        instrument: instrument.clone(),
+        kind,
+    });
     match live.close().await {
-        Ok(()) => {}
-        Err(CloseError::SessionClosed) => {
+        CloseOutcome::Released => {}
+        CloseOutcome::AlreadyClosed => {
             tracing::debug!(%instrument, ?kind, "release after the provider closed");
-        }
-        Err(error) => {
-            tracing::warn!(%instrument, ?kind, %error, "provider refused a close");
         }
     }
 }
@@ -4012,24 +4022,272 @@ pub(crate) fn wall_clock_ts() -> Timestamp {
 }
 
 // ---------------------------------------------------------------------------
-// Reconnect policy (carried through from the previous shape; consumed by the
-// Alpaca provider's streaming task).
+// Reconnect policy (the backoff a streaming provider's task waits out).
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+/// The backoff a streaming provider waits out between failures: a ladder
+/// that starts at [`initial`](Self::initial), doubles after each failure up
+/// to [`max`](Self::max), and starts over once a connection has stayed up
+/// [`steady_after`](Self::steady_after) with nothing left to retry. A
+/// connection that drops sooner keeps the ladder climbing.
+///
+/// Built from the [`Default`] by setters, each naming the value it sets:
+/// [`with_initial`](Self::with_initial), [`with_max`](Self::with_max),
+/// [`with_jitter`](Self::with_jitter) and
+/// [`with_steady_after`](Self::with_steady_after). Each duration setter
+/// raises its value to [`MIN_BACKOFF`](Self::MIN_BACKOFF), so no wait and no
+/// threshold is shorter. The maximum caps every wait, the first included:
+/// an initial wait above the maximum is read as the maximum, whichever was
+/// set first. The accessors return the values in effect.
+///
+/// ```
+/// use std::time::Duration;
+/// use datamancer::ReconnectPolicy;
+///
+/// let policy = ReconnectPolicy::default()
+///     .with_initial(Duration::ZERO)
+///     .with_max(Duration::from_secs(10))
+///     .with_jitter(false)
+///     .with_steady_after(Duration::from_secs(60));
+/// assert_eq!(policy.initial(), ReconnectPolicy::MIN_BACKOFF);
+/// assert_eq!(policy.max(), Duration::from_secs(10));
+/// assert_eq!(policy.steady_after(), Duration::from_secs(60));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
-    pub initial_backoff_ms: u64,
-    pub max_backoff_ms: u64,
-    pub jitter: bool,
+    /// The initial wait as set, floored; [`Self::initial`] caps it at the
+    /// maximum.
+    initial: Duration,
+    max: Duration,
+    jitter: bool,
+    /// The threshold as set, floored; `None` follows the maximum.
+    steady_after: Option<Duration>,
+}
+
+impl ReconnectPolicy {
+    /// The shortest wait between one failure and the next try: a smaller
+    /// initial wait, maximum or held threshold given to a setter is raised
+    /// to it, and a jittered wait is never below it.
+    pub const MIN_BACKOFF: Duration = Duration::from_millis(100);
+
+    /// The first wait, and the one the ladder starts over at. Raised to
+    /// [`MIN_BACKOFF`](Self::MIN_BACKOFF) when below it; read as the
+    /// maximum while above it, whichever of the two is set first. The
+    /// [`Default`] value unless set.
+    ///
+    /// # Arguments
+    ///
+    /// * `initial` - the first wait.
+    #[must_use]
+    pub fn with_initial(self, initial: Duration) -> Self {
+        Self {
+            initial: initial.max(Self::MIN_BACKOFF),
+            ..self
+        }
+    }
+
+    /// The longest wait, which caps every one, the first included. Raised
+    /// to [`MIN_BACKOFF`](Self::MIN_BACKOFF) when below it. The
+    /// [`Default`] value unless set.
+    ///
+    /// # Arguments
+    ///
+    /// * `max` - the longest wait.
+    #[must_use]
+    pub fn with_max(self, max: Duration) -> Self {
+        Self {
+            max: max.max(Self::MIN_BACKOFF),
+            ..self
+        }
+    }
+
+    /// Whether each wait is a uniform pick between
+    /// [`MIN_BACKOFF`](Self::MIN_BACKOFF) and the ladder's current wait
+    /// rather than the whole of it, so providers that failed together do
+    /// not all retry together. On unless turned off.
+    ///
+    /// # Arguments
+    ///
+    /// * `jitter` - whether each wait is jittered.
+    #[must_use]
+    pub fn with_jitter(self, jitter: bool) -> Self {
+        Self { jitter, ..self }
+    }
+
+    /// How long a connection must stay up, with nothing left to retry,
+    /// before the ladder starts over at the initial wait. The maximum
+    /// unless set: a link that outlives the longest wait has proven itself,
+    /// where a shorter threshold lets a server that drops soon after each
+    /// connect keep the waits near the initial one. A threshold set here
+    /// stays fixed when the maximum changes later; only an unset one
+    /// follows the maximum.
+    ///
+    /// A threshold below [`MIN_BACKOFF`](Self::MIN_BACKOFF), zero included,
+    /// is raised to it, as the waits are: a zero threshold would count
+    /// every connect as held at once and the ladder would never climb.
+    ///
+    /// # Arguments
+    ///
+    /// * `steady_after` - how long a connection must stay up to have held.
+    #[must_use]
+    pub fn with_steady_after(self, steady_after: Duration) -> Self {
+        Self {
+            steady_after: Some(steady_after.max(Self::MIN_BACKOFF)),
+            ..self
+        }
+    }
+
+    /// The first wait, and the one the ladder starts over at: the initial
+    /// wait as set, capped at the maximum.
+    #[must_use]
+    pub fn initial(&self) -> Duration {
+        self.initial.min(self.max)
+    }
+
+    /// The longest wait, which caps every one.
+    #[must_use]
+    pub fn max(&self) -> Duration {
+        self.max
+    }
+
+    /// Whether the waits are jittered; see [`with_jitter`](Self::with_jitter).
+    #[must_use]
+    pub fn jitter(&self) -> bool {
+        self.jitter
+    }
+
+    /// How long a connection must stay up before the ladder starts over;
+    /// see [`with_steady_after`](Self::with_steady_after).
+    #[must_use]
+    pub fn steady_after(&self) -> Duration {
+        self.steady_after.unwrap_or(self.max)
+    }
 }
 
 impl Default for ReconnectPolicy {
+    /// From half a second up to 30 seconds, with jitter, starting over once
+    /// a connection has stayed up 30 seconds.
     fn default() -> Self {
         Self {
-            initial_backoff_ms: 500,
-            max_backoff_ms: 30_000,
+            initial: Duration::from_millis(500),
+            max: Duration::from_secs(30),
             jitter: true,
+            steady_after: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod reconnect_policy_tests {
+    use super::ReconnectPolicy;
+    use std::time::Duration;
+
+    /// The default is half a second up to 30 seconds, jittered, starting
+    /// over once a link has stayed up the maximum.
+    #[test]
+    fn the_default_policy() {
+        let policy = ReconnectPolicy::default();
+        assert_eq!(policy.initial(), Duration::from_millis(500));
+        assert_eq!(policy.max(), Duration::from_secs(30));
+        assert!(policy.jitter());
+        assert_eq!(policy.steady_after(), Duration::from_secs(30));
+    }
+
+    /// Each wait is raised to the floor by its own setter.
+    #[test]
+    fn each_wait_is_floored_as_it_is_set() {
+        let floor = ReconnectPolicy::MIN_BACKOFF;
+        let floored = ReconnectPolicy::default()
+            .with_initial(Duration::ZERO)
+            .with_max(Duration::ZERO);
+        assert_eq!(floored.initial(), floor);
+        assert_eq!(floored.max(), floor);
+        let below = Duration::from_millis(99);
+        assert_eq!(
+            ReconnectPolicy::default().with_initial(below).initial(),
+            floor
+        );
+        assert_eq!(ReconnectPolicy::default().with_max(below).max(), floor);
+    }
+
+    /// An initial wait above the maximum reads as the maximum, whichever
+    /// is set first, and the unset threshold follows the maximum.
+    #[test]
+    fn the_maximum_caps_the_initial_wait_in_either_setter_order() {
+        let initial_first = ReconnectPolicy::default()
+            .with_initial(Duration::from_secs(5))
+            .with_max(Duration::from_secs(1));
+        let max_first = ReconnectPolicy::default()
+            .with_max(Duration::from_secs(1))
+            .with_initial(Duration::from_secs(5));
+        for policy in [initial_first, max_first] {
+            assert_eq!(policy.initial(), Duration::from_secs(1));
+            assert_eq!(policy.max(), Duration::from_secs(1));
+            assert_eq!(policy.steady_after(), Duration::from_secs(1));
+        }
+        assert_eq!(initial_first, max_first);
+    }
+
+    /// Two policies compare equal exactly when they stay equal through the
+    /// same later setter: equality is over what is stored, not over the
+    /// values in effect, which a later maximum can tell apart.
+    #[test]
+    fn equality_survives_a_later_setter() {
+        let base = ReconnectPolicy::default();
+        let pairs = [
+            (
+                base.with_initial(Duration::from_secs(5))
+                    .with_max(Duration::from_secs(1)),
+                base.with_initial(Duration::from_secs(1))
+                    .with_max(Duration::from_secs(1)),
+                Duration::from_secs(10),
+            ),
+            (
+                base.with_steady_after(Duration::from_secs(30)),
+                base,
+                Duration::from_mins(1),
+            ),
+            (
+                base.with_initial(Duration::from_secs(5))
+                    .with_max(Duration::from_secs(1)),
+                base.with_max(Duration::from_secs(1))
+                    .with_initial(Duration::from_secs(5)),
+                Duration::from_secs(10),
+            ),
+        ];
+        for (a, b, later_max) in pairs {
+            assert_eq!(
+                a == b,
+                a.with_max(later_max) == b.with_max(later_max),
+                "{a:?} and {b:?} through with_max({later_max:?})"
+            );
+        }
+        assert_eq!(pairs[2].0, pairs[2].1);
+    }
+
+    /// A maximum raised after a lower one frees an initial wait it capped:
+    /// the cap is read, not written.
+    #[test]
+    fn a_raised_maximum_frees_the_initial_wait() {
+        let policy = ReconnectPolicy::default()
+            .with_initial(Duration::from_secs(5))
+            .with_max(Duration::from_secs(1))
+            .with_max(Duration::from_secs(10));
+        assert_eq!(policy.initial(), Duration::from_secs(5));
+    }
+
+    /// The held threshold takes the same floor as the waits: zero and
+    /// values below it read back as the floor, others as given.
+    #[test]
+    fn the_held_threshold_is_floored_too() {
+        let base = ReconnectPolicy::default();
+        let floor = ReconnectPolicy::MIN_BACKOFF;
+        assert_eq!(base.with_steady_after(Duration::ZERO).steady_after(), floor);
+        let below = Duration::from_millis(99);
+        assert_eq!(base.with_steady_after(below).steady_after(), floor);
+        assert_eq!(base.with_steady_after(floor).steady_after(), floor);
+        let above = Duration::from_secs(7);
+        assert_eq!(base.with_steady_after(above).steady_after(), above);
     }
 }
 
@@ -4935,23 +5193,18 @@ mod backfill_window_tests {
     #[derive(Default)]
     struct UndoLive {
         closed: Arc<AtomicU64>,
-        refuse_close: bool,
         already_closed: bool,
     }
 
     #[async_trait]
     impl LiveSubscription for UndoLive {
-        async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+        async fn close(self: Box<Self>) -> CloseOutcome {
             self.closed.fetch_add(1, Ordering::SeqCst);
             if self.already_closed {
-                return Err(CloseError::SessionClosed);
+                CloseOutcome::AlreadyClosed
+            } else {
+                CloseOutcome::Released
             }
-            if self.refuse_close {
-                return Err(CloseError::Refused {
-                    message: "venue kept the pair".to_string(),
-                });
-            }
-            Ok(())
         }
     }
 
@@ -4983,21 +5236,11 @@ mod backfill_window_tests {
         assert_eq!(undo(UndoLive::default()).await.unsubscribes(), 1);
     }
 
-    #[tokio::test]
-    async fn an_undo_the_provider_refuses_records_no_error() {
-        let live = UndoLive {
-            refuse_close: true,
-            ..UndoLive::default()
-        };
-        assert_eq!(undo(live).await.last_error(), None);
-    }
-
-    /// One logged event: its level, its message, and its other fields.
+    /// One logged event: its level and its message.
     #[derive(Debug)]
     struct Logged {
         level: tracing::Level,
         message: String,
-        fields: String,
     }
 
     /// Collects every event logged on the thread it is the default for.
@@ -5013,9 +5256,7 @@ mod backfill_window_tests {
             #[derive(Default)]
             struct Visit {
                 message: String,
-                fields: String,
             }
-            use std::fmt::Write as _;
             impl tracing::field::Visit for Visit {
                 fn record_debug(
                     &mut self,
@@ -5024,8 +5265,6 @@ mod backfill_window_tests {
                 ) {
                     if field.name() == "message" {
                         self.message = format!("{value:?}");
-                    } else {
-                        let _ = write!(self.fields, "{}={value:?} ", field.name());
                     }
                 }
             }
@@ -5034,7 +5273,6 @@ mod backfill_window_tests {
             self.0.lock().unwrap().push(Logged {
                 level: *event.metadata().level(),
                 message: visit.message,
-                fields: visit.fields,
             });
         }
     }
@@ -5070,23 +5308,6 @@ mod backfill_window_tests {
     #[tokio::test]
     async fn a_release_nothing_refuses_logs_nothing() {
         assert!(release_logs(UndoLive::default()).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_refused_close_is_one_warning() {
-        let live = UndoLive {
-            refuse_close: true,
-            ..UndoLive::default()
-        };
-        let logged = release_logs(live).await;
-        assert_eq!(
-            at(&logged, tracing::Level::WARN),
-            ["provider refused a close"]
-        );
-        assert!(
-            logged[0].fields.contains("venue kept the pair"),
-            "{logged:?}"
-        );
     }
 
     #[tokio::test]

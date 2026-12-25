@@ -213,7 +213,9 @@ pub enum ProviderState {
     /// Alpaca auth rejection produces it, and so does a live open that fails
     /// for want of credentials). Reconnecting without new credentials cannot
     /// help, so it is reported even with nothing requested — it wins over
-    /// `Idle` — until a connect succeeds.
+    /// `Idle`. When it is read with no subscription open is stated at
+    /// [`crate::Provider::credential_standing`]; an open subscription reads
+    /// its own stream's state until it hears the next one, after a connect.
     Unauthenticated,
     /// A required companion process (e.g. IB Gateway) is unreachable (reserved).
     CompanionUnreachable,

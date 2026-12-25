@@ -12,13 +12,14 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    BarInterval, CloseError, Control, ControlKind, Datamancer, DisconnectCause, EventKind, GapSpan,
-    HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
-    ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError, StreamConnection,
-    SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome, Timestamp,
+    BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
+    GapSpan, HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
+    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError,
+    StreamConnection, SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome,
+    Timestamp,
 };
-use datamancer_core::{AuthoritativeSessionSnapshot, HistoryRequest};
+use datamancer_core::{AuthoritativeSessionSnapshot, CredentialStanding, HistoryRequest};
 use futures::StreamExt;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -146,8 +147,8 @@ impl LiveHandle for NoopLive {
 
 #[async_trait]
 impl LiveSubscription for NoopLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 
@@ -449,9 +450,9 @@ struct LiveSubscriptionImpl {
 
 #[async_trait]
 impl LiveSubscription for LiveSubscriptionImpl {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.shared.lock().await.sinks.remove(&self.symbol);
-        Ok(())
+        CloseOutcome::Released
     }
 }
 
@@ -1048,6 +1049,61 @@ async fn a_refused_subscription_on_a_live_connection_reads_stale_since_it_went_d
     );
 }
 
+/// One pair refused while its connection holds, then another pair
+/// acknowledged: the provider's live surface reads the refusal, beside the
+/// refused stream, and its detail keeps it.
+#[tokio::test]
+async fn a_refused_pair_keeps_the_live_surface_failing_after_another_pairs_ack() {
+    let (provider, ctrl) = LiveProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(provider)
+        .build()
+        .unwrap();
+    let mut streams = Vec::new();
+    for symbol in ["AAPL", "MSFT"] {
+        let session = dm
+            .session(
+                inst(symbol),
+                EventKind::Trade,
+                live(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+        let mut stream = session.take_events().await.unwrap();
+        ctrl.push(symbol, connected()).await;
+        ctrl.push_data(symbol, trade(symbol, 1, 1)).await;
+        drain_until_marker(&mut stream, 1).await;
+        streams.push((session, stream));
+    }
+
+    ctrl.push("AAPL", provider_error("AAPL refused")).await;
+    drain_until_state(&mut streams[0].1, |s| s == down_on(DisconnectCause::Error)).await;
+    ctrl.push("MSFT", ProviderEvent::Subscription { active: true })
+        .await;
+    ctrl.push_data("MSFT", trade("MSFT", 2, 2)).await;
+    drain_until_marker(&mut streams[1].1, 2).await;
+
+    let snap = dm.snapshot().await.unwrap();
+    assert!(matches!(
+        auth_snap(&snap, "AAPL").connection,
+        StreamConnection::Up { .. }
+    ));
+    let live = surfaces_of(&snap).live;
+    assert!(
+        matches!(&live, SurfaceOutcome::Failing { error, .. } if error == "AAPL refused"),
+        "{live:?}"
+    );
+    assert_eq!(
+        provider_snap(&snap, "fake").last_error.as_deref(),
+        Some("AAPL refused")
+    );
+    assert_eq!(
+        health_of(&snap).providers[0].detail.as_deref(),
+        Some("AAPL refused")
+    );
+}
+
 fn health_of(snap: &datamancer::SystemSnapshot) -> HealthView {
     HealthView::from_snapshot(snap, HealthView::DEFAULT_QUIET_AFTER_NS)
 }
@@ -1099,8 +1155,8 @@ impl LiveHandle for RefusingLive {
 
 #[async_trait]
 impl LiveSubscription for RefusingLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 
@@ -1186,17 +1242,146 @@ async fn open_refused_for_another_reason_reads_idle_with_detail() {
     );
 }
 
-/// A provider whose live handle accepts every subscribe and refuses every
-/// close with `error()`; `closed` is notified as the subscription is
-/// closed, before the refusal.
+/// A provider refused for want of credentials, as [`RefusingProvider`],
+/// that reports its key's standing as the test sets it.
+struct ProvisionedProvider {
+    refusing: RefusingProvider,
+    standing: Standing,
+}
+
+/// A key's standing a test sets and a fake provider reports.
+type Standing = Arc<std::sync::Mutex<CredentialStanding>>;
+
+/// A standing that starts as `standing`.
+fn standing(standing: CredentialStanding) -> Standing {
+    Arc::new(std::sync::Mutex::new(standing))
+}
+
+/// Set `standing` to `to`.
+fn set(standing: &Standing, to: CredentialStanding) {
+    *standing.lock().unwrap() = to;
+}
+
+#[async_trait]
+impl Provider for ProvisionedProvider {
+    fn id(&self) -> ProviderId {
+        self.refusing.id()
+    }
+    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
+        self.refusing.supports(instrument, kind, surface)
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        self.refusing.start_live(sink).await
+    }
+    async fn fetch_history(
+        &self,
+        request: HistoryRequest,
+        sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        self.refusing.fetch_history(request, sink).await
+    }
+    fn credential_standing(&self) -> CredentialStanding {
+        *self.standing.lock().unwrap()
+    }
+}
+
+const WAITING: &str = "provider fake: unauthenticated: waiting for credentials";
+
+/// A Datamancer over a [`ProvisionedProvider`] whose opens are refused for
+/// want of credentials, and its key's standing, to set: rejected, as a
+/// provider with no key reports it.
+fn provisioned_provider() -> (Datamancer, Standing) {
+    let key_standing = standing(CredentialStanding::Rejected);
+    let provider = ProvisionedProvider {
+        refusing: RefusingProvider {
+            error: || SubscribeError::Unauthenticated {
+                message: "waiting for credentials".to_string(),
+            },
+        },
+        standing: key_standing.clone(),
+    };
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .build()
+        .unwrap();
+    (dm, key_standing)
+}
+
+async fn open_refused(dm: &Datamancer) {
+    let opened = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await;
+    assert!(opened.is_err(), "the open must be refused");
+}
+
+/// Credentials provisioned while nothing is requested clear the rejection
+/// before any open: the provider reads idle and ready, and keeps the
+/// rejection as its detail.
+#[tokio::test]
+async fn provisioned_credentials_clear_a_rejection_with_nothing_requested() {
+    let (dm, key_standing) = provisioned_provider();
+    open_refused(&dm).await;
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(
+        provider_snap(&snap, "fake").connection_state,
+        datamancer::ConnectionState::Unauthenticated
+    );
+
+    set(&key_standing, CredentialStanding::Accepted);
+    let snap = dm.snapshot().await.unwrap();
+    let p = provider_snap(&snap, "fake");
+    assert_eq!(p.connection_state, datamancer::ConnectionState::Unknown);
+    assert_eq!(p.last_error.as_deref(), Some(WAITING));
+    let view = health_of(&snap);
+    assert_eq!(view.providers[0].state, ProviderState::Idle);
+    assert_eq!(view.providers[0].detail.as_deref(), Some(WAITING));
+}
+
+/// A key the next open refuses, after the provisioning, reads
+/// unauthenticated again: the provider reports it rejected.
+#[tokio::test]
+async fn a_key_refused_after_provisioning_reads_unauthenticated_again() {
+    let (dm, key_standing) = provisioned_provider();
+    open_refused(&dm).await;
+    set(&key_standing, CredentialStanding::Accepted);
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(
+        provider_snap(&snap, "fake").connection_state,
+        datamancer::ConnectionState::Unknown,
+        "the provisioning cleared the rejection"
+    );
+
+    set(&key_standing, CredentialStanding::Rejected);
+    open_refused(&dm).await;
+    let snap = dm.snapshot().await.unwrap();
+    assert_eq!(
+        provider_snap(&snap, "fake").connection_state,
+        datamancer::ConnectionState::Unauthenticated
+    );
+    assert_eq!(
+        health_of(&snap).providers[0].state,
+        ProviderState::Unauthenticated
+    );
+}
+
+/// A provider whose live handle accepts every subscribe and answers every
+/// close as already closed; `closed` is notified as the subscription is
+/// closed, before the answer.
 #[derive(Clone)]
-struct RefusesClose {
-    error: fn() -> CloseError,
+struct AlreadyClosed {
     closed: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl Provider for RefusesClose {
+impl Provider for AlreadyClosed {
     fn id(&self) -> ProviderId {
         ProviderId::from_static("fake")
     }
@@ -1219,7 +1404,7 @@ impl Provider for RefusesClose {
 }
 
 #[async_trait]
-impl LiveHandle for RefusesClose {
+impl LiveHandle for AlreadyClosed {
     async fn subscribe(
         self: Box<Self>,
         _i: Instrument,
@@ -1230,21 +1415,21 @@ impl LiveHandle for RefusesClose {
 }
 
 #[async_trait]
-impl LiveSubscription for RefusesClose {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+impl LiveSubscription for AlreadyClosed {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.closed.notify_one();
-        Err((self.error)())
+        CloseOutcome::AlreadyClosed
     }
 }
 
-/// Open a live AAPL trade session on a provider refusing its close with
-/// `error()`, close it, and snapshot once its teardown has closed the
-/// subscription.
-async fn teardown_refused(error: fn() -> CloseError) -> datamancer_core::SystemSnapshot {
+/// A live AAPL trade session on a provider whose close finds the
+/// subscription already closed records nothing against the provider when
+/// its teardown closes it.
+#[tokio::test]
+async fn a_teardown_close_found_already_closed_records_nothing() {
     let closed = Arc::new(tokio::sync::Notify::new());
     let dm = Datamancer::builder()
-        .provider_arc(Arc::new(RefusesClose {
-            error,
+        .provider_arc(Arc::new(AlreadyClosed {
             closed: closed.clone(),
         }))
         .build()
@@ -1262,23 +1447,7 @@ async fn teardown_refused(error: fn() -> CloseError) -> datamancer_core::SystemS
     tokio::time::timeout(Duration::from_secs(2), closed.notified())
         .await
         .expect("teardown never closed the live handle");
-    dm.snapshot().await.unwrap()
-}
-
-#[tokio::test]
-async fn a_teardown_unsubscribe_the_provider_refuses_records_no_error() {
-    let snap = teardown_refused(|| CloseError::Refused {
-        message: "venue said no".to_string(),
-    })
-    .await;
-    let p = provider_snap(&snap, "fake");
-    assert_eq!(p.unsubscribes, 1);
-    assert_eq!(p.last_error, None);
-}
-
-#[tokio::test]
-async fn a_teardown_unsubscribe_refused_as_session_closed_records_nothing() {
-    let snap = teardown_refused(|| CloseError::SessionClosed).await;
+    let snap = dm.snapshot().await.unwrap();
     let p = provider_snap(&snap, "fake");
     assert_eq!(p.unsubscribes, 1);
     assert_eq!(p.last_error, None);
@@ -1849,8 +2018,14 @@ async fn live_surface_follows_the_connect_evidence() {
         "{dropped:?}"
     );
 
-    // A provider error frame is detail, not live-surface evidence.
-    ctrl.push("AAPL", provider_error("boom")).await;
+    // A venue error is detail, not live-surface evidence.
+    ctrl.push(
+        "AAPL",
+        ProviderEvent::Error {
+            message: "boom".to_string(),
+        },
+    )
+    .await;
     ctrl.push_data("AAPL", trade("AAPL", 3, 3)).await;
     drain_until_marker(&mut stream, 3).await;
     let snap = dm.snapshot().await.unwrap();
@@ -1896,8 +2071,8 @@ impl LiveHandle for PickyLive {
 
 #[async_trait]
 impl LiveSubscription for PickyLive {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        CloseOutcome::Released
     }
 }
 
@@ -1949,4 +2124,100 @@ async fn a_rejected_subscribe_fails_the_live_surface_until_a_good_one_clears_it(
     let _good = open("AAPL").await.unwrap();
     let s = surfaces_of(&dm.snapshot().await.unwrap());
     assert!(matches!(s.live, SurfaceOutcome::Ok { .. }), "{s:?}");
+}
+
+// --- a queued rejection read after a newer provisioning ---
+
+/// [`LiveProvider`], reporting its key's standing as the test sets it.
+struct ProvisionedLive {
+    live: Arc<LiveProvider>,
+    standing: Standing,
+}
+
+#[async_trait]
+impl Provider for ProvisionedLive {
+    fn id(&self) -> ProviderId {
+        self.live.id()
+    }
+    fn supports(&self, instrument: &Instrument, kind: EventKind, surface: Surface) -> bool {
+        self.live.supports(instrument, kind, surface)
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        self.live.start_live(sink).await
+    }
+    async fn fetch_history(
+        &self,
+        request: HistoryRequest,
+        sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        self.live.fetch_history(request, sink).await
+    }
+    fn credential_standing(&self) -> CredentialStanding {
+        *self.standing.lock().unwrap()
+    }
+}
+
+/// The hub sends key A's rejection to a session whose queue it waits in;
+/// key B is then provisioned (the hub reports it accepted as it reads
+/// the rotated key, before its connect). The session reads the rejection
+/// only after that and its consumer then leaves.
+/// The provider reports key B accepted, so it must not read
+/// Unauthenticated, whenever the session read key A's rejection.
+#[tokio::test]
+async fn a_queued_rejection_read_after_a_provisioning_does_not_stand() {
+    let (inner, ctrl) = LiveProvider::new("fake");
+    let key_standing = standing(CredentialStanding::Accepted);
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(ProvisionedLive {
+            live: inner,
+            standing: key_standing.clone(),
+        }))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            live(),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    ctrl.push_data("AAPL", trade("AAPL", 1, 1)).await;
+    drain_until_marker(&mut stream, 1).await;
+
+    let sink = ctrl.shared.lock().await.sinks.get("AAPL").cloned().unwrap();
+    // No await between: the session cannot read before the provisioning.
+    // The hub rejects key A before its routes hear the rejection.
+    set(&key_standing, CredentialStanding::Rejected);
+    sink.try_send(disconnected_with(
+        DisconnectCause::Unauthenticated,
+        "key A rejected",
+    ))
+    .unwrap();
+    // Key B provisioned.
+    set(&key_standing, CredentialStanding::Accepted);
+    sink.try_send(ProviderEvent::Data(trade("AAPL", 2, 2)))
+        .unwrap();
+    drop(sink);
+    drain_until_marker(&mut stream, 2).await;
+
+    drop(stream);
+    session.close().await.unwrap();
+    let snap = snapshot_until(&dm, "AAPL left the registry", |s| {
+        s.authoritative_sessions.is_empty()
+    })
+    .await;
+    let p = provider_snap(&snap, "fake");
+    assert_eq!(p.active_subscriptions, 0);
+    let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+    assert_ne!(
+        view.providers[0].state,
+        ProviderState::Unauthenticated,
+        "key A's rejection, sent before key B was provisioned, stands again: {p:?}"
+    );
 }

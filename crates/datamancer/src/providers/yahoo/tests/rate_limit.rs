@@ -26,7 +26,7 @@ async fn a_rate_limit_doubles_the_interval_up_to_five_minutes_and_clean_rounds_h
         at += gap;
         request_at(&mut script, at).await;
     }
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -58,8 +58,8 @@ async fn a_rate_limit_for_one_handles_symbol_backs_off_the_others_too() {
         asked(&request_at(&mut script, t0 + 40 * SECOND).await),
         "AAPL"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -122,8 +122,8 @@ async fn any_rate_limit_ends_the_round_and_only_a_clean_round_eases_the_interval
         "AAPL"
     );
     assert_eq!(provider.client.throttle().interval(), 10 * SECOND);
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -184,8 +184,8 @@ async fn no_symbol_is_starved_by_rate_limits_and_each_rate_limited_symbol_is_tol
     let told_unknown = states(limited_events).contains(&MarketDataState::Unknown);
     assert!(!told_unknown, "{limited_events:?}");
     assert!(disconnects(&aapl_events).is_empty() && disconnects(&spy_events).is_empty());
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// Whether `err` is the rate-limit refusal.
@@ -219,7 +219,7 @@ async fn latest_capabilities_and_subscribe_fail_fast_while_rate_limited() {
     let (handle, _rx) = live(&provider, 64).await;
     handle.subscribe(aapl(), DAILY).await.unwrap();
     assert_eq!(served(&mut script).await.asked, t0 + 20 * SECOND);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// The call Yahoo answers with a rate limit and a call the hold then refuses
@@ -426,7 +426,7 @@ async fn a_poll_fetch_waiting_at_the_gate_when_a_rate_limit_lands_does_not_doubl
     // The next round is one doubled interval after the last.
     quiet_until(&mut script, t0 + 30 * SECOND + ms(20) - ms(1)).await;
     request_at(&mut script, t0 + 30 * SECOND + ms(20)).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -468,7 +468,7 @@ async fn a_poll_rate_limit_holds_the_direct_calls_back_too() {
     assert!(is_rate_limited(&err), "{err:?}");
     quiet_until(&mut script, t0 + 30 * SECOND - Duration::from_millis(1)).await;
     request_at(&mut script, t0 + 30 * SECOND).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,8 +601,8 @@ async fn a_direct_calls_rate_limit_between_rounds_spaces_the_next_round_by_the_d
         asked(&request_at(&mut script, t0 + 39 * SECOND).await),
         "SPY"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -643,7 +643,7 @@ async fn rounds_yahoo_answers_only_with_rate_limits_tell_the_pair_once_and_never
     assert_eq!(connects(&events), 0, "it never went down");
     assert_eq!(bars(&events).len(), 1);
     assert_eq!(states(&events), [MarketDataState::DelayedFrozen]);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -689,7 +689,7 @@ async fn a_round_the_gate_refused_without_asking_is_not_a_failed_round() {
     // It did not clear the count either: the next unanswered round is the third.
     request_at(&mut script, t0 + 50 * SECOND + ms(20)).await;
     assert_eq!(disconnects(&drain(&mut rx)), [DisconnectCause::Error]);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// A server that answers every connection concurrently: `SLOW` after one

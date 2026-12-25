@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
+    CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
     ProviderTrade, Result, Scope, StartError, SubscribeError, Timestamp,
 };
@@ -140,7 +140,7 @@ impl LiveHandle for SyntheticLive {
 
 #[async_trait]
 impl LiveSubscription for SyntheticSubscription {
-    async fn close(self: Box<Self>) -> std::result::Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         // Stop the ticker before the end, so no trade follows it; the sink
         // drops on return.
         self.emitter.abort();
@@ -149,7 +149,7 @@ impl LiveSubscription for SyntheticSubscription {
             .sink
             .send(ProviderEvent::Subscription { active: false })
             .await;
-        Ok(())
+        CloseOutcome::Released
     }
 }
 

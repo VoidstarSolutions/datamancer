@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::{
-    CloseError, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
+    CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, MarketDataState, MarketEvent, PersistenceOptions, Price, Provider,
     ProviderData, ProviderEvent, ProviderId, ProviderTrade, Result, Scope, Seq, StartError,
     SubscribeError, Subscribed, SubscriptionState, Timestamp,
@@ -334,7 +334,7 @@ impl LiveHandle for FakeLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for FakeLiveHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         self.unsubscribes.fetch_add(1, Ordering::SeqCst);
         let gate = self.shared.lock().await.close_gate.take();
         if let Some(gate) = gate {
@@ -344,7 +344,7 @@ impl LiveSubscription for FakeLiveHandle {
         if let Some(symbol) = &self.symbol {
             self.shared.lock().await.sinks.remove(symbol);
         }
-        Ok(())
+        CloseOutcome::Released
     }
 }
 

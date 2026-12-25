@@ -45,8 +45,8 @@ async fn subscribe_sends_the_change_the_state_and_the_last_bar() {
     let events = drain(&mut other_rx);
     let (changed, state, bar) = subscribe_order(&events, &spy(), MarketDataState::DelayedFrozen);
     assert!(changed < state && state < bar, "{events:?}");
-    assert!(handle.close().await.is_ok());
-    assert!(other.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
+    assert_eq!(other.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -69,7 +69,7 @@ async fn a_state_is_sent_only_when_it_changes() {
     assert_eq!(states(&drain(&mut rx)), [MarketDataState::DelayedFrozen]);
     request_at(&mut script, t0 + 30 * SECOND).await;
     assert!(drain(&mut rx).is_empty());
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -149,7 +149,7 @@ async fn subscribe_to_a_symbol_whose_type_yahoo_does_not_serve_fails_naming_the_
     let (handle, mut rx) = live(&provider, 64).await;
     handle.subscribe(spy(), DAILY).await.unwrap();
     assert_eq!(bars(&drain(&mut rx)).len(), 1);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -198,8 +198,8 @@ async fn polling_spaces_symbols_across_the_interval_and_sends_only_newer_bars() 
     for rx in [&mut a_rx, &mut b_rx] {
         assert!(drain(rx).is_empty());
     }
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -229,7 +229,7 @@ async fn a_bar_already_sent_is_not_sent_again_while_todays_row_is_empty() {
         first[0].source_ts,
         again.len()
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -266,7 +266,7 @@ async fn an_older_bar_is_never_sent_after_a_newer_one_nor_the_same_bar_twice() {
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].source_ts, today.source_ts);
     assert_ne!(changed[0].volume, today.volume);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -291,8 +291,8 @@ async fn a_failed_fetch_for_one_symbol_does_not_stop_the_others() {
     assert_eq!(got[0].instrument, spy());
     assert!(disconnects(&a_events).is_empty());
     assert!(disconnects(&b_events).is_empty());
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -363,8 +363,8 @@ async fn a_symbol_failing_alone_is_reported_once_per_failure_and_told_unknown() 
         subscription_changes(&spy_events).is_empty(),
         "{spy_events:?}"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// A pair failing, closed and subscribed afresh on another handle, is
@@ -393,7 +393,7 @@ async fn a_pair_failing_again_after_a_resubscribe_is_reported_again() {
     // The re-subscribe's fetch succeeds.
     tokio::time::advance(SECOND).await;
     let (again, mut rx) = live(&provider, 64).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
     again.subscribe(aapl(), DAILY).await.unwrap();
     served(&mut script).await;
     assert_eq!(states(&drain(&mut rx)), [MarketDataState::Delayed]);
@@ -402,7 +402,7 @@ async fn a_pair_failing_again_after_a_resubscribe_is_reported_again() {
     let events = drain(&mut rx);
     assert_eq!(states(&events), [MarketDataState::Unknown], "{events:?}");
     assert_eq!(subscribe_failures(&events).len(), 1, "{events:?}");
-    assert!(again.close().await.is_ok());
+    assert_eq!(again.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -424,7 +424,7 @@ async fn a_yahoo_refusal_for_the_only_symbol_is_not_a_disconnect() {
         ["yahoo chart: Not Found: No data found, symbol may be delisted"]
     );
     assert_eq!(states(&events), [MarketDataState::Unknown]);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -474,7 +474,7 @@ async fn three_failed_rounds_disconnect_then_recover() {
     assert_eq!(states(&events), [MarketDataState::DelayedFrozen]);
     request_at(&mut script, t0 + 50 * SECOND).await;
     assert!(drain(&mut rx).is_empty());
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -518,7 +518,7 @@ async fn disabling_stops_polling_and_reenabling_resumes() {
         "the resumed pair is acknowledged: {events:?}"
     );
     assert_eq!(bars(&events).len(), 1);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -531,7 +531,7 @@ async fn an_interval_below_the_floor_is_raised_to_it() {
     let t0 = Instant::now();
     quiet_until(&mut script, t0 + 4 * SECOND).await;
     request_at(&mut script, t0 + 5 * SECOND).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -552,7 +552,7 @@ async fn a_huge_poll_interval_does_not_end_the_poll_task() {
         "the poll task ended with a live handle: {:?}",
         task.await
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -570,7 +570,7 @@ async fn the_loop_reads_the_interval_each_round() {
         .unwrap();
     quiet_until(&mut script, t0 + 39 * SECOND).await;
     request_at(&mut script, t0 + 40 * SECOND).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -582,7 +582,7 @@ async fn close_ends_the_pair_and_drops_the_sink() {
     handle.subscribe(aapl(), DAILY).await.unwrap();
     served(&mut script).await;
     drain(&mut rx);
-    handle.close().await.unwrap();
+    assert_eq!(handle.close().await, CloseOutcome::Released);
     assert_eq!(
         drain(&mut rx),
         [ProviderEvent::Subscription { active: false }]
@@ -590,7 +590,7 @@ async fn close_ends_the_pair_and_drops_the_sink() {
     assert!(rx.recv().await.is_none(), "close drops the sink");
     // The task lives on for the other handle, and polls nothing.
     quiet_until(&mut script, Instant::now() + 60 * SECOND).await;
-    assert!(other.close().await.is_ok());
+    assert_eq!(other.close().await, CloseOutcome::AlreadyClosed);
 }
 
 /// A subscribe whose session has gone, its sink closed, finds no session
@@ -667,8 +667,8 @@ async fn two_handles_share_one_poller_spaced_half_an_interval_apart() {
     assert_eq!(bars(&b_events).len(), 1);
     assert!(instruments_in(&a_events).iter().all(|i| *i == aapl()));
     assert!(instruments_in(&b_events).iter().all(|i| *i == spy()));
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// A subscribe that takes over a pair another handle still routes, its
@@ -697,10 +697,10 @@ async fn a_pair_taken_over_by_another_handle_tells_the_first_its_subscription_en
 
     // The first handle no longer holds the pair: its close sends nothing,
     // and the pair stays with the second.
-    assert!(a.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
     assert!(drain(&mut a_rx).is_empty());
     assert!(drain(&mut b_rx).is_empty());
-    assert!(b.close().await.is_ok());
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -735,7 +735,7 @@ async fn late_answers_bring_no_unspaced_catch_up() {
     request_at(&mut script, t0 + 34 * SECOND).await;
     quiet_until(&mut script, t0 + 39 * SECOND - Duration::from_millis(1)).await;
     request_at(&mut script, t0 + 39 * SECOND).await;
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -775,9 +775,9 @@ async fn a_late_answer_inside_a_round_keeps_the_rest_of_the_round_spaced() {
     let second = served_as(&mut script, "the round's second request").await;
     quiet_until(&mut script, second.asked + slot - Duration::from_millis(1)).await;
     request_at(&mut script, second.asked + slot).await;
-    assert!(handle.close().await.is_ok());
-    assert!(spy_handle.close().await.is_ok());
-    assert!(btc_handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
+    assert_eq!(spy_handle.close().await, CloseOutcome::Released);
+    assert_eq!(btc_handle.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -803,7 +803,7 @@ async fn a_close_during_a_hung_fetch_returns_promptly() {
         );
         tokio::task::yield_now().await;
     }
-    assert!(close.await.unwrap().is_ok());
+    assert_eq!(close.await.unwrap(), CloseOutcome::Released);
 }
 
 /// One handle that stops reading stalls no other: the poll task never waits
@@ -864,10 +864,10 @@ async fn a_handle_that_stops_reading_stalls_no_other() {
     assert_eq!(a_rx.len(), 4, "AAPL's sink is still full and unread");
 
     // AAPL's handle closes while its sink is full, and is not kept waiting.
-    tokio::time::timeout(SECOND, a.close())
+    let closed = tokio::time::timeout(SECOND, a.close())
         .await
-        .expect("the close waits on no sink")
-        .expect("the handle was known");
+        .expect("the close waits on no sink");
+    assert_eq!(closed, CloseOutcome::Released, "the handle was known");
 
     // AAPL's sink is read at last: what its subscribe sent, then what it
     // was owed, as it has room, then its end, and the sink closes.
@@ -901,7 +901,7 @@ async fn a_handle_that_stops_reading_stalls_no_other() {
         ],
     );
     assert!(a_rx.recv().await.is_none(), "the sink closes after its end");
-    assert!(b.close().await.is_ok());
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[test]
@@ -940,8 +940,198 @@ async fn three_failed_rounds_disconnect_every_handle_once() {
     assert_eq!(states(&b_events), [MarketDataState::Unknown]);
     assert!(instruments_in(&a_events).iter().all(|i| *i == aapl()));
     assert!(instruments_in(&b_events).iter().all(|i| *i == spy()));
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
+}
+
+/// With the network gone, a round ends at its first unanswered fetch: a
+/// long watch list is reported down after three short rounds, each one
+/// request held to the client's limit, not after three rounds of a request
+/// per symbol.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_yahoo_disconnects_in_three_rounds_however_long_the_list() {
+    let interval = 10 * SECOND;
+    let watched: Vec<Instrument> = (0..20)
+        .map(|n| Instrument::new(PROVIDER_ID, format!("S{n:02}")).unwrap())
+        .collect();
+    let mut answers: Vec<_> = watched
+        .iter()
+        .map(|instrument| {
+            let body = answered_for(closed(AAPL), instrument.symbol());
+            (Duration::ZERO, 200, body)
+        })
+        .collect();
+    answers.push((Duration::from_hours(1), 200, AAPL.into()));
+    let mut script = serve_slow_script_until_hang_up(answers).await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &watched).await;
+
+    let first_silent = t0 + interval;
+    let mut polls = Vec::new();
+    for round in 0..3 {
+        held_from(&script, first_silent + round * TIMEOUT).await;
+        tokio::time::advance(TIMEOUT).await;
+        polls.push(served_as(&mut script, "a poll the client gave up on").await);
+    }
+    let mut told = vec![Vec::new(); sessions.len()];
+    in_real_time("every handle told the provider is down", || {
+        for ((_, rx), events) in sessions.iter_mut().zip(&mut told) {
+            events.extend(drain(rx));
+        }
+        let down = told.iter().filter(|e| !disconnects(e).is_empty()).count();
+        if down == told.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{down} of {} told after {} polls",
+                told.len(),
+                polls.len()
+            ))
+        }
+    })
+    .await;
+    for events in &told {
+        assert_eq!(disconnects(events), [DisconnectCause::Error], "{events:?}");
+    }
+    assert!(
+        Instant::now() - first_silent <= 3 * (TIMEOUT + interval) + SECOND,
+        "down {:?} after the first silent poll",
+        Instant::now() - first_silent
+    );
+    assert!(
+        script.served.try_recv().is_err(),
+        "a fourth poll was given up on before the disconnect"
+    );
+    let asked: Vec<_> = polls.iter().map(|poll| poll.asked).collect();
+    assert_eq!(
+        asked,
+        [0, 1, 2].map(|round| first_silent + round * TIMEOUT),
+        "one poll a round"
+    );
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// The network going away partway through a round Yahoo has answered ends
+/// that round at its second silent fetch in a row, so a long watch list is
+/// reported down after three short rounds more, not after a request per
+/// symbol still left in the round.
+#[tokio::test(start_paused = true)]
+async fn an_outage_partway_through_a_round_ends_it_at_two_silent_fetches() {
+    let interval = 10 * SECOND;
+    let watched: Vec<Instrument> = (0..20)
+        .map(|n| Instrument::new(PROVIDER_ID, format!("S{n:02}")).unwrap())
+        .collect();
+    let mut answers: Vec<_> = watched
+        .iter()
+        .map(|instrument| {
+            let body = answered_for(closed(AAPL), instrument.symbol());
+            (Duration::ZERO, 200, body)
+        })
+        .collect();
+    answers.push((Duration::ZERO, 200, answered_for(closed(AAPL), "S00")));
+    answers.push((Duration::from_hours(1), 200, AAPL.into()));
+    let mut script = serve_slow_script_until_hang_up(answers).await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &watched).await;
+
+    let round = t0 + interval;
+    assert_eq!(asked(&request_at(&mut script, round).await), "S00");
+    let first_silent = round + interval / 20;
+    for poll in 0..5 {
+        held_from(&script, first_silent + poll * TIMEOUT).await;
+        tokio::time::advance(TIMEOUT).await;
+        served_as(&mut script, "a poll the client gave up on").await;
+    }
+    let mut told = vec![Vec::new(); sessions.len()];
+    in_real_time("every handle told the provider is down", || {
+        for ((_, rx), events) in sessions.iter_mut().zip(&mut told) {
+            events.extend(drain(rx));
+        }
+        let down = told.iter().filter(|e| !disconnects(e).is_empty()).count();
+        if down == told.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{down} of {} told after five silent polls",
+                told.len()
+            ))
+        }
+    })
+    .await;
+    for events in &told {
+        assert_eq!(disconnects(events), [DisconnectCause::Error], "{events:?}");
+    }
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// A silent fetch in a round Yahoo has answered is that symbol's failure
+/// alone: the round goes on to the symbols after it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_fetch_after_an_answer_does_not_end_the_round() {
+    let interval = 12 * SECOND;
+    let mut script = serve_slow_script_until_hang_up(vec![
+        (Duration::ZERO, 200, closed(AAPL)),
+        (Duration::ZERO, 200, closed(BTC)),
+        (Duration::ZERO, 200, closed(SPY)),
+        (Duration::ZERO, 200, closed(AAPL)),
+        (Duration::from_hours(1), 200, closed(BTC)),
+        (Duration::ZERO, 200, closed(SPY)),
+        (Duration::ZERO, 200, closed(AAPL)),
+    ])
+    .await;
+    let provider = provider_at(&script.base, interval.as_secs());
+    let t0 = Instant::now();
+    let mut sessions = one_session_each(&provider, &mut script, &[aapl(), btc(), spy()]).await;
+
+    let spacing = interval / 3;
+    let round = t0 + interval;
+    assert_eq!(asked(&request_at(&mut script, round).await), "AAPL");
+    held_from(&script, round + spacing).await;
+    tokio::time::advance(TIMEOUT).await;
+    served_as(&mut script, "BTC-USD's poll, given up on").await;
+    let after_btc = round + spacing + TIMEOUT;
+    assert_eq!(
+        asked(&request_at(&mut script, after_btc).await),
+        "SPY",
+        "the round asks the symbol after the silent one"
+    );
+    // SPY ended the first round; the next, overdue, starts at once.
+    assert_eq!(
+        asked(&request_at(&mut script, after_btc + MIN_REQUEST_GAP).await),
+        "AAPL"
+    );
+    let told: Vec<_> = sessions.iter_mut().map(|(_, rx)| drain(rx)).collect();
+    assert!(told.iter().all(|e| disconnects(e).is_empty()), "{told:?}");
+    let failed: Vec<_> = told.iter().map(|e| subscribe_failures(e).len()).collect();
+    assert_eq!(failed, [0, 1, 0], "only BTC-USD failed: {told:?}");
+    for (handle, _) in sessions {
+        assert_eq!(handle.close().await, CloseOutcome::Released);
+    }
+}
+
+/// A live handle on `provider` for each of `instruments`, each subscribed
+/// in turn with its subscribe's request served, and its events drained.
+async fn one_session_each(
+    provider: &YahooProvider,
+    script: &mut Script,
+    instruments: &[Instrument],
+) -> Vec<Session> {
+    let mut sessions = Vec::new();
+    for instrument in instruments {
+        let (handle, mut rx) = live(provider, 64).await;
+        handle.subscribe(instrument.clone(), DAILY).await.unwrap();
+        served(script).await;
+        next_turn().await;
+        drain(&mut rx);
+        sessions.push((handle, rx));
+    }
+    sessions
 }
 
 /// After an outage, the answer that brings the provider back tells every
@@ -994,8 +1184,8 @@ async fn the_answer_after_an_outage_acknowledges_every_routed_pair() {
         subscription_changes(&spy_events).is_empty(),
         "{spy_events:?}"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// After an outage, when the answer that brings the provider back is a
@@ -1030,8 +1220,8 @@ async fn outage_then_aapl_answered_with(
     );
     let aapl_events = drain(&mut a_rx);
     let spy_events = drain(&mut b_rx);
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
     (aapl_events, spy_events)
 }
 
@@ -1080,7 +1270,7 @@ async fn closing_one_handle_leaves_the_other_served() {
     request_at(&mut script, t0 + 10 * SECOND).await;
     request_at(&mut script, t0 + 15 * SECOND).await;
 
-    a.close().await.unwrap();
+    assert_eq!(a.close().await, CloseOutcome::Released);
     assert_eq!(
         drain(&mut a_rx),
         [ProviderEvent::Subscription { active: false }]
@@ -1098,7 +1288,7 @@ async fn closing_one_handle_leaves_the_other_served() {
         asked(&request_at(&mut script, t0 + 30 * SECOND).await),
         "SPY"
     );
-    assert!(b.close().await.is_ok());
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1108,10 +1298,10 @@ async fn the_poll_task_ends_after_the_last_close() {
     let spawned = record_poll_tasks(&mut provider);
     let ((a, _a_rx), (b, _b_rx)) = aapl_and_spy_apart(&provider, &mut script).await;
     let task = spawned.take_last().expect("the poll task runs");
-    a.close().await.unwrap();
+    assert_eq!(a.close().await, CloseOutcome::Released);
     settle().await;
     assert!(!task.is_finished(), "one handle remains");
-    b.close().await.unwrap();
+    assert_eq!(b.close().await, CloseOutcome::Released);
     // Let the clock auto-advance, so a task that never ends fails the
     // timeout rather than hanging the test.
     drop(script);
@@ -1148,7 +1338,7 @@ async fn a_subscription_dropped_without_close_is_polled_no_more() {
         asked(&request_at(&mut script, t0 + 20 * SECOND).await),
         "SPY"
     );
-    assert!(b.close().await.is_ok());
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1196,7 +1386,7 @@ async fn disabling_and_resuming_restart_the_failed_round_count() {
     assert!(disconnects(&drain(&mut rx)).is_empty());
     request_at(&mut script, resumed + 30 * SECOND).await;
     assert_eq!(disconnects(&drain(&mut rx)), [DisconnectCause::Error]);
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// A pair reads `Unknown` only until a fetch for it succeeds, so a round's
@@ -1249,9 +1439,9 @@ async fn a_failure_from_before_a_successful_resubscribe_is_not_reported() {
         "the first handle was told it ended"
     );
     assert!(subscribe_failures(&drain(&mut b_rx)).is_empty());
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
-    assert!(c.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
+    assert_eq!(c.close().await, CloseOutcome::Released);
 }
 
 /// A pair is told its state again only when the state changes: a pair the
@@ -1302,8 +1492,8 @@ async fn a_pair_told_unknown_by_an_outage_is_not_told_unknown_again() {
         "AAPL was told Unknown by the outage and has been told nothing since, \
          yet it is told Unknown again: {back:?}"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// Crypto has no session to judge by, so its state follows Yahoo's own time
@@ -1373,7 +1563,7 @@ async fn a_day_sent_as_two_rows_is_not_sent_again_when_nothing_changed() {
         again.is_empty(),
         "no row changed, yet bars were sent: {again:?}"
     );
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// AAPL and SPY, each on its own handle, polled from `answers` by a
@@ -1422,8 +1612,8 @@ async fn the_same_settings_sent_again_mid_round_do_not_delay_the_rest_of_it() {
         (200, SPY.into()),
     ])
     .await;
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// Module doc, Faults: when Yahoo "refused the symbol in its own words ...,
@@ -1446,8 +1636,8 @@ async fn a_refusal_is_told_though_the_settings_are_sent_again_mid_round() {
         1,
         "AAPL was refused in Yahoo's words and not told: {errors:?}"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// Module doc: "a disabled source stops the polling at once and sends every
@@ -1522,7 +1712,7 @@ async fn a_day_whose_values_return_to_earlier_ones_is_sent_again_with_them() {
         "the first values sent again: {sent:?}"
     );
     assert_ne!(values[0], values[1], "{sent:?}");
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }
 
 /// A pair already failing alone (refused) goes through an
@@ -1577,8 +1767,8 @@ async fn a_pair_failing_before_an_outage_is_answered_after_the_reconnect() {
         !subscription_changes(&back).is_empty() || !subscribe_failures(&back).is_empty(),
         "AAPL's handle heard Connected but neither an acknowledgement nor a failure: {back:?}"
     );
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// As the test above, but the pair failing alone is asked second in each
@@ -1633,8 +1823,8 @@ async fn a_pair_failing_before_an_outage_is_not_acknowledged_before_its_own_fetc
         "SPY, refused by the venue on this connection, was told it is active: {back:?}"
     );
     assert_eq!(subscribe_failures(&back).len(), 1, "{back:?}");
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
 }
 
 /// Module doc: after the provider is disabled and enabled again, "the next
@@ -1691,9 +1881,9 @@ async fn a_pair_whose_fetch_failed_in_a_round_cut_short_by_a_disable_is_acknowle
             "a handle heard Connected but not its pair acknowledged: {back:?}"
         );
     }
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
-    assert!(c.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
+    assert_eq!(c.close().await, CloseOutcome::Released);
 }
 
 /// As `LiveHandle::subscribe` promises, after every connect each live subscription is told
@@ -1756,9 +1946,9 @@ async fn a_pair_failing_when_another_subscribe_reconnects_is_answered_on_that_co
         "AAPL was left unanswered on the connection: {events:?}"
     );
     drain(&mut c_rx);
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
-    assert!(c.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
+    assert_eq!(c.close().await, CloseOutcome::Released);
 }
 
 /// As `LiveHandle::subscribe` promises, after every connect each live
@@ -1822,9 +2012,9 @@ async fn a_pair_failing_before_an_outage_is_answered_when_a_subscribe_between_ro
         "AAPL was left unanswered on the connection: {events:?}"
     );
     drain(&mut c_rx);
-    assert!(a.close().await.is_ok());
-    assert!(b.close().await.is_ok());
-    assert!(c.close().await.is_ok());
+    assert_eq!(a.close().await, CloseOutcome::Released);
+    assert_eq!(b.close().await, CloseOutcome::Released);
+    assert_eq!(c.close().await, CloseOutcome::Released);
 }
 
 /// A pair already told its subscribe failed is answered on this connection:
@@ -1853,5 +2043,5 @@ async fn a_failed_round_reports_nothing_to_a_pair_already_told_it_failed() {
     request_at(&mut script, t0 + 20 * SECOND).await;
     let events = drain(&mut rx);
     assert!(subscribe_failures(&events).is_empty(), "{events:?}");
-    assert!(handle.close().await.is_ok());
+    assert_eq!(handle.close().await, CloseOutcome::Released);
 }

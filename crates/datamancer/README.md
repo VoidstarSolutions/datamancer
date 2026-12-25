@@ -12,7 +12,7 @@ The supported providers are Alpaca equities and Alpaca crypto. Provider integrat
 
 ## What Datamancer Does
 
-- **Provider integration.** Per-provider transports (websocket for live, REST for historical), authentication, rate-limit handling, and reconnect logic, isolated behind a unified surface. Each Alpaca provider holds one upstream stream connection shared by all its live sessions: rejected credentials from a watched source park it, and any other failed connection backs off and reconnects; the exact rules are in the `providers::alpaca` module docs ("Rejected credentials").
+- **Provider integration.** Per-provider transports (websocket for live, REST for historical), authentication, rate-limit handling, and reconnect logic, isolated behind a unified surface. Each Alpaca provider holds one upstream stream connection shared by all its live sessions: rejected credentials from a watched source park it (a connect refused without saying whether the key is wrong or busy only after a few retries with a backoff), and any other failed connection backs off and reconnects; the exact rules are in the `providers::alpaca` module docs ("Rejected credentials").
 - **Typed event production.** Provider-native messages are converted into datamancer's public event types. Consumers never see provider-specific shapes.
 - **Subscription management.** A live session's subscription set is mutable at runtime: instruments and event kinds can be added or removed without tearing down the underlying connection.
 - **Historical fetch.** Pulling bar (and eventually trade and quote) history for an instrument set over a date range, with pagination and rate-limit handling abstracted away.
@@ -135,15 +135,18 @@ does not panic.
 A live handle is given its one pair once: `Provider::start_live` returns the handle,
 `LiveHandle::subscribe` consumes it and returns the `LiveSubscription` that carries the pair, and
 `LiveSubscription::close` ends it. A refused subscribe consumes the handle too; a caller that tries
-again starts another. Each returns its own closed error type, `StartError`, `SubscribeError` and
-`CloseError`, whose variants are the whole list of what it may answer and carry only what a caller
-tells apart. None names the provider or the pair: its caller reached that provider for that pair.
-A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
+again starts another. Start and subscribe each return their own closed error type, `StartError`
+and `SubscribeError`, whose variants are the whole list of what it may answer and carry only what a
+caller tells apart. Neither names the provider or the pair: its caller reached that provider for
+that pair. A caller widens a `StartError` as a `SubscribeError`, whose every variant it has, and
 `SubscribeError::into_error` takes the subscription, a `SubscriptionRef` whose instrument names
-the provider, and gives its namesake in `Error`. A close is a release, so
-`CloseError` is informational and has no `Error` namesake: a refused close leaves the pair's
-release with the provider, which lets the pair go once nobody reads the subscription's sink; its
-caller owes nothing more.
+the provider, and gives its namesake in `Error`. A close is a release and cannot fail: it returns
+a `CloseOutcome`, `Released` when it let the pair go or `AlreadyClosed` when the subscription had
+already closed and held nothing to release. A venue that refuses to release the pair does not fail
+the close: the provider tells its sink so as a `ProviderEvent::Error`, a health notice, then sends
+`ProviderEvent::Subscription` with `active: false` and nothing after it, keeps the pair's
+release, letting it go upstream on its own, and returns `Released`. The session relies on this and
+waits for no other end. The caller owes nothing more.
 
 One subscriber that stops reading holds up no other subscription's events, as `LiveHandle`'s
 rustdoc states; data a provider drops for want of room is told with a `Gap` over it, and a

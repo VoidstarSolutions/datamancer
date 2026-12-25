@@ -286,6 +286,12 @@ pub enum SubscribeError {
 impl SubscribeError {
     /// The [`Error`](enum@Error) namesake of this refusal of `subscription`,
     /// naming the provider its instrument names, which returned it.
+    ///
+    /// # Arguments
+    ///
+    /// * `subscription` - the subscription the provider refused. Its
+    ///   instrument names the provider in the error and, for
+    ///   [`SubscribeError::UnsupportedEventKind`], the pair.
     #[must_use]
     pub fn into_error(self, subscription: &crate::SubscriptionRef) -> Error {
         let crate::SubscriptionRef { instrument, kind } = subscription;
@@ -302,31 +308,6 @@ impl SubscribeError {
             },
         }
     }
-}
-
-/// Why [`LiveSubscription::close`](crate::LiveSubscription::close) did not
-/// end a pair.
-///
-/// A close is a release: either way the caller owes nothing more, so this
-/// error is informational and has no [`Error`](enum@Error) namesake. It names
-/// no provider: its caller reached the provider that returned it.
-#[non_exhaustive]
-#[derive(Debug, Clone, Error)]
-pub enum CloseError {
-    /// The subscription or its provider has already closed and holds
-    /// nothing to release.
-    #[error("session closed")]
-    SessionClosed,
-    /// The provider refused to end the pair, for a fault or for want of
-    /// usable credentials alike. The pair may still be active upstream, but
-    /// its release stays with the provider, which lets it go once nobody
-    /// reads the subscription's sink: the caller owes nothing more, and
-    /// cannot retry, since the close consumed the subscription.
-    #[error("close refused: {message}")]
-    Refused {
-        /// Provider-defined detail.
-        message: String,
-    },
 }
 
 #[cfg(test)]

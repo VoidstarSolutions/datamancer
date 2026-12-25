@@ -45,19 +45,20 @@ pub use client_session::{ClientSession, Queued};
 pub use datamancer_core::traits;
 pub use datamancer_core::{
     Adjustment, AssetClass, AuthoritativeSessionSnapshot, Bar, BarInterval, CacheCatalogEntry,
-    CacheCoverage, CacheKey, CacheSnapshot, ClientSessionId, ClientSessionSnapshot, CloseError,
-    ConnectionState, Control, ControlKind, ControlTag, DaemonHealth, DataNote, DisconnectCause,
-    DownCause, Error, EventKind, GapSpan, HealthView, HistoricalCache, HistoryRequest, Instrument,
-    InstrumentCapabilities, InstrumentCatalog, InstrumentEntry, InstrumentInfo, InstrumentMetadata,
-    InvalidProviderId, InvalidSymbol, LatencySummary, LiveHandle, LiveScope, LiveSubscription,
-    Liveness, MarketDataState, MarketEvent, ModeFrom, ParseDecimalError, ParseInstrumentError,
-    Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderHealth, ProviderId,
-    ProviderMetrics, ProviderNotes, ProviderNotice, ProviderQuote, ProviderSnapshot, ProviderState,
-    ProviderSurfaces, ProviderTrade, Quantity, Quote, REPLAY_STALL_LIMIT, ReplayRequest,
-    ReplaySource, Result, ResumeBufferSnapshot, ScopeMismatch, ScopeName, Seq, StartError,
-    StreamConnection, StreamHealth, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState,
-    Surface, SurfaceOutcome, Switch, SystemSnapshot, TapLog, Timestamp, Trade, UnknownAdjustment,
-    UnknownAssetClass, UnknownBarInterval, UnknownEventKind, UnknownSurface,
+    CacheCoverage, CacheKey, CacheSnapshot, ClientSessionId, ClientSessionSnapshot, CloseOutcome,
+    ConnectionState, Control, ControlKind, ControlTag, CredentialStanding, DaemonHealth, DataNote,
+    DisconnectCause, DownCause, Error, EventKind, GapSpan, HealthView, HistoricalCache,
+    HistoryRequest, Instrument, InstrumentCapabilities, InstrumentCatalog, InstrumentEntry,
+    InstrumentInfo, InstrumentMetadata, InvalidProviderId, InvalidSymbol, LatencySummary,
+    LiveHandle, LiveScope, LiveSubscription, Liveness, MarketDataState, MarketEvent, ModeFrom,
+    ParseDecimalError, ParseInstrumentError, Price, Provider, ProviderBar, ProviderData,
+    ProviderEvent, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes, ProviderNotice,
+    ProviderQuote, ProviderSnapshot, ProviderState, ProviderSurfaces, ProviderTrade, Quantity,
+    Quote, REPLAY_STALL_LIMIT, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot,
+    ScopeMismatch, ScopeName, Seq, StartError, StreamConnection, StreamHealth, SubscribeError,
+    Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome, Switch,
+    SystemSnapshot, TapLog, Timestamp, Trade, UnknownAdjustment, UnknownAssetClass,
+    UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 #[cfg(feature = "provider-alpaca")]
 pub use datamancer_provider::{ProviderCredentials, Secret};

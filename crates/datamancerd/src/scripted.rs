@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    CloseError, DisconnectCause, Error, EventKind, HistoryRequest, Instrument, LiveHandle,
+    CloseOutcome, DisconnectCause, Error, EventKind, HistoryRequest, Instrument, LiveHandle,
     LiveSubscription, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
     Quantity, Result, StartError, SubscribeError, Surface, Timestamp,
 };
@@ -241,6 +241,9 @@ struct ScriptedLiveHandle {
     sink: mpsc::Sender<ProviderEvent>,
     settings: SettingsSource<ScriptedSettings>,
 }
+
+/// How long a close's end may wait for room in a full sink.
+const END_WAIT: Duration = Duration::from_secs(30);
 
 /// The pair a [`ScriptedLiveHandle`] subscribed, and its emitter task.
 struct ScriptedSubscription {
@@ -448,16 +451,26 @@ impl LiveHandle for ScriptedLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for ScriptedSubscription {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         // The end is told once the emitter has stopped: an emitter still
         // running on another worker could otherwise send a trade after it.
         self.emitter.abort();
         let _ = self.emitter.await;
-        let _ = self
-            .sink
-            .send(ProviderEvent::Subscription { active: false })
-            .await;
-        Ok(())
+        let end = ProviderEvent::Subscription { active: false };
+        if let Err(mpsc::error::TrySendError::Full(end)) = self.sink.try_send(end) {
+            let sink = self.sink;
+            tokio::spawn(async move {
+                if tokio::time::timeout(END_WAIT, sink.send(end))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "a sink stayed full past the wait for a closed subscription's end; the end is dropped"
+                    );
+                }
+            });
+        }
+        CloseOutcome::Released
     }
 }
 
@@ -504,7 +517,8 @@ mod tests {
 
     use datamancer::providers::SettingsSource;
     use datamancer_core::{
-        DisconnectCause, EventKind, Instrument, Provider as _, ProviderEvent, SubscribeError,
+        CloseOutcome, DisconnectCause, EventKind, Instrument, Provider as _, ProviderEvent,
+        SubscribeError,
     };
     use tokio::sync::{mpsc, watch};
 
@@ -561,7 +575,7 @@ mod tests {
             through_first_trade(&mut events).await,
             [connected(), ack(), "data".to_string()]
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// Enabled again after it was disabled, the provider connects the pair
@@ -590,7 +604,7 @@ mod tests {
             through_first_trade(&mut events).await,
             [connected(), ack(), "data".to_string()]
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// A subscribed pair that has become `failing_live_symbol` is failed
@@ -649,7 +663,7 @@ mod tests {
             [connected(), ack(), "data".to_string()],
             "a later connect acknowledges it"
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
 
         let provider = ScriptedProvider::new(SettingsSource::Static(failing));
         let (sink, mut events) = mpsc::channel(16);
@@ -662,7 +676,7 @@ mod tests {
             through_first_trade(&mut events).await,
             [connected(), ack(), "data".to_string()]
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// A failed pair keeps trying while connected: once the script stops
@@ -708,7 +722,7 @@ mod tests {
             through_first_trade(&mut events).await,
             [ack(), "data".to_string()]
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// A subscribe for `failing_live_symbol` is refused: it returns the
@@ -771,7 +785,7 @@ mod tests {
         }
         tx.send_replace(Some(settings));
         assert_eq!(through_first_trade(&mut events).await, expected);
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// A `connect_delay_ms` change reaches the next subscribe on a live
@@ -798,7 +812,7 @@ mod tests {
             "subscribe returned after {:?}",
             started.elapsed()
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
     }
 
     /// A close tells the sink the subscription ended, then drops the sink:
@@ -822,7 +836,7 @@ mod tests {
             ],
             [connected(), ack()]
         );
-        live.close().await.expect("close");
+        assert_eq!(live.close().await, CloseOutcome::Released);
         assert_eq!(
             next(&mut events).await,
             ProviderEvent::Subscription { active: false }
@@ -880,6 +894,68 @@ mod tests {
         );
     }
 
+    /// A close into a full sink returns at once; its end follows once the
+    /// reader makes room, and nothing follows the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_into_a_full_sink_returns_at_once_and_its_end_follows() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings {
+            live_interval_ms: 60_000,
+            ..ScriptedSettings::default()
+        }));
+        let (sink, mut events) = mpsc::channel(2);
+        let filler = sink.clone();
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        while filler.try_send(ProviderEvent::Connected).is_ok() {}
+        drop(filler);
+
+        let closed = tokio::time::timeout(Duration::from_secs(1), live.close())
+            .await
+            .expect("close returns at once");
+        assert_eq!(closed, CloseOutcome::Released);
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(event);
+        }
+        assert_eq!(
+            seen.last(),
+            Some(&ProviderEvent::Subscription { active: false })
+        );
+    }
+
+    /// A reader that never makes room loses the end after the wait, and the
+    /// sink closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_into_a_sink_that_stays_full_drops_its_end() {
+        let provider = ScriptedProvider::new(SettingsSource::Static(ScriptedSettings {
+            live_interval_ms: 60_000,
+            ..ScriptedSettings::default()
+        }));
+        let (sink, mut events) = mpsc::channel(2);
+        let filler = sink.clone();
+        let live = provider.start_live(sink).await.expect("start_live");
+        let live = live
+            .subscribe(aapl(), EventKind::Trade)
+            .await
+            .expect("subscribe");
+        while filler.try_send(ProviderEvent::Connected).is_ok() {}
+        drop(filler);
+        assert_eq!(live.close().await, CloseOutcome::Released);
+
+        tokio::time::sleep(super::END_WAIT + Duration::from_secs(1)).await;
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(event);
+        }
+        assert!(
+            !seen.contains(&ProviderEvent::Subscription { active: false }),
+            "the end arrived after the wait: {seen:?}"
+        );
+    }
+
     /// A close's end is the last event the pair's sink gets, however fast
     /// its trades come: on a multi-thread runtime the emitter, running on
     /// another worker as the close goes, sends nothing after it.
@@ -907,7 +983,7 @@ mod tests {
                 seen
             });
             tokio::task::yield_now().await;
-            live.close().await.expect("close");
+            assert_eq!(live.close().await, CloseOutcome::Released);
             let seen = tokio::time::timeout(Duration::from_secs(5), reader)
                 .await
                 .expect("the sink closes")
@@ -939,7 +1015,7 @@ mod tests {
             Err(other) => panic!("refused as {other:?}"),
             Ok(subscription) => {
                 let seen = through_first_trade(&mut events).await;
-                subscription.close().await.expect("close");
+                assert_eq!(subscription.close().await, CloseOutcome::Released);
                 panic!("a quote subscription was served, streaming {seen:?}");
             }
         }

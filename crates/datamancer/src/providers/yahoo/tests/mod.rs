@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use datamancer_core::{
-    Adjustment, AssetClass, BarInterval, CloseError, DisconnectCause, Error, EventKind,
+    Adjustment, AssetClass, BarInterval, CloseOutcome, DisconnectCause, Error, EventKind,
     HistoryRequest, Instrument, LiveHandle, LiveSubscription, MarketDataState, Provider,
     ProviderBar, ProviderData, ProviderEvent, Quantity, Result, SubscriptionRef, Surface,
     Timestamp,
@@ -14,9 +14,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::chart::{NANOS_PER_SECOND, SECS_PER_DAY};
+use super::client::TIMEOUT;
 use super::test_support::{
     AAPL, BTC, NOT_FOUND, PINNED_NOW, ROLLOVER, SPY, Script, Served, pinned_clock, serve_script,
-    serve_slow_script,
+    serve_slow_script, serve_slow_script_until_hang_up,
 };
 use super::throttle::MIN_REQUEST_GAP;
 use super::*;
@@ -255,10 +256,10 @@ impl Live {
 
     /// Close the subscription, as [`LiveSubscription::close`] does; a
     /// handle never subscribed is dropped.
-    async fn close(self) -> Result<(), CloseError> {
+    async fn close(self) -> CloseOutcome {
         match self.0.into_inner().unwrap() {
             Held::Subscription(subscription) => subscription.close().await,
-            Held::Handle(_) | Held::Spent => Ok(()),
+            Held::Handle(_) | Held::Spent => CloseOutcome::AlreadyClosed,
         }
     }
 }

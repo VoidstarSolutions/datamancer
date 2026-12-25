@@ -328,13 +328,18 @@ struct EntryRow<'a> {
     state: ProviderState,
     /// Health's detail for it.
     detail: Option<String>,
-    /// Its stream's record of when it last refused each key.
+    /// Its stream's record of when it last refused each key not given or
+    /// connected with since.
     refusals: Option<&'a Refusals>,
 }
 
 /// Whether `brokerage`'s key was accepted, by the rule the README's
 /// `provider-status` section states: judged on `key`, the brokerage's key
-/// ([`BrokerageId::key_of`]).
+/// ([`BrokerageId::key_of`]). A holding entry's refusal counts only while
+/// the key has not been given again or connected since, so once the hub has
+/// judged the key (its standing and refusal record both written, before any
+/// route hears of the event) the key never reads rejected while its
+/// provider stands it accepted.
 fn keys(
     hub: &CredentialHub,
     brokerage: &BrokerageId,

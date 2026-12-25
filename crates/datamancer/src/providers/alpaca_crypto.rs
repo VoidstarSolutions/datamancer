@@ -57,10 +57,12 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, ShapedHandle, StreamedKind,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, ShapedHandle, StreamedKind,
     SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
-use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials, Resolved};
+use super::credentials::{
+    AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
+};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
@@ -197,7 +199,7 @@ pub struct AlpacaCryptoProviderConfig {
     /// `Watch` is the daemon's enable/disable + hot-settings seam (`None` =
     /// disabled: the hub task parks and REST calls fail unavailable).
     pub settings: SettingsSource<AlpacaCryptoSettings>,
-    /// Reconnect/retry policy for the live websocket.
+    /// The live websocket's reconnect backoff; see [`ReconnectPolicy`].
     pub reconnect: ReconnectPolicy,
     /// Where this provider's credentials come from. This — not the
     /// `DatamancerBuilder` — is the library's credential-source API (spec
@@ -290,6 +292,8 @@ pub struct AlpacaCryptoProvider {
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
     rest: std::sync::Mutex<RestState>,
+    /// Whether the hub's key stands rejected, as the hub judges it.
+    standing: KeyStanding,
 }
 
 impl AlpacaCryptoProvider {
@@ -311,17 +315,20 @@ impl AlpacaCryptoProvider {
         };
         state.rebuild(&cfg);
         let rest = std::sync::Mutex::new(state);
+        let standing = KeyStanding::default();
         Self {
             hub: hub_slot(
                 CryptoConnector,
                 HubSources {
                     settings: cfg.settings.clone(),
                     credentials: cfg.credentials.clone(),
+                    standing: standing.clone(),
                     reconnect: cfg.reconnect,
                 },
             ),
             cfg,
             rest,
+            standing,
         }
     }
 
@@ -351,6 +358,10 @@ impl Provider for AlpacaCryptoProvider {
         self.cfg.settings.current().is_some()
     }
 
+    fn credential_standing(&self) -> datamancer_core::CredentialStanding {
+        self.standing.get()
+    }
+
     /// Whether `kind` is served on `surface`, for any instrument: a symbol
     /// that is not an Alpaca crypto pair is refused by the subscribe that
     /// names it, as `ProviderRefused`.
@@ -374,7 +385,7 @@ impl Provider for AlpacaCryptoProvider {
         Ok(Box::new(ShapedHandle::new(
             Arc::clone(&self.hub),
             sink,
-            AlpacaInstrument::pair,
+            Feed::Crypto,
         )))
     }
 
@@ -863,7 +874,14 @@ mod tests {
             credentials: CredentialsSource::watch(rx),
             ..Default::default()
         });
-        check_unshaped_live_symbols_refused(std::sync::Arc::new(p), PROVIDER_ID, "AAPL").await;
+        check_unshaped_live_symbols_refused(
+            std::sync::Arc::new(p),
+            PROVIDER_ID,
+            Feed::Crypto,
+            "AAPL",
+            "alpaca",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1163,7 +1181,7 @@ mod tests {
     fn crypto_stream_failures_classify_402_as_unauthenticated_and_406_as_transient() {
         assert_eq!(
             oxidized_alpaca::Error::StreamingAuth.classify(),
-            StreamFailure::Unauthenticated
+            StreamFailure::RejectedOrBusy
         );
         assert_eq!(
             server_error(

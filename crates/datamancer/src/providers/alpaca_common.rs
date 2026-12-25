@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    BarInterval, CloseError, EventKind, Instrument, LiveHandle, LiveSubscription, MarketDataState,
-    ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
+    BarInterval, CloseOutcome, EventKind, Instrument, LiveHandle, LiveSubscription,
+    MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::{StreamError, StreamErrorCode};
@@ -97,18 +97,54 @@ impl SymbolCache {
 pub(super) struct ShapedHandle {
     hub: Arc<HubSlot>,
     sink: mpsc::Sender<ProviderEvent>,
-    parse: fn(&Instrument) -> Option<AlpacaInstrument>,
+    feed: Feed,
+}
+
+/// Which Alpaca feed a provider serves, and so which symbols it takes and
+/// what it says of one it refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feed {
+    /// Stocks, by symbol such as `AAPL`.
+    Stock,
+    /// Crypto pairs such as `BTC/USD`.
+    Crypto,
+}
+
+impl Feed {
+    /// `instrument` with its symbol parsed as one of this feed's, or `None`
+    /// when it is not one.
+    pub(super) fn parse(self, instrument: &Instrument) -> Option<AlpacaInstrument> {
+        match self {
+            Self::Stock => AlpacaInstrument::stock(instrument),
+            Self::Crypto => AlpacaInstrument::pair(instrument),
+        }
+    }
+
+    /// What a refusal of `symbol`, not of this feed's shape, says: the
+    /// symbol, what the feed expects and which provider serves the other
+    /// shape.
+    pub(super) fn refusal(self, symbol: &str) -> String {
+        format!("{symbol:?} {}", self.shape())
+    }
+
+    /// What a refusal says of a symbol, after the symbol itself.
+    const fn shape(self) -> &'static str {
+        match self {
+            Self::Stock => {
+                "is not an Alpaca stock symbol such as \"AAPL\"; crypto pairs are served by the alpaca-crypto provider"
+            }
+            Self::Crypto => {
+                "is not an Alpaca crypto pair such as \"BTC/USD\"; stocks are served by the alpaca provider"
+            }
+        }
+    }
 }
 
 impl ShapedHandle {
     /// A handle onto `hub` whose events go to `sink`, refusing every
-    /// instrument `parse` refuses.
-    pub(super) fn new(
-        hub: Arc<HubSlot>,
-        sink: mpsc::Sender<ProviderEvent>,
-        parse: fn(&Instrument) -> Option<AlpacaInstrument>,
-    ) -> Self {
-        Self { hub, sink, parse }
+    /// instrument not of `feed`'s shape.
+    pub(super) fn new(hub: Arc<HubSlot>, sink: mpsc::Sender<ProviderEvent>, feed: Feed) -> Self {
+        Self { hub, sink, feed }
     }
 }
 
@@ -119,9 +155,9 @@ impl LiveHandle for ShapedHandle {
         instrument: Instrument,
         kind: EventKind,
     ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
-        let Some(symbol) = (self.parse)(&instrument) else {
+        let Some(symbol) = self.feed.parse(&instrument) else {
             return Err(SubscribeError::ProviderRefused {
-                message: format!("{:?} is not an Alpaca symbol", instrument.symbol()),
+                message: self.feed.refusal(instrument.symbol()),
             });
         };
         let Some(streamed) = StreamedKind::of(kind) else {
@@ -140,7 +176,7 @@ impl LiveHandle for ShapedHandle {
 
 #[async_trait]
 impl LiveSubscription for HubSubscription {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         HubSubscription::close(*self).await
     }
 }
@@ -396,18 +432,20 @@ impl<S: AlpacaStream> Upstream for AlpacaUpstream<S> {
 /// (`Error::StreamingSubscribe`). Any other code on either variant,
 /// `401 not authenticated` included, is transient.
 ///
-/// Limitation to know about: at **connect** time `oxidized_alpaca` 0.0.10
-/// (and 0.0.11) collapses every non-`authenticated` auth response into the
-/// payload-less `Error::StreamingAuth` and only logs the envelope, so a 406
-/// there is indistinguishable from a 402 and lands in the park. The hub
-/// itself never opens a second connection, so a connect-time rejection is
-/// treated as the credential case it is in practice; once upstream carries
-/// the `StreamError` on that path, it classifies through the same arm as
-/// the mid-stream case below with no further change here.
+/// At **connect** time `oxidized_alpaca` 0.0.10 (and 0.0.11) collapses
+/// every non-`authenticated` auth response into the payload-less
+/// `Error::StreamingAuth` and only logs the envelope, so a 406 there is
+/// indistinguishable from a 402: that one case is
+/// [`StreamFailure::RejectedOrBusy`], which the hub retries a few times
+/// before the park, since a key another connection holds clears once that
+/// closes. A 402 that does arrive as a `StreamError` is a clear
+/// rejection and parks at once. Once upstream carries the `StreamError` on
+/// the connect path, it classifies through the same arm as the mid-stream
+/// case below with no further change here.
 impl Classify for oxidized_alpaca::Error {
     fn classify(&self) -> StreamFailure {
         match self {
-            Self::StreamingAuth => StreamFailure::Unauthenticated,
+            Self::StreamingAuth => StreamFailure::RejectedOrBusy,
             Self::StreamingError(e) | Self::StreamingSubscribe(e) => match e.code {
                 StreamErrorCode::AuthFailed => StreamFailure::Unauthenticated,
                 _ => StreamFailure::Transient,
@@ -505,8 +543,8 @@ pub(super) mod tests {
     use oxidized_alpaca::streaming::StreamError;
 
     use super::{
-        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, StreamedKind,
-        SymbolCache, alpaca_event_ts,
+        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, Feed,
+        StreamedKind, SymbolCache, alpaca_event_ts,
     };
     use crate::providers::hub::{SubscriptionSet, Upstream, UpstreamEvent};
 
@@ -620,15 +658,18 @@ pub(super) mod tests {
 
     /// Alpaca's streaming wildcard `*`, any symbol that is not
     /// Alpaca-shaped, and `other_shape`, a symbol of the other Alpaca feed's
-    /// shape, are refused by the provider at subscribe, as
-    /// `ProviderRefused`, before `provider` (built with no credentials)
+    /// shape, are refused by the provider of `feed` at subscribe, as
+    /// `ProviderRefused` naming the symbol, the feed's shape and
+    /// `other_provider`, before `provider` (built with no credentials)
     /// connects: a subscribe that reached the hub would answer
-    /// `Unauthenticated` instead. The kind is served live, so routing has
-    /// no reason to refuse it.
+    /// `Unauthenticated` instead. The kind is served live, so routing has no
+    /// reason to refuse it.
     pub(in crate::providers) async fn check_unshaped_live_symbols_refused(
         provider: std::sync::Arc<dyn crate::Provider>,
         provider_id: datamancer_core::ProviderId,
+        feed: Feed,
         other_shape: &'static str,
+        other_provider: &'static str,
     ) {
         let dm = crate::Datamancer::builder()
             .provider_arc(provider)
@@ -648,7 +689,11 @@ pub(super) mod tests {
             assert!(
                 matches!(
                     &err,
-                    crate::Error::ProviderRefused { provider, .. } if *provider == provider_id
+                    crate::Error::ProviderRefused { provider, message }
+                        if *provider == provider_id
+                            && message.contains(&format!("{symbol:?}"))
+                            && message.contains(feed.shape())
+                            && message.contains(other_provider)
                 ),
                 "{symbol}: {err:?}"
             );

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    CloseError, DisconnectCause, EventKind, Instrument, LiveHandle, LiveSubscription,
+    CloseOutcome, DisconnectCause, EventKind, Instrument, LiveHandle, LiveSubscription,
     MarketDataState, ProviderEvent, Result, StartError, SubscribeError, Timestamp,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -36,10 +36,11 @@ use tokio::time::Instant;
 
 use super::chart::{Chart, DailyBar};
 use super::client::{FailureKind, FetchError, Range, YahooClient};
-use super::throttle::{MIN_REQUEST_GAP, after};
+use super::throttle::MIN_REQUEST_GAP;
 use super::{
     DAILY, PROVIDER_ID, YahooSettings, bar_data, data_state, require_enabled, served_class,
 };
+use crate::providers::after;
 use crate::providers::delivery::{
     Outlet, Tails, catch_up_interval, catch_up_tails, leave_tails, sink_closed_before_subscribe,
 };
@@ -113,7 +114,7 @@ impl PollerSlot {
         sink: mpsc::Sender<ProviderEvent>,
     ) -> Result<YahooLiveHandle, StartError> {
         let commands = self.tasks.ensure();
-        let id = HandleId::next();
+        let id = AttachmentId::next();
         commands
             .send(Command::Attach { owner: id, sink })
             .map_err(|_| task_gone())?;
@@ -140,9 +141,9 @@ fn task_gone() -> StartError {
 /// Which handle a route belongs to, so a handle's commands and its pairs'
 /// events reach only its own sink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct HandleId(u64);
+struct AttachmentId(u64);
 
-impl HandleId {
+impl AttachmentId {
     fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -152,12 +153,12 @@ impl HandleId {
 enum Command {
     /// A new handle, whose pairs' events go to `sink`.
     Attach {
-        owner: HandleId,
+        owner: AttachmentId,
         sink: mpsc::Sender<ProviderEvent>,
     },
     /// Route `instrument` to `owner`, with the chart the subscribe fetched.
     Subscribe {
-        owner: HandleId,
+        owner: AttachmentId,
         instrument: Instrument,
         chart: Chart,
         ack: oneshot::Sender<Result<(), SubscribeError>>,
@@ -165,11 +166,11 @@ enum Command {
     /// End `owner`'s pair and let its sink go, once it has had all it is
     /// owed; the ack says whether the task still knew the handle.
     Close {
-        owner: HandleId,
+        owner: AttachmentId,
         ack: oneshot::Sender<bool>,
     },
     /// `owner` was dropped: forget its routes and sink.
-    Detach { owner: HandleId },
+    Detach { owner: AttachmentId },
 }
 
 /// A handle's or a subscription's place in the shared poll task: its
@@ -177,7 +178,7 @@ enum Command {
 /// forget the handle.
 struct Attachment {
     commands: mpsc::UnboundedSender<Command>,
-    id: HandleId,
+    id: AttachmentId,
 }
 
 impl Drop for Attachment {
@@ -238,7 +239,7 @@ impl LiveHandle for YahooLiveHandle {
 
 #[async_trait]
 impl LiveSubscription for YahooSubscription {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
+    async fn close(self: Box<Self>) -> CloseOutcome {
         let (ack, acked) = oneshot::channel();
         // A failed send drops the ack sender with the command, so the wait
         // below ends at once.
@@ -247,8 +248,8 @@ impl LiveSubscription for YahooSubscription {
             ack,
         });
         match acked.await {
-            Ok(true) => Ok(()),
-            Ok(false) | Err(_) => Err(CloseError::SessionClosed),
+            Ok(true) => CloseOutcome::Released,
+            Ok(false) | Err(_) => CloseOutcome::AlreadyClosed,
         }
     }
 }
@@ -261,13 +262,13 @@ impl LiveSubscription for YahooSubscription {
 /// sink was last told about the provider's connection.
 struct Owner {
     outlet: Outlet,
-    told: Link,
+    told: LinkReport,
 }
 
 /// One active pair, `(instrument, DAILY)`: the handle it is routed to and
 /// what that handle's sink was last told for it.
-struct Route {
-    owner: HandleId,
+struct PolledPair {
+    owner: AttachmentId,
     /// Yahoo's market time of the last bar sent.
     market_time: Option<Timestamp>,
     sent: Option<DailyBar>,
@@ -276,8 +277,8 @@ struct Route {
     answer: PolledAnswer,
 }
 
-impl Route {
-    fn new(owner: HandleId) -> Self {
+impl PolledPair {
+    fn new(owner: AttachmentId) -> Self {
         Self {
             owner,
             market_time: None,
@@ -290,19 +291,19 @@ impl Route {
 
 /// What a polled pair was told on the provider's current connection.
 #[derive(Debug, Clone, PartialEq)]
-enum Told {
+enum PairAnswer {
     /// Told nothing yet on this connection.
-    Owed,
+    Untold,
     /// Told it is active on this connection.
     Acknowledged,
     /// Told on this connection that it is failing as `kind`.
     Failed { kind: FailureKind },
     /// Failing as `kind` since an earlier connection, and owed that report
     /// again on this one: not acknowledged before an outcome of its own.
-    FailureOwed { kind: FailureKind },
+    FailureUntold { kind: FailureKind },
 }
 
-impl Told {
+impl PairAnswer {
     /// Acknowledged, unless it already was.
     fn accepted(&mut self) -> Option<ProviderEvent> {
         if *self == Self::Acknowledged {
@@ -329,20 +330,20 @@ impl Told {
     /// The connection ended: the next one owes the pair its answer again, a
     /// known failure's report among it.
     fn connection_ended(&mut self) {
-        *self = match std::mem::replace(self, Self::Owed) {
-            Self::Failed { kind } | Self::FailureOwed { kind } => Self::FailureOwed { kind },
-            Self::Owed | Self::Acknowledged => Self::Owed,
+        *self = match std::mem::replace(self, Self::Untold) {
+            Self::Failed { kind } | Self::FailureUntold { kind } => Self::FailureUntold { kind },
+            Self::Untold | Self::Acknowledged => Self::Untold,
         };
     }
 
     fn is_owed(&self) -> bool {
-        matches!(self, Self::Owed | Self::FailureOwed { .. })
+        matches!(self, Self::Untold | Self::FailureUntold { .. })
     }
 
     fn failing(&self) -> Option<&FailureKind> {
         match self {
-            Self::Failed { kind } | Self::FailureOwed { kind } => Some(kind),
-            Self::Owed | Self::Acknowledged => None,
+            Self::Failed { kind } | Self::FailureUntold { kind } => Some(kind),
+            Self::Untold | Self::Acknowledged => None,
         }
     }
 }
@@ -357,35 +358,35 @@ impl Told {
 #[derive(Debug, Clone, PartialEq)]
 enum PolledAnswer {
     /// No failure held.
-    Told(Told),
+    Settled(PairAnswer),
     /// The pair's fetch failed as `kind`, for `message`, this round, over
     /// what it was told: while held, the pair is not acknowledged.
     Held {
         kind: FailureKind,
         message: String,
-        over: Told,
+        over: PairAnswer,
     },
 }
 
 impl Default for PolledAnswer {
     fn default() -> Self {
-        Self::Told(Told::Owed)
+        Self::Settled(PairAnswer::Untold)
     }
 }
 
 impl PolledAnswer {
     /// What the pair was told, a held failure aside.
-    fn told(&self) -> &Told {
+    fn told(&self) -> &PairAnswer {
         match self {
-            Self::Told(told) | Self::Held { over: told, .. } => told,
+            Self::Settled(told) | Self::Held { over: told, .. } => told,
         }
     }
 
     /// What the pair was told, once a held failure is dropped.
-    fn settled(&mut self) -> &mut Told {
+    fn settled(&mut self) -> &mut PairAnswer {
         self.dismiss_unreported();
         match self {
-            Self::Told(told) | Self::Held { over: told, .. } => told,
+            Self::Settled(told) | Self::Held { over: told, .. } => told,
         }
     }
 
@@ -398,7 +399,7 @@ impl PolledAnswer {
     /// answer is acknowledged; any other is sent nothing.
     fn connection_answered(&mut self) -> Option<ProviderEvent> {
         match self {
-            Self::Told(told @ Told::Owed) => told.accepted(),
+            Self::Settled(told @ PairAnswer::Untold) => told.accepted(),
             _ => None,
         }
     }
@@ -428,7 +429,7 @@ impl PolledAnswer {
     /// The pair's fetch failed as `kind`, for `message`: held over what it
     /// was told, in place of any failure already held.
     fn fetch_failed(&mut self, kind: FailureKind, message: String) {
-        let over = std::mem::replace(self.settled(), Told::Owed);
+        let over = std::mem::replace(self.settled(), PairAnswer::Untold);
         *self = Self::Held {
             kind,
             message,
@@ -445,10 +446,10 @@ impl PolledAnswer {
                 message,
                 over,
             } => {
-                *self = Self::Told(over);
+                *self = Self::Settled(over);
                 Some((kind, message))
             }
-            told @ Self::Told(_) => {
+            told @ Self::Settled(_) => {
                 *self = told;
                 None
             }
@@ -463,7 +464,7 @@ impl PolledAnswer {
 
 /// What the provider's connection was last reported as.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Link {
+enum LinkReport {
     Untold,
     Connected,
     Down(DisconnectCause),
@@ -497,6 +498,22 @@ struct Tally {
     /// The rate limit that ended the round early, if one did.
     limit: Option<Limit>,
     last_error: Option<String>,
+    /// The fetches Yahoo gave no answer to since the last it answered.
+    silent_in_a_row: u8,
+}
+
+impl Tally {
+    /// Count a fetch's outcome, answering whether it was silent and ends the
+    /// round: the first while nothing in it was `answered`, the second in a
+    /// row otherwise.
+    fn ends_round(&mut self, silent: bool, answered: bool) -> bool {
+        self.silent_in_a_row = if silent {
+            self.silent_in_a_row.saturating_add(1)
+        } else {
+            0
+        };
+        silent && (!answered || self.silent_in_a_row >= 2)
+    }
 }
 
 /// How a rate limit ended a round.
@@ -514,12 +531,12 @@ struct Poller {
     settings: SettingsSource<YahooSettings>,
     watch: Watched<Option<YahooSettings>>,
     commands: mpsc::UnboundedReceiver<Command>,
-    owners: BTreeMap<HandleId, Owner>,
+    owners: BTreeMap<AttachmentId, Owner>,
     /// The active pairs, every one `(instrument, DAILY)`, keyed by the
     /// instrument. The session registry's one-live-session-per-pair rule
     /// keeps one route per pair.
-    routes: BTreeMap<Instrument, Route>,
-    link: Link,
+    routes: BTreeMap<Instrument, PolledPair>,
+    link: LinkReport,
     /// Start of the last round, or of the polling: the next round is due one
     /// interval after it. `None` while nothing is polled.
     anchor: Option<Instant>,
@@ -553,7 +570,7 @@ impl Poller {
             commands,
             owners: BTreeMap::new(),
             routes: BTreeMap::new(),
-            link: Link::Untold,
+            link: LinkReport::Untold,
             anchor: None,
             last_asked: None,
             failed_rounds: 0,
@@ -702,7 +719,7 @@ impl Poller {
                     owner,
                     Owner {
                         outlet: Outlet::new(sink),
-                        told: Link::Untold,
+                        told: LinkReport::Untold,
                     },
                 );
             }
@@ -745,8 +762,11 @@ impl Poller {
     /// its subscription ended: the poller's own defence against a caller
     /// that breaks [`LiveHandle::subscribe`]'s one-subscription-per-pair
     /// precondition, not a contract any provider owes.
-    fn subscribed(&mut self, owner: HandleId, instrument: &Instrument, chart: &Chart) {
-        if let Some(previous) = self.routes.insert(instrument.clone(), Route::new(owner)) {
+    fn subscribed(&mut self, owner: AttachmentId, instrument: &Instrument, chart: &Chart) {
+        if let Some(previous) = self
+            .routes
+            .insert(instrument.clone(), PolledPair::new(owner))
+        {
             self.tell(
                 previous.owner,
                 ProviderEvent::Subscription { active: false },
@@ -762,7 +782,7 @@ impl Poller {
     /// the sink go: at once, or once a full sink has had all it is owed, its
     /// end among it. `false` when the task no longer knew the handle (its
     /// sink had closed).
-    fn end_owner(&mut self, owner: HandleId) -> bool {
+    fn end_owner(&mut self, owner: AttachmentId) -> bool {
         let Some(mut known) = self.owners.remove(&owner) else {
             return false;
         };
@@ -787,6 +807,13 @@ impl Poller {
     /// stretched the interval (see [`YahooClient::fetch`]); a round without
     /// one eases it back (see
     /// [`Throttle::clean_round`](super::throttle::Throttle::clean_round)).
+    /// A fetch Yahoo gave no answer to ([`FetchError::is_silent`]) ends the
+    /// round too while nothing in it has been answered, so an unreachable
+    /// Yahoo costs a round one request whatever the number of symbols, and
+    /// so does a second such fetch in a row in a round Yahoo did answer, so
+    /// a network lost partway through a round costs it two; the next round
+    /// starts with the symbol after the last one asked. One silent fetch
+    /// after an answer is that symbol's failure alone, and the round goes on.
     /// A round fails when Yahoo answered none of its requests, nor the fetch
     /// of a subscribe made during it, and only
     /// failed rounds count towards the disconnect. A rate limit is an answer,
@@ -843,6 +870,7 @@ impl Poller {
             let still_routed = self.served_by(instrument) == Some(owner);
             match answer {
                 Ok(chart) => {
+                    tally.ends_round(false, true);
                     tally.succeeded = true;
                     if still_routed {
                         self.recovered(instrument);
@@ -862,6 +890,7 @@ impl Poller {
                     let rate_limited = matches!(err, FetchError::RateLimited(_));
                     let refused = matches!(&err, FetchError::Chart(e) if e.is_refusal())
                         || matches!(err, FetchError::Spelling { .. });
+                    let silent = err.is_silent();
                     let text = err.to_string();
                     if still_routed && let Some(route) = self.routes.get_mut(instrument) {
                         route.answer.fetch_failed(err.kind(), text.clone());
@@ -872,6 +901,9 @@ impl Poller {
                     }
                     if rate_limited {
                         tally.limit = Some(Limit::Answered);
+                        break;
+                    }
+                    if tally.ends_round(silent, self.answered_in_round) {
                         break;
                     }
                 }
@@ -899,7 +931,7 @@ impl Poller {
     /// provider is connected and the pair is still owed an answer on that
     /// connection; drop the others, a failed round's failures.
     fn report_round_failures(&mut self, reachable: bool) {
-        let connected = self.link == Link::Connected;
+        let connected = self.link == LinkReport::Connected;
         let failures: Vec<(Instrument, FailureKind, String)> = self
             .routes
             .iter_mut()
@@ -976,7 +1008,7 @@ impl Poller {
     }
 
     /// The handle `instrument` is routed to, if its sink is open.
-    fn served_by(&self, instrument: &Instrument) -> Option<HandleId> {
+    fn served_by(&self, instrument: &Instrument) -> Option<AttachmentId> {
         let owner = self.routes.get(instrument)?.owner;
         self.owners
             .get(&owner)
@@ -984,7 +1016,7 @@ impl Poller {
             .map(|_| owner)
     }
 
-    fn routed_owners(&self) -> BTreeSet<HandleId> {
+    fn routed_owners(&self) -> BTreeSet<AttachmentId> {
         self.routes.values().map(|route| route.owner).collect()
     }
 
@@ -997,16 +1029,16 @@ impl Poller {
     fn connected(&mut self) {
         self.answered_in_round = true;
         self.failed_rounds = 0;
-        if matches!(self.link, Link::Down(_)) {
+        if matches!(self.link, LinkReport::Down(_)) {
             tracing::info!(provider = %PROVIDER_ID, "provider back up");
         }
-        self.link = Link::Connected;
+        self.link = LinkReport::Connected;
         let routed = self.routed_owners();
         for (id, owner) in &mut self.owners {
-            if owner.told == Link::Connected || !routed.contains(id) {
+            if owner.told == LinkReport::Connected || !routed.contains(id) {
                 continue;
             }
-            owner.told = Link::Connected;
+            owner.told = LinkReport::Connected;
             owner.outlet.deliver(ProviderEvent::Connected);
         }
         for route in self.routes.values_mut() {
@@ -1026,7 +1058,7 @@ impl Poller {
     /// unreported failure, the round having been cut short, goes with the
     /// connection.
     fn announce_down(&mut self, cause: DisconnectCause, reason: &str) {
-        if self.link == Link::Down(cause) {
+        if self.link == LinkReport::Down(cause) {
             return;
         }
         if cause == DisconnectCause::Error {
@@ -1034,7 +1066,7 @@ impl Poller {
         } else {
             tracing::info!(provider = %PROVIDER_ID, ?cause, "provider down");
         }
-        self.link = Link::Down(cause);
+        self.link = LinkReport::Down(cause);
         let routed = self.routed_owners();
         for (id, owner) in &mut self.owners {
             // A handle with no route is sent nothing, so what it was last
@@ -1042,7 +1074,7 @@ impl Poller {
             if !routed.contains(id) {
                 continue;
             }
-            owner.told = Link::Down(cause);
+            owner.told = LinkReport::Down(cause);
             owner.outlet.deliver(ProviderEvent::Disconnected {
                 reason: reason.to_string(),
                 cause,
@@ -1116,7 +1148,7 @@ impl Poller {
 
     /// Send `event` to `owner`'s sink, if the task still knows the handle,
     /// without waiting on it.
-    fn tell(&mut self, owner: HandleId, event: ProviderEvent) {
+    fn tell(&mut self, owner: AttachmentId, event: ProviderEvent) {
         if let Some(known) = self.owners.get_mut(&owner) {
             known.outlet.deliver(event);
         }
@@ -1134,7 +1166,7 @@ pub(super) fn slot_spacing(interval: Duration, count: u32) -> Duration {
 mod polled_answer_tests {
     use datamancer_core::ProviderEvent;
 
-    use super::{FailureKind, PolledAnswer, Told};
+    use super::{FailureKind, PairAnswer, PolledAnswer};
 
     /// Three kinds of failure, told apart.
     const ONE: FailureKind = FailureKind::Transport;
@@ -1142,9 +1174,9 @@ mod polled_answer_tests {
     const THREE: FailureKind = FailureKind::TooLarge;
 
     /// What `answer` told, when it holds no failure.
-    fn told(answer: &PolledAnswer) -> Option<&Told> {
+    fn told(answer: &PolledAnswer) -> Option<&PairAnswer> {
         match answer {
-            PolledAnswer::Told(told) => Some(told),
+            PolledAnswer::Settled(told) => Some(told),
             PolledAnswer::Held { .. } => None,
         }
     }
@@ -1160,32 +1192,35 @@ mod polled_answer_tests {
     #[test]
     fn a_new_subscription_is_owed_an_answer() {
         let answer = PolledAnswer::default();
-        assert_eq!(told(&answer), Some(&Told::Owed));
+        assert_eq!(told(&answer), Some(&PairAnswer::Untold));
         assert!(answer.is_owed());
         assert_eq!(answer.failing(), None);
     }
 
     #[test]
     fn an_answered_connection_acknowledges_only_an_owed_subscription() {
-        let mut owed = PolledAnswer::Told(Told::Owed);
+        let mut owed = PolledAnswer::Settled(PairAnswer::Untold);
         assert_eq!(owed.connection_answered(), Some(ACTIVE));
-        assert_eq!(told(&owed), Some(&Told::Acknowledged));
+        assert_eq!(told(&owed), Some(&PairAnswer::Acknowledged));
         assert_eq!(owed.connection_answered(), None, "acknowledged once");
 
-        let mut failing = PolledAnswer::Told(Told::FailureOwed { kind: ONE });
+        let mut failing = PolledAnswer::Settled(PairAnswer::FailureUntold { kind: ONE });
         assert_eq!(
             failing.connection_answered(),
             None,
             "a failing subscription waits for its own outcome"
         );
-        assert_eq!(told(&failing), Some(&Told::FailureOwed { kind: ONE }));
+        assert_eq!(
+            told(&failing),
+            Some(&PairAnswer::FailureUntold { kind: ONE })
+        );
     }
 
     #[test]
     fn a_refusal_is_reported_once_per_kind() {
-        let mut answer = PolledAnswer::Told(Told::Acknowledged);
+        let mut answer = PolledAnswer::Settled(PairAnswer::Acknowledged);
         assert_eq!(answer.refused(ONE, "first"), Some(failed("first")));
-        assert_eq!(told(&answer), Some(&Told::Failed { kind: ONE }));
+        assert_eq!(told(&answer), Some(&PairAnswer::Failed { kind: ONE }));
         assert!(!answer.is_owed(), "told it failed");
         assert_eq!(answer.failing(), Some(&ONE));
         assert_eq!(
@@ -1199,16 +1234,16 @@ mod polled_answer_tests {
 
     #[test]
     fn an_ended_connection_owes_every_subscription_its_answer_again() {
-        for answer in [Told::Owed, Told::Acknowledged] {
-            let mut answer = PolledAnswer::Told(answer);
+        for answer in [PairAnswer::Untold, PairAnswer::Acknowledged] {
+            let mut answer = PolledAnswer::Settled(answer);
             answer.connection_ended();
-            assert_eq!(told(&answer), Some(&Told::Owed));
+            assert_eq!(told(&answer), Some(&PairAnswer::Untold));
         }
-        let mut failing = PolledAnswer::Told(Told::Failed { kind: ONE });
+        let mut failing = PolledAnswer::Settled(PairAnswer::Failed { kind: ONE });
         failing.connection_ended();
         assert_eq!(
             told(&failing),
-            Some(&Told::FailureOwed { kind: ONE }),
+            Some(&PairAnswer::FailureUntold { kind: ONE }),
             "a known failure survives the outage"
         );
         assert_eq!(
@@ -1225,21 +1260,21 @@ mod polled_answer_tests {
 
     #[test]
     fn a_subscription_is_owed_until_told_on_this_connection() {
-        assert!(PolledAnswer::Told(Told::Owed).is_owed());
+        assert!(PolledAnswer::Settled(PairAnswer::Untold).is_owed());
         assert!(
-            PolledAnswer::Told(Told::FailureOwed { kind: ONE }).is_owed(),
+            PolledAnswer::Settled(PairAnswer::FailureUntold { kind: ONE }).is_owed(),
             "a failure not yet reported on this connection is owed"
         );
-        assert!(!PolledAnswer::Told(Told::Acknowledged).is_owed());
+        assert!(!PolledAnswer::Settled(PairAnswer::Acknowledged).is_owed());
         assert!(
-            !PolledAnswer::Told(Told::Failed { kind: ONE }).is_owed(),
+            !PolledAnswer::Settled(PairAnswer::Failed { kind: ONE }).is_owed(),
             "a subscription told it failed is owed nothing"
         );
-        assert!(unreported(ONE, "down", Told::Owed).is_owed());
-        assert!(!unreported(TWO, "down", Told::Failed { kind: ONE }).is_owed());
+        assert!(unreported(ONE, "down", PairAnswer::Untold).is_owed());
+        assert!(!unreported(TWO, "down", PairAnswer::Failed { kind: ONE }).is_owed());
     }
 
-    fn unreported(kind: FailureKind, message: &str, before: Told) -> PolledAnswer {
+    fn unreported(kind: FailureKind, message: &str, before: PairAnswer) -> PolledAnswer {
         PolledAnswer::Held {
             kind,
             message: message.to_string(),
@@ -1249,18 +1284,22 @@ mod polled_answer_tests {
 
     #[test]
     fn a_failed_fetch_is_held_unreported_over_what_was_told() {
-        for before in [Told::Owed, Told::Acknowledged, Told::Failed { kind: ONE }] {
-            let mut answer = PolledAnswer::Told(before.clone());
+        for before in [
+            PairAnswer::Untold,
+            PairAnswer::Acknowledged,
+            PairAnswer::Failed { kind: ONE },
+        ] {
+            let mut answer = PolledAnswer::Settled(before.clone());
             answer.fetch_failed(TWO, "down".to_string());
             assert_eq!(answer, unreported(TWO, "down", before.clone()));
             assert_ne!(
                 told(&answer),
-                Some(&Told::Acknowledged),
+                Some(&PairAnswer::Acknowledged),
                 "not acknowledged while held"
             );
             assert_eq!(
                 answer.is_owed(),
-                PolledAnswer::Told(before.clone()).is_owed(),
+                PolledAnswer::Settled(before.clone()).is_owed(),
                 "owed what it was owed before"
             );
             answer.fetch_failed(THREE, "again".to_string());
@@ -1274,7 +1313,7 @@ mod polled_answer_tests {
 
     #[test]
     fn an_answered_connection_does_not_acknowledge_an_unreported_failure() {
-        for before in [Told::Owed, Told::Acknowledged] {
+        for before in [PairAnswer::Untold, PairAnswer::Acknowledged] {
             let mut answer = unreported(ONE, "down", before);
             let held = answer.clone();
             assert_eq!(answer.connection_answered(), None);
@@ -1284,12 +1323,12 @@ mod polled_answer_tests {
 
     #[test]
     fn taking_an_unreported_failure_returns_to_what_was_told() {
-        let mut answer = unreported(ONE, "down", Told::Acknowledged);
+        let mut answer = unreported(ONE, "down", PairAnswer::Acknowledged);
         assert_eq!(answer.take_unreported(), Some((ONE, "down".to_string())));
-        assert_eq!(told(&answer), Some(&Told::Acknowledged));
+        assert_eq!(told(&answer), Some(&PairAnswer::Acknowledged));
         assert_eq!(answer.take_unreported(), None, "nothing held now");
 
-        let mut owed = unreported(ONE, "down", Told::Owed);
+        let mut owed = unreported(ONE, "down", PairAnswer::Untold);
         assert_eq!(owed.take_unreported(), Some((ONE, "down".to_string())));
         assert_eq!(
             owed.refused(ONE, "down"),
@@ -1300,7 +1339,7 @@ mod polled_answer_tests {
 
     #[test]
     fn a_dismissed_unreported_failure_leaves_what_was_told() {
-        let failing = Told::Failed { kind: ONE };
+        let failing = PairAnswer::Failed { kind: ONE };
         let mut answer = unreported(TWO, "down", failing.clone());
         answer.dismiss_unreported();
         assert_eq!(told(&answer), Some(&failing));
@@ -1309,27 +1348,30 @@ mod polled_answer_tests {
 
     #[test]
     fn an_unreported_failure_goes_with_the_connection() {
-        let mut acknowledged = unreported(ONE, "down", Told::Acknowledged);
+        let mut acknowledged = unreported(ONE, "down", PairAnswer::Acknowledged);
         acknowledged.connection_ended();
-        assert_eq!(told(&acknowledged), Some(&Told::Owed));
+        assert_eq!(told(&acknowledged), Some(&PairAnswer::Untold));
 
-        let mut failing = unreported(TWO, "down", Told::Failed { kind: ONE });
+        let mut failing = unreported(TWO, "down", PairAnswer::Failed { kind: ONE });
         failing.connection_ended();
-        assert_eq!(told(&failing), Some(&Told::FailureOwed { kind: ONE }));
+        assert_eq!(
+            told(&failing),
+            Some(&PairAnswer::FailureUntold { kind: ONE })
+        );
     }
 
     #[test]
     fn an_accepted_or_refused_subscription_settles_an_unreported_failure() {
-        let mut accepted = unreported(ONE, "down", Told::Acknowledged);
+        let mut accepted = unreported(ONE, "down", PairAnswer::Acknowledged);
         assert_eq!(accepted.accepted(), None, "already told it is active");
-        assert_eq!(told(&accepted), Some(&Told::Acknowledged));
+        assert_eq!(told(&accepted), Some(&PairAnswer::Acknowledged));
 
-        let mut refused = unreported(ONE, "down", Told::Failed { kind: ONE });
+        let mut refused = unreported(ONE, "down", PairAnswer::Failed { kind: ONE });
         assert_eq!(
             refused.refused(ONE, "down"),
             None,
             "already told of this kind"
         );
-        assert_eq!(told(&refused), Some(&Told::Failed { kind: ONE }));
+        assert_eq!(told(&refused), Some(&PairAnswer::Failed { kind: ONE }));
     }
 }

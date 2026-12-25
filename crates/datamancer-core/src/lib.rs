@@ -31,7 +31,7 @@ mod wire;
 pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use decimal::ParseDecimalError;
-pub use error::{CloseError, Error, Result, StartError, SubscribeError};
+pub use error::{Error, Result, StartError, SubscribeError};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan,
     MarketDataState, MarketEvent, Quote, Seq, SubscriptionRef, SubscriptionState, Surface,
@@ -56,8 +56,8 @@ pub use snapshot::{
 };
 pub use subscription::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use traits::{
-    CacheCatalogEntry, CacheCoverage, CacheKey, EventSink, HistoricalCache, HistoryRequest,
-    LiveHandle, LiveSubscription, Provider, ProviderMetrics, PublishOutcome, ReplayRequest,
-    ReplaySource, SinkFailure, TapLog,
+    CacheCatalogEntry, CacheCoverage, CacheKey, CloseOutcome, CredentialStanding, EventSink,
+    HistoricalCache, HistoryRequest, LiveHandle, LiveSubscription, Provider, ProviderMetrics,
+    PublishOutcome, ReplayRequest, ReplaySource, SinkFailure, TapLog,
 };
 pub use wire::{ControlTag, StateCode};
