@@ -748,6 +748,57 @@ impl Datamancer {
         Ok(())
     }
 
+    /// Whether [`Self::authoritative`] would admit this live open, without
+    /// waiting and without changing anything. It is admitted as a join when
+    /// a session holds the pair's slot, and as a creation when none does.
+    /// The answer is as of the call: the slot and the provider can change
+    /// before the open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownProvider`] if no registered provider has the
+    /// instrument's provider id; then as [`Self::admit`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal live-session registry mutex is poisoned.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the client's subscribe")
+    )]
+    pub(crate) fn admit_live(
+        &self,
+        instrument: &Instrument,
+        kind: EventKind,
+        scope: LiveScope,
+        options: PersistenceOptions,
+        caller: Caller,
+    ) -> Result<()> {
+        let provider = self.registered(instrument.provider())?;
+        // Kept past the lock: the last `Arc` to a session takes that lock
+        // as it drops.
+        let current = self
+            .inner
+            .live_sessions
+            .lock()
+            .expect("live-session registry mutex poisoned")
+            .current(&(instrument.clone(), kind));
+        let door = if current.is_some() {
+            Door::Join
+        } else {
+            Door::Create
+        };
+        self.admit(
+            provider.as_ref(),
+            instrument,
+            kind,
+            Scope::Live(scope),
+            options,
+            door,
+            caller,
+        )
+    }
+
     /// The permits a backfill `caller` creates waits for; only a client's are
     /// limited.
     fn backfill_permits(&self, caller: Caller) -> Option<Arc<Semaphore>> {
@@ -1726,17 +1777,20 @@ pub(crate) fn default_buffer() -> usize {
     1024
 }
 
-/// The longest an open that creates a pair's live session
+/// The longest wait for a pair's previous live session to tear down, and for
+/// the provider's latest value to seed a new one. It bounds two waits behind
+/// an open that creates a pair's live session
 /// ([`ClientSession::subscribe`](crate::ClientSession::subscribe), or
-/// [`Datamancer::session`] with a [`Scope::Live`]) waits on anything before
-/// its stream starts. It bounds two waits:
+/// [`Datamancer::session`] with a [`Scope::Live`]):
 ///
-/// - for the pair's previous session to finish tearing down (its provider
-///   unsubscribe, then its tap-log flush), after which the open fails with
-///   [`Error::TeardownPending`];
-/// - for the provider's latest value to seed the session
-///   ([`Provider::latest`]), after which the
-///   session goes on without a seed.
+/// - the open's wait for the pair's previous session to finish tearing down
+///   (its provider unsubscribe, then its tap-log flush), after which the open
+///   fails with [`Error::TeardownPending`];
+/// - the wait for the provider to answer for its latest value
+///   ([`Provider::latest`]), which is fetched alongside the open, after which
+///   the session goes on without a seed.
+///
+/// It does not bound the provider's own subscribe.
 pub const LIVE_TURN_LIMIT: Duration = Duration::from_secs(30);
 
 /// How many times an opener looks again after meeting a session that tore
@@ -5120,6 +5174,184 @@ mod panicking_open_tests {
             ),
             "{:?}",
             outcome.map(|_| ())
+        );
+    }
+}
+
+#[cfg(test)]
+mod admit_live_tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use datamancer_core::{LiveHandle, StartError};
+
+    /// A provider whose answers to the admission questions a test can turn.
+    struct Turnable {
+        enabled: AtomicBool,
+        supported: AtomicBool,
+    }
+
+    struct Quiet;
+
+    #[async_trait]
+    impl LiveHandle for Quiet {
+        async fn subscribe(
+            self: Box<Self>,
+            _: Instrument,
+            _: EventKind,
+        ) -> std::result::Result<Box<dyn LiveSubscription>, SubscribeError> {
+            Ok(self)
+        }
+    }
+
+    #[async_trait]
+    impl LiveSubscription for Quiet {
+        async fn close(self: Box<Self>) -> CloseOutcome {
+            CloseOutcome::Released
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Turnable {
+        fn id(&self) -> ProviderId {
+            ProviderId::from_static("p")
+        }
+        fn supports(&self, _: &Instrument, _: EventKind, _: Surface) -> bool {
+            self.supported.load(Ordering::SeqCst)
+        }
+        fn enabled(&self) -> bool {
+            self.enabled.load(Ordering::SeqCst)
+        }
+        async fn start_live(
+            &self,
+            _: mpsc::Sender<ProviderEvent>,
+        ) -> std::result::Result<Box<dyn LiveHandle>, StartError> {
+            Ok(Box::new(Quiet))
+        }
+        async fn fetch_history(
+            &self,
+            _: HistoryRequest,
+            _: mpsc::Sender<ProviderData>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An orchestrator over one enabled provider that supports everything,
+    /// with client backfills limited to an hour.
+    fn fixture() -> (Datamancer, Arc<Turnable>) {
+        let provider = Arc::new(Turnable {
+            enabled: AtomicBool::new(true),
+            supported: AtomicBool::new(true),
+        });
+        let dm = Datamancer::builder()
+            .provider_arc(provider.clone())
+            .max_client_backfill(Duration::from_hours(1))
+            .build()
+            .unwrap();
+        (dm, provider)
+    }
+
+    fn aapl() -> Instrument {
+        Instrument::from_static(ProviderId::from_static("p"), "AAPL")
+    }
+
+    /// A client's plain live subscribe of AAPL trades.
+    fn admit(dm: &Datamancer) -> Result<()> {
+        dm.admit_live(
+            &aapl(),
+            EventKind::Trade,
+            LiveScope::DEFAULT,
+            PersistenceOptions::none(),
+            Caller::Client,
+        )
+    }
+
+    #[test]
+    fn admit_live_refuses_an_unknown_provider() {
+        let dm = Datamancer::builder().build().unwrap();
+        let refused = admit(&dm);
+        assert!(
+            matches!(refused, Err(Error::UnknownProvider(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn admit_live_refuses_a_disabled_provider() {
+        let (dm, provider) = fixture();
+        provider.enabled.store(false, Ordering::SeqCst);
+        let refused = admit(&dm);
+        assert!(
+            matches!(refused, Err(Error::ProviderDisabled { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn admit_live_refuses_an_unsupported_kind_when_it_would_create() {
+        let (dm, provider) = fixture();
+        provider.supported.store(false, Ordering::SeqCst);
+        let refused = admit(&dm);
+        assert!(
+            matches!(refused, Err(Error::UnsupportedEventKind { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_live_does_not_check_the_kind_of_a_joiner() {
+        let (dm, provider) = fixture();
+        let _open = dm
+            .session(
+                aapl(),
+                EventKind::Trade,
+                Scope::live(),
+                PersistenceOptions::none(),
+            )
+            .await
+            .unwrap();
+        provider.supported.store(false, Ordering::SeqCst);
+        let admitted = admit(&dm);
+        assert!(admitted.is_ok(), "{admitted:?}");
+    }
+
+    #[test]
+    fn admit_live_refuses_a_backfill_older_than_the_client_limit() {
+        let (dm, _provider) = fixture();
+        let admit_as = |caller| {
+            dm.admit_live(
+                &aapl(),
+                EventKind::Trade,
+                LiveScope::backfill(Timestamp(0)),
+                PersistenceOptions::none(),
+                caller,
+            )
+        };
+        let refused = admit_as(Caller::Client);
+        assert!(
+            matches!(refused, Err(Error::BackfillTooOld { .. })),
+            "{refused:?}"
+        );
+        let admitted = admit_as(Caller::Operator);
+        assert!(admitted.is_ok(), "{admitted:?}");
+    }
+
+    #[test]
+    fn admit_live_refuses_persistence_that_is_not_configured() {
+        let (dm, _provider) = fixture();
+        let refused = dm.admit_live(
+            &aapl(),
+            EventKind::Trade,
+            LiveScope::DEFAULT,
+            PersistenceOptions::cached(),
+            Caller::Client,
+        );
+        assert!(
+            matches!(refused, Err(Error::PersistenceRequired)),
+            "{refused:?}"
         );
     }
 }
