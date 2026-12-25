@@ -2197,18 +2197,7 @@ enum SubMsg {
 
 /// Commands to the [`ClientController`] task.
 enum ClientCommand {
-    Subscribe {
-        instrument: Instrument,
-        kind: EventKind,
-        scope: LiveScope,
-        options: PersistenceOptions,
-        reply: oneshot::Sender<Result<Subscribed>>,
-    },
-    Unsubscribe {
-        instrument: Instrument,
-        kind: EventKind,
-        reply: oneshot::Sender<Result<()>>,
-    },
+    Pair((Instrument, EventKind), PairCommand),
     Take(oneshot::Sender<Result<mpsc::Receiver<MarketEvent>>>),
     Subscriptions(oneshot::Sender<Vec<(Instrument, EventKind)>>),
     Close(oneshot::Sender<()>),
@@ -2238,12 +2227,11 @@ type SubStream = std::pin::Pin<Box<dyn futures::Stream<Item = SubMsg> + Send>>;
 ///
 /// A subscribe is checked here and opened by a task of its own
 /// ([`Self::begin_subscribe`]), so an open that waits, on the pair's previous
-/// session's teardown or on the provider, holds up no other pair. Only a
-/// second command for the same pair waits for it here
-/// ([`Self::wait_for_open`]), and the loop with it. While its open is in
-/// flight a pair is in `opening`; once it has opened, its
-/// [`Held`] is in `entries`. An ended subscription being opened afresh is in
-/// both.
+/// session's teardown or on the provider, holds up no other pair. A command
+/// for the pair being opened waits its turn behind the open
+/// ([`Opening::queued`]). While its open is in flight a pair is in `opening`;
+/// once it has opened, its [`Held`] is in `entries`. An ended subscription
+/// being opened afresh is in both.
 struct ClientController {
     dm: Datamancer,
     cmd_rx: mpsc::Receiver<ClientCommand>,
@@ -2387,12 +2375,37 @@ struct Opening {
         reason = "read by a close that tells each open's end in order"
     )]
     order: u64,
-    /// The commands for the pair that wait for the open.
-    #[expect(
-        dead_code,
-        reason = "read once the pair's commands wait here for the open"
-    )]
-    queued: VecDeque<ClientCommand>,
+    /// The commands for the pair that wait for the open, in the order they
+    /// came. Dropped with the controller, they answer that the session is
+    /// closed.
+    queued: VecDeque<PairCommand>,
+}
+
+/// A command for one pair ([`ClientCommand::Pair`]), which waits while an
+/// open of the pair is in flight.
+enum PairCommand {
+    Subscribe {
+        scope: LiveScope,
+        options: PersistenceOptions,
+        reply: oneshot::Sender<Result<Subscribed>>,
+    },
+    Unsubscribe {
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+impl PairCommand {
+    /// Answer the command with `refusal`; it is not run.
+    fn refuse(self, refusal: Error) {
+        match self {
+            Self::Subscribe { reply, .. } => {
+                let _ = reply.send(Err(refusal));
+            }
+            Self::Unsubscribe { reply } => {
+                let _ = reply.send(Err(refusal));
+            }
+        }
+    }
 }
 
 /// How an open ended.
@@ -2819,30 +2832,8 @@ impl ClientController {
     /// Returns false when the controller should exit.
     async fn handle_command(&mut self, cmd: ClientCommand) -> bool {
         match cmd {
-            ClientCommand::Subscribe {
-                instrument,
-                kind,
-                scope,
-                options,
-                reply,
-            } => {
-                let key = (instrument, kind);
-                self.wait_for_open(&key).await;
-                // Nobody can receive the answer any more, so the subscribe
-                // would only be undone: do not make it at the provider.
-                if !reply.is_closed() {
-                    self.begin_subscribe(key, scope, options, reply);
-                }
-                true
-            }
-            ClientCommand::Unsubscribe {
-                instrument,
-                kind,
-                reply,
-            } => {
-                let key = (instrument, kind);
-                self.wait_for_open(&key).await;
-                let _ = reply.send(self.unsubscribe(key.0, key.1));
+            ClientCommand::Pair(key, command) => {
+                self.run_or_queue(key, command);
                 true
             }
             ClientCommand::Take(reply) => {
@@ -2885,13 +2876,56 @@ impl ClientController {
         }
     }
 
-    /// Settle the opens that report until none is in flight for `key`, so a
-    /// command that names the pair runs after the subscribe queued before it.
-    async fn wait_for_open(&mut self, key: &(Instrument, EventKind)) {
-        while self.opening.contains_key(key)
-            && let Some(joined) = self.opens.join_next().await
-        {
-            self.settle_open(joined);
+    /// Run a command for `key`, or queue it behind the pair's open in
+    /// flight. One past what the queues may hold together is refused at once
+    /// as [`Error::SessionBusy`].
+    fn run_or_queue(&mut self, key: (Instrument, EventKind), command: PairCommand) {
+        if self.opening.contains_key(&key) && self.queues_full() {
+            command.refuse(Error::SessionBusy);
+            return;
+        }
+        match self.opening.get_mut(&key) {
+            Some(opening) => opening.queued.push_back(command),
+            None => self.run_pair_command(key, command),
+        }
+    }
+
+    /// Whether as many commands wait behind the opens in flight, over all of
+    /// them, as may: [`default_buffer`], as many as the command channel holds.
+    fn queues_full(&self) -> bool {
+        let queued: usize = self.opening.values().map(|o| o.queued.len()).sum();
+        queued >= default_buffer()
+    }
+
+    /// Run a command for `key`, which has no open in flight.
+    fn run_pair_command(&mut self, key: (Instrument, EventKind), command: PairCommand) {
+        match command {
+            PairCommand::Subscribe {
+                scope,
+                options,
+                reply,
+            } => {
+                // Nobody can receive the answer any more, so the subscribe
+                // would only be undone: do not make it at the provider.
+                if !reply.is_closed() {
+                    self.begin_subscribe(key, scope, options, reply);
+                }
+            }
+            PairCommand::Unsubscribe { reply } => {
+                let _ = reply.send(self.unsubscribe(key.0, key.1));
+            }
+        }
+    }
+
+    /// Run the commands that waited for the open of `key`, in order. Once one
+    /// of them starts another open of the pair, the rest wait for that one.
+    fn run_queued(&mut self, key: &(Instrument, EventKind), mut queued: VecDeque<PairCommand>) {
+        while let Some(command) = queued.pop_front() {
+            self.run_pair_command(key.clone(), command);
+            if let Some(opening) = self.opening.get_mut(key) {
+                opening.queued = queued;
+                return;
+            }
         }
     }
 
@@ -2988,8 +3022,9 @@ impl ClientController {
         }
     }
 
-    /// Record what an open came to, then answer its subscribe. A subscription
-    /// whose caller can no longer be told of it is undone.
+    /// Record what an open came to and answer its subscribe, then run the
+    /// commands that waited for it. A subscription whose caller can no longer
+    /// be told of it is undone.
     fn finish_open(&mut self, report: OpenReport) {
         let OpenReport {
             key,
@@ -3004,7 +3039,7 @@ impl ClientController {
                 let outcome = attached.outcome;
                 self.hold(key.clone(), opening.asked, attached);
                 if reply.send(Ok(outcome)).is_err() {
-                    let _ = self.unsubscribe(key.0, key.1);
+                    let _ = self.unsubscribe(key.0.clone(), key.1);
                 }
             }
             OpenOutcome::Done(Err(failure)) => {
@@ -3013,6 +3048,7 @@ impl ClientController {
             }
             OpenOutcome::Abandoned => self.open_failed(&key, &opening),
         }
+        self.run_queued(&key, opening.queued);
     }
 
     /// Hold the pair opened as `attached`, and route its substream, or park
@@ -3395,18 +3431,14 @@ type InitialSubscription = (
 pub struct Queued<T>(Option<oneshot::Receiver<Result<T>>>);
 
 impl<T> Queued<T> {
-    /// Hand `command` to the session on `queue` without waiting, and return
-    /// its answer.
+    /// The command `command` makes for `pair`, and its answer.
     fn of(
-        queue: &mpsc::Sender<ClientCommand>,
-        command: impl FnOnce(oneshot::Sender<Result<T>>) -> ClientCommand,
-    ) -> Result<Self> {
-        let (tx, rx) = oneshot::channel();
-        match queue.try_send(command(tx)) {
-            Ok(()) => Ok(Self(Some(rx))),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::SessionBusy),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::SessionClosed),
-        }
+        pair: (Instrument, EventKind),
+        command: impl FnOnce(oneshot::Sender<Result<T>>) -> PairCommand,
+    ) -> (ClientCommand, Self) {
+        let (tx, receiver) = oneshot::channel();
+        let command = ClientCommand::Pair(pair, command(tx));
+        (command, Self(Some(receiver)))
     }
 }
 
@@ -3421,6 +3453,27 @@ impl<T> Future for Queued<T> {
         self.0 = None;
         Poll::Ready(answer.map_err(|_| Error::SessionClosed)?)
     }
+}
+
+/// A subscribe of a pair, and its answer.
+fn subscribe_command(
+    instrument: Instrument,
+    kind: EventKind,
+    scope: LiveScope,
+    options: PersistenceOptions,
+) -> (ClientCommand, Queued<Subscribed>) {
+    Queued::of((instrument, kind), |reply| PairCommand::Subscribe {
+        scope,
+        options,
+        reply,
+    })
+}
+
+/// An unsubscribe of a pair, and its answer.
+fn unsubscribe_command(instrument: Instrument, kind: EventKind) -> (ClientCommand, Queued<()>) {
+    Queued::of((instrument, kind), |reply| PairCommand::Unsubscribe {
+        reply,
+    })
 }
 
 /// Internal handle to a spawned [`ClientController`]. Shared by the public
@@ -3446,6 +3499,26 @@ impl ClientHandle {
         Ok(EventStream::new(receiver))
     }
 
+    /// Hand a pair's `command` to the session without waiting, and return its
+    /// `answer`.
+    fn queue<T>(&self, (command, answer): (ClientCommand, Queued<T>)) -> Result<Queued<T>> {
+        match self.cmd_tx.try_send(command) {
+            Ok(()) => Ok(answer),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::SessionBusy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::SessionClosed),
+        }
+    }
+
+    /// Hand a pair's `command` to the session once it has room, and wait for
+    /// its `answer`.
+    async fn run<T>(&self, (command, answer): (ClientCommand, Queued<T>)) -> Result<T> {
+        self.cmd_tx
+            .send(command)
+            .await
+            .map_err(|_| Error::SessionClosed)?;
+        answer.await
+    }
+
     pub(crate) fn queue_subscribe(
         &self,
         instrument: Instrument,
@@ -3453,13 +3526,7 @@ impl ClientHandle {
         scope: LiveScope,
         options: PersistenceOptions,
     ) -> Result<Queued<Subscribed>> {
-        Queued::of(&self.cmd_tx, |reply| ClientCommand::Subscribe {
-            instrument,
-            kind,
-            scope,
-            options,
-            reply,
-        })
+        self.queue(subscribe_command(instrument, kind, scope, options))
     }
 
     pub(crate) fn queue_unsubscribe(
@@ -3467,11 +3534,7 @@ impl ClientHandle {
         instrument: Instrument,
         kind: EventKind,
     ) -> Result<Queued<()>> {
-        Queued::of(&self.cmd_tx, |reply| ClientCommand::Unsubscribe {
-            instrument,
-            kind,
-            reply,
-        })
+        self.queue(unsubscribe_command(instrument, kind))
     }
 
     pub(crate) async fn subscribe(
@@ -3481,31 +3544,12 @@ impl ClientHandle {
         scope: LiveScope,
         options: PersistenceOptions,
     ) -> Result<Subscribed> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ClientCommand::Subscribe {
-                instrument,
-                kind,
-                scope,
-                options,
-                reply: tx,
-            })
+        self.run(subscribe_command(instrument, kind, scope, options))
             .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)?
     }
 
     pub(crate) async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ClientCommand::Unsubscribe {
-                instrument,
-                kind,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)?
+        self.run(unsubscribe_command(instrument, kind)).await
     }
 
     pub(crate) async fn subscriptions(&self) -> Vec<(Instrument, EventKind)> {

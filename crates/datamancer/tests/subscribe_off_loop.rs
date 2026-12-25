@@ -4,11 +4,12 @@
 
 mod common;
 
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::endable::{EndableProvider, aapl, msft, trade, trade_of};
+use common::endable::{EndableProvider, aapl, fake_requested, msft, trade, trade_of};
 use datamancer::{
     ClientSession, ControlKind, Datamancer, Error, EventKind, EventStream, Instrument, LiveScope,
     MarketDataState, MarketEvent, PersistenceOptions, ProviderEvent, ProviderId, Queued, Result,
@@ -73,7 +74,13 @@ async fn read_quiet(events: &mut EventStream) -> Vec<MarketEvent> {
     read
 }
 
-async fn assert_unanswered(queued: &mut Queued<Subscribed>) {
+fn queue_unsubscribe(client: &ClientSession, instrument: Instrument) -> Queued<()> {
+    client
+        .queue_unsubscribe(instrument, EventKind::Trade)
+        .expect("queue the unsubscribe")
+}
+
+async fn assert_unanswered<T: Debug>(queued: &mut Queued<T>) {
     let answer = tokio::time::timeout(SETTLE, queued).await;
     assert!(
         answer.is_err(),
@@ -137,12 +144,13 @@ async fn a_subscribe_waiting_on_a_teardown_does_not_delay_another_pairs_events()
             }
         }
     };
-    let mut read = tokio::time::timeout(Duration::from_secs(1), until_print)
+    let read = tokio::time::timeout(Duration::from_secs(1), until_print)
         .await
         .expect("the MSFT print waited on the AAPL subscribe");
-    assert_unanswered(&mut again).await;
-    read.extend(read_quiet(&mut events).await);
     assert_eq!(states(&read, &aapl()), [SubscriptionState::Pending]);
+    assert_unanswered(&mut again).await;
+    let after = read_quiet(&mut events).await;
+    assert_eq!(states(&after, &aapl()), []);
 
     gate.notify_one();
     assert_eq!(again.await.unwrap(), Subscribed::created(SCOPE));
@@ -449,5 +457,266 @@ async fn a_stream_retaken_during_an_open_is_told_pending() {
     assert!(
         read_quiet(&mut events).await.is_empty(),
         "the session's own Pending is not told again"
+    );
+}
+
+/// A client of a provider whose every subscribe waits for the gate returned
+/// with it.
+fn gated() -> (Datamancer, ClientSession, Arc<Notify>) {
+    let gate = Arc::new(Notify::new());
+    let dm = datamancer(EndableProvider {
+        subscribe_gate: Some(gate.clone()),
+        ..EndableProvider::new(Sink::default())
+    });
+    let client = dm.client_session();
+    (dm, client, gate)
+}
+
+/// An unsubscribe queued after a subscribe acts on what that subscribe
+/// opened, however long the open takes.
+#[tokio::test(start_paused = true)]
+async fn an_unsubscribe_behind_an_open_runs_when_the_open_reports() {
+    let (dm, client, gate) = gated();
+    let mut events = client.take_events().await.unwrap();
+    let subscribed = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    assert_unanswered(&mut unsubscribed).await;
+    assert_eq!(client.subscriptions().await, [(aapl(), EventKind::Trade)]);
+
+    gate.notify_one();
+    assert_eq!(subscribed.await.unwrap(), Subscribed::created(SCOPE));
+    unsubscribed.await.unwrap();
+    let read = read_quiet(&mut events).await;
+    assert_eq!(
+        states(&read, &aapl()),
+        [SubscriptionState::Pending, SubscriptionState::Ended]
+    );
+    assert!(client.subscriptions().await.is_empty());
+    assert_eq!(fake_requested(&dm.snapshot_live()), 0);
+}
+
+/// A second subscribe of a pair is judged by what the first came to: a
+/// repeat of one that opened.
+#[tokio::test(start_paused = true)]
+async fn a_second_subscribe_behind_an_open_is_judged_after_it() {
+    let (_dm, client, gate) = gated();
+    let first = queue_subscribe(&client, aapl());
+    let mut second = queue_subscribe(&client, aapl());
+    assert_unanswered(&mut second).await;
+
+    gate.notify_one();
+    assert_eq!(first.await.unwrap(), Subscribed::created(SCOPE));
+    let repeated = second.await;
+    assert!(
+        matches!(repeated, Err(Error::DuplicateSubscription { .. })),
+        "{repeated:?}"
+    );
+}
+
+/// A second subscribe of a pair is judged by what the first came to: opened
+/// itself, as a lifetime of its own, after one that failed.
+#[tokio::test(start_paused = true)]
+async fn a_second_subscribe_behind_a_failed_open_is_opened() {
+    let gate = Arc::new(Notify::new());
+    let dm = datamancer(EndableProvider {
+        gate: Some(gate.clone()),
+        ..EndableProvider::new(Sink::default())
+    });
+    let client = dm.client_session();
+    let mut events = client.take_events().await.unwrap();
+    subscribe(&client, aapl()).await.unwrap();
+    client.unsubscribe(aapl(), EventKind::Trade).await.unwrap();
+    read_quiet(&mut events).await;
+
+    // The first gives up on the old session's teardown; the second waits for
+    // it afresh.
+    let first = queue_subscribe(&client, aapl());
+    let mut second = queue_subscribe(&client, aapl());
+    let refused = first.await;
+    assert!(
+        matches!(refused, Err(Error::TeardownPending { .. })),
+        "{refused:?}"
+    );
+    assert_unanswered(&mut second).await;
+
+    gate.notify_one();
+    assert_eq!(second.await.unwrap(), Subscribed::created(SCOPE));
+    let read = read_quiet(&mut events).await;
+    assert_eq!(
+        states(&read, &aapl()),
+        [
+            SubscriptionState::Pending,
+            SubscriptionState::Ended,
+            SubscriptionState::Pending
+        ]
+    );
+}
+
+/// Commands behind a queued subscribe that starts an open of its own wait
+/// for that one in turn.
+#[tokio::test(start_paused = true)]
+async fn commands_left_behind_a_queued_subscribe_wait_for_its_open() {
+    let (dm, client, gate) = gated();
+    let first = queue_subscribe(&client, aapl());
+    let first_end = queue_unsubscribe(&client, aapl());
+    let second = queue_subscribe(&client, aapl());
+    let mut second_end = queue_unsubscribe(&client, aapl());
+    let mut past_the_end = queue_unsubscribe(&client, aapl());
+
+    gate.notify_one();
+    first.await.unwrap();
+    first_end.await.unwrap();
+    assert_unanswered(&mut second_end).await;
+    assert_unanswered(&mut past_the_end).await;
+
+    gate.notify_one();
+    second.await.unwrap();
+    second_end.await.unwrap();
+    let unheld = past_the_end.await;
+    assert!(
+        matches!(unheld, Err(Error::NotSubscribed { .. })),
+        "{unheld:?}"
+    );
+    assert!(client.subscriptions().await.is_empty());
+    assert_eq!(fake_requested(&dm.snapshot_live()), 0);
+}
+
+/// A queued subscribe whose caller has gone by its turn is not made.
+#[tokio::test(start_paused = true)]
+async fn a_subscribe_dropped_behind_an_open_is_never_made() {
+    let (_dm, client, gate) = gated();
+    let mut events = client.take_events().await.unwrap();
+    let first = queue_subscribe(&client, aapl());
+    let first_end = queue_unsubscribe(&client, aapl());
+    let mut dropped = queue_subscribe(&client, aapl());
+    assert_unanswered(&mut dropped).await;
+    drop(dropped);
+
+    gate.notify_one();
+    first.await.unwrap();
+    first_end.await.unwrap();
+    let read = read_quiet(&mut events).await;
+    assert_eq!(
+        states(&read, &aapl()),
+        [SubscriptionState::Pending, SubscriptionState::Ended],
+        "the dropped subscribe opened a lifetime"
+    );
+    assert!(client.subscriptions().await.is_empty());
+}
+
+/// Only the pair being opened has its commands wait.
+#[tokio::test(start_paused = true)]
+async fn commands_for_other_pairs_do_not_wait_behind_an_open() {
+    let gate = Arc::new(Notify::new());
+    let dm = datamancer(EndableProvider {
+        gate: Some(gate.clone()),
+        ..EndableProvider::new(Sink::default())
+    });
+    let client = dm.client_session();
+    subscribe(&client, aapl()).await.unwrap();
+    client.unsubscribe(aapl(), EventKind::Trade).await.unwrap();
+    let mut held = queue_subscribe(&client, aapl());
+    let mut behind = queue_unsubscribe(&client, aapl());
+
+    let others = async {
+        subscribe(&client, msft()).await.unwrap();
+        client.unsubscribe(msft(), EventKind::Trade).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(1), others)
+        .await
+        .expect("MSFT's commands waited on the AAPL open");
+    assert_unanswered(&mut held).await;
+    assert_unanswered(&mut behind).await;
+}
+
+/// The commands a session keeps waiting behind its opens, over all its
+/// pairs.
+const QUEUE_CAP: usize = 1024;
+
+/// Queue `count` unsubscribes of AAPL, each taken by the session before the
+/// next.
+async fn queue_unsubscribes(client: &ClientSession, count: usize) -> Vec<Queued<()>> {
+    let mut queued = Vec::with_capacity(count);
+    for _ in 0..count {
+        queued.push(queue_unsubscribe(client, aapl()));
+        tokio::task::yield_now().await;
+    }
+    queued
+}
+
+/// What waits behind a client's opens is bounded, over all its pairs, and
+/// the room comes back once the commands have run.
+#[tokio::test(start_paused = true)]
+async fn a_command_past_the_queue_cap_is_refused_busy() {
+    let (_dm, client, gate) = gated();
+    for _ in 0..2 {
+        let opens = [
+            queue_subscribe(&client, aapl()),
+            queue_subscribe(&client, msft()),
+        ];
+        let mut queued = queue_unsubscribes(&client, QUEUE_CAP).await;
+        assert_unanswered(queued.last_mut().unwrap()).await;
+        for instrument in [aapl(), msft()] {
+            let refused = tokio::time::timeout(SETTLE, queue_unsubscribe(&client, instrument))
+                .await
+                .expect("a refusal does not wait for the open");
+            assert!(matches!(refused, Err(Error::SessionBusy)), "{refused:?}");
+        }
+
+        gate.notify_waiters();
+        for open in opens {
+            open.await.unwrap();
+        }
+        let mut queued = queued.into_iter();
+        queued.next().unwrap().await.unwrap();
+        for unsubscribed in queued {
+            let unheld = unsubscribed.await;
+            assert!(
+                matches!(unheld, Err(Error::NotSubscribed { .. })),
+                "{unheld:?}"
+            );
+        }
+        client.unsubscribe(msft(), EventKind::Trade).await.unwrap();
+    }
+}
+
+/// Commands still waiting when the session closes are not run.
+#[tokio::test(start_paused = true)]
+async fn commands_behind_an_open_are_answered_closed_when_the_session_closes() {
+    let (_dm, client, _gate) = gated();
+    let _open = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    let mut again = queue_subscribe(&client, aapl());
+    assert_unanswered(&mut unsubscribed).await;
+    assert_unanswered(&mut again).await;
+
+    tokio::time::timeout(Duration::from_secs(1), client.close())
+        .await
+        .expect("the close waited on the open")
+        .unwrap();
+    let unsubscribed = unsubscribed.await;
+    assert!(
+        matches!(unsubscribed, Err(Error::SessionClosed)),
+        "{unsubscribed:?}"
+    );
+    let again = again.await;
+    assert!(matches!(again, Err(Error::SessionClosed)), "{again:?}");
+}
+
+/// Commands still waiting when the client's handle is dropped are not run.
+#[tokio::test(start_paused = true)]
+async fn commands_behind_an_open_are_answered_closed_when_the_session_is_dropped() {
+    let (_dm, client, _gate) = gated();
+    let _open = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    assert_unanswered(&mut unsubscribed).await;
+
+    drop(client);
+    let unsubscribed = tokio::time::timeout(Duration::from_secs(1), unsubscribed)
+        .await
+        .expect("the shutdown waited on the open");
+    assert!(
+        matches!(unsubscribed, Err(Error::SessionClosed)),
+        "{unsubscribed:?}"
     );
 }
