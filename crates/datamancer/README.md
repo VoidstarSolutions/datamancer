@@ -115,6 +115,8 @@ is told `Ended`, then answered with its error; dropping the subscribe before its
 closing the session, cancels the open and tells `Ended` too. Commands for a pair being opened
 wait for the open and run in order. Those waiting are bounded over the whole session: one past
 the bound is answered `Error::SessionBusy`, whether it was queued or awaited, and is not run.
+The opens in flight are bounded too: a subscribe past that bound is answered the same, and tells
+the stream nothing.
 
 The choice of explicit `close` over reference-counted lifetime keeps subscription teardown visible in code, which matters once persistence is wired up and shutdown order affects whether buffered events make it to disk.
 

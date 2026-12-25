@@ -771,19 +771,13 @@ impl Datamancer {
         caller: Caller,
     ) -> Result<()> {
         let provider = self.registered(instrument.provider())?;
-        // Kept past the lock: the last `Arc` to a session takes that lock
-        // as it drops.
-        let current = self
+        let occupied = self
             .inner
             .live_sessions
             .lock()
             .expect("live-session registry mutex poisoned")
-            .current(&(instrument.clone(), kind));
-        let door = if current.is_some() {
-            Door::Join
-        } else {
-            Door::Create
-        };
+            .occupied(&(instrument.clone(), kind));
+        let door = if occupied { Door::Join } else { Door::Create };
         self.admit(
             provider.as_ref(),
             instrument,
