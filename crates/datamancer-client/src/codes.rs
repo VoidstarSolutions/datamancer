@@ -113,9 +113,8 @@ codes! {
     /// WebSocket client for historical queries, which are iceoryx2-only until the
     /// WS query envelope lands.
     UnsupportedTransport => "unsupported_transport",
-    /// The pair's shared session tore down under the subscribe, or ended
-    /// under a subscription the client held whose end its stream has not yet
-    /// delivered; nothing was subscribed and the client's session stands.
+    /// The pair's shared session tore down under the subscribe; nothing was
+    /// subscribed and the client's session stands.
     PairClosed => "pair_closed",
     /// The pair's previous session was still tearing down when the subscribe's
     /// wait for it ran out.

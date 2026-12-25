@@ -64,20 +64,23 @@ Unlike the iceoryx2 POD, the `Instrument` is carried **inline** on every
 frame — JSON is self-describing, so there is no `SymbolId` interning or
 announcement-ordering race to manage. Prices cross the wire as raw `i64` and
 sizes/volumes as raw `u64` `Quantity` units, both `1e-9` fixed-point (core
-`Price`/`Quantity` do not derive `Serialize`). The timestamp triple
-(`source_ts`/`seq`/`rx_ts`) is preserved end-to-end; `rx_ts` is never
-synthesized on decode, and `Seq::SYNTHETIC` (`u64::MAX`) round-trips verbatim.
+`Price`/`Quantity` do not derive `Serialize`). A data frame's timestamp
+triple (`source_ts`/`seq`/`rx_ts`) is preserved end-to-end, and `rx_ts` is
+never synthesized on decode. A control frame carries its `at` and no `seq`.
 
 ### Wire version negotiation
 
 The event-frame version is negotiated as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v3`, `WS_SUBPROTOCOL`). The daemon
+(`Sec-WebSocket-Protocol: datamancer.v4`, `WS_SUBPROTOCOL`). The daemon
 rejects a handshake that does not offer it (HTTP 400) and echoes it on
 acceptance; tungstenite-based clients get the echo validated for free. This
 exists because the JSON shape alone cannot reject a *reinterpretation* of a
 field: v1 (implicit — no subprotocol) carried sizes/volumes as whole base
 units, v2 carries raw `1e-9` units, and `{"size":100}` parses fine under
-either reading — off by 1e9x under the wrong one.
+either reading — off by 1e9x under the wrong one. v3 spelled event kinds and
+bar intervals as core's text and dropped the asset class from an instrument;
+v4 replaced the `subscription_changed` and `market_data_state` frames with
+one `stream` frame carrying a subscription's whole state.
 
 ### 64-bit integers, exactly
 
@@ -89,19 +92,23 @@ integer support (Rust `serde_json` does; JS needs a BigInt-aware parser).
 `datamancer-client` is the supported consumer.
 
 Tagged JSON, `type` field, snake_case: `trade`, `quote`, `bar`, `gap`,
-`subscription_changed`, `market_data_state`, `session_closing`.
+`stream`, `session_closing`.
 
 Every frame that names an instrument names its provider there and nowhere
-else:
+else. A control frame carries its `at` and no `seq`; a `gap` names its
+subscription's kind and carries its span when it is known (`null` when not);
+a `stream` carries the subscription's whole state, in snake case (`pending`,
+`up` with its data state — `realtime`, `delayed`, `frozen`, `delayed_frozen`
+or `unknown` — `down` with its cause, `ended`):
 
 ```json
-{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"seq":9,"source_ts":1,"rx_ts":2,"from_source_ts":100,"to_source_ts":200}
-{"type":"subscription_changed","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","active":true,"seq":9,"source_ts":1,"rx_ts":2}
+{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":100,"span":{"from_source_ts":100,"to_source_ts":200}}
+{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":1,"state":{"up":{"data":"delayed"}}}
+{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":2,"state":{"down":{"cause":{"provider":"unauthenticated"}}}}
 ```
 
-A client that does not know a frame type (for example one built before
-`market_data_state` existed) skips the frame, and sees its `seq` slot as a
-hole with no `gap`. In Rust, `EventFrame` is `#[non_exhaustive]` for the
+A client that does not know a frame type (one a newer server added) skips
+the frame. In Rust, `EventFrame` is `#[non_exhaustive]` for the
 same reason: a `match` on it outside this crate needs a wildcard arm, which
 should skip the frame the way an `UnknownType` is skipped.
 
@@ -116,11 +123,10 @@ object with no `type`: control replies share the socket), or `UnknownType`
 not decode, is a `DecodeError`: its data is lost, and `datamancer-client`
 closes the connection, which ends the event stream.
 
-Control routing matches the iceoryx2 transport's rule: connection-scoped
-controls (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are
-**suppressed** from the event stream (`to_wire` returns `None`) — a client
-reads connectivity via the `snapshot` reply instead. Per-symbol `Gap`,
-`SubscriptionChanged` and `MarketDataState`, and the terminal
+Control routing matches the iceoryx2 transport's rule: a provider's errors
+are no control and have no frame — a client reads them, and connectivity, in
+the health view's provider `notices` and `detail` (or the `snapshot` reply).
+A subscription's state (`stream`) and its `Gap`s, and the terminal
 `SessionClosing`, are carried on the stream.
 
 ## Backpressure
@@ -128,7 +134,9 @@ reads connectivity via the `snapshot` reply instead. Per-symbol `Gap`,
 Each connection's outbound channel is bounded (`[ws].channel_depth`,
 default 1024). A full channel makes `publish` wait up to 30 s, so a replay runs
 at the speed the consumer reads. If the channel is still full, `publish` returns
-`PublishOutcome::Rejected` and the connection is **torn down**. A consumer that
+`PublishOutcome::Rejected` and the connection is **torn down**; so does a
+`PublishOutcome::Failed`, for an event the sink cannot encode or a
+connection whose writer is gone. A consumer that
 keeps reading but falls behind stays connected, and its loss arrives as a `Gap`.
 Frames are never silently dropped. A reconnecting client gets a fresh session
 with no attempt at replay-from-overrun in this crate.
@@ -148,7 +156,8 @@ hardened public endpoint.
 
 ## Tests
 
-Unit tests cover wire round-trips per frame variant (including the suppressed
-connection-scoped controls and `Seq::SYNTHETIC`), the sink's
+Unit tests cover wire round-trips per frame variant (including every
+subscription state on a `stream` frame, a `gap` with and without its span, and
+a control's `at` and missing `seq`), frame decoding, the sink's
 deliver/reject-on-full-channel behavior, and the writer's string-to-`Message`
 framing. They run under normal CI (no live socket required).

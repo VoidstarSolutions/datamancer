@@ -5,25 +5,35 @@
 //! merged half-open segments per `(provider, symbol, kind, adjustment)`,
 //! store-claims-exactly-the-key-range (so a fetched-but-empty range is not
 //! re-fetched), adjustment-mode scoping of rows, and replay in `source_ts`
-//! order with `Seq(0)` (the session re-stamps `seq` on delivery).
+//! order (arrival order within one instant) with `Seq(0)` (the session re-stamps
+//! `seq` on delivery).
 //!
 //! # Schema (one file per cache)
 //!
 //! Event tables share the composite PRIMARY KEY
-//! `(provider, symbol, adjustment, source_ts)` — it is both the upsert
-//! identity (re-ingest overwrites) and the range-scan index the prior
-//! module doc wished for. `coverage` rows are keyed by the composite
+//! `(provider, symbol, adjustment, source_ts, ord)`, where `ord` is an
+//! event's place among the events of its instant in the batch that stored
+//! it, in arrival order: several trades or quotes can share one
+//! `source_ts`, and each is kept. The key is also the range-scan index, and
+//! a read returns rows in `(source_ts, ord)` order. A store keeps only the
+//! events inside the range it claims, after deleting that range, so every
+//! instant's events come from one store and re-storing a range never
+//! duplicates them. `coverage` rows are keyed by the composite
 //! PRIMARY KEY `(provider, symbol, kind, adjustment)` — real columns, not
 //! the prior backend's delimiter-joined string id, so a `|` in a symbol
 //! can neither alias two keys nor make a row unparseable on catalog scan.
 //! Segments are a JSON `[[from,to],…]` column. Schema version rides
-//! `PRAGMA user_version`.
+//! `PRAGMA user_version`; a file written by an older cache version, or
+//! left unstamped by one, is rebuilt empty at open (its data is refetched
+//! from providers), and one from a newer version, or from another store,
+//! is refused.
 //!
 //! # Writes
 //!
 //! All mutations go through the one mutex-guarded write connection inside a
 //! `BEGIN`/`COMMIT` (see `turso_common` for why single-writer is load-bearing).
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -38,7 +48,7 @@ use tokio::sync::Mutex;
 use super::coverage::CoverageDoc;
 use super::turso_common::{
     ALL_KINDS, DbLocation, connect, event_columns, execute_retry, open_database,
-    preflight_user_version, query_rows, stamp_user_version,
+    preflight_user_version, query_rows, read_user_version, stamp_user_version,
 };
 
 /// `PRAGMA user_version` for this cache's schema. Fresh lineage (no carry-over
@@ -46,8 +56,14 @@ use super::turso_common::{
 /// log's range (cache uses the `1x` band, tap log the `2x` band) so a file
 /// opened as the wrong store type is refused by the version guard instead of
 /// silently colliding. 11: coverage keyed by real columns instead of a
-/// `|`-joined id string.
-const CACHE_SCHEMA_VERSION: i64 = 12;
+/// `|`-joined id string. 13: event rows keyed by their place within their
+/// instant (`ord`), so events sharing a `source_ts` are all kept.
+const CACHE_SCHEMA_VERSION: i64 = 13;
+
+/// The lowest `user_version` of the cache's band. A file stamped in
+/// `CACHE_BAND_FLOOR..CACHE_SCHEMA_VERSION` was written by an older cache
+/// and is rebuilt at open.
+const CACHE_BAND_FLOOR: i64 = 10;
 
 /// Where the cache is stored.
 #[derive(Clone, Debug)]
@@ -81,7 +97,9 @@ impl TursoCache {
     /// # Errors
     ///
     /// `Error::Storage` if the engine fails to open, schema creation fails,
-    /// or the file's `user_version` does not match this build.
+    /// or the file's `user_version` is neither this build's nor an older
+    /// cache's (a cache written by an older version is rebuilt empty), or
+    /// the file is unstamped and holds a tap log's tables.
     pub async fn open(cfg: TursoCacheConfig) -> Result<Self> {
         let location = match cfg {
             TursoCacheConfig::Memory => DbLocation::Memory,
@@ -92,7 +110,7 @@ impl TursoCache {
         // Version preflight BEFORE any DDL: a tap-log file (or a
         // wrong-generation cache) is refused without polluting it with this
         // store's tables. Stamp only after the schema exists.
-        let fresh = preflight_user_version(&write, CACHE_SCHEMA_VERSION, "cache").await?;
+        let fresh = preflight_cache(&write).await?;
         for kind in ALL_KINDS {
             let table = Self::table_for(kind);
             let cols = event_columns(kind);
@@ -102,8 +120,8 @@ impl TursoCache {
                     "CREATE TABLE IF NOT EXISTS {table} (\
                        provider TEXT NOT NULL, symbol TEXT NOT NULL, \
                        adjustment TEXT NOT NULL, source_ts INTEGER NOT NULL, \
-                       rx_ts INTEGER NOT NULL, {cols}, \
-                       PRIMARY KEY (provider, symbol, adjustment, source_ts))"
+                       ord INTEGER NOT NULL, rx_ts INTEGER NOT NULL, {cols}, \
+                       PRIMARY KEY (provider, symbol, adjustment, source_ts, ord))"
                 ),
                 (),
             )
@@ -354,8 +372,75 @@ impl HistoricalCache for TursoCache {
     }
 }
 
+/// The cache's version preflight: [`preflight_user_version`], except that a
+/// file written by an older cache version is rebuilt: its event tables and
+/// coverage are dropped and it reads as fresh, so the caller recreates the
+/// schema and stamps it. A file at `user_version` 0 that already holds a
+/// cache table was left unstamped by an older build (the stamp runs last),
+/// so it is rebuilt the same way; one that holds a tap log's tables is
+/// refused. Dropping is idempotent, so a rebuild cut short is finished at
+/// the next open. Returns `true` when the schema must be created and
+/// stamped.
+async fn preflight_cache(conn: &::turso::Connection) -> Result<bool> {
+    let version = read_user_version(conn).await?;
+    if version == 0 {
+        return preflight_unstamped(conn).await;
+    }
+    if !(CACHE_BAND_FLOOR..CACHE_SCHEMA_VERSION).contains(&version) {
+        return preflight_user_version(conn, CACHE_SCHEMA_VERSION, "cache").await;
+    }
+    rebuild(conn, version).await?;
+    Ok(true)
+}
+
+/// The preflight of a file at `user_version` 0: fresh when it holds no
+/// table, rebuilt when it holds a cache table an older build left
+/// unstamped, refused when it holds a tap log's (`meta`, `streams`).
+async fn preflight_unstamped(conn: &::turso::Connection) -> Result<bool> {
+    let tables = query_rows(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+        (),
+        |row| row.get::<String>(0),
+    )
+    .await?;
+    if tables.iter().any(|t| t == "meta" || t == "streams") {
+        return Err(Error::Storage(
+            "cache: the file at schema version 0 holds a tap log's tables; \
+             open it as a tap log or delete the file"
+                .to_string(),
+        ));
+    }
+    let cache_tables: Vec<String> = ALL_KINDS
+        .into_iter()
+        .map(TursoCache::table_for)
+        .chain(["coverage".to_string()])
+        .collect();
+    if tables.iter().any(|t| cache_tables.contains(t)) {
+        rebuild(conn, 0).await?;
+    }
+    Ok(true)
+}
+
+/// Drop the cache's event tables and coverage, written under `from`, so the
+/// caller recreates them for this build's schema.
+async fn rebuild(conn: &::turso::Connection, from: i64) -> Result<()> {
+    for kind in ALL_KINDS {
+        let table = TursoCache::table_for(kind);
+        execute_retry(conn, &format!("DROP TABLE IF EXISTS {table}"), ()).await?;
+    }
+    execute_retry(conn, "DROP TABLE IF EXISTS coverage", ()).await?;
+    tracing::info!(
+        from,
+        to = CACHE_SCHEMA_VERSION,
+        "history cache rebuilt for a new schema; its history is fetched again"
+    );
+    Ok(())
+}
+
 /// The body of `store`, run inside the write transaction. Replaces the
-/// claimed range (mode-scoped DELETE then INSERT OR REPLACE), then updates
+/// claimed range (mode-scoped DELETE, then an INSERT of each event inside
+/// it, numbered by its place within its instant), then updates
 /// coverage: merge the key range in, recount rows over the merged segments
 /// (so re-stores do not drift the count upward), and upsert the doc — all
 /// atomically with the row writes.
@@ -385,21 +470,41 @@ async fn store_in_tx(
     )
     .await?;
 
+    // Only the events inside the claim are kept: the DELETE above cleared
+    // exactly the claim, so each instant's events all come from this one
+    // batch and `ord` counts from 0. An event outside the claim is not
+    // covered by it, and storing it could only collide with an instant
+    // another store owns.
+    let mut ords: HashMap<i64, i64> = HashMap::new();
     for ev in events {
+        let ts = match ev {
+            MarketEvent::Trade(t) => t.source_ts,
+            MarketEvent::Quote(q) => q.source_ts,
+            MarketEvent::Bar(b) => b.source_ts,
+            _ => continue,
+        };
+        if ts < key.from || ts >= key.to {
+            continue;
+        }
+        let next = ords.entry(ts.0).or_insert(0);
+        let ord = *next;
+        *next += 1;
         match ev {
             MarketEvent::Trade(t) => {
                 execute_retry(
                     write,
                     &format!(
-                        "INSERT OR REPLACE INTO {table} \
-                         (provider, symbol, adjustment, source_ts, rx_ts, price_raw, size_raw) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                        "INSERT INTO {table} \
+                         (provider, symbol, adjustment, source_ts, ord, rx_ts, \
+                          price_raw, size_raw) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
                     ),
                     (
                         provider,
                         symbol,
                         adj,
                         t.source_ts.0,
+                        ord,
                         t.rx_ts.0,
                         t.price.raw(),
                         t.size.raw().cast_signed(),
@@ -411,16 +516,17 @@ async fn store_in_tx(
                 execute_retry(
                     write,
                     &format!(
-                        "INSERT OR REPLACE INTO {table} \
-                         (provider, symbol, adjustment, source_ts, rx_ts, \
+                        "INSERT INTO {table} \
+                         (provider, symbol, adjustment, source_ts, ord, rx_ts, \
                           bid_raw, bid_size_raw, ask_raw, ask_size_raw) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
                     ),
                     (
                         provider,
                         symbol,
                         adj,
                         q.source_ts.0,
+                        ord,
                         q.rx_ts.0,
                         q.bid.raw(),
                         q.bid_size.raw().cast_signed(),
@@ -434,16 +540,17 @@ async fn store_in_tx(
                 execute_retry(
                     write,
                     &format!(
-                        "INSERT OR REPLACE INTO {table} \
-                         (provider, symbol, adjustment, source_ts, rx_ts, \
+                        "INSERT INTO {table} \
+                         (provider, symbol, adjustment, source_ts, ord, rx_ts, \
                           open_raw, high_raw, low_raw, close_raw, volume_raw) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
                     ),
                     (
                         provider,
                         symbol,
                         adj,
                         b.source_ts.0,
+                        ord,
                         b.rx_ts.0,
                         b.open.raw(),
                         b.high.raw(),
@@ -491,7 +598,8 @@ async fn store_in_tx(
 }
 
 /// Cache replay source: replays `key`'s rows (narrowed by the incoming
-/// [`ReplayRequest`]) in `source_ts` ascending order.
+/// [`ReplayRequest`]) in `source_ts` ascending order, and within one
+/// instant in the order its events arrived.
 struct TursoCacheReplaySource {
     db: ::turso::Database,
     key: CacheKey,
@@ -538,7 +646,7 @@ impl ReplaySource for TursoCacheReplaySource {
                         "SELECT source_ts, rx_ts, price_raw, size_raw FROM {table} \
                          WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
                          AND source_ts >= ?4 AND source_ts < ?5 \
-                         ORDER BY source_ts ASC"
+                         ORDER BY source_ts ASC, ord ASC"
                     ),
                     params,
                     |row| {
@@ -563,7 +671,7 @@ impl ReplaySource for TursoCacheReplaySource {
                          FROM {table} \
                          WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
                          AND source_ts >= ?4 AND source_ts < ?5 \
-                         ORDER BY source_ts ASC"
+                         ORDER BY source_ts ASC, ord ASC"
                     ),
                     params,
                     |row| {
@@ -591,7 +699,7 @@ impl ReplaySource for TursoCacheReplaySource {
                          volume_raw FROM {table} \
                          WHERE provider = ?1 AND symbol = ?2 AND adjustment = ?3 \
                          AND source_ts >= ?4 AND source_ts < ?5 \
-                         ORDER BY source_ts ASC"
+                         ORDER BY source_ts ASC, ord ASC"
                     ),
                     params,
                     |row| {
@@ -619,9 +727,11 @@ impl ReplaySource for TursoCacheReplaySource {
 
 #[cfg(test)]
 mod tests {
-    use super::super::turso_common::{DbLocation, connect, open_database, query_rows};
+    use super::super::turso_common::{
+        DbLocation, connect, open_database, query_rows, read_user_version,
+    };
     use super::super::turso_tap_log::{TursoTapLog, TursoTapLogConfig};
-    use super::{TursoCache, TursoCacheConfig};
+    use super::{CACHE_SCHEMA_VERSION, TursoCache, TursoCacheConfig};
     use datamancer_core::{
         Adjustment, Bar, BarInterval, CacheKey, EventKind, HistoricalCache, Instrument,
         MarketEvent, Price, ProviderId, Quantity, Seq, Timestamp,
@@ -716,8 +826,18 @@ mod tests {
         assert_eq!(catalog[0].instrument, bar.instrument);
     }
 
+    /// The cache's schema before events of one instant were kept apart:
+    /// one row per instant, and its `PRAGMA user_version`.
+    const PREVIOUS_SCHEMA_VERSION: i64 = 12;
+
+    async fn user_version(conn: &::turso::Connection) -> i64 {
+        read_user_version(conn).await.unwrap()
+    }
+
+    /// A cache written by an older version is rebuilt: it opens, its rows
+    /// and coverage are gone, and it carries this build's version.
     #[tokio::test]
-    async fn an_old_schema_cache_is_refused() {
+    async fn an_old_schema_cache_is_rebuilt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.db");
         {
@@ -725,13 +845,74 @@ mod tests {
                 .await
                 .unwrap();
             let conn = connect(&db).await.unwrap();
-            conn.execute("PRAGMA user_version = 11", ()).await.unwrap();
+            for sql in [
+                "CREATE TABLE events_trade (\
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   adjustment TEXT NOT NULL, source_ts INTEGER NOT NULL, \
+                   rx_ts INTEGER NOT NULL, price_raw INTEGER NOT NULL, \
+                   size_raw INTEGER NOT NULL, \
+                   PRIMARY KEY (provider, symbol, adjustment, source_ts))",
+                "CREATE TABLE coverage (\
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   kind TEXT NOT NULL, adjustment TEXT NOT NULL, \
+                   segments TEXT NOT NULL, event_count INTEGER NOT NULL, \
+                   PRIMARY KEY (provider, symbol, kind, adjustment))",
+                "INSERT INTO events_trade VALUES ('alpaca', 'AAPL', 'all', 10, 10, 1, 1)",
+                "INSERT INTO coverage VALUES ('alpaca', 'AAPL', 'trade', 'all', '[[0,100]]', 1)",
+            ] {
+                conn.execute(sql, ()).await.unwrap();
+            }
+            conn.execute(
+                &format!("PRAGMA user_version = {PREVIOUS_SCHEMA_VERSION}"),
+                (),
+            )
+            .await
+            .unwrap();
+        }
+
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        assert!(cache.catalog().await.unwrap().is_empty());
+        let conn = connect(&cache.db).await.unwrap();
+        let rows: Vec<i64> = query_rows(&conn, "SELECT source_ts FROM events_trade", (), |row| {
+            row.get(0)
+        })
+        .await
+        .unwrap();
+        assert!(rows.is_empty(), "old rows survived the rebuild: {rows:?}");
+        assert_eq!(user_version(&conn).await, CACHE_SCHEMA_VERSION);
+        drop(conn);
+        drop(cache);
+
+        // The rebuilt file reopens as it is.
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        let conn = connect(&cache.db).await.unwrap();
+        assert_eq!(user_version(&conn).await, CACHE_SCHEMA_VERSION);
+    }
+
+    /// A cache written by a newer version is refused, never rebuilt.
+    #[tokio::test]
+    async fn a_newer_schema_cache_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let newer = CACHE_SCHEMA_VERSION + 1;
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            conn.execute(&format!("PRAGMA user_version = {newer}"), ())
+                .await
+                .unwrap();
         }
         let Err(err) = TursoCache::open(TursoCacheConfig::embedded(&path)).await else {
-            panic!("a schema-11 cache must be refused");
+            panic!("a newer cache must be refused");
         };
         assert!(
-            err.to_string().contains("schema version 11"),
+            err.to_string().contains(&format!("schema version {newer}")),
             "unexpected error: {err}"
         );
     }
@@ -770,5 +951,101 @@ mod tests {
             leaked.is_empty(),
             "cache DDL leaked into a tap-log file: {leaked:?}"
         );
+    }
+
+    /// A cache file whose schema an older build created but did not stamp
+    /// (its open stopped before the stamp, which runs last) reads
+    /// `user_version` 0 with `ord`-less tables: it is rebuilt, not taken as
+    /// fresh, so a store works.
+    #[tokio::test]
+    async fn an_unstamped_old_schema_file_is_usable_after_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            // The schema-12 DDL for the bar table and coverage, unstamped.
+            for sql in [
+                "CREATE TABLE events_bar1m (\
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   adjustment TEXT NOT NULL, source_ts INTEGER NOT NULL, \
+                   rx_ts INTEGER NOT NULL, open_raw INTEGER NOT NULL, \
+                   high_raw INTEGER NOT NULL, low_raw INTEGER NOT NULL, \
+                   close_raw INTEGER NOT NULL, volume_raw INTEGER NOT NULL, \
+                   PRIMARY KEY (provider, symbol, adjustment, source_ts))",
+                "CREATE TABLE coverage (\
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   kind TEXT NOT NULL, adjustment TEXT NOT NULL, \
+                   segments TEXT NOT NULL, event_count INTEGER NOT NULL, \
+                   PRIMARY KEY (provider, symbol, kind, adjustment))",
+            ] {
+                conn.execute(sql, ()).await.unwrap();
+            }
+        }
+        let cache = TursoCache::open(TursoCacheConfig::embedded(&path))
+            .await
+            .unwrap();
+        let MarketEvent::Bar(bar) = bar_1m(10) else {
+            unreachable!()
+        };
+        let key = CacheKey {
+            instrument: bar.instrument.clone(),
+            kind: EventKind::Bar(BarInterval::OneMinute),
+            from: Timestamp(0),
+            to: Timestamp(100),
+            adjustment: Adjustment::default(),
+        };
+        let stored = cache.store(&key, &[bar_1m(10)]).await;
+        assert!(
+            stored.is_ok(),
+            "store on the opened cache failed: {stored:?}"
+        );
+    }
+
+    /// A tap-log file its build left unstamped (`meta` and `streams`
+    /// exist, `user_version` 0) is refused, not rebuilt, and no cache table
+    /// is created in it.
+    #[tokio::test]
+    async fn an_unstamped_tap_log_file_is_refused_before_any_cache_ddl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tap.db");
+        {
+            let db = open_database(&DbLocation::File(path.clone()))
+                .await
+                .unwrap();
+            let conn = connect(&db).await.unwrap();
+            for sql in [
+                "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 0), \
+                   next_shard INTEGER NOT NULL, next_ord INTEGER NOT NULL)",
+                "CREATE TABLE streams (id TEXT PRIMARY KEY, \
+                   provider TEXT NOT NULL, symbol TEXT NOT NULL, \
+                   kind_tag TEXT NOT NULL, shard_table TEXT NOT NULL)",
+            ] {
+                conn.execute(sql, ()).await.unwrap();
+            }
+        }
+
+        let Err(err) = TursoCache::open(TursoCacheConfig::embedded(&path)).await else {
+            panic!("an unstamped tap-log file must refuse to open as a cache");
+        };
+        assert!(
+            err.to_string().contains("tap log"),
+            "unexpected error: {err}"
+        );
+
+        let db = open_database(&DbLocation::File(path)).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        let tables: Vec<String> = query_rows(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            (),
+            |row| row.get(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tables, ["meta", "streams"]);
+        assert_eq!(user_version(&conn).await, 0);
     }
 }

@@ -7,12 +7,15 @@
 //! wall-clock fields (`captured_at`, `last_rx_ts`, `latency_ns`) —
 //! observability only, never engine logic.
 //!
-//! The schema judges health on evidence, not silence. `Stale` is a soft error
-//! (the substream is down on a fault — its own disconnect, not a deliberate
-//! disable and not a provider-wide error, which is the provider's `detail`);
-//! `Quiet` is healthy and listening with nothing arriving; `AwaitingData` is
-//! subscribed with no first event yet; provider `Idle` is enabled with nothing
-//! requested, except that a known fault (`Unauthenticated`) wins over it.
+//! The schema judges health on evidence, not silence. A stream's liveness
+//! reads its subscription's `state`: `Live` and `Gapped` are read only while
+//! the state is `Up`; `Stale` only while it is `Down` on a fault. `Stale` is
+//! a soft error (the subscription is down on a fault — not a deliberate
+//! disable, and not a provider-wide error, which is the provider's
+//! `detail`); `Quiet` is listening with nothing arriving; `AwaitingData` is
+//! subscribed with no first event yet; provider `Idle` is enabled with
+//! nothing requested, except that a known fault (`Unauthenticated`) wins over
+//! it.
 //!
 //! Quiet boundary: the check is **strictly greater than** the threshold
 //! (`captured_at - last_rx_ts > quiet_after_ns`), so exact-threshold age
@@ -20,7 +23,7 @@
 //! boundary test rather than "fixed").
 //!
 //! Known blind spot: a socket that stays open and goes silent produces no
-//! disconnect control, so it reads `Quiet`, not `Stale`, until the provider
+//! disconnect, so it reads `Quiet`, not `Stale`, until the provider
 //! detects it (no liveness probe exists at the provider boundary yet).
 //!
 //! Per-surface health: [`ProviderHealth::surfaces`] reports the `history` and
@@ -30,11 +33,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    event::{DisconnectCause, EventKind, GapSpan, Timestamp},
+    event::{DisconnectCause, DownCause, EventKind, GapSpan, SubscriptionState, Timestamp},
     instrument::{Instrument, ProviderId},
     snapshot::{
-        AuthoritativeSessionSnapshot, ConnectionState, ProviderSnapshot, ProviderSurfaces,
-        StreamConnection, SystemSnapshot,
+        AuthoritativeSessionSnapshot, ConnectionState, ProviderNotice, ProviderSnapshot,
+        ProviderSurfaces, SystemSnapshot,
     },
 };
 
@@ -51,6 +54,9 @@ pub struct HealthView {
     pub schema_version: u32,
     pub daemon: DaemonHealth,
     pub providers: Vec<ProviderHealth>,
+    /// One entry per `(instrument, kind)`. A pair whose ended session
+    /// clients still hold has its fresh session's entry when it has one, and
+    /// otherwise the ended one's, reading [`SubscriptionState::Ended`].
     pub streams: Vec<StreamHealth>,
 }
 
@@ -174,7 +180,8 @@ pub enum ModeFrom {
 pub struct ProviderHealth {
     pub provider: ProviderId,
     pub state: ProviderState,
-    /// Human-renderable detail (e.g. the provider's last error). Free text,
+    /// Human-renderable detail: the provider's last error, until a newer
+    /// success on the surface it came from clears it. Free text,
     /// non-contractual.
     pub detail: Option<String>,
     /// The provider's surfaces judged apart. `state` answers "is data
@@ -183,6 +190,10 @@ pub struct ProviderHealth {
     /// predates the field reads [`crate::SurfaceOutcome::Unknown`] on both.
     #[serde(default)]
     pub surfaces: ProviderSurfaces,
+    /// The provider's recent errors, oldest first, at most
+    /// [`ProviderNotice::KEPT`]. A provider's error is reported here and on
+    /// `detail`, never on a subscription's stream.
+    pub notices: Vec<ProviderNotice>,
 }
 
 /// Provider connection state, app-facing.
@@ -223,60 +234,77 @@ pub enum ProviderState {
 pub struct StreamHealth {
     pub instrument: Instrument,
     pub kind: EventKind,
+    /// The subscription's state as its session holds it: the same state its
+    /// `Stream` controls carry, read here without a stream.
+    pub state: SubscriptionState,
     pub liveness: Liveness,
     /// Provider-reported market time of the last live data event (a
     /// latest-value seed is not one).
     pub last_event_source_ts: Option<Timestamp>,
-    /// Cumulative per-pair `Control::Gap` count.
+    /// Cumulative per-pair `ControlKind::Gap` count.
     pub gap_count: u64,
     /// `rx_ts`-derived; observability only, never engine logic.
     pub latency: Option<LatencySummary>,
 }
 
-/// Stream liveness, judged on the substream's own evidence and on wall-clock
+/// Stream liveness, judged on the subscription's state, then on wall-clock
 /// receipt (`rx_ts` vs the snapshot's `captured_at`) — observability only.
+/// `Live` and `Gapped` are read only while the state is `Up`; `Stale` only
+/// while it is `Down` on a fault, so a stream never reads `Down` beside
+/// `Live`.
 ///
-/// Precedence when multiple conditions could apply: `Backfilling` wins over
-/// everything (judgment is suspended mid-seam); otherwise evidence of a
-/// fault is `Stale`; otherwise no `last_rx_ts` is `AwaitingData`; otherwise
-/// data older than the threshold is `Quiet` (the boundary is **strict**:
-/// exact-threshold age is *not* quiet — a cycle-1 triage residual, locked in);
-/// otherwise a `Control::Gap` received within the threshold window is
-/// `Gapped`; otherwise `Live`.
+/// Precedence: `Backfilling` wins over everything (judgment is suspended
+/// mid-seam). Otherwise, by [`StreamHealth::state`]:
+/// - `Down` for any cause but `Provider(Disabled)` is `Stale`.
+/// - `Pending` is `AwaitingData`: nothing has been acknowledged on the
+///   current connection, whatever arrived before it.
+/// - `Up`: no `last_rx_ts` is `AwaitingData`; otherwise data older than the
+///   threshold is `Quiet` (the boundary is **strict**: exact-threshold age is
+///   *not* quiet — a cycle-1 triage residual, locked in); otherwise a
+///   `ControlKind::Gap` received within the threshold window is `Gapped`;
+///   otherwise `Live`.
+/// - `Down` on `Provider(Disabled)` (a deliberate disable) and `Ended`: no
+///   `last_rx_ts` is `AwaitingData`, otherwise `Quiet` — never `Live` or
+///   `Gapped`, as no data is flowing, and never `Stale`, as neither is a
+///   fault.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Liveness {
-    /// Subscribed, no live data event observed yet (a latest-value seed does
-    /// not count). Named apart from [`ProviderState::Idle`] ("nothing
+    /// No live data event to judge yet (a latest-value seed does not count):
+    /// the subscription is `Pending`, or it is `Up`, disabled or `Ended` with
+    /// nothing received. Named apart from [`ProviderState::Idle`] ("nothing
     /// requested"), which is a different state: here something *is*
     /// requested and the first event has not arrived.
     AwaitingData,
-    /// Data received within the threshold, no fault, no recent gap.
+    /// The subscription is `Up`, with data received within the threshold and
+    /// no recent gap.
     Live,
-    /// Soft error, needs diagnosing: the substream is disconnected on a fault
-    /// (a reconnect is scheduled or in flight). Judged on the stream's own
-    /// connection only — provider errors are connection-scoped and surface on
-    /// the provider's `detail`, and a failed backfill fetch is reported
-    /// in-band as a `Gap` — so one stream never reads `Stale` for another's
-    /// trouble. A drop because the provider was deliberately disabled
-    /// (`DisconnectCause::Disabled`) is not a fault: the provider reads
-    /// `Disabled` and the stream is judged on its data alone.
+    /// Soft error, needs diagnosing: the subscription is `Down` on a fault —
+    /// its provider dropped or failed it, or the link to or the process
+    /// serving it is down or refused it. Judged on the subscription's own
+    /// state only — provider errors are connection-scoped and surface on the
+    /// provider's `detail` and `notices`, and a failed backfill fetch is
+    /// reported in-band as a `Gap` — so one stream never reads `Stale` for
+    /// another's trouble. A drop because the provider was deliberately
+    /// disabled (`DisconnectCause::Disabled`) is not a fault: the provider
+    /// reads `Disabled` and the stream reads `Quiet` or `AwaitingData`.
     Stale {
-        /// Wall-clock receipt (`rx_ts`) of the `ProviderDisconnected` that
-        /// started the outage the stream is still in — not the last data
-        /// receipt.
+        /// Wall-clock receipt (`rx_ts`) of the event that took the
+        /// subscription `Down` — the start of the outage it is still in, not
+        /// the last data receipt.
         since: Timestamp,
     },
-    /// Healthy and listening, nothing received within the threshold (an
-    /// illiquid instrument, a closed session). Not an error.
+    /// Listening with nothing received within the threshold (an illiquid
+    /// instrument, a closed session), or not served for a reason that is not
+    /// a fault (a deliberate disable, `Ended`). Not an error.
     Quiet {
         /// Wall-clock receipt (`rx_ts`) of the last live data event — how
         /// long the stream has been silent.
         since: Timestamp,
     },
-    /// A `Control::Gap` was received within the threshold window; data is
-    /// otherwise flowing.
+    /// The subscription is `Up` and a `ControlKind::Gap` was received within
+    /// the threshold window; data is otherwise flowing.
     Gapped {
         /// The stream's most recent gap spans, oldest first (bounded detail
         /// behind `StreamHealth::gap_count`).
@@ -298,10 +326,11 @@ pub struct LatencySummary {
 
 impl HealthView {
     /// Shape version of the current reduction.
-    pub const SCHEMA_VERSION: u32 = 4;
+    pub const SCHEMA_VERSION: u32 = 5;
     /// Default threshold: 5 seconds without a received event reads `Quiet`
-    /// (and a `Control::Gap` older than this no longer reads `Gapped`). It
-    /// does not affect `Stale`, which is judged on fault evidence alone.
+    /// (and a `ControlKind::Gap` older than this no longer reads `Gapped`). It
+    /// does not affect `Stale`, which is judged on the subscription's state
+    /// alone.
     pub const DEFAULT_QUIET_AFTER_NS: i64 = 5_000_000_000;
 
     /// Reduce a [`SystemSnapshot`] to the app-facing view. Pure: no clock is
@@ -317,14 +346,18 @@ impl HealthView {
                 state: provider_state(p),
                 detail: p.last_error.clone(),
                 surfaces: p.surfaces.clone(),
+                notices: p.notices.clone(),
             })
             .collect();
-        let streams = snapshot
-            .authoritative_sessions
+        let sessions = &snapshot.authoritative_sessions;
+        let streams = sessions
             .iter()
-            .map(|s| StreamHealth {
+            .enumerate()
+            .filter(|&(i, s)| !superseded(sessions, i, s))
+            .map(|(_, s)| StreamHealth {
                 instrument: s.instrument.clone(),
                 kind: s.kind,
+                state: s.state,
                 liveness: liveness(s, snapshot.captured_at, quiet_after_ns),
                 last_event_source_ts: s.last_source_ts,
                 gap_count: s.gap_count,
@@ -343,6 +376,25 @@ impl HealthView {
             streams,
         }
     }
+}
+
+/// Whether `s`, at `i` in `sessions`, is an ended session another entry of its
+/// pair stands for: one not ended, or a newer ended one (the earlier listed on
+/// a tie), so each pair keeps one entry.
+fn superseded(
+    sessions: &[AuthoritativeSessionSnapshot],
+    i: usize,
+    s: &AuthoritativeSessionSnapshot,
+) -> bool {
+    s.state == SubscriptionState::Ended
+        && sessions.iter().enumerate().any(|(j, o)| {
+            j != i
+                && o.instrument == s.instrument
+                && o.kind == s.kind
+                && (o.state != SubscriptionState::Ended
+                    || o.state_since > s.state_since
+                    || (o.state_since == s.state_since && j < i))
+        })
 }
 
 /// Disabled wins; then a known fault (`Unauthenticated`: the next request
@@ -376,39 +428,30 @@ fn liveness(
     if s.backfilling {
         return Liveness::Backfilling;
     }
-    if let Some(since) = fault_since(s) {
-        return Liveness::Stale { since };
-    }
-    match s.last_rx_ts {
-        None => Liveness::AwaitingData,
-        Some(rx) if captured_at.0 - rx.0 > quiet_after_ns => Liveness::Quiet { since: rx },
-        Some(_) => match s.last_gap_rx_ts {
-            Some(gap_rx) if captured_at.0 - gap_rx.0 <= quiet_after_ns => Liveness::Gapped {
-                spans: s.recent_gaps.clone(),
-            },
-            _ => Liveness::Live,
-        },
-    }
-}
-
-/// When this substream's fault evidence was received, if it has any: the
-/// disconnect it is currently down on. Only the stream's **own** connection
-/// counts. A `ProviderError` sent to every stream is connection-scoped —
-/// Alpaca's error frames name no symbol, and the crypto hub fans every one
-/// out to all of its streams — so it surfaces on the provider (`detail`),
-/// never as one stream's
-/// `Stale`; a stream's own failed backfill fetch is already reported in-band
-/// as a `Gap`. A drop whose cause is `Disabled` is deliberate, not a fault:
-/// the provider reads `Disabled`, and the stream is judged on its data alone.
-fn fault_since(s: &AuthoritativeSessionSnapshot) -> Option<Timestamp> {
-    match s.connection {
-        StreamConnection::Down {
-            cause: DisconnectCause::Disabled,
-            ..
+    match s.state {
+        // A deliberate disable is not a fault, and a subscription that is
+        // over is not failing: neither is Stale, and with no data flowing
+        // neither is Live or Gapped.
+        SubscriptionState::Down {
+            cause: DownCause::Provider(DisconnectCause::Disabled),
         }
-        | StreamConnection::Pending
-        | StreamConnection::Up { .. } => None,
-        StreamConnection::Down { since, .. } => Some(since),
+        | SubscriptionState::Ended => s
+            .last_rx_ts
+            .map_or(Liveness::AwaitingData, |since| Liveness::Quiet { since }),
+        SubscriptionState::Down { .. } => Liveness::Stale {
+            since: s.state_since,
+        },
+        SubscriptionState::Pending => Liveness::AwaitingData,
+        SubscriptionState::Up { .. } => match s.last_rx_ts {
+            None => Liveness::AwaitingData,
+            Some(rx) if captured_at.0 - rx.0 > quiet_after_ns => Liveness::Quiet { since: rx },
+            Some(_) => match s.last_gap_rx_ts {
+                Some(gap_rx) if captured_at.0 - gap_rx.0 <= quiet_after_ns => Liveness::Gapped {
+                    spans: s.recent_gaps.clone(),
+                },
+                _ => Liveness::Live,
+            },
+        },
     }
 }
 
@@ -484,7 +527,7 @@ mod tests {
 
         #[test]
         fn a_health_view_without_switch_reads_none() {
-            let json = r#"{"schema_version":4,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
+            let json = r#"{"schema_version":5,"daemon":{"version":null,"credential_backend":null,"captured_at":0},"providers":[],"streams":[]}"#;
             let view: HealthView = serde_json::from_str(json).expect("view");
             assert_eq!(view.daemon.switch, None);
             let written = serde_json::to_value(&view).unwrap();
@@ -492,9 +535,10 @@ mod tests {
         }
     }
     use crate::{
-        AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, EventKind,
-        GapSpan, Instrument, ProviderId, ProviderSnapshot, ProviderSurfaces, StreamConnection,
-        SurfaceOutcome, SystemSnapshot, Timestamp,
+        AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, DownCause,
+        EventKind, GapSpan, Instrument, MarketDataState, ProviderId, ProviderNotice,
+        ProviderSnapshot, ProviderSurfaces, StreamConnection, SubscriptionState, SurfaceOutcome,
+        SystemSnapshot, Timestamp,
     };
 
     fn provider_snapshot(state: ConnectionState, last_error: Option<&str>) -> ProviderSnapshot {
@@ -516,9 +560,21 @@ mod tests {
         .with_active_subscriptions(1)
     }
 
+    /// A stream whose subscription is `Up`, the one state its data is
+    /// judged in; tests of the other states set theirs.
     fn stream_snapshot(last_rx_ns: Option<i64>) -> AuthoritativeSessionSnapshot {
         let inst = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
-        AuthoritativeSessionSnapshot::new(inst, EventKind::Trade, 1, 2).with_timestamps(
+        AuthoritativeSessionSnapshot::new(
+            inst,
+            EventKind::Trade,
+            1,
+            2,
+            SubscriptionState::Up {
+                data: MarketDataState::Unknown,
+            },
+            Timestamp(NOW - 60 * SEC),
+        )
+        .with_timestamps(
             last_rx_ns.map(|n| Timestamp(n - 7)),
             last_rx_ns.map(Timestamp),
         )
@@ -698,10 +754,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_4() {
+    fn schema_version_is_5() {
         let snap = snapshot(vec![], vec![], 0);
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        assert_eq!(view.schema_version, 4);
+        assert_eq!(view.schema_version, 5);
     }
 
     #[test]
@@ -763,6 +819,72 @@ mod tests {
         assert_eq!(view, back);
     }
 
+    /// A stream's health carries its subscription's state as its session
+    /// holds it, and a view's JSON spells it in snake case.
+    #[test]
+    fn a_stream_carries_its_subscription_state() {
+        let down = SubscriptionState::Down {
+            cause: DownCause::Provider(DisconnectCause::Unauthenticated),
+        };
+        let snap = snapshot(
+            vec![provider_snapshot(ConnectionState::Connected, None)],
+            vec![
+                stream_snapshot(Some(50))
+                    .with_state(SubscriptionState::Pending, Timestamp(NOW - 60 * SEC)),
+                stream_snapshot(Some(50)).with_state(down, Timestamp(NOW - 60 * SEC)),
+            ],
+            1_000,
+        );
+        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+        let states: Vec<_> = view.streams.iter().map(|s| s.state).collect();
+        assert_eq!(states, [SubscriptionState::Pending, down]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["streams"][0]["state"], serde_json::json!("pending"));
+        assert_eq!(
+            json["streams"][1]["state"],
+            serde_json::json!({ "down": { "cause": { "provider": "unauthenticated" } } })
+        );
+    }
+
+    fn streams_of(sessions: Vec<AuthoritativeSessionSnapshot>) -> Vec<super::StreamHealth> {
+        let snap = snapshot(
+            vec![provider_snapshot(ConnectionState::Connected, None)],
+            sessions,
+            NOW,
+        );
+        HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS).streams
+    }
+
+    /// A pair whose ended session clients still hold, beside a fresh one,
+    /// has one stream entry: the fresh session's.
+    #[test]
+    fn a_pair_with_an_ended_and_a_fresh_session_has_one_stream_the_fresh_one() {
+        let ended =
+            stream_snapshot(Some(NOW - SEC)).with_state(SubscriptionState::Ended, Timestamp(NOW));
+        let fresh = stream_snapshot(Some(NOW - 2 * SEC))
+            .with_state(SubscriptionState::Pending, Timestamp(NOW - 3 * SEC));
+        for sessions in [
+            vec![ended.clone(), fresh.clone()],
+            vec![fresh.clone(), ended.clone()],
+        ] {
+            let streams = streams_of(sessions);
+            assert_eq!(streams.len(), 1, "{streams:?}");
+            assert_eq!(streams[0].state, SubscriptionState::Pending);
+            assert_eq!(streams[0].last_event_source_ts, fresh.last_source_ts);
+        }
+    }
+
+    /// A pair with only an ended session clients still hold has one stream
+    /// entry, reading `Ended`.
+    #[test]
+    fn a_pair_with_only_an_ended_session_has_one_stream_reading_ended() {
+        let streams = streams_of(vec![
+            stream_snapshot(Some(NOW - SEC)).with_state(SubscriptionState::Ended, Timestamp(NOW)),
+        ]);
+        assert_eq!(streams.len(), 1, "{streams:?}");
+        assert_eq!(streams[0].state, SubscriptionState::Ended);
+    }
+
     const NOW: i64 = 100_000_000_000; // 100s in ns
     const SEC: i64 = 1_000_000_000;
 
@@ -771,6 +893,26 @@ mod tests {
         connection: StreamConnection,
     ) -> AuthoritativeSessionSnapshot {
         stream_snapshot(last_rx_ns).with_connection(connection)
+    }
+
+    /// A stream in `state` since `since`, its connection `Up` (a provider's
+    /// connection outlives a subscription it refuses).
+    fn stream_in(
+        last_rx_ns: Option<i64>,
+        state: SubscriptionState,
+        since: i64,
+    ) -> AuthoritativeSessionSnapshot {
+        stream_with(
+            last_rx_ns,
+            StreamConnection::Up {
+                since: Timestamp(NOW - 60 * SEC),
+            },
+        )
+        .with_state(state, Timestamp(since))
+    }
+
+    fn down(cause: DownCause) -> SubscriptionState {
+        SubscriptionState::Down { cause }
     }
 
     fn liveness_of(sessions: Vec<AuthoritativeSessionSnapshot>) -> Vec<Liveness> {
@@ -836,43 +978,50 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_substream_is_stale_since_the_disconnect() {
-        let down = |cause| StreamConnection::Down {
-            since: Timestamp(NOW - 2 * SEC),
-            cause,
-        };
+    fn a_subscription_down_on_a_fault_is_stale_since_it_went_down() {
+        // Its connection is still up and its data is fresh: the state wins,
+        // so a reader never sees Down beside Live.
+        let since = NOW - 2 * SEC;
         let stale = Liveness::Stale {
-            since: Timestamp(NOW - 2 * SEC),
+            since: Timestamp(since),
         };
         assert_eq!(
             liveness_of(vec![
-                // Data before the drop: Stale, not Live (data is 3s old).
-                stream_with(Some(NOW - 3 * SEC), down(DisconnectCause::Error)),
-                // Never received anything: Stale, not Idle.
-                stream_with(None, down(DisconnectCause::Error)),
-                stream_with(None, down(DisconnectCause::Unauthenticated)),
+                stream_in(Some(NOW - SEC), down(DownCause::Refused), since),
+                stream_in(Some(NOW - SEC), down(DownCause::Link), since),
+                stream_in(
+                    Some(NOW - 3 * SEC),
+                    down(DownCause::Provider(DisconnectCause::Error)),
+                    since
+                ),
+                // Never received anything: Stale, not AwaitingData.
+                stream_in(
+                    None,
+                    down(DownCause::Provider(DisconnectCause::Unauthenticated)),
+                    since
+                ),
             ]),
-            vec![stale.clone(), stale.clone(), stale]
+            vec![stale.clone(), stale.clone(), stale.clone(), stale]
         );
     }
 
     #[test]
     fn disabled_drop_is_not_a_fault() {
-        // A deliberate disable drops the stream with cause Disabled: the
-        // provider reads Disabled, and the stream is judged on its data alone
-        // (Live / Quiet / Idle), never Stale.
-        let disabled = StreamConnection::Down {
-            since: Timestamp(NOW - 2 * SEC),
-            cause: DisconnectCause::Disabled,
-        };
+        // A deliberate disable is not a fault: never Stale. Its data is not
+        // flowing either, so it is never Live or Gapped.
+        let disabled = down(DownCause::Provider(DisconnectCause::Disabled));
+        let since = NOW - 2 * SEC;
         assert_eq!(
             liveness_of(vec![
-                stream_with(Some(NOW - 3 * SEC), disabled),
-                stream_with(Some(NOW - 10 * SEC), disabled),
-                stream_with(None, disabled),
+                stream_in(Some(NOW - SEC), disabled, since)
+                    .with_gaps(vec![], Some(Timestamp(NOW - SEC))),
+                stream_in(Some(NOW - 10 * SEC), disabled, since),
+                stream_in(None, disabled, since),
             ]),
             vec![
-                Liveness::Live,
+                Liveness::Quiet {
+                    since: Timestamp(NOW - SEC)
+                },
                 Liveness::Quiet {
                     since: Timestamp(NOW - 10 * SEC)
                 },
@@ -882,10 +1031,83 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_subscription_is_quiet_or_awaiting_never_live() {
+        // One stream per call: two ended sessions of one pair fold into one.
+        let since = NOW - 2 * SEC;
+        assert_eq!(
+            liveness_of(vec![stream_in(
+                Some(NOW - SEC),
+                SubscriptionState::Ended,
+                since
+            )]),
+            vec![Liveness::Quiet {
+                since: Timestamp(NOW - SEC)
+            }]
+        );
+        assert_eq!(
+            liveness_of(vec![stream_in(None, SubscriptionState::Ended, since)]),
+            vec![Liveness::AwaitingData]
+        );
+    }
+
+    #[test]
+    fn a_pending_subscription_awaits_data_whatever_it_had() {
+        let since = NOW - 2 * SEC;
+        assert_eq!(
+            liveness_of(vec![
+                stream_in(Some(NOW - 30 * SEC), SubscriptionState::Pending, since),
+                stream_in(Some(NOW - SEC), SubscriptionState::Pending, since),
+                stream_in(None, SubscriptionState::Pending, since),
+            ]),
+            vec![Liveness::AwaitingData; 3]
+        );
+    }
+
+    #[test]
+    fn a_disconnect_alone_does_not_make_an_up_subscription_stale() {
+        // Liveness reads the subscription's state, not the connection record.
+        let s = stream_with(
+            Some(NOW - SEC),
+            StreamConnection::Down {
+                since: Timestamp(NOW - 2 * SEC),
+                cause: DisconnectCause::Error,
+            },
+        );
+        assert_eq!(liveness_of(vec![s]), vec![Liveness::Live]);
+    }
+
+    #[test]
+    fn a_providers_notices_reach_its_health() {
+        let notices = vec![
+            ProviderNotice::new(Timestamp(NOW - 2 * SEC), "HTTP 403"),
+            ProviderNotice::new(Timestamp(NOW - SEC), "subscribe refused"),
+        ];
+        let snap = snapshot(
+            vec![
+                provider_snapshot(ConnectionState::Connected, Some("subscribe refused"))
+                    .with_notices(notices.clone()),
+            ],
+            vec![],
+            NOW,
+        );
+        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
+        assert_eq!(view.providers[0].notices, notices);
+        let json = serde_json::to_value(&view.providers[0]).unwrap();
+        assert_eq!(
+            json["notices"],
+            serde_json::json!([
+                {"at": NOW - 2 * SEC, "text": "HTTP 403"},
+                {"at": NOW - SEC, "text": "subscribe refused"},
+            ])
+        );
+    }
+
+    #[test]
     fn provider_error_surfaces_on_the_provider_not_as_stale() {
-        // A ProviderError is connection-scoped (it names no stream, and a
+        // A provider's error is connection-scoped (it names no stream, and a
         // shared connection fans it out to every stream), so it is the
-        // provider's detail; a stream reads Stale only on its own disconnect.
+        // provider's detail; a stream reads Stale only while its own
+        // subscription is down.
         let up = StreamConnection::Up {
             since: Timestamp(NOW - 10 * SEC),
         };
@@ -901,6 +1123,7 @@ mod tests {
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
         assert_eq!(view.providers[0].state, ProviderState::Connected);
         assert_eq!(view.providers[0].detail.as_deref(), Some("boom"));
+        assert!(view.providers[0].notices.is_empty());
         let liveness: Vec<_> = view.streams.into_iter().map(|s| s.liveness).collect();
         assert_eq!(
             liveness,
@@ -914,12 +1137,11 @@ mod tests {
 
     #[test]
     fn backfilling_wins_over_stale() {
-        let down = StreamConnection::Down {
-            since: Timestamp(NOW - SEC),
-            cause: DisconnectCause::Error,
-        };
+        let faulted = down(DownCause::Provider(DisconnectCause::Error));
         assert_eq!(
-            liveness_of(vec![stream_with(None, down).with_backfilling(true)]),
+            liveness_of(vec![
+                stream_in(None, faulted, NOW - SEC).with_backfilling(true)
+            ]),
             vec![Liveness::Backfilling]
         );
     }
@@ -1109,7 +1331,13 @@ mod tests {
         ))
         .unwrap();
         session.as_object_mut().unwrap().remove("connection");
+        let mut without_since = session.clone();
         let session: AuthoritativeSessionSnapshot = serde_json::from_value(session).unwrap();
         assert_eq!(session.connection, StreamConnection::Pending);
+
+        // `state_since` came with `state`, which every frame carries: it is
+        // required too.
+        without_since.as_object_mut().unwrap().remove("state_since");
+        assert!(serde_json::from_value::<AuthoritativeSessionSnapshot>(without_since).is_err());
     }
 }

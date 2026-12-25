@@ -46,7 +46,10 @@ pub enum LiveScope {
     ///
     /// With a tap log, live arrivals reach it at the seam. An arrival the seam
     /// ring evicts, or one still buffered when the session closes before the
-    /// seam, is not logged and leaves no mark in the log.
+    /// seam, is not logged and leaves no mark in the log. Nor is one still
+    /// buffered when the provider ends the subscription: the session lets
+    /// the pair go at the end, and the pair's next session may log first.
+    /// Such arrivals are still delivered at the seam, before the `Ended`.
     #[non_exhaustive]
     LiveBackfill {
         /// Inclusive source-time start of the history.

@@ -5,13 +5,14 @@
 //! Prices and quantities cross as raw fixed-point integers (`price` as `i64`,
 //! sizes/`volume` as `u64`) because core `Price`/`Quantity` do not derive
 //! `Serialize` — the plain field names carry raw 1e-9 units, not whole units.
-//! Control kinds are flattened into top-level `type` tags. Connection-scoped
-//! controls are suppressed (`to_wire` returns `None`), matching the iceoryx2
-//! routing rule; a remote client reads connectivity from the `snapshot` reply.
+//! Control kinds are flattened into top-level `type` tags, and every control
+//! has a frame. A provider's errors are no control, so no frame carries them;
+//! a remote client reads them from the `snapshot` reply, as the provider's
+//! `last_error` and `notices`.
 
 use datamancer_core::{
-    Bar, Control, ControlKind, EventKind, GapSpan, Instrument, MarketDataState, MarketEvent, Price,
-    Quantity, Quote, Seq, Timestamp, Trade,
+    Bar, Control, ControlKind, EventKind, GapSpan, Instrument, MarketEvent, Price, Quantity, Quote,
+    Seq, SubscriptionRef, SubscriptionState, Timestamp, Trade,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,21 +24,24 @@ use serde::{Deserialize, Serialize};
 /// no subprotocol) carried sizes/volumes as whole base units; v2 carries them
 /// as raw 1e-9 `Quantity` units; v3 spells event kinds and bar intervals as
 /// core's text (`"bar1m"`, `"1m"`) and carries an instrument as its provider
-/// and symbol, with no asset class; a `gap` or `subscription_changed` frame
-/// names its provider only inside its instrument.
+/// and symbol, with no asset class; v4 carries a subscription's whole state
+/// in one `stream` frame (replacing `subscription_changed` and
+/// `market_data_state`), its state and down cause in snake case, gives a
+/// `gap` its subscription's kind and an optional span, and gives a control
+/// frame its `at` and no `seq`. A `gap` or `stream` frame names its
+/// provider only inside its instrument.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
-/// token: a client that does not know the type skips the frame, and sees its
-/// `seq` slot as a hole. A frame of a type the client knows whose body does
-/// not decode is lost data, and ends the client's event stream
-/// ([`EventFrame::decode`] tells the two apart). The same-host wire differs because its payload is
-/// positional: there a new control gives existing fields a new meaning, so
-/// its own version is bumped.
+/// token: a client that does not know the type skips the frame. A frame of a
+/// type the client knows whose body does not decode is lost data, and ends
+/// the client's event stream ([`EventFrame::decode`] tells the two apart).
+/// The same-host wire differs because its payload is positional: there a new
+/// control gives existing fields a new meaning, so its own version is bumped.
 ///
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the
 /// missing echo is the only mismatch signal on the client side).
-pub const WS_SUBPROTOCOL: &str = "datamancer.v3";
+pub const WS_SUBPROTOCOL: &str = "datamancer.v4";
 
 /// The tagged JSON event frame. One `type` per data/control kind.
 ///
@@ -50,7 +54,7 @@ pub const WS_SUBPROTOCOL: &str = "datamancer.v3";
 /// ```compile_fail
 /// use datamancer_transport_ws::EventFrame;
 ///
-/// let text = r#"{"type":"session_closing","seq":1,"source_ts":2,"rx_ts":3}"#;
+/// let text = r#"{"type":"session_closing","at":1}"#;
 /// let _ = serde_json::from_str::<EventFrame>(text);
 /// ```
 ///
@@ -90,42 +94,22 @@ pub enum EventFrame {
         close: i64,
         volume: u64,
     },
+    /// Data of the subscription of `instrument` and `kind` was lost.
     Gap {
         instrument: Instrument,
-        seq: Seq,
-        source_ts: Timestamp,
-        rx_ts: Timestamp,
-        from_source_ts: Timestamp,
-        to_source_ts: Timestamp,
+        kind: EventKind,
+        at: Timestamp,
+        span: Option<GapSpan>,
     },
-    SubscriptionChanged {
+    /// The state of the subscription of `instrument` and `kind`.
+    Stream {
         instrument: Instrument,
         kind: EventKind,
-        active: bool,
-        seq: Seq,
-        source_ts: Timestamp,
-        rx_ts: Timestamp,
+        at: Timestamp,
+        state: SubscriptionState,
     },
     SessionClosing {
-        seq: Seq,
-        source_ts: Timestamp,
-        rx_ts: Timestamp,
-    },
-    /// The [`MarketDataState`] of the data the instrument's provider sends
-    /// for the pair of `instrument` and `kind`.
-    MarketDataState {
-        /// The instrument whose data this describes; it names the provider.
-        instrument: Instrument,
-        /// The event kind whose data this describes.
-        kind: EventKind,
-        /// The ordering slot the control takes.
-        seq: Seq,
-        /// When the state was stamped.
-        source_ts: Timestamp,
-        /// Wall clock at receipt; observability only.
-        rx_ts: Timestamp,
-        /// The state; see [`MarketDataState`].
-        state: MarketDataState,
+        at: Timestamp,
     },
 }
 
@@ -134,7 +118,9 @@ use datamancer_core::BarInterval;
 
 /// The derived serde shape of [`EventFrame`], kept off its public surface.
 mod shape {
-    use super::{BarInterval, EventFrame, EventKind, Instrument, MarketDataState, Seq, Timestamp};
+    use super::{
+        BarInterval, EventFrame, EventKind, GapSpan, Instrument, Seq, SubscriptionState, Timestamp,
+    };
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
@@ -172,32 +158,18 @@ mod shape {
         },
         Gap {
             instrument: Instrument,
-            seq: Seq,
-            source_ts: Timestamp,
-            rx_ts: Timestamp,
-            from_source_ts: Timestamp,
-            to_source_ts: Timestamp,
+            kind: EventKind,
+            at: Timestamp,
+            span: Option<GapSpan>,
         },
-        SubscriptionChanged {
+        Stream {
             instrument: Instrument,
             kind: EventKind,
-            active: bool,
-            seq: Seq,
-            source_ts: Timestamp,
-            rx_ts: Timestamp,
+            at: Timestamp,
+            state: SubscriptionState,
         },
         SessionClosing {
-            seq: Seq,
-            source_ts: Timestamp,
-            rx_ts: Timestamp,
-        },
-        MarketDataState {
-            instrument: Instrument,
-            kind: EventKind,
-            seq: Seq,
-            source_ts: Timestamp,
-            rx_ts: Timestamp,
-            state: MarketDataState,
+            at: Timestamp,
         },
     }
 }
@@ -246,9 +218,8 @@ enum FrameType {
     Quote,
     Bar,
     Gap,
-    SubscriptionChanged,
+    Stream,
     SessionClosing,
-    MarketDataState,
 }
 
 impl EventFrame {
@@ -260,9 +231,8 @@ impl EventFrame {
             Self::Quote { .. } => FrameType::Quote,
             Self::Bar { .. } => FrameType::Bar,
             Self::Gap { .. } => FrameType::Gap,
-            Self::SubscriptionChanged { .. } => FrameType::SubscriptionChanged,
+            Self::Stream { .. } => FrameType::Stream,
             Self::SessionClosing { .. } => FrameType::SessionClosing,
-            Self::MarketDataState { .. } => FrameType::MarketDataState,
         }
     }
 
@@ -330,7 +300,7 @@ pub enum Decoded {
     /// `type` key. Control replies arrive on the same socket in this shape.
     NotAnEventFrame,
     /// An object whose `type` names no frame type this version knows: one a
-    /// newer server added. Skip it; its `seq` slot reads as a hole.
+    /// newer server added. Skip it.
     UnknownType,
 }
 
@@ -357,9 +327,8 @@ impl FrameType {
             Self::Quote => "quote",
             Self::Bar => "bar",
             Self::Gap => "gap",
-            Self::SubscriptionChanged => "subscription_changed",
+            Self::Stream => "stream",
             Self::SessionClosing => "session_closing",
-            Self::MarketDataState => "market_data_state",
         }
     }
 }
@@ -444,10 +413,8 @@ impl FrameType {
 
 /// Convert a logical event to its wire frame.
 ///
-/// Returns `None` for connection-scoped controls suppressed on the event stream
-/// (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) **and** for any
-/// unknown future non-`Control` data variant (`MarketEvent` is `#[non_exhaustive]`);
-/// the sink distinguishes the two.
+/// Returns `None` only for an unknown future data variant (`MarketEvent` is
+/// `#[non_exhaustive]`): every control has a frame.
 #[must_use]
 pub fn to_wire(ev: &MarketEvent) -> Option<EventFrame> {
     match ev {
@@ -481,53 +448,29 @@ pub fn to_wire(ev: &MarketEvent) -> Option<EventFrame> {
             close: b.close.0,
             volume: b.volume.raw(),
         }),
-        MarketEvent::Control(c) => control_to_wire(c),
+        MarketEvent::Control(c) => Some(control_to_wire(c)),
         _ => None,
     }
 }
 
-fn control_to_wire(c: &Control) -> Option<EventFrame> {
+fn control_to_wire(c: &Control) -> EventFrame {
     match &c.kind {
-        ControlKind::ProviderConnected { .. }
-        | ControlKind::ProviderDisconnected { .. }
-        | ControlKind::ProviderError { .. } => None,
-        ControlKind::Gap { instrument, span } => Some(EventFrame::Gap {
-            instrument: instrument.clone(),
-            seq: c.seq,
-            source_ts: c.source_ts,
-            rx_ts: c.rx_ts,
-            from_source_ts: span.from_source_ts,
-            to_source_ts: span.to_source_ts,
-        }),
-        ControlKind::SubscriptionChanged {
-            instrument,
-            kind,
-            active,
-        } => Some(EventFrame::SubscriptionChanged {
-            instrument: instrument.clone(),
-            kind: *kind,
-            active: *active,
-            seq: c.seq,
-            source_ts: c.source_ts,
-            rx_ts: c.rx_ts,
-        }),
-        ControlKind::SessionClosing => Some(EventFrame::SessionClosing {
-            seq: c.seq,
-            source_ts: c.source_ts,
-            rx_ts: c.rx_ts,
-        }),
-        ControlKind::MarketDataState {
-            instrument,
-            kind,
+        ControlKind::Gap { subscription, span } => EventFrame::Gap {
+            instrument: subscription.instrument.clone(),
+            kind: subscription.kind,
+            at: c.at,
+            span: span.clone(),
+        },
+        ControlKind::Stream {
+            subscription,
             state,
-        } => Some(EventFrame::MarketDataState {
-            instrument: instrument.clone(),
-            kind: *kind,
-            seq: c.seq,
-            source_ts: c.source_ts,
-            rx_ts: c.rx_ts,
+        } => EventFrame::Stream {
+            instrument: subscription.instrument.clone(),
+            kind: subscription.kind,
+            at: c.at,
             state: *state,
-        }),
+        },
+        ControlKind::SessionClosing => EventFrame::SessionClosing { at: c.at },
     }
 }
 
@@ -593,9 +536,8 @@ pub fn from_wire(f: &EventFrame) -> MarketEvent {
             volume: Quantity::from_raw(*volume),
         }),
         frame @ (EventFrame::Gap { .. }
-        | EventFrame::SubscriptionChanged { .. }
-        | EventFrame::SessionClosing { .. }
-        | EventFrame::MarketDataState { .. }) => control_from_wire(frame),
+        | EventFrame::Stream { .. }
+        | EventFrame::SessionClosing { .. }) => control_from_wire(frame),
     }
 }
 
@@ -603,84 +545,57 @@ pub fn from_wire(f: &EventFrame) -> MarketEvent {
 /// keep `from_wire` under clippy's `too_many_lines`; the two together form
 /// one exhaustive frame-to-event mapping.
 fn control_from_wire(frame: &EventFrame) -> MarketEvent {
-    match frame {
+    let (at, kind) = match frame {
         EventFrame::Gap {
             instrument,
-            seq,
-            source_ts,
-            rx_ts,
-            from_source_ts,
-            to_source_ts,
-        } => MarketEvent::Control(Control {
-            source_ts: *source_ts,
-            rx_ts: *rx_ts,
-            seq: *seq,
-            kind: ControlKind::Gap {
-                instrument: instrument.clone(),
-                span: GapSpan::new(*from_source_ts, *to_source_ts),
+            kind,
+            at,
+            span,
+        } => (
+            at,
+            ControlKind::Gap {
+                subscription: SubscriptionRef {
+                    instrument: instrument.clone(),
+                    kind: *kind,
+                },
+                span: span.clone(),
             },
-        }),
-        EventFrame::SubscriptionChanged {
+        ),
+        EventFrame::Stream {
             instrument,
             kind,
-            active,
-            seq,
-            source_ts,
-            rx_ts,
-        } => MarketEvent::Control(Control {
-            source_ts: *source_ts,
-            rx_ts: *rx_ts,
-            seq: *seq,
-            kind: ControlKind::SubscriptionChanged {
-                instrument: instrument.clone(),
-                kind: *kind,
-                active: *active,
-            },
-        }),
-        EventFrame::SessionClosing {
-            seq,
-            source_ts,
-            rx_ts,
-        } => MarketEvent::Control(Control {
-            source_ts: *source_ts,
-            rx_ts: *rx_ts,
-            seq: *seq,
-            kind: ControlKind::SessionClosing,
-        }),
-        EventFrame::MarketDataState {
-            instrument,
-            kind,
-            seq,
-            source_ts,
-            rx_ts,
+            at,
             state,
-        } => MarketEvent::Control(Control {
-            source_ts: *source_ts,
-            rx_ts: *rx_ts,
-            seq: *seq,
-            kind: ControlKind::MarketDataState {
-                instrument: instrument.clone(),
-                kind: *kind,
+        } => (
+            at,
+            ControlKind::Stream {
+                subscription: SubscriptionRef {
+                    instrument: instrument.clone(),
+                    kind: *kind,
+                },
                 state: *state,
             },
-        }),
+        ),
+        EventFrame::SessionClosing { at } => (at, ControlKind::SessionClosing),
         EventFrame::Trade { .. } | EventFrame::Quote { .. } | EventFrame::Bar { .. } => {
             unreachable!("data variants are handled by from_wire before dispatch")
         }
-    }
+    };
+    MarketEvent::Control(Control { at: *at, kind })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_subprotocol_names_v3() {
-        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v3");
+    fn the_subprotocol_names_v4() {
+        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v4");
     }
 
     use super::{Decoded, EventFrame, FrameType, from_wire, to_wire};
     use datamancer_core::{
-        Bar, BarInterval, Control, ControlKind, DisconnectCause, EventKind, GapSpan, Instrument,
-        MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq, Timestamp, Trade,
+        Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan,
+        Instrument, MarketDataState, MarketEvent, Price, ProviderId, Quantity, Quote, Seq,
+        SubscriptionRef, SubscriptionState, Timestamp, Trade,
     };
     use serde::Deserialize;
 
@@ -758,29 +673,28 @@ mod tests {
                 volume: Quantity::from_raw(8),
             })),
             control(ControlKind::Gap {
-                instrument: inst("BTC/USD"),
-                span: GapSpan::new(Timestamp(1), Timestamp(2)),
+                subscription: btc_trades(),
+                span: Some(GapSpan::new(Timestamp(1), Timestamp(2))),
             }),
-            control(ControlKind::SubscriptionChanged {
-                instrument: inst("BTC/USD"),
-                kind: EventKind::Trade,
-                active: true,
+            control(ControlKind::Stream {
+                subscription: btc_trades(),
+                state: SubscriptionState::Pending,
             }),
             control(ControlKind::SessionClosing),
-            control(ControlKind::MarketDataState {
-                instrument: inst("BTC/USD"),
-                kind: EventKind::Trade,
-                state: MarketDataState::Realtime,
-            }),
         ];
         frames.into_iter().map(|f| f.expect("encodable")).collect()
     }
 
+    fn btc_trades() -> SubscriptionRef {
+        SubscriptionRef {
+            instrument: inst("BTC/USD"),
+            kind: EventKind::Trade,
+        }
+    }
+
     fn control(kind: ControlKind) -> Option<EventFrame> {
         to_wire(&MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(3),
+            at: Timestamp(1),
             kind,
         }))
     }
@@ -892,11 +806,22 @@ mod tests {
         );
     }
 
+    /// A numeric key every frame of its type has: a data frame's `seq`, a
+    /// control frame's `at`.
+    fn numbered_key(json: &serde_json::Value) -> &'static str {
+        if json.get("seq").is_some() {
+            "seq"
+        } else {
+            "at"
+        }
+    }
+
     #[test]
     fn decode_refuses_a_known_type_whose_body_does_not_decode() {
         for frame in one_frame_of_each_type() {
             let mut json = serde_json::to_value(&frame).unwrap();
-            json["seq"] = serde_json::json!("not a seq");
+            let key = numbered_key(&json);
+            json[key] = serde_json::json!("not a number");
             assert!(EventFrame::decode(&json.to_string()).is_err(), "{json}");
         }
     }
@@ -947,7 +872,8 @@ mod tests {
     fn decode_refuses_a_known_frame_with_a_duplicated_body_key() {
         for frame in one_frame_of_each_type() {
             let body = serde_json::to_string(&frame).unwrap();
-            let text = format!("{},\"seq\":9}}", &body[..body.len() - 1]);
+            let key = numbered_key(&serde_json::to_value(&frame).unwrap());
+            let text = format!("{},\"{key}\":9}}", &body[..body.len() - 1]);
             assert!(EventFrame::decode(&text).is_err(), "decoded: {text}");
         }
     }
@@ -1054,31 +980,30 @@ mod tests {
         assert_eq!(round_trip(&ev), ev);
     }
 
+    fn event(kind: ControlKind) -> MarketEvent {
+        MarketEvent::Control(Control {
+            at: Timestamp(1),
+            kind,
+        })
+    }
+
     #[test]
-    fn gap_control_round_trips() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
-            kind: ControlKind::Gap {
-                instrument: inst("BTC/USD"),
-                span: GapSpan::new(Timestamp(100), Timestamp(200)),
-            },
-        });
-        assert_eq!(round_trip(&ev), ev);
+    fn gap_control_round_trips_with_and_without_its_span() {
+        for span in [Some(GapSpan::new(Timestamp(100), Timestamp(200))), None] {
+            let ev = event(ControlKind::Gap {
+                subscription: btc_trades(),
+                span,
+            });
+            assert_eq!(round_trip(&ev), ev);
+        }
     }
 
     /// A gap frame names its provider once, inside its instrument.
     #[test]
     fn a_gap_frame_names_its_provider_through_its_instrument() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
-            kind: ControlKind::Gap {
-                instrument: inst("BTC/USD"),
-                span: GapSpan::new(Timestamp(100), Timestamp(200)),
-            },
+        let ev = event(ControlKind::Gap {
+            subscription: btc_trades(),
+            span: Some(GapSpan::new(Timestamp(100), Timestamp(200))),
         });
         let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
         assert_eq!(
@@ -1086,129 +1011,119 @@ mod tests {
             serde_json::json!({
                 "type": "gap",
                 "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
-                "seq": 9,
-                "source_ts": 1,
-                "rx_ts": 2,
-                "from_source_ts": 100,
-                "to_source_ts": 200,
+                "kind": "trade",
+                "at": 1,
+                "span": { "from_source_ts": 100, "to_source_ts": 200 },
             })
         );
     }
 
-    /// A subscription-changed frame names its provider once, inside its
-    /// instrument.
+    /// A stream frame names its provider once, inside its instrument.
     #[test]
-    fn a_subscription_changed_frame_names_its_provider_through_its_instrument() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
-            kind: ControlKind::SubscriptionChanged {
-                instrument: inst("BTC/USD"),
-                kind: EventKind::Trade,
-                active: true,
+    fn a_stream_frame_names_its_provider_through_its_instrument() {
+        let ev = event(ControlKind::Stream {
+            subscription: btc_trades(),
+            state: SubscriptionState::Up {
+                data: MarketDataState::Delayed,
             },
         });
         let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
-                "type": "subscription_changed",
+                "type": "stream",
                 "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
                 "kind": "trade",
-                "active": true,
-                "seq": 9,
-                "source_ts": 1,
-                "rx_ts": 2,
+                "at": 1,
+                "state": { "up": { "data": "delayed" } },
             })
         );
     }
 
+    /// A down state's frame spells its state and cause in snake case.
     #[test]
-    fn subscription_changed_round_trips() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
-            kind: ControlKind::SubscriptionChanged {
-                instrument: inst("BTC/USD"),
-                kind: EventKind::Bar(BarInterval::FiveMinute),
-                active: true,
+    fn a_down_stream_frame_is_snake_case() {
+        let ev = event(ControlKind::Stream {
+            subscription: btc_trades(),
+            state: SubscriptionState::Down {
+                cause: DownCause::Provider(DisconnectCause::Unauthenticated),
             },
         });
+        let json = serde_json::to_value(to_wire(&ev).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "stream",
+                "instrument": { "provider": "alpaca", "symbol": "BTC/USD" },
+                "kind": "trade",
+                "at": 1,
+                "state": { "down": { "cause": { "provider": "unauthenticated" } } },
+            })
+        );
         assert_eq!(round_trip(&ev), ev);
     }
 
     #[test]
-    fn market_data_state_round_trips_each_state() {
-        for (state, tag) in [
-            (MarketDataState::Realtime, "Realtime"),
-            (MarketDataState::Delayed, "Delayed"),
-            (MarketDataState::Frozen, "Frozen"),
-            (MarketDataState::DelayedFrozen, "DelayedFrozen"),
-            (MarketDataState::Unknown, "Unknown"),
+    fn each_stream_state_round_trips() {
+        for state in [
+            SubscriptionState::Pending,
+            SubscriptionState::Up {
+                data: MarketDataState::Realtime,
+            },
+            SubscriptionState::Down {
+                cause: DownCause::Provider(DisconnectCause::Unauthenticated),
+            },
+            SubscriptionState::Down {
+                cause: DownCause::Refused,
+            },
+            SubscriptionState::Ended,
         ] {
-            let ev = MarketEvent::Control(Control {
-                source_ts: Timestamp(1),
-                rx_ts: Timestamp(2),
-                seq: Seq(9),
-                kind: ControlKind::MarketDataState {
+            let ev = event(ControlKind::Stream {
+                subscription: SubscriptionRef {
                     instrument: inst("BTC/USD"),
                     kind: EventKind::Bar(BarInterval::FiveMinute),
-                    state,
                 },
+                state,
             });
-            let json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
-            assert_eq!(json["type"], "market_data_state", "{state:?}");
-            assert_eq!(json["state"], tag, "{state:?}");
-            assert_eq!(
-                json["kind"],
-                serde_json::to_value(EventKind::Bar(BarInterval::FiveMinute)).expect("ser"),
-                "{state:?}"
-            );
             assert_eq!(round_trip(&ev), ev, "{state:?}");
         }
     }
 
-    /// A frame whose state is a string this build does not know decodes to
-    /// `Unknown` rather than failing the frame.
+    /// An up state whose data state is a string this build does not know
+    /// decodes as `Unknown` rather than failing the frame.
     #[test]
-    fn market_data_state_with_an_unrecognised_state_decodes_to_unknown() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(9),
-            kind: ControlKind::MarketDataState {
-                instrument: inst("BTC/USD"),
-                kind: EventKind::Trade,
-                state: MarketDataState::Delayed,
+    fn an_up_state_with_an_unrecognised_data_state_decodes_to_unknown() {
+        let ev = event(ControlKind::Stream {
+            subscription: btc_trades(),
+            state: SubscriptionState::Up {
+                data: MarketDataState::Delayed,
             },
         });
         let mut json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
-        json["state"] = serde_json::Value::from("not_a_state_yet");
+        json["state"]["up"]["data"] = serde_json::Value::from("not_a_state_yet");
         let MarketEvent::Control(Control {
-            kind: ControlKind::MarketDataState { state, .. },
+            kind: ControlKind::Stream { state, .. },
             ..
         }) = from_wire(&decode_frame(&json.to_string()))
         else {
             panic!("not a state control");
         };
-        assert_eq!(state, MarketDataState::Unknown);
+        assert_eq!(
+            state,
+            SubscriptionState::Up {
+                data: MarketDataState::Unknown
+            }
+        );
     }
 
+    /// A control frame carries its time and no `seq`.
     #[test]
-    fn session_closing_round_trips_with_synthetic_seq() {
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq::SYNTHETIC,
-            kind: ControlKind::SessionClosing,
-        });
-        let frame = to_wire(&ev).expect("encodable");
-        let json = serde_json::to_string(&frame).expect("ser");
-        assert!(
-            json.contains("18446744073709551615"),
-            "SYNTHETIC seq verbatim"
+    fn session_closing_round_trips_with_no_seq() {
+        let ev = event(ControlKind::SessionClosing);
+        let json = serde_json::to_value(to_wire(&ev).expect("encodable")).expect("ser");
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "session_closing", "at": 1 })
         );
         assert_eq!(round_trip(&ev), ev);
     }
@@ -1229,31 +1144,5 @@ mod tests {
         };
         assert_eq!(t.rx_ts, Timestamp(999_999));
         assert_ne!(t.rx_ts, t.source_ts);
-    }
-
-    #[test]
-    fn connection_scoped_controls_are_suppressed() {
-        for kind in [
-            ControlKind::ProviderConnected {
-                provider: ProviderId::from_static("alpaca"),
-            },
-            ControlKind::ProviderDisconnected {
-                provider: ProviderId::from_static("alpaca"),
-                reason: "boom".to_string(),
-                cause: DisconnectCause::Error,
-            },
-            ControlKind::subscription_error(inst("AAPL"), EventKind::Trade, "oops"),
-        ] {
-            let ev = MarketEvent::Control(Control {
-                source_ts: Timestamp(1),
-                rx_ts: Timestamp(2),
-                seq: Seq(3),
-                kind,
-            });
-            assert!(
-                to_wire(&ev).is_none(),
-                "connection-scoped control suppressed"
-            );
-        }
     }
 }

@@ -21,8 +21,9 @@ pub trait EventSink: Send + Sync {
     /// Publish one fully-formed, `seq`-stamped event in delivery order.
     ///
     /// Returns [`PublishOutcome::Rejected`] (handing the event back) when the
-    /// transport cannot accept it — e.g. the in-process consumer dropped its
-    /// stream — so the caller can divert it to the resume buffer.
+    /// transport cannot accept it for now — e.g. the in-process consumer
+    /// dropped its stream — so the caller can divert it to the resume buffer,
+    /// and [`PublishOutcome::Failed`] when the transport itself has failed.
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome;
 
     /// Publish one fully-formed, `seq`-stamped event from a borrow.
@@ -50,6 +51,88 @@ pub trait EventSink: Send + Sync {
 pub enum PublishOutcome {
     /// The transport accepted the event.
     Delivered,
-    /// The transport refused the event; ownership is returned for buffering.
+    /// The transport refused the event, and may take it later: no consumer
+    /// is attached, or none has room. Ownership is returned for buffering, or
+    /// to be published again.
     Rejected(MarketEvent),
+    /// The transport failed: publishing again will not help. The caller
+    /// stops publishing to this sink. Ownership of the event is returned.
+    ///
+    /// Every [`SinkFailure`] ends publishing to the sink, one event the
+    /// transport cannot encode ([`SinkFailure::Unsupported`]) included: the
+    /// caller does not skip that event and go on. That failure comes from a
+    /// build whose core has outpaced its transport, so every later event of
+    /// the same new kind would fail the same way; updating the transport is
+    /// the fix.
+    Failed {
+        /// The event that was not published.
+        event: MarketEvent,
+        /// Why it failed.
+        cause: SinkFailure,
+    },
+}
+
+/// Why a sink failed: publishing to it again will not help.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SinkFailure {
+    /// The transport's far end is gone (its writer task or service closed).
+    ///
+    /// A transport reports this only when it can tell its far end is gone
+    /// from what it sees: the WebSocket sink does, when its writer task has
+    /// ended. One that cannot tell reports [`Send`](Self::Send) instead.
+    Closed,
+    /// The transport cannot encode this event: an event variant newer than
+    /// this transport build, or an encoding error.
+    ///
+    /// Like any failure it ends publishing to the sink, though only this one
+    /// event was refused (see [`PublishOutcome::Failed`]): it means the
+    /// build's core has outpaced its transport.
+    Unsupported {
+        /// What could not be encoded.
+        detail: String,
+    },
+    /// The transport failed to send the event. It may also mean the
+    /// transport is gone, from a transport that cannot tell that apart
+    /// (see [`Closed`](Self::Closed)).
+    Send {
+        /// What the transport reported.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for SinkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the transport is closed"),
+            Self::Unsupported { detail } => write!(f, "event not encodable: {detail}"),
+            Self::Send { detail } => write!(f, "send failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for SinkFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::SinkFailure;
+
+    #[test]
+    fn each_failure_displays_its_cause() {
+        assert_eq!(SinkFailure::Closed.to_string(), "the transport is closed");
+        assert_eq!(
+            SinkFailure::Unsupported {
+                detail: "new variant".into()
+            }
+            .to_string(),
+            "event not encodable: new variant"
+        );
+        assert_eq!(
+            SinkFailure::Send {
+                detail: "queue full".into()
+            }
+            .to_string(),
+            "send failed: queue full"
+        );
+    }
 }

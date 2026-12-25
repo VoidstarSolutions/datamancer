@@ -131,12 +131,13 @@
 //! after a newer one.
 //!
 //! A historical session's consumer therefore gets the settled days, a gap
-//! for the rest of the range and the error. An instance that caches history
-//! keeps the settled days only, and asks Yahoo for the rest when the range
-//! is next asked. A live session's backfill made inside the half hour gets
-//! its settled days, one gap from just past the last of them to the live
-//! edge and the error, and its live bars follow. The failed request is
-//! recorded like any other failed history fetch.
+//! from the last settled day through the rest of the range (a failed fetch
+//! leaves its last instant unconfirmed), and the error. An instance that
+//! caches history keeps the settled days before the last, and asks Yahoo for
+//! the rest when the range is next asked. A live session's backfill made
+//! inside the half hour gets its settled days, one gap from the last of them
+//! to the live edge and the error, and its live bars follow. The failed
+//! request is recorded like any other failed history fetch.
 //!
 //! # Faults
 //!

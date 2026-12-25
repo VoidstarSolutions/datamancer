@@ -36,23 +36,17 @@ owns the listener and the per-connection orchestrator glue
 - **Instrument is carried inline, not interned.** JSON is self-describing, so
   unlike the iceoryx2 POD payload there is no `SymbolId`/announcement plane
   and no announcement-race to hold-buffer against.
-- **Timestamp triple preserved verbatim.** `source_ts`, `seq`, and `rx_ts` all
-  cross unchanged; `rx_ts` stays observability-only and is never synthesized
-  by `from_wire`. `Seq::SYNTHETIC` (`u64::MAX`) round-trips as-is — it is not
-  special-cased or filtered here.
-- **Control routing.** Connection-scoped controls
-  (`ProviderConnected`/`ProviderDisconnected`/`ProviderError`) are
-  **suppressed** on the event stream (`to_wire` returns `None`), matching the
-  iceoryx2 transport's rule — a remote client reads connectivity via the WS
-  control surface's `snapshot` reply instead. Per-symbol `Gap`,
-  `SubscriptionChanged` and `MarketDataState`, and the terminal
-  `SessionClosing`, are carried.
-  `WsDataSink::publish` distinguishes "legitimately suppressed control" (acks
-  `Delivered`, puts nothing on the wire) from "unencodable data variant"
-  (acks `Rejected`, hands the event back) by checking `matches!(ev,
-  MarketEvent::Control(_))` when `to_wire` returns `None` — do not collapse
-  that branch, it is what keeps a future non-`Control` `MarketEvent` variant
-  (the enum is `#[non_exhaustive]`) from being silently swallowed.
+- **Timestamp triple preserved verbatim.** A data frame's `source_ts`, `seq`,
+  and `rx_ts` all cross unchanged; `rx_ts` stays observability-only and is
+  never synthesized by `from_wire`. A control frame carries its `at` and no
+  `seq`.
+- **Control routing.** A provider's errors are no control and have no
+  frame: a remote client reads them in the health view's provider `notices`
+  and `detail`. A subscription's state (`Stream`) and its `Gap`s, and the
+  terminal `SessionClosing`, are carried; every control has a frame.
+  `to_wire` returns `None` only for a future data variant (`MarketEvent` is
+  `#[non_exhaustive]`), which `WsDataSink::publish` hands back as `Failed`
+  rather than swallowing.
 - **Single-writer task ordering.** `WsDataSink::publish` and control replies
   both enqueue onto the *same* per-connection string channel; exactly one
   task (`run_writer`) drains it to the socket. Never add a second writer onto
@@ -84,7 +78,8 @@ concrete transport.
 ## Tests
 
 Unit tests in each module (`wire.rs`, `sink.rs`, `writer.rs`) cover wire
-round-trips per frame variant (including suppressed connection-scoped
-controls and `Seq::SYNTHETIC`), sink deliver/reject-on-full-channel behavior,
+round-trips per frame variant (including every subscription state on a
+`stream` frame, a `gap` with and without its span, and a control's `at` and
+missing `seq`), frame decoding, sink deliver/reject-on-full-channel behavior,
 and writer framing/shutdown. All run under normal CI — no live socket or
 network required.

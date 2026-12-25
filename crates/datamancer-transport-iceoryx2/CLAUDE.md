@@ -45,14 +45,15 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
   external consumers can decode, but the layout is transport-internal and may
   change. The subscriber helper (`DataSubscriber`/`HoldBuffer`) is the supported
   decode path; Phase 5's fan-out reuses it.
-- **Timestamp triple preserved.** The POD payload carries `source_ts`, `rx_ts`,
-  and `seq` end-to-end; `rx_ts` stays observability-only and is **never**
-  synthesized by the subscriber. `seq` carries `Seq::SYNTHETIC` verbatim.
-- **Control routing.** Connection-scoped controls
-  (`ProviderConnected`/`Disconnected`/`ProviderError`) are **suppressed** on the
-  data plane (`to_pod` returns `None`) — remote consumers read connectivity from
-  the diagnostics `ProviderSnapshot`. Per-symbol
-  `Gap`/`SubscriptionChanged`/`MarketDataState` carry their real `SymbolId`;
+- **Timestamp triple preserved.** The POD payload carries a data event's
+  `source_ts`, `rx_ts`, and `seq` end-to-end; `rx_ts` stays
+  observability-only and is **never** synthesized by the subscriber. A
+  control takes no `seq`: its `at` rides `source_ts` and `rx_ts`, and `seq`
+  is 0 and unread.
+- **Control routing.** A provider's errors are no control: remote consumers
+  read them, and connectivity, from the diagnostics `ProviderSnapshot`
+  (`last_error`, `notices`). Every control encodes. A subscription's
+  `Stream` state and its `Gap`s carry their real `SymbolId`;
   `SessionClosing` routes to `SymbolId::CONNECTION`.
 - **Names are typed and versioned (`naming.rs`).** `ServicePrefix`,
   `BootScopedPrefix` and `DataServiceName` carry names across the crate

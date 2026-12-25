@@ -259,6 +259,105 @@ async fn store_replaces_existing_rows_in_the_claimed_range() {
     assert_eq!(got, vec![100], "refresh must not leave the stale 500 row");
 }
 
+/// Every trade of `k`'s range as `(source_ts, price)`, in replay order.
+async fn read_trades(cache: &TursoCache, k: &CacheKey) -> Vec<(i64, f64)> {
+    let source = cache.as_replay_source(k.clone());
+    let request = ReplayRequest {
+        instruments: vec![k.instrument.clone()],
+        kinds: vec![k.kind],
+        from: k.from,
+        to: k.to,
+    };
+    let mut stream = source.open(request).await.unwrap();
+    let mut got = Vec::new();
+    while let Some(ev) = stream.next().await {
+        if let MarketEvent::Trade(t) = ev {
+            got.push((t.source_ts.0, t.price.to_f64()));
+        }
+    }
+    got
+}
+
+/// Several trades can share one instant: the cache keeps every one of them,
+/// in the order they arrived.
+#[tokio::test]
+async fn trades_sharing_an_instant_are_all_kept_in_arrival_order() {
+    let cache = TursoCache::open(TursoCacheConfig::Memory).await.unwrap();
+    let k = key(EventKind::Trade, 0, 1000);
+    let events = vec![
+        trade("AAPL", 100, 1.0, 1),
+        trade("AAPL", 200, 2.3, 1),
+        trade("AAPL", 200, 2.1, 1),
+        trade("AAPL", 200, 2.2, 1),
+        trade("AAPL", 300, 3.0, 1),
+    ];
+    cache.store(&k, &events).await.unwrap();
+    assert_eq!(
+        read_trades(&cache, &k).await,
+        vec![(100, 1.0), (200, 2.3), (200, 2.1), (200, 2.2), (300, 3.0)]
+    );
+    assert_eq!(cache.lookup(&k).await.unwrap().unwrap().event_count, 5);
+}
+
+/// Storing the same batch twice leaves one copy of each event.
+#[tokio::test]
+async fn re_storing_a_batch_with_a_shared_instant_adds_no_duplicates() {
+    let cache = TursoCache::open(TursoCacheConfig::Memory).await.unwrap();
+    let k = key(EventKind::Trade, 0, 1000);
+    let events = vec![
+        trade("AAPL", 200, 2.1, 1),
+        trade("AAPL", 200, 2.2, 1),
+        trade("AAPL", 300, 3.0, 1),
+    ];
+    cache.store(&k, &events).await.unwrap();
+    cache.store(&k, &events).await.unwrap();
+    assert_eq!(
+        read_trades(&cache, &k).await,
+        vec![(200, 2.1), (200, 2.2), (300, 3.0)]
+    );
+    assert_eq!(cache.lookup(&k).await.unwrap().unwrap().event_count, 3);
+}
+
+/// An overlapping store replaces every event of each instant it claims, and
+/// leaves the events of instants outside its claim alone, even when its
+/// batch carries an event at one of those instants.
+#[tokio::test]
+async fn an_overlapping_store_replaces_whole_instants_and_only_its_own() {
+    let cache = TursoCache::open(TursoCacheConfig::Memory).await.unwrap();
+    let whole = key(EventKind::Trade, 0, 1000);
+    cache
+        .store(
+            &key(EventKind::Trade, 0, 500),
+            &[
+                trade("AAPL", 100, 1.1, 1),
+                trade("AAPL", 100, 1.2, 1),
+                trade("AAPL", 300, 3.1, 1),
+                trade("AAPL", 300, 3.2, 1),
+            ],
+        )
+        .await
+        .unwrap();
+    // Claims [200, 1000): replaces the instant at 300 whole; its stray
+    // event at 100 lies outside the claim and must not touch the two
+    // events already kept there.
+    cache
+        .store(
+            &key(EventKind::Trade, 200, 1000),
+            &[
+                trade("AAPL", 100, 9.9, 1),
+                trade("AAPL", 300, 3.5, 1),
+                trade("AAPL", 600, 6.0, 1),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_trades(&cache, &whole).await,
+        vec![(100, 1.1), (100, 1.2), (300, 3.5), (600, 6.0)]
+    );
+    assert_eq!(cache.lookup(&whole).await.unwrap().unwrap().event_count, 4);
+}
+
 #[tokio::test]
 async fn bars_segregate_by_adjustment_mode() {
     let cache = TursoCache::open(TursoCacheConfig::Memory).await.unwrap();

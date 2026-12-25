@@ -53,7 +53,7 @@
 use crate::accounting::ProviderAccounting;
 use crate::client_session::{
     Attached, AuthoritativeSession, ClientHandle, ClientSession, ClientStats, FanOut, Held,
-    LiveStats, SubscriberGuard, SubscriberId, spawn_client,
+    LiveStats, OwedStates, SubscriberGuard, SubscriberId, spawn_client,
 };
 use crate::fetch_locks::{FetchLocks, KeyedLocks};
 
@@ -63,13 +63,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer_core::{
-    Adjustment, AuthoritativeSessionSnapshot, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot,
-    CloseError, Control, ControlKind, Error, EventKind, EventSink, GapSpan, HealthView,
-    HistoricalCache, HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry,
-    InstrumentInfo, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData,
-    ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade,
-    PublishOutcome, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, Surface,
-    SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseError, Control,
+    ControlKind, Error, EventKind, EventSink, GapSpan, HealthView, HistoricalCache, HistoryRequest,
+    Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, LiveScope, LiveSubscription,
+    MarketEvent, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId, ProviderNotes,
+    ProviderQuote, ProviderSnapshot, ProviderTrade, PublishOutcome, Quote, ReplayRequest, Result,
+    Seq, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome,
+    SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -296,8 +296,31 @@ impl DatamancerInner {
     }
 }
 
-pub(crate) type LiveSessionRegistry =
-    Arc<std::sync::Mutex<HashMap<(Instrument, EventKind), Weak<AuthoritativeSession>>>>;
+pub(crate) type LiveSessionRegistry = Arc<std::sync::Mutex<LiveSessions>>;
+
+/// The live sessions, under one lock, so a session moves from its pair's slot
+/// to the released listing in one step and a snapshot reads both at once.
+#[derive(Default)]
+pub(crate) struct LiveSessions {
+    /// Each pair's current session, the one its next opener joins.
+    pub(crate) slots: HashMap<(Instrument, EventKind), Weak<AuthoritativeSession>>,
+    /// Sessions whose provider ended their subscription and that left their
+    /// pair's slot, listed until their last referrer lets them go.
+    pub(crate) released: Vec<Weak<AuthoritativeSession>>,
+}
+
+impl LiveSessions {
+    /// Empty `key`'s slot if `session` holds it; a successor is left alone.
+    pub(crate) fn vacate(&mut self, key: &(Instrument, EventKind), session: &AuthoritativeSession) {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), session))
+        {
+            self.slots.remove(key);
+        }
+    }
+}
 
 pub(crate) type ClientSessionRegistry =
     Arc<std::sync::Mutex<HashMap<datamancer_core::ClientSessionId, Weak<ClientStats>>>>;
@@ -401,12 +424,13 @@ impl Datamancer {
                     fetch_locks: self.inner.fetch_locks.clone(),
                     next_seq: 0,
                     fanout: None,
-                    stats: Arc::new(LiveStats::new()),
+                    stats: Arc::new(LiveStats::new(wall_clock_ts())),
                     accounting,
                     data_forwarded: false,
                     backfill_permits: None,
                     seed_pending: false,
-                    _live_turn: None,
+                    upstream: None,
+                    session: Weak::new(),
                 };
                 tokio::spawn(controller.run_historical(from, to, provider_tx, provider_rx, cmd_rx));
                 Ok(Session {
@@ -472,10 +496,10 @@ impl Datamancer {
                     .live_sessions
                     .lock()
                     .expect("live-session registry mutex poisoned");
-                map.get(&key).and_then(Weak::upgrade)
+                map.slots.get(&key).and_then(Weak::upgrade)
             };
             if let Some(existing) = existing {
-                match self.join_live(&key, existing, scope, options, caller).await {
+                match self.join_live(existing, scope, options, caller).await {
                     Err(Error::SessionClosed) => {}
                     joined => return joined,
                 }
@@ -532,6 +556,7 @@ impl Datamancer {
                 .live_sessions
                 .lock()
                 .expect("live-session registry mutex poisoned")
+                .slots
                 .get(key)
                 .is_some_and(|slot| slot.strong_count() > 0);
             if occupied {
@@ -551,15 +576,17 @@ impl Datamancer {
         }
     }
 
-    /// Join the live `session` found in `key`'s slot. Admission never answers
-    /// `SessionClosed`; it comes from adding the subscriber alone, when the
-    /// session tore down after it was found. Such a session is taken out of
-    /// the slot, if it still holds it, so the pair's next opener does not
-    /// find a session that can take no subscriber. A session whose open
-    /// failed answers with that failure instead, which is not retried.
+    /// Join the live `session` found in its pair's slot. Admission never
+    /// answers `SessionClosed`; it comes from adding the subscriber alone,
+    /// when the session tore down after it was found, or when its provider
+    /// ended its subscription meanwhile: such a session serves only the
+    /// referrers it has, and refuses the joiner. Either is taken out of the
+    /// slot, if it still holds it, so the pair's next opener opens the pair
+    /// afresh rather than find a session that can take no subscriber. A
+    /// session whose open failed answers with that failure instead, which is
+    /// not retried.
     async fn join_live(
         &self,
-        key: &(Instrument, EventKind),
         session: Arc<AuthoritativeSession>,
         scope: LiveScope,
         options: PersistenceOptions,
@@ -569,17 +596,7 @@ impl Datamancer {
             .join(Arc::clone(&session), Scope::Live(scope), options, caller)
             .await;
         if matches!(joined, Err(Error::SessionClosed)) {
-            let mut map = self
-                .inner
-                .live_sessions
-                .lock()
-                .expect("live-session registry mutex poisoned");
-            if map
-                .get(key)
-                .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), Arc::as_ptr(&session)))
-            {
-                map.remove(key);
-            }
+            session.leave_slot();
             if let Some(failure) = session.open_failure() {
                 return Err(failure);
             }
@@ -705,7 +722,7 @@ impl Datamancer {
         let accounting = self.inner.accounting_for(&provider.id());
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(default_buffer());
         let (remove_tx, remove_rx) = mpsc::unbounded_channel::<SubscriberId>();
-        let stats = Arc::new(LiveStats::new());
+        let stats = Arc::new(LiveStats::new(wall_clock_ts()));
         let authoritative = Arc::new(AuthoritativeSession::new(
             instrument.clone(),
             kind,
@@ -715,7 +732,6 @@ impl Datamancer {
             remove_tx,
             stats.clone(),
             self.inner.live_sessions.clone(),
-            key.clone(),
         ));
 
         // Re-check under the lock and either defer to a racing winner or claim
@@ -727,15 +743,16 @@ impl Datamancer {
                 .live_sessions
                 .lock()
                 .expect("live-session registry mutex poisoned");
-            if let Some(winner) = map.get(&key).and_then(Weak::upgrade) {
+            if let Some(winner) = map.slots.get(&key).and_then(Weak::upgrade) {
                 Some(winner)
             } else {
-                map.insert(key.clone(), Arc::downgrade(&authoritative));
+                map.slots
+                    .insert(key.clone(), Arc::downgrade(&authoritative));
                 None
             }
         };
         if let Some(winner) = winner {
-            return self.join_live(&key, winner, scope, options, caller).await;
+            return self.join_live(winner, scope, options, caller).await;
         }
         // Openers still waiting for the pair's turn join this session.
         self.inner.slot_claimed.notify_waiters();
@@ -811,9 +828,10 @@ impl Datamancer {
             data_forwarded: false,
             backfill_permits: self.backfill_permits(caller),
             seed_pending: false,
-            _live_turn: Some(live_turn),
+            upstream: Some(Upstream::new(live, provider_rx, seed_rx, live_turn)),
+            session: Arc::downgrade(&authoritative),
         };
-        tokio::spawn(controller.run_live(live, backfill, provider_rx, cmd_rx, remove_rx, seed_rx));
+        tokio::spawn(controller.run_live(backfill, cmd_rx, remove_rx));
 
         let guard = SubscriberGuard::new(authoritative.clone(), first_id);
         Ok(Attached {
@@ -1074,35 +1092,45 @@ impl Datamancer {
     fn assemble_snapshot(&self, cache: CacheSnapshot) -> SystemSnapshot {
         let captured_at = wall_clock_ts();
 
-        // Authoritative sessions first (step 3 below): take the registry lock
-        // only to upgrade each Weak, read the referrer refcount, and clone the
-        // LiveStats handle; drop the lock before reading atomics (and never
-        // hold it across an await). Provider accounting counts its active
-        // substreams from this same sample.
-        let auth_handles: Vec<_> = {
+        // Authoritative sessions first (step 3 below): take the registry's
+        // lock only to upgrade its `Weak`s, both listings at once, and drop it
+        // before reading atomics (and never hold it across an await), or
+        // before a sampled session can drop (its drop takes the same lock).
+        // The released listing holds sessions whose provider ended their
+        // subscription, still read here while referrers hold them.
+        let (in_slots, released): (Vec<Arc<AuthoritativeSession>>, Vec<_>) = {
             let map = self
                 .inner
                 .live_sessions
                 .lock()
                 .expect("live-session registry mutex poisoned");
-            map.values()
-                .filter_map(|weak| {
-                    weak.upgrade().map(|auth| {
-                        // True subscriber count from the fan-out, not the `Arc`
-                        // strong count (which over-counts: one referrer holds
-                        // several strong `Arc<AuthoritativeSession>`).
-                        let refcount =
-                            u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
-                        (
-                            auth.instrument.clone(),
-                            auth.kind,
-                            refcount,
-                            auth.stats.clone(),
-                        )
-                    })
-                })
-                .collect()
+            (
+                map.slots.values().filter_map(Weak::upgrade).collect(),
+                map.released.iter().filter_map(Weak::upgrade).collect(),
+            )
         };
+        // Each session's state is read once, into its listed entry, and
+        // whether it counts as requested is judged from that entry: a session
+        // in its pair's slot, unless it reads `Ended` (its provider ended the
+        // subscription, and the session has yet to leave the slot). A
+        // released session is requested from no provider.
+        let sample = |auth: &Arc<AuthoritativeSession>, in_slot: bool| {
+            // True subscriber count from the fan-out, not the `Arc` strong
+            // count (which over-counts: one referrer holds several strong
+            // `Arc<AuthoritativeSession>`).
+            let refcount = u32::try_from(auth.stats.subscriber_count()).unwrap_or(u32::MAX);
+            let entry = auth
+                .stats
+                .snapshot(auth.instrument.clone(), auth.kind, refcount);
+            let requested = in_slot && entry.state != SubscriptionState::Ended;
+            (entry, requested)
+        };
+        let sessions: Vec<_> = in_slots
+            .iter()
+            .map(|auth| sample(auth, true))
+            .chain(released.iter().map(|auth| sample(auth, false)))
+            .collect();
+        drop((in_slots, released));
 
         // 1. Provider accounting, folding in the optional metrics hook.
         let providers = self
@@ -1116,16 +1144,17 @@ impl Datamancer {
                     (Some(m.bytes()), Some(m.rate_limit_hits()))
                 });
                 let enabled = provider.is_none_or(|p| p.enabled());
-                // This provider's active substreams, from the same sample: their
-                // count is `active_subscriptions`, and their connection phases
-                // decide the provider's connection state — derived, so it can
-                // never disagree with the streams reported beside it.
-                let own = auth_handles
+                // This provider's requested substreams, from the entries listed
+                // below: their count is `active_subscriptions`, and their
+                // connection phases decide the provider's connection state —
+                // derived, so it can never disagree with the streams reported
+                // beside it.
+                let own = sessions
                     .iter()
-                    .filter(|(instrument, ..)| instrument.provider() == id);
+                    .filter(|(entry, requested)| *requested && entry.instrument.provider() == id);
                 let active = own.clone().count();
-                let connection_state =
-                    acc.connection_state(own.map(|(.., stats)| stats.connection()));
+                let connection_state = acc.connection_state(own.map(|(entry, _)| entry.connection));
+                let read = acc.errors_and_surfaces();
                 ProviderSnapshot::new(
                     id.clone(),
                     connection_state,
@@ -1137,31 +1166,22 @@ impl Datamancer {
                     acc.reconnects(),
                     acc.messages(),
                     acc.gaps_emitted(),
-                    acc.last_error(),
+                    read.last_error,
                 )
                 .with_bytes(bytes)
                 .with_rate_limit_hits(rate_limit_hits)
                 .with_enabled(enabled)
                 .with_active_subscriptions(u32::try_from(active).unwrap_or(u32::MAX))
-                .with_surfaces(acc.surfaces())
+                .with_surfaces(read.surfaces)
+                .with_notices(read.notices)
             })
             .collect();
 
         // 2. Cache catalog is supplied by the caller (already computed, or empty
         // for `snapshot_live`).
 
-        // 3. Authoritative sessions, from the handles sampled above.
-        let authoritative_sessions = auth_handles
-            .into_iter()
-            .map(|(instrument, kind, refcount, stats)| {
-                AuthoritativeSessionSnapshot::new(instrument, kind, refcount, stats.gap_count())
-                    .with_seq_position(stats.seq_position())
-                    .with_timestamps(stats.last_source_ts(), stats.last_rx_ts())
-                    .with_gaps(stats.recent_gaps(), stats.last_gap_rx_ts())
-                    .with_backfilling(stats.backfilling())
-                    .with_connection(stats.connection())
-            })
-            .collect();
+        // 3. Authoritative sessions, the entries read above.
+        let authoritative_sessions = sessions.into_iter().map(|(entry, _)| entry).collect();
 
         // 4. Client sessions: same clone-then-release discipline.
         let client_handles: Vec<_> = {
@@ -1284,7 +1304,7 @@ impl DatamancerBuilder {
 
     /// Bound (in events) for a live session's detached resume buffer and the
     /// stitched backfill's pending-live buffer. Overflow evicts the oldest
-    /// events and reports them as one in-band `Control::Gap` on the next
+    /// events and reports them as one in-band `ControlKind::Gap` on the next
     /// attach. Defaults to 65 536.
     #[must_use]
     pub fn resume_buffer_events(mut self, events: usize) -> Self {
@@ -1352,7 +1372,7 @@ impl DatamancerBuilder {
                 providers: self.providers,
                 tap_log: self.tap_log,
                 historical_cache: self.historical_cache,
-                live_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                live_sessions: Arc::default(),
                 max_client_backfill: self.max_client_backfill,
                 client_backfill_permits: self
                     .max_concurrent_client_backfills
@@ -1435,10 +1455,13 @@ impl Session {
     /// [`DatamancerBuilder::resume_buffer_events`]); on re-attach a single
     /// [`ControlKind::Gap`] reports anything the buffer had to evict, then
     /// the buffered events flow, then live continues. Events still sitting
-    /// undelivered in a dropped stream's channel are lost without a gap
-    /// (bounded by the channel buffer), so the next stream goes on past their
-    /// `seq` slots. Drain before dropping if you need every event, or record
-    /// via the tap log.
+    /// undelivered in a dropped stream's channel are lost (bounded by the
+    /// channel buffer), so the next stream opens with a [`ControlKind::Gap`]
+    /// of unknown span when the dropped one had been sent anything and the
+    /// subscription is still live, and goes on past their `seq` slots. That
+    /// `Gap` is owed even when the dropped stream was fully drained, so it
+    /// may report a loss that did not happen. Drain before dropping if you
+    /// need every event, or record via the tap log.
     ///
     /// **Historical scope — single-shot.** The first call returns the
     /// stream; subsequent calls error.
@@ -1566,8 +1589,8 @@ impl Session {
 /// owning [`Session`] if you want events again.
 ///
 /// `seq` is **not** stamped here. The authoritative controller stamps each
-/// event once at the source, in canonical delivery order, before it reaches
-/// the sink; this stream is a pass-through.
+/// data event once at the source, in canonical delivery order, before it
+/// reaches the sink; this stream is a pass-through.
 pub struct EventStream {
     rx: mpsc::Receiver<MarketEvent>,
 }
@@ -1593,8 +1616,9 @@ pub(crate) enum SessionCommand {
     SetPersistence(PersistenceOptions, oneshot::Sender<Result<()>>),
     Close(oneshot::Sender<()>),
     /// Register a fan-out subscriber on a live authoritative session. The
-    /// controller inserts `sender` into the fan-out (replaying the cached
-    /// `SubscriptionChanged`) and acks.
+    /// controller inserts `sender` into the fan-out (sending it the
+    /// subscription's current state) and acks; once the provider has ended
+    /// the subscription it drops `ack` unanswered instead.
     AddSubscriber {
         id: SubscriberId,
         sender: mpsc::Sender<MarketEvent>,
@@ -1687,18 +1711,6 @@ impl DataPath {
     }
 }
 
-/// Whether a live session's fan-out holds a delivered event as its pair's
-/// state for a late joiner.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kept {
-    /// A subscription, data or connection control is held as the pair's
-    /// state; any other event is passed on alone.
-    AsState,
-    /// Passed on and never held: a failed history fetch's error, which is
-    /// not the subscription's state.
-    Passing,
-}
-
 /// In-process [`EventSink`]: wraps the consumer-facing channel. `publish`
 /// hands back a rejected event (consumer dropped its stream) so the controller
 /// can divert it to the resume buffer. `flush` is a no-op — the channel has no
@@ -1733,9 +1745,9 @@ struct Controller {
     /// Single-writer `seq` counter. The controller is the only task that
     /// stamps, so a plain `u64` (no atomic, no sharing) structurally encodes
     /// "stamped once at the source." Initialized to `0` at construction;
-    /// [`Controller::stamp`] reads and increments it. Control events and
-    /// evicted-then-numbered events both consume slots, so a resume-buffer
-    /// overflow is a real `seq` hole reported as `Control::Gap`.
+    /// [`Controller::stamp`] reads and increments it for data only. Evicted
+    /// data consumes its slot, so a resume-buffer overflow is a real `seq`
+    /// hole reported as `ControlKind::Gap`.
     next_seq: u64,
     /// `Some` for a live authoritative session: events fan out to every
     /// referrer's bounded channel. `None` for a historical session, which
@@ -1759,14 +1771,45 @@ struct Controller {
     /// by a data event. An unseeded subscriber added meanwhile starts after
     /// the seed's slot.
     seed_pending: bool,
-    /// A live session's turn at the provider for its pair, held until the
-    /// controller ends, which is after its unsubscribe there has returned.
-    _live_turn: Option<OwnedMutexGuard<()>>,
+    /// A live session's side at its provider, until the provider ends the
+    /// subscription or the controller ends; `None` for a historical session.
+    upstream: Option<Upstream>,
+    /// The live session this controller serves, to take it out of its
+    /// pair's slot at its provider's end; dangling for a historical session.
+    session: Weak<AuthoritativeSession>,
+}
+
+/// A live session's side at its provider: the subscription, the provider's
+/// channel, the latest-value seed still in flight, and the pair's turn,
+/// held until the subscription's unsubscribe there has returned.
+struct Upstream {
+    /// Behind a lock only so the controller is `Sync`: never locked, taken
+    /// whole at the release.
+    live: std::sync::Mutex<Box<dyn LiveSubscription>>,
+    rx: mpsc::Receiver<ProviderEvent>,
+    seed: Option<oneshot::Receiver<Option<ProviderData>>>,
+    turn: OwnedMutexGuard<()>,
+}
+
+impl Upstream {
+    fn new(
+        live: Box<dyn LiveSubscription>,
+        rx: mpsc::Receiver<ProviderEvent>,
+        seed: Option<oneshot::Receiver<Option<ProviderData>>>,
+        turn: OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            live: std::sync::Mutex::new(live),
+            rx,
+            seed,
+            turn,
+        }
+    }
 }
 
 impl Controller {
     /// Drain the backfill `pending` ring at the seam. Its events were buffered
-    /// [`Unnumbered`] (`buffer_live_arrival` does a raw push) so their `seq` is
+    /// [`Unnumbered`] (the live loop does a raw push) so their `seq` is
     /// deferred to here — stamping at the seam places the live arrivals *after*
     /// all backfill segments in canonical order and preserves monotonicity.
     /// Drain the ring, each event through `forward` (which stamps **then** tees
@@ -1779,9 +1822,12 @@ impl Controller {
     /// is slower than the feed: [`Self::serving`] stops it pacing, so the flush
     /// ends.
     ///
-    /// A `Gap` takes the first lost event's slot and the rest stay empty. A
-    /// provider control the ring evicted past its cap has no span to report and
-    /// takes no slot.
+    /// What the ring owes goes first: a `Gap` for its loss, then the states
+    /// it evicted (the last `Ended`, then the last other state), then what it
+    /// holds, each state where it arrived, so data goes out under the state
+    /// it arrived under. A state equal to the one already sent is not sent
+    /// again. The `Gap` takes no slot; the lost data's slots stay empty. A
+    /// provider control the ring evicted has no span to report.
     ///
     /// Returns false if the session closed meanwhile.
     async fn flush_backfill_pending(&mut self, io: &mut ReplayIo<'_>) -> bool {
@@ -1793,14 +1839,24 @@ impl Controller {
                 return false;
             }
             if let Some((span, lost)) = io.pending.as_deref_mut().and_then(EventRing::take_loss) {
-                self.emit_gap(span.from_source_ts, span.from_source_ts, span.to_source_ts)
-                    .await;
-                self.skip_slots(u64::try_from(lost.saturating_sub(1)).unwrap_or(u64::MAX));
-            } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop) {
+                self.emit_gap_of(span).await;
+                self.skip_slots(u64::try_from(lost).unwrap_or(u64::MAX));
+            } else if let Some(ev) = io.pending.as_deref_mut().and_then(EventRing::pop)
+                && !self.already_told(&ev)
+            {
                 self.forward(ev).await;
             }
         }
         true
+    }
+
+    /// Whether `ev` is a state equal to the one the subscription's
+    /// subscribers were last sent: a state is sent on change only, and one
+    /// that went and came back while the seam held it is no change.
+    fn already_told(&self, ev: &Unnumbered) -> bool {
+        ev.held_state().is_some_and(|state| {
+            self.fanout.as_ref().and_then(FanOut::current_state) == Some(state)
+        })
     }
 
     /// Historical scope: spawn the provider's fetch, forward events as they
@@ -1827,7 +1883,7 @@ impl Controller {
             let mut io = ReplayIo {
                 cmd_rx: &mut cmd_rx,
                 remove_rx: None,
-                live_rx: None,
+                live: false,
                 pending: None,
             };
             self.run_historical_cached(from, to, options, &mut io).await;
@@ -1879,20 +1935,22 @@ impl Controller {
         // The fetch task owns the only `provider_tx`; the loop broke because
         // that sender dropped — which also happens when the fetch returns
         // `Err` before sending anything (e.g. missing credentials). Join it so
-        // a fetch failure surfaces as an in-band `ProviderError` instead of an
-        // empty, success-looking result.
-        let error_ts = max_data_ts.unwrap_or(from);
+        // a fetch failure surfaces as a `Gap` over what it did not confirm,
+        // with its error a notice of the provider, instead of an empty,
+        // success-looking result.
         let mut io = ReplayIo {
             cmd_rx: &mut cmd_rx,
             remove_rx: None,
-            live_rx: None,
+            live: false,
             pending: None,
         };
         let Some(conclusion) = self.conclude_fetch(&mut io, fetch_task).await else {
             return;
         };
         if let FetchConclusion::Failed(message) = conclusion {
-            self.emit_provider_error(error_ts, message).await;
+            self.emit_gap_of(Some(unconfirmed(max_data_ts, from, to)))
+                .await;
+            self.note_fetch_error(&message);
         }
 
         self.finish_historical(&mut cmd_rx).await;
@@ -1911,9 +1969,11 @@ impl Controller {
             self.shutdown().await;
             return;
         }
-        let now = wall_clock_ts();
-        self.emit(Unnumbered::control(now, ControlKind::SessionClosing))
-            .await;
+        self.emit(Unnumbered::control(
+            wall_clock_ts(),
+            ControlKind::SessionClosing,
+        ))
+        .await;
         // Wait for the consumer to drain (channel closes on drop). If the
         // consumer already detached, there is nobody left to drain to.
         let tx = match &self.sink {
@@ -1937,47 +1997,34 @@ impl Controller {
     }
 
     /// Forward an in-band `Gap` control covering `[from, to)` for this
-    /// session's instrument, stamped at `source_ts`. Goes through `forward()`
-    /// so it gets a `seq`. The caller chooses `source_ts`: the live backfill
-    /// seam uses the wall clock (the seam is "now"); historical paths pass an
-    /// in-range timestamp so the control stays ordered within the source-time
-    /// stream rather than jumping to wall-clock ahead of older events.
-    async fn emit_gap(&mut self, source_ts: Timestamp, from: Timestamp, to: Timestamp) {
+    /// session's instrument, raised now: its `at` is the wall clock, as a
+    /// data event's `rx_ts` is, and its span alone carries source time.
+    /// Goes through `forward()` like every control, and takes no `seq`.
+    async fn emit_gap(&mut self, from: Timestamp, to: Timestamp) {
+        self.emit_gap_of(Some(GapSpan::new(from, to))).await;
+    }
+
+    /// Forward an in-band `Gap` of `span`, `None` when it is not known,
+    /// raised now as [`Self::emit_gap`] raises one.
+    async fn emit_gap_of(&mut self, span: Option<GapSpan>) {
         self.forward(Unnumbered::control(
-            source_ts,
+            wall_clock_ts(),
             ControlKind::Gap {
-                instrument: self.inner.instrument.clone(),
-                span: GapSpan::new(from, to),
+                subscription: self.subscription(),
+                span,
             },
         ))
         .await;
     }
 
-    /// Forward an in-band `ProviderError` control surfacing a failed provider
-    /// fetch (missing credentials, an auth rejection, a mid-stream transport
-    /// fault). Historical fetches run the provider call detached, so without
-    /// this the failure is invisible to the consumer — the event stream just
-    /// ends with no data, indistinguishable from an empty range. Stamped at an
-    /// in-range `source_ts` so it stays ordered within the source-time stream.
-    /// It is the fetch's error, not the subscription's state, so a live
-    /// session's fan-out does not replay it to a late joiner.
-    async fn emit_provider_error(&mut self, source_ts: Timestamp, message: String) {
-        // Controller-originated, so it never passes `note_provider_arrival`:
-        // record the provider's last error here.
-        self.accounting.record_error(&message);
-        self.forward_with(
-            Unnumbered::control(
-                source_ts,
-                ControlKind::subscription_error(
-                    self.inner.instrument.clone(),
-                    self.inner.kind,
-                    message,
-                ),
-            ),
-            Arrival::Live,
-            Kept::Passing,
-        )
-        .await;
+    /// Record a failed provider fetch (missing credentials, an auth
+    /// rejection, a mid-stream transport fault) as the provider's error on
+    /// its history surface: its last error and a notice. The fetch's `Gap`
+    /// already tells the consumer what it did not confirm; the error itself
+    /// is the provider's, not the subscription's, so it rides no stream.
+    fn note_fetch_error(&self, message: &str) {
+        self.accounting
+            .record_error(Surface::History, wall_clock_ts(), message);
     }
 
     /// Await `work` while taking commands, removals and live arrivals. `None`
@@ -2002,23 +2049,27 @@ impl Controller {
                         return None;
                     }
                 }
-                ev = recv_live(&mut io.live_rx) => {
-                    // A closed live side is `None`; data the intake drops
-                    // is not buffered.
-                    let ev = match ev {
-                        Some(ev) => match self.take_in(ev) {
-                            Some(ev) => Some(ev),
-                            None => continue,
-                        },
-                        None => None,
+                ev = recv_live(&mut self.upstream), if io.live => {
+                    // A closed live side is parked until the backfill
+                    // completes; data the intake drops is not buffered. An
+                    // arrival is not teed here: it has no `seq` until
+                    // `flush_backfill_pending` stamps it at the seam. One the
+                    // ring evicts is reported as a `Gap` there and never
+                    // persisted.
+                    let Some(ev) = ev else {
+                        io.live = false;
+                        continue;
                     };
-                    let evicted = Self::buffer_live_arrival(ev, &mut io.live_rx, &mut io.pending);
+                    let evicted = self.take_in(ev).fold(false, |evicted, ev| {
+                        io.pending.as_mut().is_some_and(|p| p.push(ev)) | evicted
+                    });
                     if evicted
                         && io.pending.as_deref().is_some_and(EventRing::flush_outrun)
                         && let Some(fanout) = self.fanout.as_mut()
                     {
                         fanout.stop_pacing_full();
                     }
+                    self.release_if_ended().await;
                 }
             }
         }
@@ -2171,7 +2222,7 @@ impl Controller {
                     let Some(cache) = self.historical_cache.clone() else {
                         // Covered segments only arise from a cache's gaps()
                         // report; defensively gap it if the cache vanished.
-                        self.emit_gap(f, f, t).await;
+                        self.emit_gap(f, t).await;
                         continue;
                     };
                     let source = cache.as_replay_source(CacheKey {
@@ -2200,9 +2251,7 @@ impl Controller {
                                 error = %e,
                                 "cache replay open failed; emitting gap for covered segment"
                             );
-                            // Stamp the gap at the segment start (in-range) so
-                            // it stays ordered ahead of later segments.
-                            self.emit_gap(f, f, t).await;
+                            self.emit_gap(f, t).await;
                             continue;
                         }
                     };
@@ -2229,7 +2278,7 @@ impl Controller {
                 }
                 Segment::Gap { from: f, to: t } => {
                     if fetch_failed {
-                        self.emit_gap(f, f, t).await;
+                        self.emit_gap(f, t).await;
                         continue;
                     }
                     let request = HistoryRequest {
@@ -2249,64 +2298,47 @@ impl Controller {
                     else {
                         return SegmentOutcome::Closed;
                     };
-                    if fetch_error.is_none() {
-                        // A segment ending at the live edge gets a conservative
-                        // claim: history endpoints lag the live feed, so a
-                        // "successful" fetch may silently lack the last
-                        // seconds. Claim only through the last received event;
-                        // the unmaterialized sliver stays a gap.
-                        let claim_to = if edge == Some(t) {
-                            confirmed_prefix_end(max_data_ts, f, t)
-                        } else {
-                            t
-                        };
-                        if options.write_cache {
-                            let store_key = CacheKey {
-                                instrument: instrument.clone(),
-                                kind,
-                                from: f,
-                                to: claim_to,
-                                adjustment: self.inner.adjustment,
-                            };
-                            if !self.store_batch(io, store_key, batch).await {
-                                return SegmentOutcome::Closed;
-                            }
-                        }
+                    // A fetch that succeeded claims all of `[f, t)`, except a
+                    // segment ending at the live edge: history endpoints lag
+                    // the live feed, so a "successful" fetch may silently lack
+                    // the last seconds, the rest of its last instant included.
+                    // That one, like a failed fetch, claims only up to the
+                    // last instant received; that instant and what follows it
+                    // stay uncovered, for the next request to fetch.
+                    let claim_to = if fetch_error.is_none() && edge != Some(t) {
+                        t
                     } else {
-                        // Honest coverage: claim only the confirmed prefix of
-                        // [f, t); the unfetched remainder is gapped through to
-                        // the live edge when one exists.
-                        let confirmed_to = confirmed_prefix_end(max_data_ts, f, t);
-                        if options.write_cache {
-                            let store_key = CacheKey {
-                                instrument: instrument.clone(),
-                                kind,
-                                from: f,
-                                to: confirmed_to,
-                                adjustment: self.inner.adjustment,
-                            };
-                            if !self.store_batch(io, store_key, batch).await {
-                                return SegmentOutcome::Closed;
-                            }
+                        confirmed_prefix_end(max_data_ts, f, t)
+                    };
+                    if options.write_cache {
+                        let batch = batch
+                            .into_iter()
+                            .filter(|data| data.source_ts() < claim_to)
+                            .collect();
+                        let store_key = CacheKey {
+                            instrument: instrument.clone(),
+                            kind,
+                            from: f,
+                            to: claim_to,
+                            adjustment: self.inner.adjustment,
+                        };
+                        if !self.store_batch(io, store_key, batch).await {
+                            return SegmentOutcome::Closed;
                         }
+                    }
+                    if let Some(message) = fetch_error {
+                        // The rest of the segment is gapped through to the
+                        // live edge when one exists.
                         if !self.pace(io).await {
                             return SegmentOutcome::Closed;
                         }
                         let gap_to = edge.unwrap_or(t);
-                        if confirmed_to < gap_to {
-                            self.emit_gap(confirmed_to, confirmed_to, gap_to).await;
-                        }
-                        // The gap above only records coverage; surface the
-                        // underlying cause so the consumer can tell a failed
-                        // fetch from a legitimately empty range. Stamp it at the
-                        // confirmed prefix boundary (matching the gap) so the
-                        // control stays ordered after the data already emitted.
-                        if let Some(message) = fetch_error {
-                            if !self.pace(io).await {
-                                return SegmentOutcome::Closed;
-                            }
-                            self.emit_provider_error(confirmed_to, message).await;
-                        }
+                        self.emit_gap_of(Some(unconfirmed(max_data_ts, f, gap_to)))
+                            .await;
+                        // The gap above only records coverage; the underlying
+                        // cause is the provider's notice, so its health tells a
+                        // failed fetch from a legitimately empty range.
+                        self.note_fetch_error(&message);
                         if edge.is_some() {
                             break;
                         }
@@ -2435,7 +2467,6 @@ impl Controller {
     async fn run_backfill(
         &mut self,
         window: BackfillWindow,
-        provider_rx: &mut mpsc::Receiver<ProviderEvent>,
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
         remove_rx: &mut mpsc::UnboundedReceiver<SubscriberId>,
     ) -> bool {
@@ -2459,7 +2490,7 @@ impl Controller {
         let mut io = ReplayIo {
             cmd_rx,
             remove_rx: Some(remove_rx),
-            live_rx: Some(provider_rx),
+            live: true,
             pending: Some(&mut pending),
         };
         let permit = match self.backfill_permits.clone() {
@@ -2526,26 +2557,28 @@ impl Controller {
     /// when the fan-out empties (the last referrer left).
     async fn run_live(
         mut self,
-        live: Box<dyn LiveSubscription>,
         backfill: Option<BackfillWindow>,
-        mut provider_rx: mpsc::Receiver<ProviderEvent>,
         mut cmd_rx: mpsc::Receiver<SessionCommand>,
         mut remove_rx: mpsc::UnboundedReceiver<SubscriberId>,
-        mut seed_rx: Option<oneshot::Receiver<Option<ProviderData>>>,
     ) {
-        let live = Arc::new(Mutex::new(Some(live)));
-        self.seed_pending = seed_rx.is_some();
+        self.seed_pending = self.upstream.as_ref().is_some_and(|u| u.seed.is_some());
         // Seed the subscriber count from the pre-seeded first referrer so the
         // diagnostics snapshot reports a true count from the start.
         if let Some(fanout) = self.fanout.as_ref() {
             self.stats.set_subscribers(fanout.subscriber_count());
         }
+        // The subscription's state is the first event on its stream, before
+        // any history a backfill replays.
+        let opened = ControlKind::Stream {
+            subscription: self.subscription(),
+            state: self.stats.subscription_state(),
+        };
+        self.forward(Unnumbered::control(wall_clock_ts(), opened))
+            .await;
         if let Some(window) = backfill
-            && !self
-                .run_backfill(window, &mut provider_rx, &mut cmd_rx, &mut remove_rx)
-                .await
+            && !self.run_backfill(window, &mut cmd_rx, &mut remove_rx).await
         {
-            self.teardown_upstream(&live, provider_rx).await;
+            self.teardown_upstream().await;
             return;
         }
         loop {
@@ -2554,6 +2587,13 @@ impl Controller {
             }
             let owed_room = self.fanout.as_mut().and_then(FanOut::owed_room);
             let owing = owed_room.is_some();
+            // The provider's side, until it ends the subscription.
+            let (provider_rx, seed_rx) = match self.upstream.as_mut() {
+                Some(Upstream { rx, seed, .. }) => (Some(rx), seed.as_mut()),
+                None => (None, None),
+            };
+            let taking = provider_rx.is_some();
+            let seeding = seed_rx.is_some();
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     if !self.handle_command(cmd).await {
@@ -2576,37 +2616,43 @@ impl Controller {
                         None => break,
                     }
                 }
-                ev = provider_rx.recv() => {
+                ev = async move {
+                    match provider_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if taking => {
                     let Some(ev) = ev else {
                         break; // provider task exited
                     };
-                    if let Some(ev) = self.take_in(ev) {
+                    for ev in self.take_in(ev) {
                         self.forward(ev).await;
                     }
+                    self.release_if_ended().await;
                 }
-                res = async {
-                    // `if seed_rx.is_some()` guards this branch, so this only
-                    // ever polls a live receiver; the `None` arm is
-                    // unreachable but must still type-check.
-                    match seed_rx.as_mut() {
+                res = async move {
+                    match seed_rx {
                         Some(rx) => rx.await,
                         None => std::future::pending().await,
                     }
-                }, if seed_rx.is_some() => {
+                }, if seeding => {
                     // Fire once, then disable this branch for the rest of the loop.
-                    seed_rx = None;
+                    if let Some(upstream) = self.upstream.as_mut() {
+                        upstream.seed = None;
+                    }
                     if let Ok(Some(seed)) = res
                         && !self.data_forwarded
                         && self.admits(&seed, DataPath::Seed)
                     {
                         // Stamp in canonical order (typically just after a
                         // connect control, though this unbiased select! does not
-                        // guarantee seed-vs-control order — both keep seq
-                        // monotonic), tee to the tap log, and fan out. `forward`
-                        // sets data_forwarded so nothing else can seed. The seed
+                        // guarantee seed-vs-control order; a control takes no
+                        // seq, so data seq stays monotonic either way), tee to
+                        // the tap log, and fan out. `forward` sets
+                        // data_forwarded so nothing else can seed. The seed
                         // is not a live arrival, so stats and accounting see it
                         // as `Arrival::Seed`.
-                        self.forward_with(Unnumbered::Data(seed), Arrival::Seed, Kept::AsState)
+                        self.forward_with(Unnumbered::Data(seed), Arrival::Seed)
                             .await;
                     }
                     self.settle_seed();
@@ -2615,7 +2661,25 @@ impl Controller {
                 }
             }
         }
-        self.teardown_upstream(&live, provider_rx).await;
+        self.teardown_upstream().await;
+    }
+
+    /// Once the provider's `Ended` is folded, in the backfill or live, let
+    /// the provider go at once. The session leaves its pair's slot, so the
+    /// pair's next opener opens the pair afresh and nothing counts the
+    /// subscription as requested; it releases the subscription there, and
+    /// with it the pair's turn; a seed still in flight belongs to the ended
+    /// lifetime, so nothing of it is stamped, teed or fanned out. The
+    /// session serves its referrers until they leave.
+    async fn release_if_ended(&mut self) {
+        if self.upstream.is_none() || !self.venue_ended() {
+            return;
+        }
+        if let Some(session) = self.session.upgrade() {
+            session.leave_slot_ended();
+        }
+        self.settle_seed();
+        self.release_upstream().await;
     }
 
     /// End the seed's pending window: every subscriber is passed what follows.
@@ -2661,65 +2725,83 @@ impl Controller {
     ///
     /// Nothing to release on the provider's connection state: it is derived at
     /// snapshot time from the substreams still in the live registry, and this
-    /// one leaves the registry when its `AuthoritativeSession` drops.
-    async fn teardown_upstream(
-        &mut self,
-        live: &Arc<Mutex<Option<Box<dyn LiveSubscription>>>>,
-        provider_rx: mpsc::Receiver<ProviderEvent>,
-    ) {
+    /// one leaves the registry when its `AuthoritativeSession` drops, or
+    /// already did at its provider's end of the subscription.
+    async fn teardown_upstream(&mut self) {
         // The pair's stream is over from here, however long the provider
         // takes to release.
         self.stats.mark_ended();
-        // Nothing reads the provider channel from here on: let a provider
-        // blocked sending into it go, so it can hear the close.
-        drop(provider_rx);
-        if let Some(h) = live.lock().await.take() {
-            release_live(h, &self.inner.instrument, self.inner.kind, &self.accounting).await;
-        }
+        self.release_upstream().await;
+    }
+
+    /// Close the upstream provider subscription, once, flush the tap log,
+    /// then let the pair's turn go.
+    async fn release_upstream(&mut self) {
+        let turn = match self.upstream.take() {
+            Some(Upstream {
+                live,
+                rx,
+                seed,
+                turn,
+            }) => {
+                // Nothing reads the provider channel from here on: let a
+                // provider blocked sending into it go, so it can hear the
+                // close.
+                drop((rx, seed));
+                let live = live
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                release_live(
+                    live,
+                    &self.inner.instrument,
+                    self.inner.kind,
+                    &self.accounting,
+                )
+                .await;
+                Some(turn)
+            }
+            None => None,
+        };
         if let Some(log) = &self.tap_log {
             let _ = log.flush().await;
         }
+        drop(turn);
     }
 
-    /// Assign the next source `seq`, advancing the single-writer counter, so
-    /// `seq` is stamped exactly once per event, in this authoritative
-    /// session's canonical delivery order. With [`Self::skip_slots`] the only
-    /// site that moves `next_seq`.
+    /// Build the event, giving data the next source `seq` and advancing the
+    /// single-writer counter, so `seq` is stamped exactly once per data
+    /// event, in this authoritative session's canonical delivery order. A
+    /// control takes no `seq`. With [`Self::skip_slots`] the only site that
+    /// moves `next_seq`.
     fn stamp(&mut self, ev: Unnumbered) -> MarketEvent {
         let seq = Seq(self.next_seq);
-        self.skip_slots(1);
+        if ev.is_data() {
+            self.skip_slots(1);
+        }
         ev.numbered(seq)
     }
 
     /// Advance the source counter by `n` without stamping anything: the slots
-    /// of events that were lost before they could be stamped (a seam-ring
-    /// overflow), so the hole they leave is as real as a resume-buffer one.
+    /// of data lost before it could be stamped (a seam-ring overflow), so the
+    /// hole it leaves is as real as a resume-buffer one.
     fn skip_slots(&mut self, n: u64) {
-        // `Seq(u64::MAX)` is reserved as `Seq::SYNTHETIC` and must never be
-        // handed to a real event, so the source counter stamps only in
-        // `[0, u64::MAX - 1]`. `saturating_add` was wrong here: it caps *at*
-        // `u64::MAX`, i.e. exactly the sentinel. Advance with a checked add that
-        // rejects the reservation boundary; reaching it means 2^64 - 1 events on
-        // one symbol — true counter exhaustion, which we surface as the
-        // unrecoverable invariant breach it is rather than colliding with the
-        // synthetic sentinel.
+        // Reaching the end means 2^64 data events on one subscription: true
+        // counter exhaustion, an unrecoverable invariant breach.
         self.next_seq = self
             .next_seq
             .checked_add(n)
-            .filter(|&next| next != u64::MAX)
-            .expect("per-pair source seq exhausted the Seq::SYNTHETIC reservation");
+            .expect("per-subscription source seq exhausted");
     }
 
     /// Hand a fully-formed event to the sink; on rejection (consumer dropped
     /// its stream) or while detached, buffer into the resume ring. Does **not**
     /// stamp — callers stamp (or not) first. Because the stamp happens before
     /// the ring push, an evicted event is already numbered, so a ring overflow
-    /// is a real `seq` hole reported as `Control::Gap`. While detached there is
+    /// is a real `seq` hole reported as `ControlKind::Gap`. While detached there is
     /// no other producer into the outbound order, so push order == canonical
     /// delivery order. The event's [`Arrival`] chooses what the per-pair
-    /// stats record, and its [`Kept`] whether a live session's fan-out holds
-    /// it as its pair's state for a late joiner.
-    async fn deliver_with(&mut self, ev: MarketEvent, arrival: Arrival, kept: Kept) {
+    /// stats record.
+    async fn deliver_with(&mut self, ev: MarketEvent, arrival: Arrival) {
         // Live authoritative session: fan the stamped event out to every
         // referrer. Each referrer owns its per-client resume buffer, so there is
         // no core-side ring here.
@@ -2730,17 +2812,14 @@ impl Controller {
                 Arrival::Seed => self.stats.record_seed(&ev),
             }
             if let Some(fanout) = self.fanout.as_mut() {
-                match kept {
-                    Kept::AsState => fanout.fanout(&ev),
-                    Kept::Passing => fanout.fanout_passing(&ev),
-                }
+                fanout.fanout(&ev);
             }
             return;
         }
         let ev = match &self.sink {
             Sink::Attached(s) if !s.tx.is_closed() => match s.publish(ev).await {
                 PublishOutcome::Delivered => return,
-                PublishOutcome::Rejected(ev) => ev,
+                PublishOutcome::Rejected(ev) | PublishOutcome::Failed { event: ev, .. } => ev,
             },
             _ => ev,
         };
@@ -2753,12 +2832,12 @@ impl Controller {
         }
     }
 
-    /// Stamp `seq` at the source, then deliver toward the consumer. Used by the
-    /// direct-emit paths (cache replay, gap fetch, `SessionClosing`) that do
-    /// not tee.
+    /// Stamp data's `seq` at the source, then deliver toward the consumer.
+    /// Used by the direct-emit paths (cache replay, gap fetch,
+    /// `SessionClosing`) that do not tee.
     async fn emit(&mut self, ev: Unnumbered) {
         let ev = self.stamp(ev);
-        self.deliver_with(ev, Arrival::Replay, Kept::AsState).await;
+        self.deliver_with(ev, Arrival::Replay).await;
     }
 
     /// Stamp `seq` at the source, tee the (stamped) data event to the tap log
@@ -2768,14 +2847,13 @@ impl Controller {
     /// must not come through here — `stream_segments` emits it directly, so only
     /// the live tail lands in the log (backfill data belongs to the cache).
     async fn forward(&mut self, ev: Unnumbered) {
-        self.forward_with(ev, Arrival::Live, Kept::AsState).await;
+        self.forward_with(ev, Arrival::Live).await;
     }
 
-    /// [`forward`](Self::forward), with the event's [`Arrival`] and
-    /// [`Kept`]. A seed is stamped, teed and delivered exactly like live
-    /// data; only the stats and the provider's live `messages` count leave
-    /// it out.
-    async fn forward_with(&mut self, ev: Unnumbered, arrival: Arrival, kept: Kept) {
+    /// [`forward`](Self::forward), with the event's [`Arrival`]. A seed is
+    /// stamped, teed and delivered exactly like live data; only the stats and
+    /// the provider's live `messages` count leave it out.
+    async fn forward_with(&mut self, ev: Unnumbered, arrival: Arrival) {
         let ev = self.stamp(ev);
         if matches!(
             ev,
@@ -2794,35 +2872,62 @@ impl Controller {
         self.accounting
             .record_forwarded(&ev, self.fanout.is_some() && arrival == Arrival::Live);
         self.tee(&ev).await;
-        self.deliver_with(ev, arrival, kept).await;
+        self.deliver_with(ev, arrival).await;
     }
 
     /// Take one event from the provider's live sink, at receipt: fold it into
-    /// this substream's connection phase and the provider's accounting, and
-    /// turn it into the event the session delivers, [`Unnumbered`] until
-    /// [`stamp`](Self::stamp) numbers it in delivery order: data as it is,
-    /// every other event a control stamped with the wall clock at receipt.
-    /// Runs on every provider arrival — the live loop and the backfill
-    /// buffer alike — so a connect held in the backfill ring is
-    /// visible while the backfill runs, and one the ring evicts is still
-    /// counted.
+    /// this substream's connection phase, the subscription's state and the
+    /// provider's accounting, and turn it into the events the session
+    /// delivers, [`Unnumbered`] until [`stamp`](Self::stamp) numbers them in
+    /// delivery order: the subscription's new state first when the event
+    /// changed it, then data as it is, or the event's own control stamped
+    /// with the wall clock at receipt. Runs on every provider arrival — the
+    /// live loop and the backfill buffer alike — so a state held in the
+    /// backfill ring is the one the subscription had when it arrived.
     ///
     /// Data that is not of this session's `(instrument, kind)` is dropped
-    /// by [`admits`](Self::admits), `None`.
-    fn take_in(&self, ev: ProviderEvent) -> Option<Unnumbered> {
+    /// by [`admits`](Self::admits), and yields nothing.
+    ///
+    /// Here is where a subscription's end is final: once its state is
+    /// `Ended`, nothing more of it is taken in. A provider may end a
+    /// subscription after any connect and still send it data or a gap; that
+    /// is dropped, so nothing is stamped, teed or fanned out after the
+    /// `Ended`. The provider's own health still folds it.
+    fn take_in(&self, ev: ProviderEvent) -> impl Iterator<Item = Unnumbered> + use<> {
         if let ProviderEvent::Data(data) = &ev
             && !self.admits(data, DataPath::Live)
         {
-            return None;
+            return None.into_iter().chain(None);
         }
         let at = wall_clock_ts();
         self.note_provider_arrival(&ev, at);
-        Some(legacy_event(
-            &self.inner.instrument,
-            self.inner.kind,
-            ev,
-            at,
-        ))
+        if self.venue_ended() {
+            return None.into_iter().chain(None);
+        }
+        let subscription = self.subscription();
+        let state = self.stats.fold_state(&ev, at).map(|state| {
+            Unnumbered::control(
+                at,
+                ControlKind::Stream {
+                    subscription: subscription.clone(),
+                    state,
+                },
+            )
+        });
+        state.into_iter().chain(admitted(subscription, ev, at))
+    }
+
+    /// Whether the subscription's state is `Ended`: over for good.
+    fn venue_ended(&self) -> bool {
+        self.stats.subscription_state() == SubscriptionState::Ended
+    }
+
+    /// The subscription this session serves.
+    fn subscription(&self) -> SubscriptionRef {
+        SubscriptionRef {
+            instrument: self.inner.instrument.clone(),
+            kind: self.inner.kind,
+        }
     }
 
     /// Whether `data`, which reached the session by `path`, is of this
@@ -2858,33 +2963,11 @@ impl Controller {
         self.accounting.record_provider_control(ev, change, at);
     }
 
-    /// Backfill seam: a live arrival during the backfill is buffered in arrival
-    /// order for the post-backfill flush. It is **not** teed here: `seq` is
-    /// assigned at the seam (delivery order, after all backfill segments), and
-    /// the tap log must record that seam `seq` verbatim — so teeing happens in
-    /// `flush_backfill_pending` once the event is stamped, not at receipt, when
-    /// it has no `seq`. An arrival the ring evicts is reported as a `Gap` at the
-    /// seam and is correctly never persisted. A closed live side is parked
-    /// (`live_rx = None`); it is surfaced after the backfill completes.
-    ///
-    /// Returns whether the arrival evicted an event.
-    fn buffer_live_arrival(
-        ev: Option<Unnumbered>,
-        live_rx: &mut Option<&mut mpsc::Receiver<ProviderEvent>>,
-        pending: &mut Option<&mut EventRing<Unnumbered>>,
-    ) -> bool {
-        if let Some(ev) = ev {
-            pending.as_mut().is_some_and(|p| p.push(ev))
-        } else {
-            *live_rx = None;
-            false
-        }
-    }
-
     /// Tee a data event to the tap log when this session is configured for
-    /// live capture. Append before forwarding so a consumer that observes the
-    /// event can rely on it having been enqueued for persistence; `append` is
-    /// a non-blocking enqueue, so this never stalls the live stream.
+    /// live capture and still holds its upstream (and so the pair's turn).
+    /// Append before forwarding so a consumer that observes the event can
+    /// rely on it having been enqueued for persistence; `append` is a
+    /// non-blocking enqueue, so this never stalls the live stream.
     async fn tee(&self, ev: &MarketEvent) {
         if !matches!(
             ev,
@@ -2892,7 +2975,14 @@ impl Controller {
         ) {
             return;
         }
-        if !matches!(self.inner.scope, Scope::Live(_)) {
+        // A session that has let its upstream go has given up the pair's
+        // turn: the pair's next session may be teeing into the same shard.
+        // What it still delivers (the seam's buffered arrivals, when the
+        // provider ended the subscription during a backfill) stays out of the
+        // log, so one lifetime never lands after the next one's. It cannot be
+        // teed earlier: its `seq` is stamped only at the seam, after the
+        // history still in flight.
+        if !matches!(self.inner.scope, Scope::Live(_)) || self.upstream.is_none() {
             return;
         }
         let Some(log) = &self.tap_log else { return };
@@ -2921,6 +3011,10 @@ impl Controller {
                 seeded,
                 ack,
             }) => {
+                // The joiner is refused unanswered, so it opens the pair afresh.
+                if self.venue_ended() {
+                    return true;
+                }
                 // A join cancelled while this command was queued has dropped its
                 // receiver; one cancelled after it is answered drops the answer.
                 // Neither may stay a referrer.
@@ -2963,9 +3057,11 @@ impl Controller {
     }
 
     async fn shutdown(&mut self) {
-        let now = wall_clock_ts();
-        self.emit(Unnumbered::control(now, ControlKind::SessionClosing))
-            .await;
+        self.emit(Unnumbered::control(
+            wall_clock_ts(),
+            ControlKind::SessionClosing,
+        ))
+        .await;
         if let Some(log) = &self.tap_log {
             let _ = log.flush().await;
         }
@@ -3070,9 +3166,10 @@ struct ReplayIo<'a> {
     cmd_rx: &'a mut mpsc::Receiver<SessionCommand>,
     /// Subscriber-removal signal. When the last referrer goes, the backfill ends.
     remove_rx: Option<&'a mut mpsc::UnboundedReceiver<SubscriberId>>,
-    /// Live arrivals during the backfill, buffered in `pending` so they splice
-    /// in after the backfill output.
-    live_rx: Option<&'a mut mpsc::Receiver<ProviderEvent>>,
+    /// Whether live arrivals are taken during the backfill, buffered in
+    /// `pending` so they splice in after the backfill output: until the
+    /// provider's channel closes, which the live loop then surfaces.
+    live: bool,
     pending: Option<&'a mut EventRing<Unnumbered>>,
 }
 
@@ -3096,11 +3193,11 @@ fn log_store_failure(
     }
 }
 
-/// Receive from an optional live receiver; pend forever when absent (or
-/// after the live side reported closure).
-async fn recv_live(rx: &mut Option<&mut mpsc::Receiver<ProviderEvent>>) -> Option<ProviderEvent> {
-    match rx {
-        Some(rx) => rx.recv().await,
+/// Receive from the provider's side; pend forever when there is none (a
+/// historical session, or a subscription its provider ended).
+async fn recv_live(upstream: &mut Option<Upstream>) -> Option<ProviderEvent> {
+    match upstream {
+        Some(upstream) => upstream.rx.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -3126,10 +3223,28 @@ async fn recv_removal(rx: &mut Option<&mut mpsc::UnboundedReceiver<SubscriberId>
     }
 }
 
-/// Largest data-event `source_ts` in `batch` + 1, clamped to `[f, t)`; `f`
-/// when no data events arrived. The confirmed contiguous prefix of a fetch.
+/// Largest data-event `source_ts` of a fetch, clamped to `[f, t]`; `f` when
+/// no data events arrived. The end of what a fetch that may have stopped
+/// short confirmed: one that failed, or one at the live edge, whose history
+/// endpoint may lag the live feed. Several events can share an instant and
+/// the fetch may have stopped between them, so its last instant received is
+/// not confirmed.
 fn confirmed_prefix_end(max_data_ts: Option<Timestamp>, f: Timestamp, t: Timestamp) -> Timestamp {
-    max_data_ts.map_or(f, |m| Timestamp(m.0.saturating_add(1).clamp(f.0, t.0)))
+    max_data_ts.map_or(f, |m| m.clamp(f, t))
+}
+
+/// What a failed fetch of `[f, to)` did not confirm: from the end of its
+/// confirmed prefix ([`confirmed_prefix_end`], its last instant received
+/// included) to `to`. When that prefix reached `to`, the last instant before
+/// it: a failed fetch always leaves something unconfirmed.
+fn unconfirmed(max_data_ts: Option<Timestamp>, f: Timestamp, to: Timestamp) -> GapSpan {
+    let confirmed = confirmed_prefix_end(max_data_ts, f, to);
+    let from = if confirmed < to {
+        confirmed
+    } else {
+        Timestamp(to.0.saturating_sub(1)).max(f)
+    };
+    GapSpan::new(from, to)
 }
 
 /// Partition `[from, to)` into ordered, disjoint segments. `gaps` are the
@@ -3168,8 +3283,9 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// Pushing beyond capacity evicts the oldest event and extends `dropped` to
 /// cover the evicted event's `source_ts` (an evicted [`ControlKind::Gap`]
 /// contributes its embedded span instead, so eviction never erases loss
-/// accounting); the span is surfaced as one in-band [`ControlKind::Gap`] when
-/// a consumer (re)attaches.
+/// accounting, and one of unknown span leaves the whole span unknown); the
+/// loss is surfaced as one in-band [`ControlKind::Gap`] when a consumer
+/// (re)attaches.
 ///
 /// On the resume path events are stamped at push (`emit` → `deliver` → push),
 /// so eviction is both a reported gap **and** a real `seq` hole. `note_drop`
@@ -3179,38 +3295,45 @@ fn tile(from: Timestamp, to: Timestamp, gaps: &[datamancer_core::GapSpan]) -> Ve
 /// [`Unnumbered`] events, numbered only at the seam flush, so it records no
 /// `dropped_first_seq`.
 ///
-/// The pending ring ([`EventRing::seam`]) evicts data and `Gap`s only. The
-/// provider's other controls (connect, subscription state, errors) stay, outside
-/// `capacity`, so an overflow cannot take the session's subscription state from
-/// its subscribers; past [`SEAM_CONTROL_CAP`] of them, the oldest goes, never
-/// a pair's held state: its `MarketDataState`, or its subscription state (a
-/// `SubscriptionChanged` or a subscription error). A pair's newer state of
-/// either kind replaces its older one of that kind, so the ring holds at most
-/// one of each per pair and its consumer still learns it.
+/// The pending ring ([`EventRing::seam`]) holds each state where it arrived,
+/// so its data is delivered under the state it arrived under, never after a
+/// later one. States with nothing held between them fold into the last
+/// unless the last is `Ended`; a held `Gap` or data after a state keeps that
+/// state. So between two held data events or `Gap`s it holds at most one
+/// state, or an `Ended` and the one state after it; states are outside
+/// `capacity`. An overflow evicts the oldest event that is not a state; a
+/// state ahead of it is owed ([`OwedStates`]), not lost, and goes out ahead
+/// of everything still held, all of which came after it.
 struct EventRing<E> {
     capacity: usize,
     buf: std::collections::VecDeque<E>,
-    /// Keep provider controls out of the eviction of data (the pending ring).
-    keep_controls: bool,
-    /// Kept provider controls in `buf`.
-    controls: usize,
-    dropped: Option<GapSpan>,
-    /// `seq` of the first event this ring evicted (the hole start), set once on
-    /// the first eviction. `None` until an eviction occurs. Read only on the
-    /// resume path, whose events are stamped at push.
+    /// Keep states out of the eviction of data (the pending ring).
+    keep_states: bool,
+    /// States held in `buf`.
+    states: usize,
+    /// States evicted ahead of data, or with no data held after them (the
+    /// pending ring), boxed so a ring that owes none stays small.
+    owed: Box<OwedStates>,
+    /// The pending loss, once an eviction lost data or a `Gap`.
+    dropped: Option<Loss>,
+    /// `seq` of the first data event this ring evicted (the hole start), set
+    /// once on the first such eviction. Read only on the resume path, whose
+    /// events are stamped at push.
     dropped_first_seq: Option<Seq>,
-    /// How many evicted events `dropped` covers: data and `Gap`s, no other
-    /// control. Read on the seam path, whose events are stamped at the flush:
-    /// the evicted ones consumed no `seq` at push, so the flush skips their
-    /// slots.
+    /// How many evicted data events `dropped` covers. Read on the seam path,
+    /// whose data is stamped at the flush: the evicted data consumed no
+    /// `seq` at push, so the flush skips its slots.
     lost: usize,
-    /// Evicted events `lost` has counted since the seam flush began; `None`
-    /// before it does.
+    /// Evicted events `dropped` covers, data and `Gap`s, since the seam
+    /// flush began; `None` before it does.
     lost_in_flush: Option<usize>,
 }
 
-/// Provider controls a pending ring keeps past its capacity.
-pub(crate) const SEAM_CONTROL_CAP: usize = 64;
+/// A loss an [`EventRing`] owes its consumer: one `Gap`.
+struct Loss {
+    /// The span lost, `None` once any of the loss was of unknown span.
+    span: Option<GapSpan>,
+}
 
 /// What an [`EventRing`] reads of an event it holds: numbered on the resume
 /// path ([`MarketEvent`]), not yet numbered on the seam path ([`Unnumbered`]).
@@ -3219,32 +3342,20 @@ trait Buffered {
     fn control(&self) -> Option<&ControlKind>;
     /// A data event's `source_ts`; `None` for a control.
     fn data_source_ts(&self) -> Option<Timestamp>;
-    /// The event's `seq`, if it was numbered.
+    /// A data event's `seq`, if it was numbered; `None` for a control.
     fn numbered_seq(&self) -> Option<Seq>;
+    /// The event's control, if it is one, taken out of it.
+    fn into_control(self) -> Option<Control>;
+    /// The event that carries `control`.
+    fn from_control(control: Control) -> Self;
 
-    /// The state this event holds for the pair it names: a `MarketDataState`
-    /// its data state, a `SubscriptionChanged` or a subscription error its
-    /// subscription state; `None` for any other event.
-    fn held_state(&self) -> Option<(HeldState, (&Instrument, EventKind))> {
-        let kind = self.control()?;
-        let held = match kind {
-            ControlKind::MarketDataState { .. } => HeldState::Data,
-            ControlKind::SubscriptionChanged { .. } | ControlKind::ProviderError { .. } => {
-                HeldState::Subscription
-            }
-            _ => return None,
-        };
-        Some((held, kind.pair()?))
+    /// The state this event holds, if it is a [`ControlKind::Stream`].
+    fn held_state(&self) -> Option<SubscriptionState> {
+        match self.control()? {
+            ControlKind::Stream { state, .. } => Some(*state),
+            _ => None,
+        }
     }
-}
-
-/// Which of a pair's states a kept control holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeldState {
-    /// The state of the pair's data.
-    Data,
-    /// The state of the pair's subscription.
-    Subscription,
 }
 
 impl Buffered for MarketEvent {
@@ -3264,14 +3375,19 @@ impl Buffered for MarketEvent {
         }
     }
 
-    /// Every variant the ring can hold is `seq`-stamped, so `seq()` is
-    /// `Some`; the `.expect` documents that a future metadata-only control
-    /// with `seq() == None` would be a deliberate re-plan point.
     fn numbered_seq(&self) -> Option<Seq> {
-        Some(
-            self.seq()
-                .expect("buffered data/control events are seq-stamped"),
-        )
+        self.seq()
+    }
+
+    fn into_control(self) -> Option<Control> {
+        match self {
+            MarketEvent::Control(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn from_control(control: Control) -> Self {
+        MarketEvent::Control(control)
     }
 }
 
@@ -3293,6 +3409,17 @@ impl Buffered for Unnumbered {
     fn numbered_seq(&self) -> Option<Seq> {
         None
     }
+
+    fn into_control(self) -> Option<Control> {
+        match self {
+            Unnumbered::Control { at, kind } => Some(Control { at, kind }),
+            Unnumbered::Data(_) => None,
+        }
+    }
+
+    fn from_control(Control { at, kind }: Control) -> Self {
+        Unnumbered::Control { at, kind }
+    }
 }
 
 impl<E: Buffered> EventRing<E> {
@@ -3300,8 +3427,9 @@ impl<E: Buffered> EventRing<E> {
         Self {
             capacity: capacity.max(1),
             buf: std::collections::VecDeque::new(),
-            keep_controls: false,
-            controls: 0,
+            keep_states: false,
+            states: 0,
+            owed: Box::default(),
             dropped: None,
             dropped_first_seq: None,
             lost: 0,
@@ -3309,60 +3437,82 @@ impl<E: Buffered> EventRing<E> {
         }
     }
 
-    /// A backfill's pending ring: like [`Self::new`], but it keeps the
-    /// provider's controls.
+    /// A backfill's pending ring: like [`Self::new`], but it keeps states
+    /// out of the eviction of data.
     fn seam(capacity: usize) -> Self {
         Self {
-            keep_controls: true,
+            keep_states: true,
             ..Self::new(capacity)
         }
     }
 
-    /// Whether this ring keeps `ev` out of the eviction of data.
-    fn keeps(&self, ev: &E) -> bool {
-        self.keep_controls
-            && ev
-                .control()
-                .is_some_and(|kind| !matches!(kind, ControlKind::Gap { .. }))
-    }
-
-    /// Buffer `ev`, evicting the oldest data event or `Gap` when full. Returns
-    /// whether it did. A kept control replaces the pair's older state of its
-    /// kind, if it holds one, and otherwise evicts only the oldest kept control
-    /// holding no state, past [`SEAM_CONTROL_CAP`]; neither counts.
+    /// Buffer `ev`, evicting the oldest event that is not a state when full.
+    /// Returns whether it did. A pending ring holds a state where it arrives
+    /// (see [`Self::hold_state`]) and owes the states it evicts ahead of the
+    /// evicted event; neither counts.
     fn push(&mut self, ev: E) -> bool {
-        if self.keeps(&ev) {
-            if let Some(held) = ev.held_state()
-                && let Some(at) = self.buf.iter().position(|e| e.held_state() == Some(held))
-            {
-                self.buf.remove(at);
-                self.controls -= 1;
-            }
-            self.buf.push_back(ev);
-            self.controls += 1;
-            if self.controls > SEAM_CONTROL_CAP
-                && let Some(at) = self
-                    .buf
-                    .iter()
-                    .position(|e| self.keeps(e) && e.held_state().is_none())
-                && let Some(old) = self.buf.remove(at)
-            {
-                self.controls -= 1;
-                self.note_drop(&old);
-            }
+        if self.keep_states && ev.held_state().is_some() {
+            self.hold_state(ev);
             return false;
         }
-        let evicted = (self.buf.len() - self.controls == self.capacity)
-            .then(|| {
-                let at = self.buf.iter().position(|e| !self.keeps(e))?;
-                self.buf.remove(at)
-            })
-            .flatten();
+        let full = self.buf.len() - self.states == self.capacity;
+        let evicted = if full { self.evict() } else { None };
         if let Some(evicted) = &evicted {
             self.note_drop(evicted);
         }
         self.buf.push_back(ev);
         evicted.is_some()
+    }
+
+    /// Hold `ev`, a state, after what the ring holds before it. When the last
+    /// event the ring holds is a state, `ev` folds into it, unless that state
+    /// is `Ended`: then `ev` is appended after it. A held `Gap` or data after
+    /// a state keeps that state, and `ev` is appended after them, so a state
+    /// never goes out ahead of a `Gap` that arrived before it. With nothing
+    /// held, `ev` is owed, and folds into an owed state the same way
+    /// ([`OwedStates::owe`]): with no data between them, nothing was
+    /// delivered under the older state, so an `Ended` replaces it as any
+    /// other state does, and only a state after an `Ended` keeps both.
+    fn hold_state(&mut self, ev: E) {
+        let last = self
+            .buf
+            .iter()
+            .rposition(|e| e.data_source_ts().is_some() || e.control().is_some());
+        match last {
+            None => {
+                if let Some(control) = ev.into_control() {
+                    self.owed.owe(control);
+                }
+                return;
+            }
+            Some(at)
+                if self.buf[at]
+                    .held_state()
+                    .is_some_and(|held| held != SubscriptionState::Ended) =>
+            {
+                self.buf[at] = ev;
+                return;
+            }
+            Some(_) => {}
+        }
+        self.buf.push_back(ev);
+        self.states += 1;
+    }
+
+    /// Evict the oldest event that is not a state, owing the states ahead of
+    /// it.
+    fn evict(&mut self) -> Option<E> {
+        while let Some(ev) = self.buf.pop_front() {
+            if self.keep_states && ev.held_state().is_some() {
+                self.states -= 1;
+                if let Some(control) = ev.into_control() {
+                    self.owed.owe(control);
+                }
+            } else {
+                return Some(ev);
+            }
+        }
+        None
     }
 
     /// Evicted events the dropped span covers.
@@ -3381,70 +3531,90 @@ impl<E: Buffered> EventRing<E> {
         self.lost_in_flush.is_some_and(|lost| lost >= self.capacity)
     }
 
-    /// Take the loss so far: the span and how many events it covers.
-    fn take_loss(&mut self) -> Option<(GapSpan, usize)> {
-        let span = self.dropped.take()?;
+    /// Take the loss so far: its span, `None` when not known, and how many
+    /// data events it covers.
+    fn take_loss(&mut self) -> Option<(Option<GapSpan>, usize)> {
+        let Loss { span } = self.dropped.take()?;
         Some((span, std::mem::take(&mut self.lost)))
     }
 
+    /// The next event: an owed `Ended`, then an owed state, then the oldest
+    /// held. The caller takes the loss first ([`Self::take_loss`]).
     fn pop(&mut self) -> Option<E> {
+        if let Some(owed) = self.owed.take() {
+            return Some(E::from_control(owed));
+        }
         let ev = self.buf.pop_front()?;
-        if self.keeps(&ev) {
-            self.controls -= 1;
+        if self.keep_states && ev.held_state().is_some() {
+            self.states -= 1;
         }
         Some(ev)
     }
 
-    /// No event and no loss left to report.
+    /// No event, no owed state and no loss left to report.
     fn is_drained(&self) -> bool {
-        self.buf.is_empty() && self.dropped.is_none()
+        self.buf.is_empty() && self.owed.is_empty() && self.dropped.is_none()
     }
 
-    /// Extend the dropped span over an evicted event. Data events count via
-    /// their `source_ts`; an evicted `Control::Gap` contributes its embedded
-    /// span (it carries real loss accounting — eviction must not erase it).
-    /// Other controls are skipped: their wall-clock `source_ts` would skew
-    /// the market-data span.
+    /// Extend the pending loss over an evicted event. Data events count via
+    /// their `source_ts`; an evicted `ControlKind::Gap` contributes its embedded
+    /// span (it carries real loss accounting — eviction must not erase it),
+    /// and one of unknown span makes the whole pending span unknown. Other
+    /// controls are skipped: their wall-clock `source_ts` would skew the
+    /// market-data span.
     fn note_drop(&mut self, ev: &E) {
-        // Capture the hole start on the first eviction of a numbered event
-        // (any variant — controls occupy `seq` slots too). FIFO eviction
-        // makes this the lowest `seq`.
+        // Capture the hole start on the first eviction of numbered data (a
+        // control takes no `seq`). FIFO eviction makes this the lowest `seq`.
         if self.dropped_first_seq.is_none() {
             self.dropped_first_seq = ev.numbered_seq();
         }
-        let (from, to) = if let Some(ControlKind::Gap { span, .. }) = ev.control() {
-            (span.from_source_ts, span.to_source_ts)
+        let span = if let Some(ControlKind::Gap { span, .. }) = ev.control() {
+            span.clone()
         } else {
             let Some(ts) = ev.data_source_ts() else {
                 return;
             };
-            (ts, Timestamp(ts.0.saturating_add(1)))
+            self.lost += 1;
+            Some(GapSpan::new(ts, Timestamp(ts.0.saturating_add(1))))
         };
-        self.lost += 1;
         if let Some(lost) = &mut self.lost_in_flush {
             *lost += 1;
         }
-        match &mut self.dropped {
-            Some(span) => {
-                span.from_source_ts = span.from_source_ts.min(from);
-                span.to_source_ts = span.to_source_ts.max(to);
+        let span = match self.dropped.take() {
+            None => span,
+            Some(Loss { span: mut held }) => {
+                widen(&mut held, span);
+                held
             }
-            None => {
-                self.dropped = Some(GapSpan::new(from, to));
-            }
-        }
+        };
+        self.dropped = Some(Loss { span });
     }
 
     #[cfg(test)]
-    fn into_parts(self) -> (Option<GapSpan>, Option<Seq>, std::collections::VecDeque<E>) {
-        (self.dropped, self.dropped_first_seq, self.buf)
+    #[allow(
+        clippy::option_option,
+        reason = "the outer `Option` is whether a loss is pending, the inner whether its span is known"
+    )]
+    fn into_parts(
+        self,
+    ) -> (
+        Option<Option<GapSpan>>,
+        Option<Seq>,
+        std::collections::VecDeque<E>,
+    ) {
+        (
+            self.dropped.map(|loss| loss.span),
+            self.dropped_first_seq,
+            self.buf,
+        )
     }
 }
 
-/// Provider-local message for an in-band `ProviderError` control. The control
-/// already carries the provider id separately, so `Error::Provider`'s
-/// `provider {id}: …` Display prefix would duplicate it — strip it down to the
-/// inner message. Other error variants keep their full Display.
+/// Provider-local message for a failed fetch, as the provider's notice and
+/// history surface record it. Both belong to the provider already, so
+/// `Error::Provider`'s `provider {id}: …` Display prefix would duplicate it —
+/// strip it down to the inner message. Other error variants keep their full
+/// Display.
 fn provider_error_message(e: &Error) -> String {
     match e {
         Error::Provider { message, .. } | Error::ProviderRefused { message, .. } => message.clone(),
@@ -3455,32 +3625,28 @@ fn provider_error_message(e: &Error) -> String {
 }
 
 /// An event the session has taken in but not yet numbered: a provider's data,
-/// or a control, which takes a `seq` slot too. It is held as one along every
-/// path to the delivery order (the live loop, a backfill's pending ring, a
-/// history fetch, a cache replay, the seed) until [`Controller::stamp`] gives
-/// it its pair's next `seq`, through [`Self::numbered`], the only place the
-/// session builds a [`MarketEvent`] that carries one.
+/// or a control, which takes no `seq`. It is held as one along every path to
+/// the delivery order (the live loop, a backfill's pending ring, a history
+/// fetch, a cache replay, the seed) until [`Controller::stamp`] gives data its
+/// subscription's next `seq`, through [`Self::numbered`], the only place the
+/// session builds a [`MarketEvent`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Unnumbered {
     /// A trade, quote or bar.
     Data(ProviderData),
-    /// A control, with its times.
-    Control {
-        source_ts: Timestamp,
-        rx_ts: Timestamp,
-        kind: ControlKind,
-    },
+    /// A control, with the time it was raised.
+    Control { at: Timestamp, kind: ControlKind },
 }
 
 impl Unnumbered {
-    /// A control the session raises at `at`, its `source_ts` and `rx_ts`
-    /// alike.
+    /// A control the session raises at `at`.
     fn control(at: Timestamp, kind: ControlKind) -> Self {
-        Self::Control {
-            source_ts: at,
-            rx_ts: at,
-            kind,
-        }
+        Self::Control { at, kind }
+    }
+
+    /// Whether this is data, which takes a `seq`.
+    fn is_data(&self) -> bool {
+        matches!(self, Self::Data(_))
     }
 
     /// An event a cache replays, without the `seq` it was stored with: the
@@ -3516,15 +3682,15 @@ impl Unnumbered {
                 volume: b.volume,
             })),
             MarketEvent::Control(c) => Self::Control {
-                source_ts: c.source_ts,
-                rx_ts: c.rx_ts,
+                at: c.at,
                 kind: c.kind,
             },
             _ => return None,
         })
     }
 
-    /// The event numbered `seq` in its pair's order.
+    /// The event, numbered `seq` in its subscription's order if it is data.
+    /// A control takes no `seq` and leaves it unused.
     pub(crate) fn numbered(self, seq: Seq) -> MarketEvent {
         match self {
             Self::Data(ProviderData::Trade(t)) => MarketEvent::Trade(Trade {
@@ -3557,16 +3723,7 @@ impl Unnumbered {
                 close: b.close,
                 volume: b.volume,
             }),
-            Self::Control {
-                source_ts,
-                rx_ts,
-                kind,
-            } => MarketEvent::Control(Control {
-                source_ts,
-                rx_ts,
-                seq,
-                kind,
-            }),
+            Self::Control { at, kind } => MarketEvent::Control(Control { at, kind }),
         }
     }
 }
@@ -3581,53 +3738,29 @@ fn cache_records(batch: Vec<ProviderData>) -> Vec<MarketEvent> {
         .collect()
 }
 
-/// The event the session delivers for a provider's event on the live sink of
-/// the `(instrument, kind)` subscription, received at `at`, not yet numbered:
-/// data as it is, anything else as one of today's [`ControlKind`]s, stamped
-/// `at`. The sink carries that one subscription, so the subscription
-/// and the provider are the session's. A provider's [`ProviderEvent::Error`]
-/// becomes a fan-out error with an id minted here, one per subscription it
-/// reaches.
-///
-/// A bridge while consumers read today's controls: it goes when the controls
-/// name a subscription's state themselves.
-fn legacy_event(
-    instrument: &Instrument,
-    kind: EventKind,
-    ev: ProviderEvent,
-    at: Timestamp,
-) -> Unnumbered {
-    let provider = || instrument.provider().clone();
-    let control = match ev {
-        ProviderEvent::Data(data) => return Unnumbered::Data(data),
-        ProviderEvent::Connected => ControlKind::ProviderConnected {
-            provider: provider(),
-        },
-        ProviderEvent::Disconnected { reason, cause } => ControlKind::ProviderDisconnected {
-            provider: provider(),
-            reason,
-            cause,
-        },
-        ProviderEvent::Subscription { active } => ControlKind::SubscriptionChanged {
-            instrument: instrument.clone(),
-            kind,
-            active,
-        },
-        ProviderEvent::SubscribeFailed { message } => {
-            ControlKind::subscription_error(instrument.clone(), kind, message)
-        }
-        ProviderEvent::DataState { state } => ControlKind::MarketDataState {
-            instrument: instrument.clone(),
-            kind,
-            state,
-        },
-        ProviderEvent::Gap { span } => ControlKind::Gap {
-            instrument: instrument.clone(),
-            span,
-        },
-        ProviderEvent::Error { message } => ControlKind::fanout_error(provider(), message),
-    };
-    Unnumbered::control(at, control)
+/// What the session delivers of a provider's event on the live sink of
+/// `subscription`, received at `at`, beside the state it folds into: data as
+/// it is, and a provider's gap as the subscription's `Gap`, stamped `at`. A
+/// provider's error is a notice of its health, folded at receipt
+/// ([`Controller::note_provider_arrival`]), and every other event is the
+/// subscription's state alone.
+fn admitted(subscription: SubscriptionRef, ev: ProviderEvent, at: Timestamp) -> Option<Unnumbered> {
+    match ev {
+        ProviderEvent::Data(data) => Some(Unnumbered::Data(data)),
+        ProviderEvent::Gap { span } => Some(Unnumbered::control(
+            at,
+            ControlKind::Gap {
+                subscription,
+                span: Some(span),
+            },
+        )),
+        ProviderEvent::Connected
+        | ProviderEvent::Disconnected { .. }
+        | ProviderEvent::Subscription { .. }
+        | ProviderEvent::SubscribeFailed { .. }
+        | ProviderEvent::DataState { .. }
+        | ProviderEvent::Error { .. } => None,
+    }
 }
 
 /// Check that a backfill in `scope` has something to fetch.
@@ -3713,7 +3846,10 @@ impl OpenFailed {
     /// The error the creator is told, naming the session's pair.
     fn into_error(self, instrument: &Instrument, kind: EventKind) -> Error {
         match self {
-            Self::Provider(failure) => failure.into_error(instrument, kind),
+            Self::Provider(failure) => failure.into_error(&SubscriptionRef {
+                instrument: instrument.clone(),
+                kind,
+            }),
             Self::Window(error) => error,
         }
     }
@@ -3855,7 +3991,20 @@ fn check_persistence(
     Ok(())
 }
 
-fn wall_clock_ts() -> Timestamp {
+/// Widen `span` over `more`. A loss of unknown span makes the whole span
+/// unknown.
+pub(crate) fn widen(span: &mut Option<GapSpan>, more: Option<GapSpan>) {
+    *span = match (span.take(), more) {
+        (Some(mut span), Some(more)) => {
+            span.from_source_ts = span.from_source_ts.min(more.from_source_ts);
+            span.to_source_ts = span.to_source_ts.max(more.to_source_ts);
+            Some(span)
+        }
+        _ => None,
+    };
+}
+
+pub(crate) fn wall_clock_ts() -> Timestamp {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
         #[allow(
@@ -3956,6 +4105,38 @@ mod tile_tests {
 }
 
 #[cfg(test)]
+mod prefix_tests {
+    use super::{confirmed_prefix_end, unconfirmed};
+    use datamancer_core::{GapSpan, Timestamp};
+
+    const F: Timestamp = Timestamp(0);
+    const T: Timestamp = Timestamp(1000);
+
+    #[test]
+    fn a_fetch_that_may_stop_short_leaves_its_last_instant_unconfirmed() {
+        assert_eq!(
+            confirmed_prefix_end(Some(Timestamp(200)), F, T),
+            Timestamp(200)
+        );
+        assert_eq!(confirmed_prefix_end(None, F, T), F);
+        assert_eq!(
+            unconfirmed(Some(Timestamp(200)), F, T),
+            GapSpan::new(Timestamp(200), T)
+        );
+        assert_eq!(unconfirmed(None, F, T), GapSpan::new(F, T));
+    }
+
+    #[test]
+    fn a_failed_fetch_past_its_end_still_leaves_the_last_instant() {
+        assert_eq!(confirmed_prefix_end(Some(Timestamp(5000)), F, T), T);
+        assert_eq!(
+            unconfirmed(Some(Timestamp(5000)), F, T),
+            GapSpan::new(Timestamp(999), T)
+        );
+    }
+}
+
+#[cfg(test)]
 mod event_ring_tests {
     use super::EventRing;
     use datamancer_core::{
@@ -3979,9 +4160,7 @@ mod event_ring_tests {
 
     fn control(ts: i64) -> MarketEvent {
         MarketEvent::Control(Control {
-            source_ts: Timestamp(ts),
-            rx_ts: Timestamp(ts),
-            seq: Seq(0),
+            at: Timestamp(ts),
             kind: ControlKind::SessionClosing,
         })
     }
@@ -3989,12 +4168,13 @@ mod event_ring_tests {
     fn gap_control(ts: i64, from: i64, to: i64) -> MarketEvent {
         use datamancer_core::GapSpan;
         MarketEvent::Control(Control {
-            source_ts: Timestamp(ts),
-            rx_ts: Timestamp(ts),
-            seq: Seq(0),
+            at: Timestamp(ts),
             kind: ControlKind::Gap {
-                instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
-                span: GapSpan::new(Timestamp(from), Timestamp(to)),
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                span: Some(GapSpan::new(Timestamp(from), Timestamp(to))),
             },
         })
     }
@@ -4004,7 +4184,7 @@ mod event_ring_tests {
             .iter()
             .map(|e| match e {
                 MarketEvent::Trade(t) => t.source_ts.0,
-                MarketEvent::Control(c) => c.source_ts.0,
+                MarketEvent::Control(c) => c.at.0,
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
@@ -4030,7 +4210,7 @@ mod event_ring_tests {
         assert_eq!(ring.lost(), 2, "every evicted print is counted");
         let (dropped, _first, events) = ring.into_parts();
         // 100 and 200 evicted; half-open span keeps 200 inside.
-        let span = dropped.expect("overflow must record a span");
+        let span = dropped.flatten().expect("overflow must record a span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![300, 400]);
@@ -4044,7 +4224,7 @@ mod event_ring_tests {
             ring.push(trade(ts));
         }
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100); // min of evicted {300, 100, 200}
         assert_eq!(span.to_source_ts.0, 301); // max of evicted + 1
         assert_eq!(tss(&events), vec![50]);
@@ -4057,7 +4237,7 @@ mod event_ring_tests {
         ring.push(trade(100)); // evicts the control
         ring.push(trade(200)); // evicts trade 100
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 101);
         assert_eq!(tss(&events), vec![200]);
@@ -4065,14 +4245,16 @@ mod event_ring_tests {
 
     #[test]
     fn evicted_gap_control_preserves_its_span() {
-        // A buffered Control::Gap carries real loss accounting (e.g. it was
+        // A buffered ControlKind::Gap carries real loss accounting (e.g. it was
         // re-buffered after a failed flush). Evicting it must not erase that
         // record: its embedded span survives as the ring's dropped span.
         let mut ring = EventRing::new(1);
         ring.push(gap_control(999, 100, 201));
         ring.push(trade(500)); // evicts the gap control
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("evicted gap control must preserve its span");
+        let span = dropped
+            .flatten()
+            .expect("evicted gap control must preserve its span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![500]);
@@ -4085,15 +4267,55 @@ mod event_ring_tests {
         ring.push(trade(300)); // evicts the gap control
         ring.push(trade(400)); // evicts trade 300
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         // Union of the gap control's [100, 201) and evicted trade's [300, 301).
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 301);
         assert_eq!(tss(&events), vec![400]);
     }
 
+    fn unknown_gap_control(ts: i64) -> MarketEvent {
+        MarketEvent::Control(Control {
+            at: Timestamp(ts),
+            kind: ControlKind::Gap {
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                span: None,
+            },
+        })
+    }
+
+    /// An evicted `Gap` whose span is not known is still a loss: the ring
+    /// owes a `Gap` for it, of unknown span.
     #[test]
-    fn a_seam_ring_evicts_data_and_keeps_provider_controls() {
+    fn an_evicted_gap_of_unknown_span_is_owed() {
+        let mut ring = EventRing::seam(1);
+        ring.push(unknown_gap_control(2));
+        ring.push(trade(300)); // evicts the gap
+        let (dropped, _first, events) = ring.into_parts();
+        assert_eq!(dropped, Some(None), "the loss is owed, its span unknown");
+        assert_eq!(tss(&events), vec![300]);
+    }
+
+    /// A loss of unknown span makes the ring's whole pending loss unknown,
+    /// whichever came first.
+    #[test]
+    fn a_loss_of_unknown_span_leaves_the_pending_span_unknown() {
+        let mut ring = EventRing::seam(1);
+        ring.push(trade(100));
+        ring.push(unknown_gap_control(2)); // evicts print 100
+        ring.push(trade(300)); // evicts the gap
+        ring.push(trade(400)); // evicts print 300
+        let (dropped, _first, _events) = ring.into_parts();
+        assert_eq!(dropped, Some(None));
+    }
+
+    /// A seam ring evicts what it holds oldest first, the provider's controls
+    /// as well as data; an evicted control is no loss.
+    #[test]
+    fn a_seam_ring_evicts_provider_controls_with_its_data() {
         let mut ring = EventRing::seam(2);
         ring.push(control(1));
         for ts in [100, 200, 300] {
@@ -4102,68 +4324,261 @@ mod event_ring_tests {
         ring.push(gap_control(2, 400, 401));
         assert_eq!(ring.lost(), 2, "prints 100 and 200 went");
         let (dropped, _first, events) = ring.into_parts();
-        let span = dropped.expect("span");
+        let span = dropped.flatten().expect("span");
         assert_eq!((span.from_source_ts.0, span.to_source_ts.0), (100, 201));
-        assert_eq!(tss(&events), vec![1, 300, 2]);
+        assert_eq!(tss(&events), vec![300, 2]);
     }
 
+    /// A seam ring keeps the subscription's state through an overflow of
+    /// other controls: an overflow evicts no state, and owes one ahead of
+    /// what it evicts.
     #[test]
-    fn a_seam_ring_keeps_the_newest_provider_controls_past_its_cap() {
-        use super::SEAM_CONTROL_CAP;
+    fn a_seam_ring_keeps_the_subscription_state_through_an_overflow() {
+        use datamancer_core::SubscriptionState;
         let mut ring = EventRing::seam(1);
-        let cap = i64::try_from(SEAM_CONTROL_CAP).expect("small");
-        for ts in 0..=cap {
-            assert!(!ring.push(control(ts)), "a control evicts no data");
+        ring.push(state(7, SubscriptionState::Pending));
+        for ts in 1..=100 {
+            ring.push(control(ts));
         }
-        ring.push(trade(1000));
         assert_eq!(ring.lost(), 0, "an evicted control is no loss");
-        let (dropped, _first, events) = ring.into_parts();
-        assert!(dropped.is_none());
-        let mut expected: Vec<i64> = (1..=cap).collect();
-        expected.push(1000);
-        assert_eq!(tss(&events), expected, "the oldest control went");
+        assert_eq!(popped(ring), vec![7, 100]);
     }
 
-    /// A seam ring keeps the session's subscription state through an overflow
-    /// of other provider controls: the subscription's acknowledgement stays
-    /// for its subscribers however many venue errors follow it.
-    #[test]
-    fn a_seam_ring_keeps_the_subscription_state_past_its_cap() {
-        use super::SEAM_CONTROL_CAP;
-        use datamancer_core::EventKind;
-        let instrument = Instrument::from_static(ProviderId::from_static("t"), "X");
-        let mut ring = EventRing::seam(1);
-        ring.push(MarketEvent::Control(Control {
-            source_ts: Timestamp(0),
-            rx_ts: Timestamp(0),
-            seq: Seq(0),
-            kind: ControlKind::SubscriptionChanged {
-                instrument,
-                kind: EventKind::Trade,
-                active: true,
+    fn state(ts: i64, state: datamancer_core::SubscriptionState) -> MarketEvent {
+        MarketEvent::Control(Control {
+            at: Timestamp(ts),
+            kind: ControlKind::Stream {
+                subscription: datamancer_core::SubscriptionRef {
+                    instrument: Instrument::from_static(ProviderId::from_static("t"), "X"),
+                    kind: datamancer_core::EventKind::Trade,
+                },
+                state,
             },
-        }));
-        let cap = i64::try_from(SEAM_CONTROL_CAP).expect("small");
-        for ts in 1..=cap {
-            ring.push(MarketEvent::Control(Control {
-                source_ts: Timestamp(ts),
-                rx_ts: Timestamp(ts),
-                seq: Seq(0),
-                kind: ControlKind::fanout_error(ProviderId::from_static("t"), "venue"),
-            }));
+        })
+    }
+
+    fn popped(mut ring: EventRing<MarketEvent>) -> Vec<i64> {
+        let mut out = Vec::new();
+        while let Some(ev) = ring.pop() {
+            out.push(match ev {
+                MarketEvent::Trade(t) => t.source_ts.0,
+                MarketEvent::Control(c) => c.at.0,
+                other => panic!("unexpected {other:?}"),
+            });
         }
-        let (_dropped, _first, events) = ring.into_parts();
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                MarketEvent::Control(Control {
-                    kind: ControlKind::SubscriptionChanged { active: true, .. },
-                    ..
-                })
-            )),
-            "the subscription's acknowledgement was evicted: {} events kept",
-            events.len()
+        out
+    }
+
+    fn up(data: datamancer_core::MarketDataState) -> datamancer_core::SubscriptionState {
+        datamancer_core::SubscriptionState::Up { data }
+    }
+
+    fn down() -> datamancer_core::SubscriptionState {
+        datamancer_core::SubscriptionState::Down {
+            cause: datamancer_core::DownCause::Provider(datamancer_core::DisconnectCause::Error),
+        }
+    }
+
+    /// A provider `Gap` held after a state is told before a later `Ended`:
+    /// the end does not fold into the state ahead of the `Gap`, which keeps
+    /// that state.
+    #[test]
+    fn a_held_gap_is_told_before_a_later_end() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Unknown)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        ring.push(gap_control(3, 400, 401));
+        ring.push(state(4, SubscriptionState::Ended));
+        assert_eq!(
+            popped(ring),
+            vec![1, 100, 2, 3, 4],
+            "the Down, then its Gap, then the Ended"
         );
+    }
+
+    /// Data held at the seam is delivered under the state it arrived under:
+    /// a later state comes after it.
+    #[test]
+    fn a_seam_ring_delivers_data_under_the_state_it_arrived_under() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Unknown)));
+        ring.push(trade(100));
+        ring.push(state(2, up(MarketDataState::Delayed)));
+        assert_eq!(popped(ring), vec![1, 100, 2]);
+    }
+
+    /// A `Down` after held data comes after it, never ahead.
+    #[test]
+    fn a_state_after_seam_data_comes_after_it() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, up(MarketDataState::Realtime)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        assert_eq!(popped(ring), vec![1, 100, 2]);
+    }
+
+    /// States with no data between them fold into the last, wherever they
+    /// stand, so the ring holds at most one state between two data events.
+    #[test]
+    fn seam_states_with_no_data_between_fold_into_the_last() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut ring = EventRing::seam(4);
+        ring.push(state(1, down()));
+        ring.push(state(2, SubscriptionState::Pending));
+        ring.push(trade(100));
+        ring.push(state(3, down()));
+        ring.push(state(4, up(MarketDataState::Unknown)));
+        assert_eq!(popped(ring), vec![2, 100, 4]);
+    }
+
+    /// A state the ring evicts ahead of evicted data is owed, not lost: it
+    /// goes out ahead of every event still held, all of which came after it.
+    #[test]
+    fn an_evicted_seam_state_is_owed_not_lost() {
+        use datamancer_core::MarketDataState;
+        let mut ring = EventRing::seam(1);
+        ring.push(state(1, up(MarketDataState::Realtime)));
+        ring.push(trade(100));
+        ring.push(state(2, down()));
+        ring.push(trade(200));
+        assert_eq!(ring.lost(), 1, "print 100 went");
+        assert_eq!(popped(ring), vec![1, 2, 200]);
+    }
+
+    /// A state that arrives mid-flush, when the ring has given out its data
+    /// but still holds a state, folds into that state: it is never sent
+    /// ahead of the older one.
+    #[test]
+    fn a_state_arriving_mid_flush_folds_into_the_held_one() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, down()));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![2]);
+    }
+
+    /// A print after a state that arrived mid-flush goes out after that
+    /// state, never after the older one it replaced.
+    #[test]
+    fn a_print_after_a_mid_flush_state_goes_out_under_it() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, down()));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        ring.push(trade(300));
+        assert_eq!(popped(ring), vec![2, 300]);
+    }
+
+    /// A held `Ended` is never folded away mid-flush: a later state follows
+    /// it.
+    #[test]
+    fn a_held_end_mid_flush_is_followed_not_replaced() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, SubscriptionState::Ended));
+        assert_eq!(popped_one(&mut ring), Some(100));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![1, 2]);
+    }
+
+    fn popped_one(ring: &mut EventRing<MarketEvent>) -> Option<i64> {
+        ring.pop().map(|ev| match ev {
+            MarketEvent::Trade(t) => t.source_ts.0,
+            MarketEvent::Control(c) => c.at.0,
+            other => panic!("unexpected {other:?}"),
+        })
+    }
+
+    /// An `Ended` with no data since the state before it folds that state
+    /// away, held or owed alike: nothing was delivered under it.
+    #[test]
+    fn an_end_folds_the_state_before_it_held_or_owed() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        let mut held = EventRing::seam(4);
+        held.push(trade(100));
+        held.push(state(1, up(MarketDataState::Realtime)));
+        held.push(state(2, SubscriptionState::Ended));
+        assert_eq!(popped(held), vec![100, 2]);
+
+        let mut owed = EventRing::seam(4);
+        owed.push(state(1, up(MarketDataState::Realtime)));
+        owed.push(state(2, SubscriptionState::Ended));
+        assert_eq!(popped(owed), vec![2]);
+    }
+
+    /// Data `seq` never decreases through a seam ring, however states,
+    /// provider controls, `Gap`s and data interleave with its overflows and a
+    /// flush that pops as data arrives: the ring keeps data in arrival order,
+    /// and the states and loss it owes go ahead of it, taking no `seq`.
+    ///
+    /// The trades are pushed already numbered, in arrival order, so the test
+    /// pins that the ring keeps arrival order; production pushes them
+    /// unnumbered and stamps each at the flush.
+    #[test]
+    fn data_seq_never_falls_through_a_seam_ring() {
+        use datamancer_core::{MarketDataState, SubscriptionState};
+        for seed in 0..32_u64 {
+            let mut random = seed;
+            let mut next = || {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                random >> 33
+            };
+            let mut ring = EventRing::seam(3);
+            let mut got = Vec::new();
+            let mut seq = 0;
+            for at in 0..300 {
+                match next() % 9 {
+                    0 => ring.push(state(at, up(MarketDataState::Delayed))),
+                    1 => ring.push(state(at, SubscriptionState::Pending)),
+                    2 => ring.push(state(at, down())),
+                    3 => ring.push(gap_control(at, at, at + 1)),
+                    4 => ring.push(control(at)),
+                    5 => {
+                        for _ in 0..next() % 3 {
+                            got.extend(ring.pop());
+                        }
+                        false
+                    }
+                    _ => {
+                        seq += 1;
+                        ring.push(stamped_trade(at, seq))
+                    }
+                };
+            }
+            got.extend(std::iter::from_fn(|| ring.pop()));
+            let seqs: Vec<u64> = got
+                .iter()
+                .filter_map(MarketEvent::seq)
+                .map(|s| s.0)
+                .collect();
+            assert!(
+                seqs.windows(2).all(|w| w[0] < w[1]),
+                "seed {seed}: {seqs:?}"
+            );
+        }
+    }
+
+    /// A seam ring never folds an `Ended` into a later state: the data comes
+    /// first, then the end, then the later state.
+    #[test]
+    fn a_seam_ring_never_replaces_an_end() {
+        use datamancer_core::SubscriptionState;
+        let mut ring = EventRing::seam(4);
+        ring.push(trade(100));
+        ring.push(state(1, SubscriptionState::Ended));
+        ring.push(state(2, SubscriptionState::Pending));
+        assert_eq!(popped(ring), vec![100, 1, 2]);
     }
 
     #[test]
@@ -4186,7 +4601,7 @@ mod event_ring_tests {
         }
         let (dropped, first, events) = ring.into_parts();
         assert_eq!(first, Some(Seq(0)), "hole starts at the first-evicted seq");
-        let span = dropped.expect("overflow must record a span");
+        let span = dropped.flatten().expect("overflow must record a span");
         assert_eq!(span.from_source_ts.0, 100);
         assert_eq!(span.to_source_ts.0, 201);
         assert_eq!(tss(&events), vec![300, 400]);
@@ -4233,9 +4648,7 @@ mod sink_tests {
         // Delivered while the receiver is live; the same event arrives.
         match sink.publish(trade(100)).await {
             PublishOutcome::Delivered => {}
-            rejected @ PublishOutcome::Rejected(_) => {
-                panic!("expected Delivered, got {rejected:?}")
-            }
+            other => panic!("expected Delivered, got {other:?}"),
         }
         match rx.recv().await {
             Some(MarketEvent::Trade(t)) => assert_eq!(t.source_ts.0, 100),
@@ -4401,7 +4814,12 @@ mod open_failed_tests {
         );
         assert_eq!(
             failed.into_error(&instrument, kind).to_string(),
-            refusal().into_error(&instrument, kind).to_string()
+            refusal()
+                .into_error(&SubscriptionRef {
+                    instrument: instrument.clone(),
+                    kind
+                })
+                .to_string()
         );
 
         let failed = OpenFailed::Provider(start_error().into());

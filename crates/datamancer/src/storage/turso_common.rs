@@ -102,6 +102,15 @@ pub(crate) async fn execute_retry(
     }
 }
 
+/// The file's `PRAGMA user_version`.
+pub(crate) async fn read_user_version(conn: &::turso::Connection) -> Result<i64> {
+    query_rows(conn, "PRAGMA user_version", (), |row| row.get::<i64>(0))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Storage("PRAGMA user_version returned no row".to_string()))
+}
+
 /// Schema-version preflight via `PRAGMA user_version` (the idiomatic `SQLite`
 /// mechanism; supersedes the prior backends' meta-table markers). Runs
 /// **before any DDL** so a file belonging to another store (or another schema
@@ -114,11 +123,7 @@ pub(crate) async fn preflight_user_version(
     expected: i64,
     store: &str,
 ) -> Result<bool> {
-    let version = query_rows(conn, "PRAGMA user_version", (), |row| row.get::<i64>(0))
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Storage("PRAGMA user_version returned no row".to_string()))?;
+    let version = read_user_version(conn).await?;
     if version == expected {
         return Ok(false);
     }

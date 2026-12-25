@@ -6,9 +6,9 @@
 //! at a low cadence. Periodic publish with `history_size(1)` so a late joiner
 //! immediately reads the current snapshot.
 //!
-//! Provider connectivity and last-error surface here (via
-//! [`ProviderSnapshot`](datamancer_core::ProviderSnapshot)) because the
-//! connection-scoped controls are suppressed on the data plane.
+//! Provider connectivity, last error and recent errors (notices) surface here
+//! (via [`ProviderSnapshot`](datamancer_core::ProviderSnapshot)): a
+//! provider's errors are no control, so the data plane never carries them.
 //!
 //! The reconciliation pass splits sizing between a bounded live-state snapshot
 //! and a heavier cache catalog; this phase serializes the whole
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn provider_connectivity_survives_diagnostics_codec() {
-        // The data plane suppresses connection controls; remote consumers learn
+        // A provider's errors are no control; remote consumers learn
         // connectivity + last-error here instead.
         let snapshot = sample_snapshot(1);
         let back = decode_snapshot(&encode_snapshot(&snapshot).unwrap()).unwrap();

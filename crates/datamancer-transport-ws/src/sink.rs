@@ -5,14 +5,17 @@
 //! for room, so a replay runs at the speed the remote consumer reads. A
 //! channel still full after that (a remote consumer that stopped reading)
 //! yields `PublishOutcome::Rejected`, handing the event back — the pump
-//! then stops and the connection is torn down. A consumer that keeps reading
+//! then stops and the connection is torn down. A channel whose writer is gone
+//! yields `PublishOutcome::Failed` at once, and the pump stops the same way.
+//! A consumer that keeps reading
 //! but falls behind stays connected, and its loss arrives upstream as a `Gap`.
 //! Nothing is silently dropped.
 
 use async_trait::async_trait;
-use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult};
+use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult, SinkFailure};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::SendTimeoutError;
 
 use crate::wire::to_wire;
 
@@ -38,20 +41,32 @@ impl WsDataSink {
 impl EventSink for WsDataSink {
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome {
         let Some(frame) = to_wire(&ev) else {
-            // `to_wire` returns `None` for intentionally-suppressed
-            // connection-scoped controls (legitimately "delivered") and for
-            // unknown future non-`Control` data variants (must be surfaced).
-            if matches!(ev, MarketEvent::Control(_)) {
-                return PublishOutcome::Delivered;
-            }
-            return PublishOutcome::Rejected(ev);
+            // Every control has a frame, so `None` is a data variant newer
+            // than this transport build: surfaced, never acked.
+            return failed(
+                ev,
+                SinkFailure::Unsupported {
+                    detail: "event variant newer than this transport build".into(),
+                },
+            );
         };
-        let Ok(json) = serde_json::to_string(&frame) else {
-            return PublishOutcome::Rejected(ev);
+        let json = match serde_json::to_string(&frame) {
+            Ok(json) => json,
+            Err(e) => {
+                return failed(
+                    ev,
+                    SinkFailure::Unsupported {
+                        detail: e.to_string(),
+                    },
+                );
+            }
         };
         match self.tx.send_timeout(json, PUBLISH_WAIT).await {
             Ok(()) => PublishOutcome::Delivered,
-            Err(_) => PublishOutcome::Rejected(ev),
+            // Still full after the wait: a consumer that stopped reading.
+            Err(SendTimeoutError::Timeout(_)) => PublishOutcome::Rejected(ev),
+            // The writer task is gone: the socket will never take it.
+            Err(SendTimeoutError::Closed(_)) => failed(ev, SinkFailure::Closed),
         }
     }
 
@@ -62,12 +77,17 @@ impl EventSink for WsDataSink {
     }
 }
 
+/// `event` handed back as failed, for `cause`.
+fn failed(event: MarketEvent, cause: SinkFailure) -> PublishOutcome {
+    PublishOutcome::Failed { event, cause }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WsDataSink;
     use datamancer_core::{
-        Control, ControlKind, EventSink, Instrument, MarketEvent, Price, ProviderId,
-        PublishOutcome, Quantity, Seq, Timestamp, Trade,
+        EventSink, Instrument, MarketEvent, Price, ProviderId, PublishOutcome, Quantity, Seq,
+        SinkFailure, Timestamp, Trade,
     };
     use std::time::Duration;
 
@@ -129,23 +149,21 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(30));
     }
 
-    #[tokio::test]
-    async fn connection_scoped_control_is_suppressed_but_delivered() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4);
+    /// A channel whose writer is gone fails the publish at once: the socket
+    /// will never take the event.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_channel_fails_and_hands_event_back() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(1);
+        drop(rx);
         let sink = WsDataSink::new(tx);
-        let ev = MarketEvent::Control(Control {
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(2),
-            seq: Seq(3),
-            kind: ControlKind::ProviderConnected {
-                provider: ProviderId::from_static("alpaca"),
-            },
-        });
-        // Suppressed frames are acked as Delivered but put nothing on the wire.
-        assert!(matches!(sink.publish(ev).await, PublishOutcome::Delivered));
-        assert!(
-            rx.try_recv().is_err(),
-            "no frame emitted for suppressed control"
-        );
+        let started = tokio::time::Instant::now();
+        match sink.publish(trade()).await {
+            PublishOutcome::Failed {
+                event: MarketEvent::Trade(t),
+                cause: SinkFailure::Closed,
+            } => assert_eq!(t.price, Price(42)),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait for room");
     }
 }
