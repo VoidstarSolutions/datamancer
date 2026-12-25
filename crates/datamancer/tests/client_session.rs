@@ -4110,7 +4110,8 @@ async fn a_close_queued_behind_the_fetch_slot_is_answered() {
 /// The seam ring keeps the subscription's state when its prints overflow it:
 /// the stream still carries the session's `Stream` state, a joiner after the
 /// backfill is sent it once its own subscribe has opened `Pending` (a
-/// subscription's first event on a stream is its state), and the state costs no print its place.
+/// subscription's first event on a stream is its state), and the state costs
+/// no print its place.
 #[tokio::test]
 async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
     let (provider, ctrl) = FakeProvider::new("fake", true);
