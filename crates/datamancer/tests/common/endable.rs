@@ -2,7 +2,7 @@
 //! for its AAPL trades.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use datamancer::{
@@ -23,6 +23,10 @@ pub struct EndableProvider {
     pub closes: Arc<AtomicUsize>,
     /// When set, the subscription's close waits for this before it finishes.
     pub gate: Option<Arc<Notify>>,
+    /// When set, each live subscribe waits for this before it is answered.
+    pub subscribe_gate: Option<Arc<Notify>>,
+    /// While true, a live start fails.
+    pub fail_start: Arc<AtomicBool>,
 }
 
 impl EndableProvider {
@@ -33,6 +37,8 @@ impl EndableProvider {
             releases: Arc::default(),
             closes: Arc::default(),
             gate: None,
+            subscribe_gate: None,
+            fail_start: Arc::default(),
         }
     }
 }
@@ -41,6 +47,7 @@ pub struct EndableHandle {
     releases: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
     gate: Option<Arc<Notify>>,
+    subscribe_gate: Option<Arc<Notify>>,
 }
 
 #[async_trait]
@@ -55,11 +62,17 @@ impl Provider for EndableProvider {
         &self,
         sink: mpsc::Sender<ProviderEvent>,
     ) -> Result<Box<dyn LiveHandle>, StartError> {
+        if self.fail_start.load(Ordering::SeqCst) {
+            return Err(StartError::Provider {
+                message: "the fake does not start".to_string(),
+            });
+        }
         *self.sink.lock().await = Some(sink);
         Ok(Box::new(EndableHandle {
             releases: self.releases.clone(),
             closes: self.closes.clone(),
             gate: self.gate.clone(),
+            subscribe_gate: self.subscribe_gate.clone(),
         }))
     }
     async fn fetch_history(
@@ -78,6 +91,9 @@ impl LiveHandle for EndableHandle {
         _instrument: Instrument,
         _kind: EventKind,
     ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        if let Some(gate) = &self.subscribe_gate {
+            gate.notified().await;
+        }
         Ok(self)
     }
 }
@@ -98,10 +114,19 @@ pub fn aapl() -> Instrument {
     Instrument::new(ProviderId::from_static("fake"), "AAPL").unwrap()
 }
 
+pub fn msft() -> Instrument {
+    Instrument::new(ProviderId::from_static("fake"), "MSFT").unwrap()
+}
+
 /// An AAPL print at `ts`.
 pub fn trade(ts: i64) -> ProviderEvent {
+    trade_of(aapl(), ts)
+}
+
+/// A print of `instrument` at `ts`.
+pub fn trade_of(instrument: Instrument, ts: i64) -> ProviderEvent {
     ProviderEvent::Data(ProviderData::Trade(ProviderTrade {
-        instrument: aapl(),
+        instrument,
         source_ts: Timestamp(ts),
         rx_ts: Timestamp(ts),
         price: Price::from_f64_round(1.0),

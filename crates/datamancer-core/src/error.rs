@@ -34,9 +34,19 @@ pub enum Error {
     #[error("session closed")]
     SessionClosed,
 
-    /// The session already holds as many queued commands as it can; the
-    /// command was not queued. Retry once an earlier one has been answered.
-    #[error("session has too many commands queued")]
+    /// The session has no room for the command, which is not run. Either:
+    ///
+    /// - **Too many commands wait.** The session's command queue is full, or
+    ///   the command names a pair being opened and as many commands as the
+    ///   session can hold already wait behind its opens.
+    /// - **Too many opens are in flight.** The command is a subscribe, and
+    ///   the session is already opening as many pairs as it can.
+    ///
+    /// The same command can be retried: shortly after, when the command queue
+    /// was full; once a command waiting behind an open has been answered,
+    /// when too many waited there; once an open of the session has finished,
+    /// when too many were in flight.
+    #[error("session has too many commands queued or opens in flight")]
     SessionBusy,
 
     /// A client session already holds this subscription and asked for it as

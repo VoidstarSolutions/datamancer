@@ -32,8 +32,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ use datamancer_core::{
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::{JoinError, JoinSet};
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -1115,7 +1116,9 @@ enum Lifetime {
     /// lifetime begun after an end it is owed. Owed: its latest state, then
     /// its `Gap`, then its `Ended`. One that lost nothing and ended goes as
     /// its end alone, and behind an `Ended` still owed it folds into it: one
-    /// `Ended`, the newer, goes for both ([`Owed::owe_end`]).
+    /// `Ended`, the newer, goes for both ([`Owed::owe_end`]). Once the
+    /// `Ended` it is owed behind is sent, it is a [`Lifetime::Queued`]: its
+    /// end would follow that one with nothing between.
     Untold(Owing),
     /// Owed again to a retaken stream ([`SentTo::owed_again`]), the dropped
     /// stream having been sent anything of it: its `Gap { span: None }`,
@@ -1123,10 +1126,13 @@ enum Lifetime {
     /// `Ended`. With no state of it sent, only a repeated `Gap` after it had
     /// ended, there is no state to tell: `Gap`, then `Ended`.
     Rejoined(Owing),
-    /// Its first state was queued by the client ([`Owed::queue`]): the
-    /// client ends the subscription itself (on unsubscribe, say), the stream
-    /// was told none of that lifetime and is owed no end before it, so the
-    /// lifetime's state goes just ahead of that `Ended`.
+    /// Its first state was queued by the client ([`Owed::queue`]), with
+    /// nothing owed before it: the `Pending` of a subscribe it accepted, or
+    /// the state of a lifetime it ends itself (on unsubscribe, say) that the
+    /// stream was told none of. So is an untold lifetime once the `Ended` it
+    /// was owed behind is sent ([`Owed::next`]): nothing is owed before it
+    /// any more. The lifetime's state goes ahead of its `Ended`, never
+    /// folded into it.
     Queued(Owing),
 }
 
@@ -1267,9 +1273,9 @@ impl Owed {
         forgotten + u64::from(last.replace_end(Some(end)))
     }
 
-    /// Queue `control`, a state the client tells ahead of its lifetime's
-    /// end, or that end. Returns how many states it folded that the
-    /// consumer was never sent.
+    /// Queue `control`, a state the client tells of a lifetime itself, its
+    /// opening `Pending` or one ahead of its end, or that end. Returns how
+    /// many states it folded that the consumer was never sent.
     fn queue(&mut self, control: Control) -> u64 {
         if is_end(&control) {
             self.owe_end(control)
@@ -1334,13 +1340,18 @@ impl Iterator for Owed {
 
     /// Take the next owed event, in flush order. The lifetime is told once
     /// anything of it is (a rejoined one once its state is), and gone once
-    /// its end is.
+    /// its end is. An untold lifetime behind that end is then owed as a
+    /// [`Lifetime::Queued`]: its state goes ahead of its own end, which
+    /// would else follow the end just taken.
     fn next(&mut self) -> Option<MarketEvent> {
         let first = self.lifetimes.front_mut()?;
         let owing = first.owing_mut();
         let Some(next) = owing.pending.take_next() else {
             let end = owing.end.take()?;
             self.lifetimes.pop_front();
+            if let Some(behind @ Lifetime::Untold(_)) = self.lifetimes.front_mut() {
+                *behind = Lifetime::Queued(std::mem::take(behind.owing_mut()));
+            }
             return Some(MarketEvent::Control(end.control));
         };
         let (ev, state_sent) = match next {
@@ -2195,18 +2206,7 @@ enum SubMsg {
 
 /// Commands to the [`ClientController`] task.
 enum ClientCommand {
-    Subscribe {
-        instrument: Instrument,
-        kind: EventKind,
-        scope: LiveScope,
-        options: PersistenceOptions,
-        reply: oneshot::Sender<Result<Subscribed>>,
-    },
-    Unsubscribe {
-        instrument: Instrument,
-        kind: EventKind,
-        reply: oneshot::Sender<Result<()>>,
-    },
+    Pair((Instrument, EventKind), PairCommand),
     Take(oneshot::Sender<Result<mpsc::Receiver<MarketEvent>>>),
     Subscriptions(oneshot::Sender<Vec<(Instrument, EventKind)>>),
     Close(oneshot::Sender<()>),
@@ -2233,6 +2233,14 @@ type SubStream = std::pin::Pin<Box<dyn futures::Stream<Item = SubMsg> + Send>>;
 
 /// The multiplex task. Owns the subscription set, the interleave, the
 /// per-client resume buffer, and what each subscription is owed.
+///
+/// A subscribe is checked here and opened by a task of its own
+/// ([`Self::begin_subscribe`]), so an open that waits, on the pair's previous
+/// session's teardown or on the provider, holds up no other pair. A command
+/// for the pair being opened waits its turn behind the open
+/// ([`Opening::queued`]). While its open is in flight a pair is in `opening`;
+/// once it has opened, its [`Held`] is in `entries`. An ended subscription
+/// being opened afresh is in both.
 struct ClientController {
     dm: Datamancer,
     cmd_rx: mpsc::Receiver<ClientCommand>,
@@ -2243,6 +2251,14 @@ struct ClientController {
     /// Per pair opened afresh while the substream of an ended lifetime is
     /// still routed, what waits behind it ([`Parked`]).
     parked: HashMap<(Instrument, EventKind), Parked>,
+    /// The pairs whose open is in flight, each with one task in `opens`: at
+    /// most [`default_buffer`] whose callers still wait.
+    opening: HashMap<(Instrument, EventKind), Opening>,
+    /// The opens in flight. Dropped with the controller, it aborts them, so
+    /// no open outlives its client.
+    opens: JoinSet<OpenReport>,
+    /// The [`Opening::order`] of the next open.
+    open_order: u64,
     sink: ClientSink,
     /// Events owed to the sink ahead of the substreams. The run loop delivers
     /// them as the sink has room.
@@ -2265,8 +2281,7 @@ struct ClientController {
 ///
 /// Folding keeps what is queued bounded by the subscriptions, not by how
 /// often they are opened and ended: every `Ended` is owed, folded so, and so
-/// is the state queued ahead of it when the stream was told none of that
-/// lifetime and is owed no end before it.
+/// is the state queued ahead of it when the stream is owed no end before it.
 #[derive(Default)]
 struct Backlog {
     queue: VecDeque<Backlogged>,
@@ -2349,16 +2364,112 @@ impl Backlog {
 /// the substream routed once it ends: the next lifetime's, the last being the
 /// substream of the pair's entry. The substream routed is the first one's. A
 /// subscription here is let go once its substream ends: its `Ended` is then
-/// its last message.
+/// its last message. A pair whose open is in flight is not here for it: its
+/// new lifetime has no substream until the open finishes ([`Opening`]).
 #[derive(Default)]
 struct Parked {
     lifetimes: VecDeque<(Held, SubStream)>,
 }
 
+/// An open in flight: a subscribe the client accepted and has not answered.
+struct Opening {
+    /// The scope and persistence the subscribe asked for.
+    asked: (LiveScope, PersistenceOptions),
+    /// Whether the stream has been told the new lifetime's `Pending`. Not
+    /// while the substream of an ended lifetime of the pair is still routed:
+    /// that lifetime's rest and its `Ended` come first.
+    told: bool,
+    /// Its place among the client's opens, in the order they were started.
+    order: u64,
+    /// Whether the subscribe's caller still waits for the answer. Once it
+    /// has gone the open comes to no subscription, whatever it reports.
+    caller: Waited,
+    /// The commands for the pair that wait for the open, in the order they
+    /// came. Dropped when the client shuts down, they answer that the
+    /// session is closed.
+    queued: VecDeque<PairCommand>,
+}
+
+/// A command for one pair ([`ClientCommand::Pair`]), which waits while an
+/// open of the pair is in flight.
+enum PairCommand {
+    Subscribe {
+        scope: LiveScope,
+        options: PersistenceOptions,
+        reply: oneshot::Sender<Result<Subscribed>>,
+        caller: Waited,
+    },
+    Unsubscribe {
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+impl PairCommand {
+    /// Whether this is a subscribe whose caller has gone. An unsubscribe
+    /// stands, awaited or not.
+    fn is_abandoned(&self) -> bool {
+        matches!(self, Self::Subscribe { reply, .. } if reply.is_closed())
+    }
+
+    /// Answer the command with `refusal`; it is not run.
+    fn refuse(self, refusal: Error) {
+        match self {
+            Self::Subscribe { reply, .. } => {
+                let _ = reply.send(Err(refusal));
+            }
+            Self::Unsubscribe { reply } => {
+                let _ = reply.send(Err(refusal));
+            }
+        }
+    }
+}
+
+/// How an open ended.
+enum OpenOutcome {
+    Done(Result<Attached>),
+    /// The subscribe's caller went away first, so the open was dropped
+    /// unfinished.
+    Abandoned,
+}
+
+/// What the task of an open hands back to its controller.
+struct OpenReport {
+    key: (Instrument, EventKind),
+    reply: oneshot::Sender<Result<Subscribed>>,
+    outcome: OpenOutcome,
+}
+
+/// Open `key`'s pair at `dm`, unless the caller waiting on `reply` goes away
+/// first.
+async fn open(
+    dm: Datamancer,
+    key: (Instrument, EventKind),
+    (scope, options): (LiveScope, PersistenceOptions),
+    mut reply: oneshot::Sender<Result<Subscribed>>,
+) -> OpenReport {
+    let outcome = tokio::select! {
+        biased;
+        () = reply.closed() => OpenOutcome::Abandoned,
+        opened = dm.authoritative(key.0.clone(), key.1, scope, options, Caller::Client) => {
+            OpenOutcome::Done(opened)
+        }
+    };
+    OpenReport {
+        key,
+        reply,
+        outcome,
+    }
+}
+
 /// The last state the client routed or queued for a pair.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Routed {
-    /// A state of its current lifetime other than `Ended`.
+    /// The `Pending` the client told for its current lifetime, when it
+    /// accepted the subscribe; its session's substream has told no state of
+    /// it.
+    Opening,
+    /// A state its session told of its current lifetime, other than
+    /// `Ended`, or one queued in the session's place at an unsubscribe.
     State,
     /// Its `Ended`.
     Ended,
@@ -2383,6 +2494,11 @@ impl LastRouted {
         } else {
             self.0.insert(key.clone(), routed)
         }
+    }
+
+    /// The client told the `Pending` that opens the pair's next lifetime.
+    fn opening(&mut self, key: &(Instrument, EventKind)) {
+        self.set(key, Routed::Opening);
     }
 
     /// A state of the pair's current lifetime other than `Ended` was told.
@@ -2661,6 +2777,9 @@ impl ClientController {
             streams,
             entries,
             parked: HashMap::new(),
+            opening: HashMap::new(),
+            opens: JoinSet::new(),
+            open_order: 0,
             sink: ClientSink::Detached(ClientRing::new(ring_capacity)),
             backlog: Backlog::default(),
             ring_capacity,
@@ -2699,6 +2818,9 @@ impl ClientController {
                         }
                     }
                 }
+                Some(joined) = self.opens.join_next(), if !self.opens.is_empty() => {
+                    self.settle_open(joined);
+                }
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         // Handle dropped without an explicit close: shut down.
@@ -2726,33 +2848,8 @@ impl ClientController {
     /// Returns false when the controller should exit.
     async fn handle_command(&mut self, cmd: ClientCommand) -> bool {
         match cmd {
-            ClientCommand::Subscribe {
-                instrument,
-                kind,
-                scope,
-                options,
-                reply,
-            } => {
-                // Nobody can receive the answer any more, so the subscribe
-                // would only be undone: do not make it at the provider.
-                if reply.is_closed() {
-                    return true;
-                }
-                let res = self
-                    .subscribe(instrument.clone(), kind, scope, options)
-                    .await;
-                if matches!(reply.send(res), Err(Ok(_))) {
-                    let _ = self.unsubscribe(instrument, kind);
-                }
-                true
-            }
-            ClientCommand::Unsubscribe {
-                instrument,
-                kind,
-                reply,
-            } => {
-                let res = self.unsubscribe(instrument, kind);
-                let _ = reply.send(res);
+            ClientCommand::Pair(key, command) => {
+                self.run_or_queue(key, command);
                 true
             }
             ClientCommand::Take(reply) => {
@@ -2784,7 +2881,7 @@ impl ClientController {
                 true
             }
             ClientCommand::Subscriptions(reply) => {
-                let _ = reply.send(self.entries.keys().cloned().collect());
+                let _ = reply.send(self.subscribed_pairs());
                 true
             }
             ClientCommand::Close(reply) => {
@@ -2795,39 +2892,229 @@ impl ClientController {
         }
     }
 
-    async fn subscribe(
+    /// Run a command for `key`, or queue it behind the pair's open in
+    /// flight. One past what the queues may hold together, less the queued
+    /// subscribes whose callers have gone, is refused at once as
+    /// [`Error::SessionBusy`].
+    fn run_or_queue(&mut self, key: (Instrument, EventKind), command: PairCommand) {
+        if self.opening.contains_key(&key) && self.queues_full() {
+            self.drop_abandoned_subscribes();
+            if self.queues_full() {
+                command.refuse(Error::SessionBusy);
+                return;
+            }
+        }
+        match self.opening.get_mut(&key) {
+            Some(opening) => opening.queued.push_back(command),
+            None => self.run_pair_command(key, command),
+        }
+    }
+
+    /// Whether as many commands wait behind the opens in flight, over all of
+    /// them, as may: [`default_buffer`], as many as the command channel holds.
+    fn queues_full(&self) -> bool {
+        let queued: usize = self.opening.values().map(|o| o.queued.len()).sum();
+        queued >= default_buffer()
+    }
+
+    /// Drop the queued subscribes, of every pair, that nobody waits for:
+    /// their turn would skip them.
+    fn drop_abandoned_subscribes(&mut self) {
+        for opening in self.opening.values_mut() {
+            opening.queued.retain(|command| !command.is_abandoned());
+        }
+    }
+
+    /// Run a command for `key`, which has no open in flight.
+    fn run_pair_command(&mut self, key: (Instrument, EventKind), command: PairCommand) {
+        match command {
+            PairCommand::Subscribe {
+                scope,
+                options,
+                reply,
+                caller,
+            } => {
+                // Nobody can receive the answer any more, so the subscribe
+                // would only be undone: do not make it at the provider.
+                if !reply.is_closed() {
+                    self.begin_subscribe(key, (scope, options), reply, caller);
+                }
+            }
+            PairCommand::Unsubscribe { reply } => {
+                let _ = reply.send(self.unsubscribe(key.0, key.1));
+            }
+        }
+    }
+
+    /// Run the commands that waited for the open of `key`, in order. Once one
+    /// of them starts another open of the pair, the rest wait for that one.
+    fn run_queued(&mut self, key: &(Instrument, EventKind), mut queued: VecDeque<PairCommand>) {
+        while let Some(command) = queued.pop_front() {
+            self.run_pair_command(key.clone(), command);
+            if let Some(opening) = self.opening.get_mut(key) {
+                opening.queued = queued;
+                return;
+            }
+        }
+    }
+
+    /// Check a subscribe and start its open. A refusal is answered at once
+    /// and the stream is told nothing of it. An accepted one puts the pair in
+    /// the set and opens its lifetime on the stream ([`Self::tell_pending`]);
+    /// its answer comes when the open reports ([`Self::finish_open`]).
+    fn begin_subscribe(
         &mut self,
-        instrument: Instrument,
-        kind: EventKind,
+        key: (Instrument, EventKind),
+        asked: (LiveScope, PersistenceOptions),
+        reply: oneshot::Sender<Result<Subscribed>>,
+        caller: Waited,
+    ) {
+        if let Err(refusal) = self.check_subscribe(&key, asked.0, asked.1) {
+            let _ = reply.send(Err(refusal));
+            return;
+        }
+        let order = self.open_order;
+        self.open_order += 1;
+        self.opening.insert(
+            key.clone(),
+            Opening {
+                asked,
+                told: false,
+                order,
+                caller,
+                queued: VecDeque::new(),
+            },
+        );
+        self.sync_subscriptions();
+        self.tell_pending(&key);
+        self.opens.spawn(open(self.dm.clone(), key, asked, reply));
+    }
+
+    /// Whether a subscribe of `key` may be opened: the client holds no
+    /// subscription of it that has not ended, it would be admitted, and the
+    /// client has fewer than [`default_buffer`] opens in flight whose callers
+    /// still wait. One past that is refused as [`Error::SessionBusy`]; none
+    /// waits for another.
+    fn check_subscribe(
+        &self,
+        key: &(Instrument, EventKind),
         scope: LiveScope,
         options: PersistenceOptions,
-    ) -> Result<Subscribed> {
-        let key = (instrument.clone(), kind);
-        if let Some(held) = self.entries.get(&key)
+    ) -> Result<()> {
+        let (instrument, kind) = key;
+        if let Some(held) = self.entries.get(key)
             && !held.ended()
         {
             return Err(if held.asked == (scope, options) {
                 Error::DuplicateSubscription {
-                    instrument,
-                    kind,
+                    instrument: instrument.clone(),
+                    kind: *kind,
                     held: held.outcome,
                 }
             } else {
-                Error::SubscriptionDiffers { instrument, kind }
+                Error::SubscriptionDiffers {
+                    instrument: instrument.clone(),
+                    kind: *kind,
+                }
             });
         }
-        // An ended subscription is let go only once the pair has opened
-        // afresh: a failed open leaves it as it was.
+        self.dm
+            .admit_live(instrument, *kind, scope, options, Caller::Client)?;
+        if self.opens_waited_for() >= default_buffer() {
+            return Err(Error::SessionBusy);
+        }
+        Ok(())
+    }
+
+    /// The opens in flight whose callers still wait. One whose caller has
+    /// gone comes to no subscription and is let go when it reports.
+    fn opens_waited_for(&self) -> usize {
+        let waited = |opening: &&Opening| !opening.caller.gone();
+        self.opening.values().filter(waited).count()
+    }
+
+    /// Tell the stream the `Pending` that opens the lifetime of `key`'s open
+    /// in flight, if it has one that is not told yet. While the substream of
+    /// an ended lifetime of the pair is still routed it is not told: an
+    /// `Ended` always comes between two lifetimes, so it waits until that
+    /// substream ends.
+    fn tell_pending(&mut self, key: &(Instrument, EventKind)) {
+        if self.streams.contains_key(key) {
+            return;
+        }
+        let Some(opening) = self.opening.get_mut(key) else {
+            return;
+        };
+        if std::mem::replace(&mut opening.told, true) {
+            return;
+        }
+        self.queue_local(state_control(&key.0, key.1, SubscriptionState::Pending));
+        self.routed.opening(key);
+    }
+
+    /// Settle an open whose task has ended. A panic in it is raised here, as
+    /// it would be had the controller opened the pair itself. No cancelled
+    /// open comes here: only [`Self::end_opens`] cancels them, and it lets go
+    /// of their tasks.
+    fn settle_open(&mut self, joined: std::result::Result<OpenReport, JoinError>) {
+        match joined {
+            Ok(report) => self.finish_open(report),
+            Err(failed) => {
+                if let Ok(panic) = failed.try_into_panic() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+
+    /// Answer an open's subscribe and record what the open came to, then run
+    /// the commands that waited for it. A subscription whose caller can no
+    /// longer be told of it is let go.
+    fn finish_open(&mut self, report: OpenReport) {
+        let OpenReport {
+            key,
+            reply,
+            outcome,
+        } = report;
+        let Some(opening) = self.opening.remove(&key) else {
+            return;
+        };
+        match outcome {
+            OpenOutcome::Done(Ok(attached)) => {
+                // Held only once answered: `hold` lets an ended subscription
+                // go, which one nobody waits for must leave as it was.
+                if reply.send(Ok(attached.outcome)).is_ok() {
+                    self.hold(key.clone(), opening.asked, attached);
+                } else {
+                    drop(attached);
+                    self.open_failed(&key, &opening);
+                }
+            }
+            OpenOutcome::Done(Err(failure)) => {
+                self.open_failed(&key, &opening);
+                let _ = reply.send(Err(failure));
+            }
+            OpenOutcome::Abandoned => self.open_failed(&key, &opening),
+        }
+        self.run_queued(&key, opening.queued);
+    }
+
+    /// Hold the pair opened as `attached`, and route its substream, or park
+    /// it behind an ended lifetime's. An ended subscription is let go only
+    /// here, once the pair has opened afresh.
+    fn hold(
+        &mut self,
+        key: (Instrument, EventKind),
+        (scope, options): (LiveScope, PersistenceOptions),
+        attached: Attached,
+    ) {
         let Attached {
             guard,
             rx,
             forgotten,
             outcome,
             ..
-        } = self
-            .dm
-            .authoritative(instrument.clone(), kind, scope, options, Caller::Client)
-            .await?;
+        } = attached;
         let fresh = substream(rx, forgotten, self.stats.clone());
         let ended = self
             .entries
@@ -2846,7 +3133,16 @@ impl ClientController {
             }
         }
         self.sync_subscriptions();
-        Ok(outcome)
+    }
+
+    /// The open of `key` came to nothing: end the lifetime its `Pending`
+    /// opened, if that was told. An ended subscription the pair still holds
+    /// stays as it was.
+    fn open_failed(&mut self, key: &(Instrument, EventKind), opening: &Opening) {
+        if opening.told {
+            self.end_subscription(key);
+        }
+        self.sync_subscriptions();
     }
 
     /// Route `next`, the substream of the pair's next lifetime, which begins
@@ -2888,14 +3184,15 @@ impl ClientController {
         Ok(())
     }
 
-    /// A subscription ended before the client routed any state of its
-    /// lifetime: its first event on the stream is its state, so a state is
-    /// queued ahead of its `Ended`, whatever the session has fanned out by
-    /// now: the last state its substream holds unread, which holds at least
-    /// the one the subscriber was sent first. Its unread data is not told:
-    /// the consumer asked to stop.
+    /// A subscription ended before the stream was told any state of its
+    /// lifetime, the client's own `Pending` included: its first event on the
+    /// stream is its state, so a state is queued ahead of its `Ended`,
+    /// whatever the session has fanned out by now: the last state its
+    /// substream holds unread, which holds at least the one the subscriber
+    /// was sent first. Its unread data is not told: the consumer asked to
+    /// stop.
     fn tell_unread_state(&mut self, key: &(Instrument, EventKind), unread: Option<SubStream>) {
-        if self.routed.last(key) == Some(Routed::State) {
+        if matches!(self.routed.last(key), Some(Routed::Opening | Routed::State)) {
             return;
         }
         let mut last = None;
@@ -2924,8 +3221,9 @@ impl ClientController {
     /// subscription is ended on the client's stream, unless that `Ended`
     /// was its last event. A lifetime waiting behind it is routed next. Else
     /// one its provider ended stays in the set until it is unsubscribed or
-    /// subscribed again, and any other is dropped. If the key is already
-    /// gone (explicit unsubscribe handled it), this is a no-op.
+    /// subscribed again, and any other is dropped; a new lifetime being
+    /// opened is then told `Pending`. If the key is already gone (explicit
+    /// unsubscribe handled it), this is a no-op.
     fn handle_substream_end(&mut self, key: &(Instrument, EventKind)) {
         self.streams.remove(key);
         if let Some(parked) = self.parked.get_mut(key) {
@@ -2949,6 +3247,7 @@ impl ClientController {
             self.sync_subscriptions();
         }
         self.end_subscription(key);
+        self.tell_pending(key);
     }
 
     /// Tell the client's stream the subscription of `key` has `Ended`,
@@ -2957,7 +3256,7 @@ impl ClientController {
     /// after the last one's end, so it tells nothing of it.
     fn end_subscription(&mut self, key: &(Instrument, EventKind)) {
         if self.routed.end_told(key) {
-            self.queue_local(stream_ended(&key.0, key.1));
+            self.queue_local(state_control(&key.0, key.1, SubscriptionState::Ended));
         }
     }
 
@@ -2974,7 +3273,9 @@ impl ClientController {
     }
 
     /// Note what routing `ev` tells of its subscription; whether it is
-    /// routed at all.
+    /// routed at all. A session's first state is not when it is the `Pending`
+    /// the client has told already: a state equal to the one already sent is
+    /// not sent again.
     fn note_routed(&mut self, ev: &MarketEvent) -> bool {
         if let MarketEvent::Control(c) = ev {
             match &c.kind {
@@ -2987,7 +3288,10 @@ impl ClientController {
                     if *state == SubscriptionState::Ended {
                         self.routed.end_told(&key);
                     } else {
+                        let told = *state == SubscriptionState::Pending
+                            && self.routed.last(&key) == Some(Routed::Opening);
                         self.routed.state_told(&key);
+                        return !told;
                     }
                 }
                 ControlKind::Gap { .. } => {}
@@ -2996,9 +3300,10 @@ impl ClientController {
         true
     }
 
-    /// Queue a client-local control: a subscription's `Ended`, or the state
-    /// queued directly ahead of it when the stream was told none of that
-    /// lifetime (see [`Backlog::queue_local`]).
+    /// Queue a client-local control (see [`Backlog::queue_local`]): the
+    /// `Pending` that opens a subscription's lifetime, its `Ended`, or the
+    /// state queued directly ahead of that when the stream was told none of
+    /// the lifetime.
     fn queue_local(&mut self, control: Control) {
         let folded = self.backlog.queue_local(control);
         self.stats.record_lost(Lost::states(folded));
@@ -3056,10 +3361,22 @@ impl ClientController {
         ))
     }
 
+    /// The pairs in the client's set: those it holds, and those being opened
+    /// for a caller that still waits. A pair being opened for a caller that
+    /// has gone is not in it: its open comes to no subscription
+    /// ([`Self::finish_open`]).
+    fn subscribed_pairs(&self) -> Vec<(Instrument, EventKind)> {
+        let opening = self
+            .opening
+            .iter()
+            .filter(|(key, opening)| !opening.caller.gone() && !self.entries.contains_key(*key))
+            .map(|(key, _)| key);
+        self.entries.keys().chain(opening).cloned().collect()
+    }
+
     /// Mirror the current subscription set onto [`ClientStats`] for the snapshot.
     fn sync_subscriptions(&self) {
-        self.stats
-            .set_subscriptions(self.entries.keys().cloned().collect());
+        self.stats.set_subscriptions(self.subscribed_pairs());
     }
 
     /// Drain a detached ring on re-attach: what each subscription is owed
@@ -3080,9 +3397,29 @@ impl ClientController {
         }
     }
 
-    /// Hand the backlog and a terminal `SessionClosing` to the consumer, for up
-    /// to [`CLOSE_DELIVERY_WAIT`] in all. What it has not taken by then is lost.
+    /// Cancel every open in flight and end the lifetime each told `Pending`
+    /// opened, in the order the opens were started. The callers waiting on
+    /// them, and on the commands behind them, are answered that the session
+    /// is closed.
+    fn end_opens(&mut self) {
+        // Dropping the set aborts its tasks, and releases a subscription one
+        // of them opened that was not yet held.
+        self.opens = JoinSet::new();
+        let mut ended: Vec<_> = self.opening.drain().collect();
+        ended.sort_unstable_by_key(|(_, opening)| opening.order);
+        for (key, opening) in &ended {
+            if opening.told {
+                self.end_subscription(key);
+            }
+        }
+        self.sync_subscriptions();
+    }
+
+    /// End the opens in flight, then hand the backlog and a terminal
+    /// `SessionClosing` to the consumer, for up to [`CLOSE_DELIVERY_WAIT`] in
+    /// all. What it has not taken by then is lost.
     async fn emit_session_closing(&mut self) {
+        self.end_opens();
         self.backlog.push_back(MarketEvent::Control(Control {
             at: wall_clock_ts(),
             kind: ControlKind::SessionClosing,
@@ -3114,9 +3451,9 @@ fn ready_events(stream: &mut SubStream) -> impl Iterator<Item = MarketEvent> + '
     )
 }
 
-/// The client-local `Ended` state of the subscription of `instrument` and
-/// `kind`.
-fn stream_ended(instrument: &Instrument, kind: EventKind) -> Control {
+/// The client-local control telling that the subscription of `instrument` and
+/// `kind` is in `state`.
+fn state_control(instrument: &Instrument, kind: EventKind, state: SubscriptionState) -> Control {
     Control {
         at: wall_clock_ts(),
         kind: ControlKind::Stream {
@@ -3124,7 +3461,7 @@ fn stream_ended(instrument: &Instrument, kind: EventKind) -> Control {
                 instrument: instrument.clone(),
                 kind,
             },
-            state: SubscriptionState::Ended,
+            state,
         },
     }
 }
@@ -3143,41 +3480,80 @@ type InitialSubscription = (
 );
 
 /// The answer to a command a [`ClientSession`] has queued. The command took
-/// its place in the session's order when it was queued, not when this is
+/// its place in its pair's order when it was queued, not when this is
 /// awaited.
 ///
 /// # Cancel safety
 ///
 /// Dropping this does not withdraw an unsubscribe. Dropping it before the
 /// session has answered a subscribe undoes that subscribe: one the session
-/// has not started is never made, and one it is making is removed again.
-/// Once the session has answered, the subscription stays, awaited or not.
-/// The two cannot be told apart from outside, so a caller that gives up on a
-/// subscribe checks [`ClientSession::subscriptions`] or unsubscribes the
-/// pair.
+/// has not started is never made, and one it is opening, or has just opened,
+/// is let go. A stream told the subscription's
+/// [`Pending`](SubscriptionState::Pending) is then told its
+/// [`Ended`](SubscriptionState::Ended), and an ended subscription the pair
+/// was being opened afresh over stays as it was. Once the session has
+/// answered, the subscription stays, awaited or not. The two cannot be told
+/// apart from outside, so a caller that gives up on a subscribe checks
+/// [`ClientSession::subscriptions`] or unsubscribes the pair.
 ///
 /// # Errors
 ///
-/// Resolves to the command's own errors, or [`Error::SessionClosed`] if the
+/// Resolves to the command's own errors, among them [`Error::SessionBusy`],
+/// which states its causes. Resolves to [`Error::SessionClosed`] if the
 /// session shut down before answering, or if this is polled again after it
 /// resolved.
 #[derive(Debug)]
 #[must_use = "dropping the answer loses it, and undoes a subscribe not yet answered"]
-pub struct Queued<T>(Option<oneshot::Receiver<Result<T>>>);
+pub struct Queued<T>(Option<Answer<T>>);
+
+/// The answer a [`Queued`] waits for, with its caller's [`Waiting`].
+#[derive(Debug)]
+struct Answer<T> {
+    receiver: oneshot::Receiver<Result<T>>,
+    /// Held after the receiver, so dropped after it.
+    _caller: Waiting,
+}
+
+/// A command's caller, for as long as it waits for the answer: held by the
+/// future the caller awaits, after the answer's receiver, so it is dropped
+/// with that future and never before the receiver.
+#[derive(Debug, Default)]
+struct Waiting(Arc<()>);
+
+impl Waiting {
+    /// What tells the session whether this caller still waits.
+    fn watch(&self) -> Waited {
+        Waited(Arc::downgrade(&self.0))
+    }
+}
+
+/// Whether a command's caller still waits for its answer ([`Waiting`]).
+/// The session reads it at any time, where the answer's sender, held by the
+/// task of an open, is out of its reach.
+struct Waited(Weak<()>);
+
+impl Waited {
+    /// Whether the caller has gone. It can then no longer take an answer
+    /// not yet sent.
+    fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
 
 impl<T> Queued<T> {
-    /// Hand `command` to the session on `queue` without waiting, and return
-    /// its answer.
+    /// The command `command` makes for `pair`, and its answer.
     fn of(
-        queue: &mpsc::Sender<ClientCommand>,
-        command: impl FnOnce(oneshot::Sender<Result<T>>) -> ClientCommand,
-    ) -> Result<Self> {
-        let (tx, rx) = oneshot::channel();
-        match queue.try_send(command(tx)) {
-            Ok(()) => Ok(Self(Some(rx))),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::SessionBusy),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::SessionClosed),
-        }
+        pair: (Instrument, EventKind),
+        command: impl FnOnce(oneshot::Sender<Result<T>>, Waited) -> PairCommand,
+    ) -> (ClientCommand, Self) {
+        let (tx, receiver) = oneshot::channel();
+        let caller = Waiting::default();
+        let command = ClientCommand::Pair(pair, command(tx, caller.watch()));
+        let answer = Answer {
+            receiver,
+            _caller: caller,
+        };
+        (command, Self(Some(answer)))
     }
 }
 
@@ -3188,10 +3564,32 @@ impl<T> Future for Queued<T> {
         let Some(answer) = self.0.as_mut() else {
             return Poll::Ready(Err(Error::SessionClosed));
         };
-        let answer = std::task::ready!(Pin::new(answer).poll(cx));
+        let answer = std::task::ready!(Pin::new(&mut answer.receiver).poll(cx));
         self.0 = None;
         Poll::Ready(answer.map_err(|_| Error::SessionClosed)?)
     }
+}
+
+/// A subscribe of a pair, and its answer.
+fn subscribe_command(
+    instrument: Instrument,
+    kind: EventKind,
+    scope: LiveScope,
+    options: PersistenceOptions,
+) -> (ClientCommand, Queued<Subscribed>) {
+    Queued::of((instrument, kind), |reply, caller| PairCommand::Subscribe {
+        scope,
+        options,
+        reply,
+        caller,
+    })
+}
+
+/// An unsubscribe of a pair, and its answer.
+fn unsubscribe_command(instrument: Instrument, kind: EventKind) -> (ClientCommand, Queued<()>) {
+    Queued::of((instrument, kind), |reply, _| PairCommand::Unsubscribe {
+        reply,
+    })
 }
 
 /// Internal handle to a spawned [`ClientController`]. Shared by the public
@@ -3217,6 +3615,26 @@ impl ClientHandle {
         Ok(EventStream::new(receiver))
     }
 
+    /// Hand a pair's `command` to the session without waiting, and return its
+    /// `answer`.
+    fn queue<T>(&self, (command, answer): (ClientCommand, Queued<T>)) -> Result<Queued<T>> {
+        match self.cmd_tx.try_send(command) {
+            Ok(()) => Ok(answer),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::SessionBusy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::SessionClosed),
+        }
+    }
+
+    /// Hand a pair's `command` to the session once it has room, and wait for
+    /// its `answer`.
+    async fn run<T>(&self, (command, answer): (ClientCommand, Queued<T>)) -> Result<T> {
+        self.cmd_tx
+            .send(command)
+            .await
+            .map_err(|_| Error::SessionClosed)?;
+        answer.await
+    }
+
     pub(crate) fn queue_subscribe(
         &self,
         instrument: Instrument,
@@ -3224,13 +3642,7 @@ impl ClientHandle {
         scope: LiveScope,
         options: PersistenceOptions,
     ) -> Result<Queued<Subscribed>> {
-        Queued::of(&self.cmd_tx, |reply| ClientCommand::Subscribe {
-            instrument,
-            kind,
-            scope,
-            options,
-            reply,
-        })
+        self.queue(subscribe_command(instrument, kind, scope, options))
     }
 
     pub(crate) fn queue_unsubscribe(
@@ -3238,11 +3650,7 @@ impl ClientHandle {
         instrument: Instrument,
         kind: EventKind,
     ) -> Result<Queued<()>> {
-        Queued::of(&self.cmd_tx, |reply| ClientCommand::Unsubscribe {
-            instrument,
-            kind,
-            reply,
-        })
+        self.queue(unsubscribe_command(instrument, kind))
     }
 
     pub(crate) async fn subscribe(
@@ -3252,31 +3660,12 @@ impl ClientHandle {
         scope: LiveScope,
         options: PersistenceOptions,
     ) -> Result<Subscribed> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ClientCommand::Subscribe {
-                instrument,
-                kind,
-                scope,
-                options,
-                reply: tx,
-            })
+        self.run(subscribe_command(instrument, kind, scope, options))
             .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)?
     }
 
     pub(crate) async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ClientCommand::Unsubscribe {
-                instrument,
-                kind,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| Error::SessionClosed)?;
-        rx.await.map_err(|_| Error::SessionClosed)?
+        self.run(unsubscribe_command(instrument, kind)).await
     }
 
     pub(crate) async fn subscriptions(&self) -> Vec<(Instrument, EventKind)> {
@@ -3338,6 +3727,23 @@ impl ClientSession {
     /// The pair's authoritative session is created with the first subscriber's
     /// `scope` and every later subscriber joins it as is.
     ///
+    /// The subscribe is checked at once, or, while the pair is being opened
+    /// by an earlier subscribe, once that open and the commands queued before
+    /// this one are done. One the check refuses tells the stream nothing
+    /// ([Errors](#errors) marks those refusals). One it accepts is in
+    /// [`subscriptions`](Self::subscriptions) while the pair opens, and the
+    /// events of the client's other pairs go on meanwhile. What the stream is
+    /// told of it, and of an open that fails or is cancelled, is in the
+    /// guarantees of [`crate::resume`].
+    ///
+    /// The answer is not ordered against what the stream has delivered: when
+    /// this returns, a state the stream is owed may still be on its way.
+    /// An error does not say whether the stream was told of this subscribe:
+    /// a refusal at the check tells it nothing, and a failed open is told as
+    /// the guarantees say. Either way every `Pending` the stream was told of
+    /// the pair is followed by its [`SubscriptionState::Ended`], and the pair
+    /// can be subscribed again without reading on to it.
+    ///
     /// A subscribe that creates the session waits up to
     /// [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT) for the pair's previous
     /// session, if one is still tearing down, to finish; past that limit it
@@ -3345,48 +3751,55 @@ impl ClientSession {
     ///
     /// A subscription this client holds that has ended (its provider ended
     /// it, or its session ended under it) is opened afresh at once, without
-    /// waiting on the old one or on the consumer. The old subscription's
-    /// rest and its [`SubscriptionState::Ended`] reach the stream before the
-    /// new one's events. If the fresh open fails, the ended subscription
-    /// stays as it was: still in [`subscriptions`](Self::subscriptions), its
-    /// rest and its `Ended` still told.
+    /// waiting on the old one or on the consumer. An open that fails or is
+    /// cancelled leaves the ended subscription as it was: what is left of it
+    /// is still told, and, if its provider ended it, it is still in
+    /// [`subscriptions`](Self::subscriptions).
     ///
     /// # Cancel safety
     ///
     /// Not cancel safe. Dropping this future before the session has answered
-    /// leaves no subscription. Dropping it after the session has answered,
+    /// cancels the open and leaves no new subscription; a stream told
+    /// `Pending` is told `Ended`. Dropping it after the session has answered,
     /// which the caller cannot tell apart, leaves the subscription in place:
     /// after a timeout, check [`subscriptions`](Self::subscriptions) or
     /// [`unsubscribe`](Self::unsubscribe) the pair.
     ///
     /// # Errors
     ///
-    /// - [`Error::DuplicateSubscription`] — this client already holds
-    ///   `(instrument, kind)`, not ended, and asked for it with this `scope`
-    ///   and `options`; the error carries what that subscription opened.
-    /// - [`Error::SubscriptionDiffers`] — this client holds
+    /// Those marked *(check)* are the check's refusals. What it looked at can
+    /// change before the pair is open, and a provider can refuse for a like
+    /// reason, so an accepted subscribe can fail with some of them too, as a
+    /// failed open.
+    ///
+    /// - [`Error::DuplicateSubscription`] *(check)* — this client already
+    ///   holds `(instrument, kind)`, not ended, and asked for it with this
+    ///   `scope` and `options`; the error carries what that subscription
+    ///   opened.
+    /// - [`Error::SubscriptionDiffers`] *(check)* — this client holds
     ///   `(instrument, kind)`, not ended, and asked for it with another
     ///   `scope` or `options`.
-    /// - [`Error::UnknownProvider`] — no registered provider has the
+    /// - [`Error::UnknownProvider`] *(check)* — no registered provider has the
     ///   instrument's [`provider`](Instrument::provider) id.
-    /// - [`Error::PersistenceRequired`] — `options` needs a cache or tap log
-    ///   that is not configured, on a joiner as on a creator.
-    /// - [`Error::BackfillTooOld`] — a backfill starts before the limit set by
+    /// - [`Error::PersistenceRequired`] *(check)* — `options` needs a cache
+    ///   or tap log that is not configured, on a joiner as on a creator.
+    /// - [`Error::BackfillTooOld`] *(check)* — a backfill starts before the
+    ///   limit set by
     ///   [`DatamancerBuilder::max_client_backfill`](crate::DatamancerBuilder::max_client_backfill),
     ///   on a joiner as on a creator.
-    /// - [`Error::BackfillFromNotInPast`] — this subscribe would create a
-    ///   session whose backfill starts at or past the live edge. A joiner is
-    ///   not checked.
+    /// - [`Error::BackfillFromNotInPast`] *(check)* — this subscribe would
+    ///   create a session whose backfill starts at or past the live edge. A
+    ///   joiner is not checked.
     /// - [`Error::Unauthenticated`] — the provider has no credentials, or
     ///   rejected the ones it has; new credentials are needed first.
-    /// - [`Error::UnsupportedEventKind`] — this subscribe would create a
-    ///   session and that provider lacks a surface the scope needs (live, plus
-    ///   history under backfill). A joiner is not checked: a
+    /// - [`Error::UnsupportedEventKind`] *(check)* — this subscribe would
+    ///   create a session and that provider lacks a surface the scope needs
+    ///   (live, plus history under backfill). A joiner is not checked: a
     ///   [`LiveScope::LiveBackfill`] subscribe on a pair a live-only provider
     ///   already holds under [`LiveScope::Live`] answers
     ///   [`Subscribed::Joined`] with that `Live` session.
-    /// - [`Error::ProviderDisabled`] — the session's provider is disabled,
-    ///   whether this subscribe would create or join.
+    /// - [`Error::ProviderDisabled`] *(check)* — the session's provider is
+    ///   disabled, whether this subscribe would create or join.
     /// - [`Error::Provider`] — the provider failed the subscribe; it may
     ///   succeed later.
     /// - [`Error::ProviderRefused`] — the provider refused the subscribe for
@@ -3406,6 +3819,9 @@ impl ClientSession {
     /// - [`Error::PairClosed`] — the pair's session tore down each time this
     ///   subscribe went to join it. This client's session is still usable
     ///   and a retry is safe.
+    /// - [`Error::SessionBusy`] *(check)* — too many opens are in flight; or,
+    ///   refused before the check, the pair is being opened and too many
+    ///   commands wait, which tells the stream nothing either.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn subscribe(
         &self,
@@ -3419,9 +3835,11 @@ impl ClientSession {
             .await
     }
 
-    /// Queue a subscribe without waiting, so a caller can fix the order of
-    /// its commands without waiting for each to finish. On `Ok` the subscribe
-    /// has its place in the session's order, and the returned [`Queued`]
+    /// Queue a subscribe without waiting, so a caller can fix the order of a
+    /// pair's commands without waiting for each to finish. On `Ok` the
+    /// subscribe has its place in its pair's order: the commands for one pair
+    /// run in the order queued, and different pairs open concurrently. The
+    /// returned [`Queued`]
     /// resolves to what [`subscribe`](Self::subscribe) returns, errors
     /// included; it undoes the subscribe if it is dropped before the session
     /// has answered.
@@ -3438,8 +3856,9 @@ impl ClientSession {
     ///
     /// Nothing was queued:
     ///
-    /// - [`Error::SessionBusy`] — the session cannot take one more command
-    ///   until it has answered one.
+    /// - [`Error::SessionBusy`] — the session's command queue is full. The
+    ///   [`Queued`] can also resolve to it, for the causes
+    ///   [`subscribe`](Self::subscribe) names.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub fn queue_subscribe(
         &self,
@@ -3456,9 +3875,15 @@ impl ClientSession {
     /// with [`SubscriptionState::Ended`] for the subscription, unless its
     /// session already ended it.
     ///
+    /// One for a pair being opened waits for that open and the commands
+    /// queued before it, then acts on what they left. To cancel the open
+    /// instead, drop the subscribe.
+    ///
     /// # Errors
     ///
     /// - [`Error::NotSubscribed`] — the pair is not in this client's set.
+    /// - [`Error::SessionBusy`] — the pair is being opened and too many
+    ///   commands wait.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
         self.handle.unsubscribe(instrument, kind).await
@@ -3467,7 +3892,8 @@ impl ClientSession {
     /// Queue an unsubscribe without waiting; see
     /// [`queue_subscribe`](Self::queue_subscribe). On `Ok` the returned
     /// [`Queued`] resolves to what [`unsubscribe`](Self::unsubscribe) returns,
-    /// errors included; dropping it leaves the unsubscribe in place.
+    /// errors included, after the open if the pair is being opened; dropping
+    /// it leaves the unsubscribe in place.
     ///
     /// # Arguments
     ///
@@ -3478,8 +3904,9 @@ impl ClientSession {
     ///
     /// Nothing was queued:
     ///
-    /// - [`Error::SessionBusy`] — the session cannot take one more command
-    ///   until it has answered one.
+    /// - [`Error::SessionBusy`] — the session's command queue is full. The
+    ///   [`Queued`] can also resolve to it, for the cause
+    ///   [`unsubscribe`](Self::unsubscribe) names.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub fn queue_unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<Queued<()>> {
         self.handle.queue_unsubscribe(instrument, kind)
@@ -3505,9 +3932,13 @@ impl ClientSession {
         self.handle.take_events().await
     }
 
-    /// The current subscription set (for introspection). A subscription its
-    /// provider ended stays in it, as does its place in the pair's session,
-    /// until it is [`unsubscribe`](Self::unsubscribe)d or subscribed again.
+    /// The current subscription set (for introspection). It includes a pair
+    /// being opened, which leaves it if the open fails, and as soon as the
+    /// subscribe is dropped unanswered: asked after that drop, this lists
+    /// the pair only if the subscription stayed. A
+    /// subscription its provider ended stays in it, as does its place in the
+    /// pair's session, until it is [`unsubscribe`](Self::unsubscribe)d or
+    /// opened afresh.
     pub async fn subscriptions(&self) -> Vec<(Instrument, EventKind)> {
         self.handle.subscriptions().await
     }
@@ -3518,10 +3949,13 @@ impl ClientSession {
         self.handle.id()
     }
 
-    /// Explicit termination. Emits a single `Control::SessionClosing` then tears
-    /// down every subscription (releasing the authoritative refcounts). A
-    /// consumer that has not read what it is owed within two seconds loses the
-    /// rest, the terminal control included.
+    /// Explicit termination. Cancels every open in flight, telling the stream
+    /// [`SubscriptionState::Ended`] for one it was told `Pending` of, and
+    /// emits a single `Control::SessionClosing`, then tears down every
+    /// subscription (releasing the authoritative refcounts). A [`Queued`]
+    /// still unanswered resolves to [`Error::SessionClosed`]. A consumer that
+    /// has not read what it is owed within two seconds loses the rest, the
+    /// terminal control included.
     ///
     /// # Errors
     ///
@@ -3781,6 +4215,63 @@ mod live_stats_tests {
         assert!(stats.backfilling());
         stats.set_backfilling(false);
         assert!(!stats.backfilling());
+    }
+}
+
+#[cfg(test)]
+mod end_opens_tests {
+    use super::{ClientController, PairCommand, Waiting};
+    use crate::PersistenceOptions;
+    use crate::session::quiet_provider::QuietProvider;
+    use datamancer_core::{EventKind, Instrument, LiveScope, ProviderId};
+    use tokio::sync::{mpsc, oneshot};
+
+    /// The sessions of `controller`'s datamancer, and the subscriptions
+    /// requested from its provider.
+    fn open_count(controller: &ClientController) -> (usize, u32) {
+        let snapshot = controller.dm.snapshot_live();
+        (
+            snapshot.authoritative_sessions.len(),
+            snapshot.providers[0].active_subscriptions,
+        )
+    }
+
+    /// An open that has finished with its report not yet joined is let go
+    /// with the rest, while the controller still delivers the close.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_finished_but_not_joined_is_let_go() {
+        let dm = crate::Datamancer::builder()
+            .provider(Box::new(QuietProvider::new()))
+            .build()
+            .unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let mut controller = ClientController::new(dm, cmd_rx, 8, None);
+        let (reply, answer) = oneshot::channel();
+        let waiting = Waiting::default();
+        controller.run_or_queue(
+            (
+                Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
+                EventKind::Trade,
+            ),
+            PairCommand::Subscribe {
+                scope: LiveScope::unseeded(),
+                options: PersistenceOptions::none(),
+                reply,
+                caller: waiting.watch(),
+            },
+        );
+        let settle = std::time::Duration::from_millis(100);
+        tokio::time::sleep(settle).await;
+        assert_eq!(open_count(&controller), (1, 1), "the open has finished");
+
+        controller.end_opens();
+        tokio::time::timeout(settle, answer)
+            .await
+            .expect("the caller is told while the close is delivered")
+            .expect_err("the open is not answered");
+        tokio::time::sleep(settle).await;
+        assert_eq!(open_count(&controller), (0, 0));
+        assert!(controller.subscribed_pairs().is_empty());
     }
 }
 
@@ -4682,6 +5173,38 @@ mod client_ring_tests {
             .map(|ev| describe(&ev))
             .collect();
         assert_eq!(told, ["state AAPL Trade Pending", "state AAPL Trade Ended"]);
+    }
+
+    /// The `Pending` of a pair's next lifetime is queued behind the `Ended`
+    /// of the one before, and that lifetime then ends. Once the earlier
+    /// `Ended` has gone out, the lifetime's `Pending` goes ahead of its own
+    /// `Ended`; while the earlier `Ended` is still queued, the lifetime folds
+    /// into it.
+    #[test]
+    fn a_lifetime_queued_behind_an_end_folds_into_it_only_while_it_is_owed() {
+        fn queue(backlog: &mut super::Backlog, at: i64, state: SubscriptionState) {
+            let MarketEvent::Control(control) = aapl(at, state) else {
+                unreachable!("a state is a control");
+            };
+            backlog.queue_local(control);
+        }
+        for (end_sent, told) in [(true, vec![1, 2, 3, 4]), (false, vec![1, 4])] {
+            let mut backlog = super::Backlog::default();
+            queue(&mut backlog, 1, SubscriptionState::Pending);
+            queue(&mut backlog, 2, SubscriptionState::Ended);
+            queue(&mut backlog, 3, SubscriptionState::Pending);
+            let mut tags = Vec::new();
+            if end_sent {
+                tags.extend(
+                    (0..2)
+                        .filter_map(|_| backlog.pop_front())
+                        .map(|ev| tag(&ev)),
+                );
+            }
+            queue(&mut backlog, 4, SubscriptionState::Ended);
+            tags.extend(std::iter::from_fn(|| backlog.pop_front()).map(|ev| tag(&ev)));
+            assert_eq!(tags, told, "end_sent={end_sent}");
+        }
     }
 
     /// A consumer that never reads while its client subscribes and
