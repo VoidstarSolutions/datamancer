@@ -293,7 +293,7 @@ impl ClientEntry {
 type Refused<T> = std::result::Result<T, Box<Reply>>;
 
 /// A command a client's session has queued and not yet answered. The command
-/// already holds its place in the session's order; this only waits for the
+/// already holds its place in its pair's order; this only waits for the
 /// answer, and gives it up once the client is torn down.
 struct InFlight<T> {
     answer: datamancer::Queued<T>,

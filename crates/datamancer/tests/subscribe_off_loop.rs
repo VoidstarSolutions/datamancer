@@ -280,10 +280,10 @@ fn failing() -> EndableProvider {
     provider
 }
 
-/// A failed open ends the lifetime its `Pending` opened, by the time the
-/// subscribe is refused.
+/// A failed open ends the lifetime its `Pending` opened, and leaves the pair
+/// out of the set.
 #[tokio::test(start_paused = true)]
-async fn a_failed_open_tells_ended_before_its_refusal() {
+async fn a_failed_open_tells_pending_then_ended() {
     let dm = datamancer(failing());
     let client = dm.client_session();
     let mut events = client.take_events().await.unwrap();

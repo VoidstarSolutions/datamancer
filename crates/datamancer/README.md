@@ -51,12 +51,12 @@ whole finite kind space, which is what makes per-instrument capability discovery
 Every data variant carries three timestamp/identifier fields, with distinct roles that should not be conflated:
 
 - **`source_ts`** — the timestamp the provider reported for the event. Source of truth for "when did this happen in the market" and the **only** timestamp engine logic should reason about. Sourced verbatim from provider data; never assigned by datamancer. An event whose provider time a `Timestamp` cannot hold is not delivered, and unlike other data loss nothing in-band marks it: no `seq` hole, no `Control` (see `MarketEvent` and `Provider`). So a bar's `source_ts` is the start of its period as its provider places it, and providers place a day's start differently; `Bar::source_ts` says what that means for matching bars across providers.
-- **`seq: u64`** — an ordering number stamped **once at the source** of the authoritative stream of a subscription (one `(instrument, kind)`), in canonical delivery order, before any sink — so it is identical across all consumers of that subscription (not a per-consumer poll artifact). **The sole ordering field** for the stream, and per subscription only: one instrument's trades and quotes carry independent counters, a later subscription of the same `(instrument, kind)` starts its own, and there is no order across subscriptions (the multiplex key is `(instrument, kind, seq)`). Live mode stamps `seq` in arrival order, so replaying a subscription's substream in `seq` order reproduces that substream exactly (not the interleave of the multiplexed stream). Historical fetch stamps `seq` in source-timestamp order during fetch, so `seq` order matches market order. The delivered stream is contiguous *only while no data is lost*: a consumer that loses data (a resume-buffer or backfill-seam overflow) sees a real `seq` hole, surfaced in-band as a `ControlKind::Gap`. A `Gap` names the subscription that lost data, and its span when the loss has one. Only data is stamped: a control takes no `seq`, so two data events of a subscription with no loss between them have consecutive `seq`, and a hole means loss, told by a `Gap`. A late joiner has lost nothing: its stream opens with its subscription's current state, then carries data from the session's current `seq` (`Subscribed` says what else it carries).
+- **`seq: u64`** — an ordering number stamped **once at the source** of the authoritative stream of a subscription (one `(instrument, kind)`), in canonical delivery order, before any sink — so it is identical across all consumers of that subscription (not a per-consumer poll artifact). **The sole ordering field** for the stream, and per subscription only: one instrument's trades and quotes carry independent counters, a later subscription of the same `(instrument, kind)` starts its own, and there is no order across subscriptions (the multiplex key is `(instrument, kind, seq)`). Live mode stamps `seq` in arrival order, so replaying a subscription's substream in `seq` order reproduces that substream exactly (not the interleave of the multiplexed stream). Historical fetch stamps `seq` in source-timestamp order during fetch, so `seq` order matches market order. The delivered stream is contiguous *only while no data is lost*: a consumer that loses data (a resume-buffer or backfill-seam overflow) sees a real `seq` hole, surfaced in-band as a `ControlKind::Gap`. A `Gap` names the subscription that lost data, and its span when the loss has one. Only data is stamped: a control takes no `seq`, so two data events of a subscription with no loss between them have consecutive `seq`, and a hole means loss, told by a `Gap`. A late joiner has lost nothing: its stream is told its subscription's state, then carries data from the session's current `seq` (`Subscribed` says what else it carries).
 - **`rx_ts`** — wall-clock at the moment the bytes were received from the provider, captured pre-parse. **Observability only.** Used for measuring provider-to-engine latency (`rx_ts - source_ts`), correlating engine state with external wall-clock events (logs, traces, debugger sessions), and operational monitoring. **Engine decision logic must never depend on `rx_ts`** — doing so re-introduces wall-clock as a determinism hazard. Datamancer stamps the history it fetches with the wall clock. A control has no `rx_ts`: its `at` is the wall clock when datamancer raised it.
 
 `Control` events ride the same stream as data events because connectivity changes are part of the session's truth: a gap can invalidate downstream signals, and forcing consumers to acknowledge it in-band is safer than offering it as a separate stream they may forget to subscribe to.
 
-`ControlKind::Stream { subscription, state }` is a subscription's state, one per subscription: `Pending` until its provider acknowledges it or a live print arrives, then `Up { data }`, where `data` says whether what the provider sends is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`; `Down { cause }` while it cannot deliver; `Ended` once it is over. It opens each subscription on a stream, for its creator and for every joiner, and the source raises it again only when it changes, so a consumer holds the last one per subscription. A stream that falls behind is owed only the latest state, and a stream taken again may open with a `Gap` and repeat a state it already had (the `resume` module's Guarantees). Backfilled history does not bring a subscription up. The full contract is the rustdoc on `ControlKind::Stream` and `SubscriptionState` in `datamancer-core`.
+`ControlKind::Stream { subscription, state }` is a subscription's state, one per subscription: `Pending` while its open is in flight and until its provider acknowledges it or a live print arrives, then `Up { data }`, where `data` says whether what the provider sends is `Realtime`, `Delayed`, `Frozen`, `DelayedFrozen` or `Unknown`; `Down { cause }` while it cannot deliver; `Ended` once it is over. It opens each subscription on a stream: a `ClientSession` tells `Pending` when it accepts a subscribe, a joiner's included, then the state the pair's session is in, or `Ended` if the open fails; a single-pair `Session` opens with its session's state. After that it is told again only when it changes, so a consumer holds the last one per subscription. A stream that falls behind is owed only the latest state, and a stream taken again may open with a `Gap` and repeat a state it already had (the `resume` module's Guarantees). Backfilled history does not bring a subscription up. The full contract is the rustdoc on `ControlKind::Stream` and `SubscriptionState` in `datamancer-core`.
 
 ## Sessions
 
@@ -104,19 +104,24 @@ Both expose:
 
 `ClientSession` additionally exposes `subscribe` / `unsubscribe` to mutate its set at
 runtime without tearing down the underlying connection, and `queue_subscribe` /
-`queue_unsubscribe` to place a command in the session's order without waiting for it. A
+`queue_unsubscribe` to place a command in its pair's order without waiting for it (commands for
+one pair run in the order queued; different pairs open concurrently). A
 session queues a bounded number of commands; past that the queue call is refused
 with `Error::SessionBusy` and nothing is queued, so the caller retries the call.
 
 A subscribe is checked at once, and one the check refuses tells the stream nothing. One it
 accepts is told `Pending` on the stream and opens on its own, so a pair that waits on its
 provider, or on its previous session's teardown, holds up no other pair's events. A failed open
-is told `Ended`, then answered with its error; dropping the subscribe before its answer, or
-closing the session, cancels the open and tells `Ended` too. Commands for a pair being opened
-wait for the open and run in order. Those waiting are bounded over the whole session: one past
-the bound is answered `Error::SessionBusy`, whether it was queued or awaited, and is not run.
-The opens in flight are bounded too: a subscribe past that bound is answered the same, and tells
-the stream nothing.
+is answered with its error; dropping the subscribe before its answer, or closing the session,
+cancels the open. Either way the stream is told `Ended`, which may arrive without the `Pending`
+before it; if an earlier `Ended` of the pair is still to be told, nothing is told of the new open
+(the `resume` module's Guarantees). The answer is not ordered against the stream: a caller can
+hold it before it can read either state.
+
+Commands for a pair being opened wait for the open and run in order. Those waiting are bounded
+over the whole session: one past the bound is answered `Error::SessionBusy`, whether it was queued
+or awaited, and is not run. The opens in flight are bounded too: a subscribe past that bound is
+answered the same, and tells the stream nothing.
 
 The choice of explicit `close` over reference-counted lifetime keeps subscription teardown visible in code, which matters once persistence is wired up and shutdown order affects whether buffered events make it to disk.
 

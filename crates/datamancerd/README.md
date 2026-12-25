@@ -716,10 +716,10 @@ the catalog gets that read's answer rather than reading again.
 - `"seed_pending":true` on a joiner's reply means the session's latest-value
   seed had not settled at the join: a seeded joiner's first data event is the
   seed, unless it resolves empty or a live print comes first. A `seed: false`
-  joiner starts after the seed's slot; like every joiner it is first sent the
-  subscription's current state, and when the seed settles it is sent the
-  state again if it changed meanwhile (a state, like every control, carries no
-  `seq`).
+  joiner starts after the seed's slot; like every joiner it is first told
+  `pending`, then the state the pair's session is in, and when the seed settles
+  it is sent the state again if it changed meanwhile (a state, like every
+  control, carries no `seq`).
 - `"backfill_in_flight":true` on a joiner's reply means a backfill was running
   at the join: its stream carries what is left of it, then the buffered live
   arrivals, then the live tail. A joiner that needs the whole history uses
@@ -1522,7 +1522,8 @@ its subscription by `instrument` and `kind`, and its provider only inside its
 `{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"state":{"up":{"data":"delayed"}}}`.
 
 A `stream` frame carries the subscription's whole state, in snake case:
-`"pending"` (asked for, not yet acknowledged on the current connection),
+`"pending"` (accepted, and still being opened or not yet acknowledged on the
+current connection),
 `{"up":{"data":…}}` (acknowledged, or data has arrived; `data` is `"realtime"`,
 `"delayed"`, `"frozen"`, `"delayed_frozen"` or `"unknown"`),
 `{"down":{"cause":…}}` (not served for now; the cause is

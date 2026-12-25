@@ -43,7 +43,9 @@ pub enum Error {
     ///   the session is already opening as many pairs as it can.
     ///
     /// The same command can be retried: shortly after, when the command queue
-    /// was full; otherwise once an open of the session has finished.
+    /// was full; once a command waiting behind an open has been answered,
+    /// when too many waited there; once an open of the session has finished,
+    /// when too many were in flight.
     #[error("session has too many commands queued or opens in flight")]
     SessionBusy,
 
