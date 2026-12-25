@@ -303,11 +303,12 @@ impl FromStr for Surface {
 ///   provider's own time, never a placeholder: an event whose provider time a
 ///   [`Timestamp`] cannot hold is not delivered, and nothing in the stream
 ///   marks its absence (see [`Provider`](crate::Provider)).
-/// - `seq` — datamancer's per-`(instrument, kind)`, source-stamped ordering
-///   field.
+/// - `seq` — datamancer's ordering field, stamped once at the source, per
+///   subscription of one `(instrument, kind)`.
 /// - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine
-///   decision logic must never depend on `rx_ts`. For replay-from-historical,
-///   `rx_ts` collapses to `source_ts`.
+///   decision logic must never depend on `rx_ts`. Datamancer stamps the
+///   history it fetches with the wall clock. A control has no `rx_ts`: its
+///   [`at`](Control::at) is the wall clock when datamancer raised it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarketEvent {
@@ -434,11 +435,14 @@ pub enum DisconnectCause {
 pub enum ControlKind {
     /// The subscription's state, a [`SubscriptionState`].
     ///
-    /// - **First.** It is the first event on every subscription: a creator's
-    ///   stream opens with it, and so does a joiner's, which is sent the
-    ///   current state before anything else.
-    /// - **On change.** It is sent again whenever the state changes, and only
-    ///   then: an input that leaves the state as it is sends nothing.
+    /// - **First.** It opens each subscription on a stream: a creator's stream
+    ///   opens with it, and so does a joiner's, which is sent the current
+    ///   state before anything else. A stream retaken after one was dropped
+    ///   may open with a `Gap` first (`datamancer::resume`).
+    /// - **On change.** The source raises it only when the state changes: an
+    ///   input that leaves the state as it is raises nothing. A stream that
+    ///   falls behind is owed only the latest state, and a retaken one may
+    ///   repeat a state it already had (`datamancer::resume`).
     /// - **Whole.** Each one carries the whole state, so a consumer needs only
     ///   the last one of each subscription.
     ///
@@ -577,6 +581,8 @@ pub struct SubscriptionRef {
 
 /// The state of one subscription.
 ///
+/// The set is closed: adding a variant is a breaking change.
+///
 /// The default is [`SubscriptionState::Pending`], the state of a
 /// subscription its provider has not yet acknowledged.
 ///
@@ -618,6 +624,24 @@ pub enum DownCause {
     Link,
     /// The process serving it refused it.
     Refused,
+}
+
+impl DownCause {
+    /// Whether this cause is a fault: true for every cause except a
+    /// deliberate disable ([`DisconnectCause::Disabled`]).
+    #[must_use]
+    pub const fn is_fault(self) -> bool {
+        match self {
+            Self::Provider(DisconnectCause::Disabled) => false,
+            Self::Provider(
+                DisconnectCause::Error
+                | DisconnectCause::Unauthenticated
+                | DisconnectCause::CompanionUnreachable,
+            )
+            | Self::Link
+            | Self::Refused => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -701,6 +725,21 @@ mod serde_tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn down_is_a_fault_unless_disabled() {
+        let faults = [
+            DownCause::Provider(DisconnectCause::Error),
+            DownCause::Provider(DisconnectCause::Unauthenticated),
+            DownCause::Provider(DisconnectCause::CompanionUnreachable),
+            DownCause::Link,
+            DownCause::Refused,
+        ];
+        for cause in faults {
+            assert!(cause.is_fault(), "{cause:?}");
+        }
+        assert!(!DownCause::Provider(DisconnectCause::Disabled).is_fault());
     }
 
     fn aapl_trades() -> SubscriptionRef {

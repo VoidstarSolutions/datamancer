@@ -559,13 +559,14 @@ async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
     assert_eq!(marks, ["G(200, 1000)"]);
 }
 
-/// A failed fetch whose data reached the end of its range still sends a
-/// `Gap`: the failure may have cut the last instant short.
+/// A failed fetch whose data reached the end of its range sends a `Gap` of
+/// no span: it may have cut the last instant short, and no stretch is known
+/// to be missing.
 #[tokio::test]
-async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
+async fn a_failed_fetch_that_reached_its_end_sends_a_gap_with_no_span() {
     for persistence in [PersistenceOptions::none(), PersistenceOptions::cached()] {
         let (provider, ctrl) = FakeProvider::new("fake");
-        ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 999, 2.0)])
+        ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 1000, 2.0)])
             .await;
         ctrl.set_history_error("HTTP 500").await;
         let cache = Arc::new(
@@ -581,8 +582,8 @@ async fn a_failed_fetch_that_reached_its_end_still_sends_a_gap() {
 
         let (bars, marks) = history_marks(&dm, persistence).await;
 
-        assert_eq!(bars, [100, 999], "{persistence:?}");
-        assert_eq!(marks, ["G(999, 1000)"], "{persistence:?}");
+        assert_eq!(bars, [100, 1000], "{persistence:?}");
+        assert_eq!(marks, ["G(?)"], "{persistence:?}");
     }
 }
 
@@ -855,8 +856,8 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
     ctrl.push_data(trade("AAPL", 400, 4.0)).await;
 
     // The first stream may have left something unread, how much is not
-    // known: the second opens with a `Gap` of unknown span, and no other,
-    // then the state the first was sent last.
+    // known: the second opens with a `Gap` of unknown span, then the state
+    // the first was sent last.
     let mut second = session.take_events().await.unwrap();
     let opened = tokio::time::timeout(Duration::from_secs(2), second.next())
         .await
@@ -1797,6 +1798,103 @@ async fn a_seed_false_joiner_starts_at_the_first_print_when_latest_never_resolve
     assert_eq!((trade_price(&first), first.seq()), (10.0, Some(Seq(0))));
     let second = stream.next().await.expect("second print");
     assert_eq!((trade_price(&second), second.seq()), (11.0, Some(Seq(1))));
+    let _ = opener.close().await;
+    let _ = joiner.close().await;
+}
+
+fn is_gap(ev: &MarketEvent, span: &datamancer::GapSpan) -> bool {
+    matches!(
+        ev,
+        MarketEvent::Control(Control {
+            kind: ControlKind::Gap { span: Some(got), .. },
+            ..
+        }) if got == span
+    )
+}
+
+/// A `seed: false` joiner that waits on the seed while the provider loses
+/// data is told the `Gap` when the seed settles, after the state it joined
+/// at.
+#[tokio::test]
+async fn a_joiner_waiting_on_the_seed_is_told_a_gap_raised_meanwhile() {
+    let (dm, ctrl, gate) = seeding_fake().await;
+    let (opener, mut opener_stream, joiner, mut stream) =
+        join_while_the_seed_is_pending(&ctrl, &dm, UNSEEDED).await;
+    assert!(is_pending(&opener_stream.next().await.unwrap()));
+    let joined_at = stream.next().await.expect("the state it joined at");
+    assert!(is_pending(&joined_at), "{joined_at:?}");
+
+    let span = datamancer::GapSpan::new(Timestamp(10), Timestamp(20));
+    ctrl.push_live(ProviderEvent::Gap { span: span.clone() })
+        .await;
+    let gap = opener_stream.next().await.expect("the opener's gap");
+    assert!(is_gap(&gap, &span), "{gap:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "the joiner waits on the seed"
+    );
+
+    gate.notify_one();
+    assert_eq!(opener_stream.next().await.unwrap().seq(), Some(Seq(0)));
+    let gap = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the joiner is told the gap at the seed's settle")
+        .expect("gap");
+    assert!(is_gap(&gap, &span), "{gap:?}");
+    let _ = opener.close().await;
+    let _ = joiner.close().await;
+}
+
+/// A seed whose `latest` never answers settles after the live turn limit, as
+/// a failed seed does: a `seed: false` joiner is then passed what follows,
+/// controls and live data alike.
+#[tokio::test(start_paused = true)]
+#[allow(
+    clippy::float_cmp,
+    reason = "trade_price compares exact literal-constructed Price values round-tripped through from_f64_round; no accumulated float error"
+)]
+async fn a_seed_that_never_answers_settles_after_the_turn_limit() {
+    let (dm, ctrl, _gate) = seeding_fake().await;
+    let (opener, mut opener_stream, joiner, mut stream) =
+        join_while_the_seed_is_pending(&ctrl, &dm, UNSEEDED).await;
+    assert!(is_pending(&opener_stream.next().await.unwrap()));
+    let joined_at = stream.next().await.expect("the state it joined at");
+    assert!(is_pending(&joined_at), "{joined_at:?}");
+    ctrl.push_live(subscription_ack()).await;
+    let ack = opener_stream.next().await.expect("the opener's ack");
+    assert_eq!(ack.seq(), None, "{ack:?}");
+
+    let early = datamancer::LIVE_TURN_LIMIT.saturating_sub(Duration::from_secs(1));
+    assert!(
+        tokio::time::timeout(early, stream.next()).await.is_err(),
+        "the joiner waits on the seed within the limit"
+    );
+    let ack = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("the seed settles at the limit")
+        .expect("ack");
+    assert!(
+        matches!(
+            ack,
+            MarketEvent::Control(Control {
+                kind: ControlKind::Stream {
+                    state: SubscriptionState::Up { .. },
+                    ..
+                },
+                ..
+            })
+        ),
+        "{ack:?}"
+    );
+    ctrl.push_data(trade("AAPL", 100, 10.0)).await;
+    let print = stream.next().await.expect("print");
+    assert_eq!(
+        (trade_price(&print), print.seq()),
+        (10.0, Some(Seq(0))),
+        "{print:?}"
+    );
     let _ = opener.close().await;
     let _ = joiner.close().await;
 }

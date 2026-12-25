@@ -1559,6 +1559,8 @@ struct GatedBackfillProvider {
     id: ProviderId,
     started: Arc<tokio::sync::Notify>,
     release: watch::Receiver<bool>,
+    /// The live sink, held open: a dropped one ends the subscription.
+    live: Mutex<Option<mpsc::Sender<ProviderEvent>>>,
 }
 
 #[async_trait]
@@ -1571,8 +1573,9 @@ impl Provider for GatedBackfillProvider {
     }
     async fn start_live(
         &self,
-        _sink: mpsc::Sender<ProviderEvent>,
+        sink: mpsc::Sender<ProviderEvent>,
     ) -> Result<Box<dyn LiveHandle>, StartError> {
+        *self.live.lock().await = Some(sink);
         Ok(Box::new(NoopLive))
     }
     async fn fetch_history(
@@ -1597,6 +1600,7 @@ async fn snapshot_reflects_backfilling_flag_while_seam_pending() {
         id: ProviderId::from_static("fake"),
         started: started.clone(),
         release: release_rx,
+        live: Mutex::new(None),
     };
     let dm = Datamancer::builder()
         .provider_arc(Arc::new(provider))

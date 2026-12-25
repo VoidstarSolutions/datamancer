@@ -47,7 +47,7 @@ impl SyntheticProvider {
                     instrument: instrument(symbol),
                     interval: BarInterval::OneDay,
                     source_ts: Timestamp(i * DAY_NS),
-                    // rx_ts collapses to source_ts in pure-historical replay.
+                    // rx_ts is observability only; this example reuses source_ts.
                     rx_ts: Timestamp(i * DAY_NS),
                     open: Price::from_units(100 + i),
                     high: Price::from_units(101 + i),

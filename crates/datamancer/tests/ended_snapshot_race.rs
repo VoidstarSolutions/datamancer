@@ -1,69 +1,15 @@
 //! A snapshot taken while a provider ends a subscription a client holds.
 
+mod common;
+
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use datamancer::Surface;
+use common::endable::{EndableProvider, aapl, aapl_entries, fake_requested};
 use datamancer::{
-    CloseError, Datamancer, EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription,
-    PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId, Result, StartError,
-    SubscribeError, SubscriptionState,
+    Datamancer, EventKind, LiveScope, PersistenceOptions, ProviderEvent, SubscriptionState,
 };
-use datamancer_core::HistoryRequest;
-use tokio::sync::{Mutex, mpsc};
-
-struct EndableProvider {
-    sink: Arc<Mutex<Option<mpsc::Sender<ProviderEvent>>>>,
-}
-
-struct EndableHandle;
-
-#[async_trait]
-impl Provider for EndableProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::from_static("fake")
-    }
-    fn supports(&self, _i: &Instrument, _k: EventKind, _s: Surface) -> bool {
-        true
-    }
-    async fn start_live(
-        &self,
-        sink: mpsc::Sender<ProviderEvent>,
-    ) -> Result<Box<dyn LiveHandle>, StartError> {
-        *self.sink.lock().await = Some(sink);
-        Ok(Box::new(EndableHandle))
-    }
-    async fn fetch_history(
-        &self,
-        _request: HistoryRequest,
-        _sink: mpsc::Sender<ProviderData>,
-    ) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl LiveHandle for EndableHandle {
-    async fn subscribe(
-        self: Box<Self>,
-        _instrument: Instrument,
-        _kind: EventKind,
-    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
-        Ok(self)
-    }
-}
-
-#[async_trait]
-impl LiveSubscription for EndableHandle {
-    async fn close(self: Box<Self>) -> Result<(), CloseError> {
-        Ok(())
-    }
-}
-
-fn aapl() -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), "AAPL").unwrap()
-}
+use tokio::sync::Mutex;
 
 /// What the watchers saw across their snapshots.
 #[derive(Default)]
@@ -84,20 +30,9 @@ const ROUND_LIMIT: Duration = Duration::from_secs(10);
 /// One snapshot's reading of the held pair: its listed entries' states and
 /// the provider's count of requested subscriptions.
 fn read(dm: &Datamancer) -> (Vec<SubscriptionState>, u32) {
-    let snap = dm.snapshot_live();
-    let states = snap
-        .authoritative_sessions
-        .iter()
-        .filter(|s| s.instrument == aapl() && s.kind == EventKind::Trade)
-        .map(|s| s.state)
-        .collect();
-    let requested = snap
-        .providers
-        .iter()
-        .find(|p| p.provider == ProviderId::from_static("fake"))
-        .unwrap()
-        .active_subscriptions;
-    (states, requested)
+    let snapshot = dm.snapshot_live();
+    let states = aapl_entries(&snapshot).iter().map(|s| s.state).collect();
+    (states, fake_requested(&snapshot))
 }
 
 /// Snapshot `dm` until one reads the end settled (the held session listed,
@@ -131,7 +66,7 @@ async fn snapshots_around_ends(rounds: usize) -> Seen {
         let sink = Arc::new(Mutex::new(None));
         let dm = Arc::new(
             Datamancer::builder()
-                .provider(Box::new(EndableProvider { sink: sink.clone() }))
+                .provider(Box::new(EndableProvider::new(sink.clone())))
                 .build()
                 .unwrap(),
         );
@@ -190,14 +125,9 @@ async fn snapshots_around_ends(rounds: usize) -> Seen {
     seen
 }
 
-/// `ProviderSnapshot::active_subscriptions`: "Live `(instrument, kind)`
-/// substreams currently requested from this provider: its pairs' current
-/// authoritative sessions at assembly, not one whose subscription the
-/// provider ended, even while clients hold it."
-///
-/// A snapshot whose one session of the provider reads `Ended` counts it
-/// requested all the same, so health reads the provider connected, not
-/// `Idle`, beside its one stream that has ended.
+/// Pins the contract of [`datamancer::ProviderSnapshot::active_subscriptions`]:
+/// no snapshot counts a session it reads `Ended` as requested, so health
+/// never reads the provider connected beside its one stream that has ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_snapshot_counts_a_session_it_reads_ended_as_requested() {
     let seen = snapshots_around_ends(200).await;
@@ -207,12 +137,9 @@ async fn no_snapshot_counts_a_session_it_reads_ended_as_requested() {
     );
 }
 
-/// `SystemSnapshot::authoritative_sessions`: "any session whose provider
-/// ended its subscription (reading `Ended`) for as long as clients still
-/// hold it".
-///
-/// A client holds the pair throughout; a snapshot taken as its provider
-/// ends it must still list it.
+/// Pins the contract of [`datamancer::SystemSnapshot::authoritative_sessions`]
+/// for a session whose provider ended it: a client holds the pair
+/// throughout, and a snapshot taken as its provider ends it still lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_snapshot_lists_a_held_session_as_its_provider_ends_it() {
     let seen = snapshots_around_ends(200).await;

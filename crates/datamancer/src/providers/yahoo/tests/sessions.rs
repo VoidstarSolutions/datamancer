@@ -209,10 +209,10 @@ fn unstamped(bar: &Bar) -> Bar {
 /// The fixture's last daily bar, as [`unstamped`] leaves it.
 fn last_daily_bar() -> Bar {
     let chart = decoded(AAPL);
-    let MarketEvent::Bar(bar) =
-        Unnumbered::Data(bar_data(&aapl(), chart.bars.last().unwrap(), Timestamp(0)))
-            .numbered(Seq(0))
-    else {
+    let MarketEvent::Bar(bar) = Unnumbered::numbered(
+        bar_data(&aapl(), chart.bars.last().unwrap(), Timestamp(0)),
+        Seq(0),
+    ) else {
         unreachable!("bar_data makes a bar");
     };
     bar

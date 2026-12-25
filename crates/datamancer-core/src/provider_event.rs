@@ -42,6 +42,7 @@ pub enum ProviderEvent {
         cause: DisconnectCause,
     },
     /// The venue acknowledged (`true`) or ended (`false`) the subscription.
+    /// A sink dropped without an end ends the subscription as `false` does.
     Subscription {
         /// Whether the subscription is active at the venue.
         active: bool,

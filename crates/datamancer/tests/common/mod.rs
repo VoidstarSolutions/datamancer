@@ -10,3 +10,6 @@ pub fn joined_as(outcome: Subscribed, session: LiveScope, backfill_in_flight: bo
     matches!(outcome, Subscribed::Joined { backfill_in_flight: b, .. } if b == backfill_in_flight)
         && outcome.session_scope() == session
 }
+
+#[allow(dead_code, reason = "only the tests of ended subscriptions use it")]
+pub mod endable;

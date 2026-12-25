@@ -185,7 +185,7 @@ impl ProviderAccounting {
     /// came from that surface no later than the success.
     fn record_outcome(&self, surface: Surface, outcome: SurfaceOutcome) {
         if let Ok(mut outcomes) = self.outcomes.lock() {
-            outcomes.record_outcome(surface, outcome);
+            outcomes.surface_mut(surface).record(outcome);
         }
     }
 
@@ -219,22 +219,38 @@ impl ProviderAccounting {
     }
 }
 
-/// A provider's errors and its surfaces' outcomes: the newest error, the
-/// newest success on each surface, each surface's newest outcome, and the
-/// newest [`ProviderNotice::KEPT`] notices, oldest first. A provider's
-/// sessions record at their own pace, so an error or an outcome can arrive
-/// after a newer one: each is placed by time, not by arrival.
+/// A provider's errors and its surfaces' outcomes: the newest error, each
+/// surface's record, and the newest [`ProviderNotice::KEPT`] notices, oldest
+/// first. A provider's sessions record at their own pace, so an error or an
+/// outcome can arrive after a newer one: each is placed by time, not by
+/// arrival.
 #[derive(Debug, Default)]
 struct Outcomes {
     /// The newest error recorded; the last error unless a success on its
     /// surface at or after it is recorded ([`Self::last_error`]).
     newest_error: Option<NewestError>,
-    /// The time of the newest success on the history surface.
-    history_ok: Option<Timestamp>,
-    /// The time of the newest success on the live surface.
-    live_ok: Option<Timestamp>,
-    surfaces: ProviderSurfaces,
+    history: SurfaceRecord,
+    live: SurfaceRecord,
     notices: VecDeque<ProviderNotice>,
+}
+
+/// One surface's newest outcome and the time of its newest success.
+#[derive(Debug, Default)]
+struct SurfaceRecord {
+    outcome: SurfaceOutcome,
+    newest_ok: Option<Timestamp>,
+}
+
+impl SurfaceRecord {
+    /// Record `outcome`: a success is the newest success unless a newer one
+    /// is recorded, and the outcome is held unless it is older than the one
+    /// held.
+    fn record(&mut self, outcome: SurfaceOutcome) {
+        if let SurfaceOutcome::Ok { at, .. } = outcome {
+            self.newest_ok = self.newest_ok.max(Some(at));
+        }
+        replace_unless_older(&mut self.outcome, outcome);
+    }
 }
 
 /// The provider's newest error, with the surface it came from and when.
@@ -246,25 +262,24 @@ struct NewestError {
 }
 
 impl Outcomes {
-    fn newest_success(&self, surface: Surface) -> Option<Timestamp> {
+    fn surface(&self, surface: Surface) -> &SurfaceRecord {
         match surface {
-            Surface::History => self.history_ok,
-            Surface::Live => self.live_ok,
+            Surface::History => &self.history,
+            Surface::Live => &self.live,
         }
     }
 
-    /// Record `outcome` on `surface`: a success is its surface's newest
-    /// success unless a newer one is recorded, and the outcome is the
-    /// surface's unless it is older than the one held.
-    fn record_outcome(&mut self, surface: Surface, outcome: SurfaceOutcome) {
-        let (newest_success, held) = match surface {
-            Surface::History => (&mut self.history_ok, &mut self.surfaces.history),
-            Surface::Live => (&mut self.live_ok, &mut self.surfaces.live),
-        };
-        if let SurfaceOutcome::Ok { at, .. } = outcome {
-            *newest_success = (*newest_success).max(Some(at));
+    fn surface_mut(&mut self, surface: Surface) -> &mut SurfaceRecord {
+        match surface {
+            Surface::History => &mut self.history,
+            Surface::Live => &mut self.live,
         }
-        replace_unless_older(held, outcome);
+    }
+
+    fn surfaces(&self) -> ProviderSurfaces {
+        ProviderSurfaces::default()
+            .with_history(self.history.outcome.clone())
+            .with_live(self.live.outcome.clone())
     }
 
     /// Record `text` on `surface` at `at`. It is the newest error unless an
@@ -306,7 +321,8 @@ impl Outcomes {
         self.newest_error
             .as_ref()
             .filter(|newest| {
-                self.newest_success(newest.surface)
+                self.surface(newest.surface)
+                    .newest_ok
                     .is_none_or(|ok| ok < newest.at)
             })
             .map(|newest| newest.text.clone())
@@ -416,7 +432,7 @@ impl ProviderAccounting {
             .lock()
             .map(|o| ErrorsAndSurfaces {
                 last_error: o.last_error(),
-                surfaces: o.surfaces.clone(),
+                surfaces: o.surfaces(),
                 notices: o.notices.iter().cloned().collect(),
             })
             .unwrap_or_default()

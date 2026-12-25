@@ -201,8 +201,8 @@ impl StateTag {
 /// [`SubscriptionState::from_wire`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StateCode {
-    /// The state's variant: `0` for `Pending`, `1` for `Up`, `2` for `Down`
-    /// and `3` for `Ended`.
+    /// The state's variant, numbered as [`SubscriptionState::to_wire`]
+    /// numbers it.
     pub tag: u8,
     /// The code of the state's payload: the [`MarketDataState`] code of an
     /// `Up`, the [`DownCause`] code of a `Down`, and `0` for a state that
@@ -211,7 +211,9 @@ pub struct StateCode {
 }
 
 impl SubscriptionState {
-    /// The state's wire form.
+    /// The state's wire form. Its [`tag`](StateCode::tag) numbers the
+    /// variant: `0` for `Pending`, `1` for `Up`, `2` for `Down` and `3` for
+    /// `Ended`.
     #[must_use]
     pub const fn to_wire(self) -> StateCode {
         match self {
