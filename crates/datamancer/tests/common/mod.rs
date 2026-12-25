@@ -11,5 +11,8 @@ pub fn joined_as(outcome: Subscribed, session: LiveScope, backfill_in_flight: bo
         && outcome.session_scope() == session
 }
 
-#[allow(dead_code, reason = "only the tests of ended subscriptions use it")]
+#[allow(
+    dead_code,
+    reason = "not every test file ends or holds up a live stream"
+)]
 pub mod endable;

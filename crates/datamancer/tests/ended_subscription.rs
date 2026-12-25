@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::endable::{EndableProvider, aapl, aapl_sessions, fake_provider_reading, trade};
+use common::endable::{
+    EndableProvider, aapl, aapl_sessions, fake_provider_reading, msft, trade, trade_of,
+};
 use datamancer::Surface;
 use datamancer::{
     ControlKind, Datamancer, Error, EventKind, Instrument, LIVE_TURN_LIMIT, LiveHandle, LiveScope,
-    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
-    ProviderTrade, Result, Scope, StartError, Subscribed, Timestamp,
+    MarketEvent, PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId, Result,
+    Scope, StartError, Subscribed, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::{Stream, StreamExt};
@@ -67,10 +69,8 @@ async fn a_subscribe_of_a_pair_whose_session_ended_unread_is_not_already_so() {
     let closes = Arc::new(AtomicUsize::new(0));
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
             closes: closes.clone(),
-            gate: None,
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -130,10 +130,10 @@ async fn a_subscribe_while_the_ended_session_releases_its_provider_is_not_alread
     let gate = Arc::new(Notify::new());
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
             releases: releases.clone(),
             closes: closes.clone(),
             gate: Some(gate.clone()),
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -195,10 +195,8 @@ async fn an_unsubscribe_in_the_ended_unread_window_ends_the_pair_once() {
     let closes = Arc::new(AtomicUsize::new(0));
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
             closes: closes.clone(),
-            gate: None,
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -288,12 +286,7 @@ async fn a_pair_ended_during_its_backfill_opens_afresh() {
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
         .provider(Box::new(SlowHistoryProvider {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             history: Duration::from_mins(2),
         }))
         .build()
@@ -348,10 +341,8 @@ async fn a_provider_whose_last_subscription_it_ended_reads_idle() {
     let closes = Arc::new(AtomicUsize::new(0));
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
             closes: closes.clone(),
-            gate: None,
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -427,10 +418,8 @@ async fn an_ended_subscription_a_client_holds_reads_ended_until_it_is_let_go() {
     let closes = Arc::new(AtomicUsize::new(0));
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
             closes: closes.clone(),
-            gate: None,
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -511,10 +500,8 @@ async fn an_ended_held_session_is_listed_beside_the_fresh_one_health_shows_the_f
     let closes = Arc::new(AtomicUsize::new(0));
     let dm = Datamancer::builder()
         .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
             closes: closes.clone(),
-            gate: None,
+            ..EndableProvider::new(sink.clone())
         }))
         .build()
         .unwrap();
@@ -636,12 +623,7 @@ async fn an_ended_backfill_tees_nothing_after_the_pairs_next_session() {
     let tap = Arc::new(RecordingTap::default());
     let dm = Datamancer::builder()
         .provider(Box::new(SlowHistoryProvider {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             history: Duration::from_mins(2),
         }))
         .tap_log_arc(tap.clone())
@@ -761,12 +743,7 @@ async fn a_subscribe_right_after_a_provider_end_opens_the_pair_afresh() {
     const PRINTS: i64 = 1500;
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
-        .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
-            closes: Arc::default(),
-            gate: None,
-        }))
+        .provider(Box::new(EndableProvider::new(sink.clone())))
         .build()
         .unwrap();
     let client = dm.client_session();
@@ -841,12 +818,7 @@ async fn a_subscribe_right_after_a_provider_end_opens_the_pair_afresh() {
 async fn a_subscribe_after_an_end_with_no_stream_taken_opens_the_pair_afresh() {
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
-        .provider(Box::new(EndableProvider {
-            sink: sink.clone(),
-            releases: Arc::default(),
-            closes: Arc::default(),
-            gate: None,
-        }))
+        .provider(Box::new(EndableProvider::new(sink.clone())))
         .build()
         .unwrap();
     let client = dm.client_session();
@@ -892,21 +864,6 @@ async fn a_subscribe_after_an_end_with_no_stream_taken_opens_the_pair_afresh() {
         ],
         "the old lifetime and its end, then the new state"
     );
-}
-
-fn msft() -> Instrument {
-    Instrument::new(ProviderId::from_static("fake"), "MSFT").unwrap()
-}
-
-/// A print of `instrument` at `ts`.
-fn trade_of(instrument: Instrument, ts: i64) -> ProviderEvent {
-    ProviderEvent::Data(ProviderData::Trade(ProviderTrade {
-        instrument,
-        source_ts: Timestamp(ts),
-        rx_ts: Timestamp(ts),
-        price: Price::from_f64_round(1.0),
-        size: datamancer::Quantity::from_units(1),
-    }))
 }
 
 /// What a stream says of each pair until it is quiet for 300 ms, as
@@ -955,12 +912,7 @@ async fn a_subscribe_after_an_end_holds_up_no_other_pair() {
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
         .provider(Box::new(SlowHistoryProvider {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             history: Duration::from_mins(1),
         }))
         .build()
@@ -1042,12 +994,7 @@ async fn a_subscribe_after_an_end_answers_at_once_and_tells_the_old_rest_first()
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
         .provider(Box::new(SlowHistoryProvider {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             history: Duration::from_millis(400),
         }))
         .build()
@@ -1169,18 +1116,14 @@ impl Provider for FailsSecondStart {
 }
 
 /// `ClientSession::subscribe`: "If the fresh open fails, the ended
-/// subscription stays as it was".
+/// subscription stays as it was". The stream is told the failed open as a
+/// lifetime of its own, after the old one's `Ended`.
 #[tokio::test]
 async fn a_failed_subscribe_after_an_end_leaves_the_ended_subscription() {
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
         .provider(Box::new(FailsSecondStart {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             starts: AtomicUsize::new(0),
         }))
         .build()
@@ -1227,9 +1170,11 @@ async fn a_failed_subscribe_after_an_end_leaves_the_ended_subscription() {
             "state Pending",
             "state Up { data: Unknown }",
             "trade 1",
+            "state Ended",
+            "state Pending",
             "state Ended"
         ],
-        "the old lifetime and its end, once"
+        "the old lifetime and its end, once, then the failed open's"
     );
 
     assert_eq!(
@@ -1298,12 +1243,7 @@ async fn a_subscribe_after_an_end_in_a_long_backfill_keeps_the_lifetimes_apart()
     let sink = Arc::new(Mutex::new(None));
     let dm = Datamancer::builder()
         .provider(Box::new(FloodThenHangHistory {
-            inner: EndableProvider {
-                sink: sink.clone(),
-                releases: Arc::default(),
-                closes: Arc::default(),
-                gate: None,
-            },
+            inner: EndableProvider::new(sink.clone()),
             prints: 5000,
             fetches: AtomicUsize::new(0),
         }))

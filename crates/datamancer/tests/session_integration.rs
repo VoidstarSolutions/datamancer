@@ -1701,6 +1701,10 @@ async fn a_seed_false_joiner_after_the_ack_gets_it_once() {
     assert_eq!(opener_stream.next().await.unwrap().seq(), Some(Seq(0)));
     ctrl.push_data(trade("AAPL", 100, 10.0)).await;
 
+    // A subscription's first event on a stream is its state: the joiner's
+    // own `Pending`, then the acknowledged state it joined at.
+    let opening = stream.next().await.expect("opening state");
+    assert!(is_pending(&opening), "{opening:?}");
     let ack = stream.next().await.expect("acknowledged state");
     assert_eq!(ack.seq(), None, "{ack:?}");
     let print = stream.next().await.expect("print");

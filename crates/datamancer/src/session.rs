@@ -762,10 +762,6 @@ impl Datamancer {
     /// # Panics
     ///
     /// Panics if the internal live-session registry mutex is poisoned.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the client's subscribe")
-    )]
     pub(crate) fn admit_live(
         &self,
         instrument: &Instrument,

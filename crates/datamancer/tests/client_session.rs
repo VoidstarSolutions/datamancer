@@ -59,10 +59,10 @@ struct Shared {
     start_failure: Option<StartError>,
 }
 
-/// The release of the next `Provider::enabled` call, which blocks its thread
-/// until it is sent to (or its sender is dropped), so a test can hold a caller
-/// at that point.
-type EnabledHold = Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
+/// How many `Provider::enabled` calls pass before one is held, and the
+/// release of that one, which blocks its thread until it is sent to (or its
+/// sender is dropped), so a test can hold a caller at that point.
+type EnabledHold = Arc<std::sync::Mutex<Option<(usize, std::sync::mpsc::Receiver<()>)>>>;
 
 struct FakeProvider {
     id: ProviderId,
@@ -168,11 +168,13 @@ impl Ctrl {
         self.shared.lock().await.failing = None;
     }
 
-    /// Hold the next `Provider::enabled` call until the returned sender is
-    /// sent to or dropped.
-    fn hold_next_enabled(&self) -> std::sync::mpsc::Sender<()> {
+    /// Hold the next client subscribe's open in its admission until the
+    /// returned sender is sent to or dropped. A client asks
+    /// `Provider::enabled` once to check the subscribe, which passes, and
+    /// its open asks again, which is held.
+    fn hold_next_open(&self) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel();
-        *self.enabled_hold.lock().expect("hold mutex") = Some(held);
+        *self.enabled_hold.lock().expect("hold mutex") = Some((1, held));
         release
     }
 
@@ -217,8 +219,17 @@ impl Provider for FakeProvider {
         true
     }
     fn enabled(&self) -> bool {
-        let held = self.enabled_hold.lock().expect("hold mutex").take();
-        if let Some(held) = held {
+        let held = {
+            let mut hold = self.enabled_hold.lock().expect("hold mutex");
+            match hold.as_mut() {
+                Some((passes @ 1.., _)) => {
+                    *passes -= 1;
+                    None
+                }
+                _ => hold.take(),
+            }
+        };
+        if let Some((_, held)) = held {
             self.holding.store(true, Ordering::SeqCst);
             let _ = held.recv();
             self.holding.store(false, Ordering::SeqCst);
@@ -504,7 +515,8 @@ async fn a_full_command_queue_refuses_the_next_queued_command() {
         )
     };
 
-    // The first waits on the provider; the session holds the rest queued.
+    // The first waits on the provider. Filling the queue never yields, so
+    // the session takes none of the rest meanwhile.
     let first = queue("FIRST".to_string()).expect("queue the first");
     wait_until(|| ctrl.live_starts() == 1).await;
     let mut taken = Vec::new();
@@ -915,7 +927,7 @@ async fn a_subscribe_after_a_failed_open_opens_afresh() {
     wait_until(|| ctrl.live_starts() == 1).await;
     // A joiner finds the session being created and is held in its admission,
     // the session in hand.
-    let release = ctrl.hold_next_enabled();
+    let release = ctrl.hold_next_open();
     let queued = dm.client_session();
     let queuing = subscribe(&queued);
     wait_until(|| ctrl.holding()).await;
@@ -4097,7 +4109,8 @@ async fn a_close_queued_behind_the_fetch_slot_is_answered() {
 
 /// The seam ring keeps the subscription's state when its prints overflow it:
 /// the stream still carries the session's `Stream` state, a joiner after the
-/// backfill is sent it, and the state costs no print its place.
+/// backfill is sent it once its own subscribe has opened `Pending` (a
+/// subscription's first event on a stream is its state), and the state costs no print its place.
 #[tokio::test]
 async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
     let (provider, ctrl) = FakeProvider::new("fake", true);
@@ -4171,6 +4184,12 @@ async fn a_seam_overflow_keeps_the_subscription_state_for_every_subscriber() {
         .await
         .unwrap();
     let mut replayed = joiner.take_events().await.unwrap();
+    let opening = next_ev(&mut replayed).await;
+    assert_eq!(
+        stream_state(&opening),
+        Some((aapl_trades(), SubscriptionState::Pending)),
+        "{opening:?}"
+    );
     match next_ev(&mut replayed).await {
         MarketEvent::Control(c) => assert!(
             matches!(
@@ -5259,8 +5278,9 @@ async fn read_to_state(stream: &mut datamancer::EventStream, state: Subscription
 }
 
 /// A creator's first event on a subscription is its state, and so is a
-/// joiner's: one that joins a session connected and acknowledged long ago
-/// is told the current state, with the data state it holds, first.
+/// joiner's: `Pending`, as its subscribe is accepted. One that joins a
+/// session connected and acknowledged long ago is told the current state,
+/// with the data state it holds, next.
 #[tokio::test]
 async fn the_first_event_on_a_subscription_is_its_state_for_a_creator_and_a_joiner() {
     let (provider, ctrl) = FakeProvider::new("fake", false);
@@ -5292,8 +5312,14 @@ async fn the_first_event_on_a_subscription_is_its_state_for_a_creator_and_a_join
     let late = dm.client_session();
     subscribe_live(&late, "AAPL").await;
     let mut joined = late.take_events().await.unwrap();
-    let first = next_ev(&mut joined).await;
-    assert_eq!(stream_state(&first), Some((aapl_trades(), up)), "{first:?}");
+    for state in [SubscriptionState::Pending, up] {
+        let told = next_ev(&mut joined).await;
+        assert_eq!(
+            stream_state(&told),
+            Some((aapl_trades(), state)),
+            "{told:?}"
+        );
+    }
     let _ = late.close().await;
     let _ = creator.close().await;
 }
@@ -6360,17 +6386,18 @@ async fn a_retake_tells_an_unread_last_end_before_a_subscription_made_while_deta
 
 /// A stream reads a subscription's `Ended` and is dropped. While it is
 /// detached the pair is subscribed, unsubscribed and subscribed again, and
-/// the two-event resume ring evicts only the middle subscription's state.
+/// the three-event resume ring evicts only the middle subscription's states.
 /// The retaken stream is told an end again, as it cannot know the dropped
 /// one read it, but only one: the middle subscription lost nothing, so its
 /// `Ended` stands for both, and an `Ended` is never told twice in a row
-/// (README "Resume").
+/// (README "Resume"). The last subscription's states follow it: its opening
+/// `Pending`, then the one its session is in.
 #[tokio::test]
 async fn a_retake_after_a_read_end_tells_one_end_before_the_next_state() {
     let (provider, _ctrl) = FakeProvider::new("fake", true);
     let dm = Datamancer::builder()
         .provider_arc(provider)
-        .resume_buffer_events(2)
+        .resume_buffer_events(3)
         .build()
         .unwrap();
     let keeper = dm.client_session();
@@ -6409,8 +6436,8 @@ async fn a_retake_after_a_read_end_tells_one_end_before_the_next_state() {
     let seen = read_quiet(&mut stream).await;
     assert_eq!(
         told(&seen),
-        ["Gap", "Ended", "Up { data: Unknown }"],
-        "the retaken stream tells one end, then the state: {seen:#?}"
+        ["Gap", "Ended", "Pending", "Up { data: Unknown }"],
+        "the retaken stream tells one end, then the states: {seen:#?}"
     );
     let _ = client.close().await;
     let _ = keeper.close().await;
@@ -6977,7 +7004,7 @@ async fn a_join_that_lands_after_a_provider_end_opens_afresh() {
     let _ = drain_data(&mut held, 1).await;
 
     // The joiner finds the live session and is held in its admission.
-    let release = ctrl.hold_next_enabled();
+    let release = ctrl.hold_next_open();
     let joiner = dm.client_session();
     let mut stream = joiner.take_events().await.unwrap();
     let joining = joiner
@@ -7000,21 +7027,19 @@ async fn a_join_that_lands_after_a_provider_end_opens_afresh() {
         .await
         .expect("the join was never answered");
     let subscribed = answer.expect("the join is refused, not answered");
-    let first = loop {
-        if let Some((subscription, state)) = stream_state(&next_ev(&mut stream).await)
-            && subscription == aapl_trades()
-        {
-            break state;
-        }
-    };
-    assert_ne!(
-        first,
-        SubscriptionState::Ended,
-        "the joiner was added to the ended session ({subscribed:?})"
-    );
     ctrl.push("AAPL", trade("AAPL", 100)).await;
-    let (data, _) = drain_data(&mut stream, 1).await;
+    let (data, controls) = drain_data(&mut stream, 1).await;
     assert_eq!(data[0].1, 100);
+    assert!(
+        !controls.iter().any(|kind| matches!(
+            kind,
+            ControlKind::Stream {
+                state: SubscriptionState::Ended,
+                ..
+            }
+        )),
+        "the joiner was added to the ended session ({subscribed:?}): {controls:?}"
+    );
     let _ = joiner.close().await;
     let _ = holder.close().await;
 }
