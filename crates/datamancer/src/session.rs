@@ -5174,8 +5174,9 @@ mod panicking_open_tests {
     }
 }
 
+/// A provider for tests that opens at once and sends nothing.
 #[cfg(test)]
-mod admit_live_tests {
+pub(crate) mod quiet_provider {
     use super::*;
 
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -5183,34 +5184,29 @@ mod admit_live_tests {
     use async_trait::async_trait;
     use datamancer_core::{LiveHandle, StartError};
 
-    /// A provider whose answers to the admission questions a test can turn.
-    struct Turnable {
-        enabled: AtomicBool,
-        supported: AtomicBool,
+    /// Its answers to the admission questions are a test's to turn.
+    pub(crate) struct QuietProvider {
+        pub(crate) enabled: AtomicBool,
+        pub(crate) supported: AtomicBool,
     }
 
-    struct Quiet;
-
-    #[async_trait]
-    impl LiveHandle for Quiet {
-        async fn subscribe(
-            self: Box<Self>,
-            _: Instrument,
-            _: EventKind,
-        ) -> std::result::Result<Box<dyn LiveSubscription>, SubscribeError> {
-            Ok(self)
+    impl QuietProvider {
+        /// One that is enabled and supports everything.
+        pub(crate) fn new() -> Self {
+            Self {
+                enabled: AtomicBool::new(true),
+                supported: AtomicBool::new(true),
+            }
         }
     }
 
-    #[async_trait]
-    impl LiveSubscription for Quiet {
-        async fn close(self: Box<Self>) -> CloseOutcome {
-            CloseOutcome::Released
-        }
+    /// Its live stream, open for as long as it holds the session's sink.
+    struct QuietLive {
+        _sink: mpsc::Sender<ProviderEvent>,
     }
 
     #[async_trait]
-    impl Provider for Turnable {
+    impl Provider for QuietProvider {
         fn id(&self) -> ProviderId {
             ProviderId::from_static("p")
         }
@@ -5222,9 +5218,9 @@ mod admit_live_tests {
         }
         async fn start_live(
             &self,
-            _: mpsc::Sender<ProviderEvent>,
+            sink: mpsc::Sender<ProviderEvent>,
         ) -> std::result::Result<Box<dyn LiveHandle>, StartError> {
-            Ok(Box::new(Quiet))
+            Ok(Box::new(QuietLive { _sink: sink }))
         }
         async fn fetch_history(
             &self,
@@ -5235,13 +5231,37 @@ mod admit_live_tests {
         }
     }
 
+    #[async_trait]
+    impl LiveHandle for QuietLive {
+        async fn subscribe(
+            self: Box<Self>,
+            _: Instrument,
+            _: EventKind,
+        ) -> std::result::Result<Box<dyn LiveSubscription>, SubscribeError> {
+            Ok(self)
+        }
+    }
+
+    #[async_trait]
+    impl LiveSubscription for QuietLive {
+        async fn close(self: Box<Self>) -> CloseOutcome {
+            CloseOutcome::Released
+        }
+    }
+}
+
+#[cfg(test)]
+mod admit_live_tests {
+    use super::*;
+
+    use std::sync::atomic::Ordering;
+
+    use super::quiet_provider::QuietProvider;
+
     /// An orchestrator over one enabled provider that supports everything,
     /// with client backfills limited to an hour.
-    fn fixture() -> (Datamancer, Arc<Turnable>) {
-        let provider = Arc::new(Turnable {
-            enabled: AtomicBool::new(true),
-            supported: AtomicBool::new(true),
-        });
+    fn fixture() -> (Datamancer, Arc<QuietProvider>) {
+        let provider = Arc::new(QuietProvider::new());
         let dm = Datamancer::builder()
             .provider_arc(provider.clone())
             .max_client_backfill(Duration::from_hours(1))

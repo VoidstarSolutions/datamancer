@@ -108,6 +108,14 @@ runtime without tearing down the underlying connection, and `queue_subscribe` /
 session queues a bounded number of commands; past that the queue call is refused
 with `Error::SessionBusy` and nothing is queued, so the caller retries the call.
 
+A subscribe is checked at once, and one the check refuses tells the stream nothing. One it
+accepts is told `Pending` on the stream and opens on its own, so a pair that waits on its
+provider, or on its previous session's teardown, holds up no other pair's events. A failed open
+is told `Ended`, then answered with its error; dropping the subscribe before its answer, or
+closing the session, cancels the open and tells `Ended` too. Commands for a pair being opened
+wait for the open and run in order. Those waiting are bounded over the whole session: one past
+the bound is answered `Error::SessionBusy`, whether it was queued or awaited, and is not run.
+
 The choice of explicit `close` over reference-counted lifetime keeps subscription teardown visible in code, which matters once persistence is wired up and shutdown order affects whether buffered events make it to disk.
 
 ## The `Provider` trait
