@@ -15,9 +15,8 @@
 //!    best-effort per-client sink flushes — the load-bearing
 //!    tap-log-before-sink-flush contract,
 //! 6. stop what the time limit cut off, and flush the tap log again, for
-//!    what was released between the two flushes. A client still waiting on
-//!    its provider, or cut off by the limit, keeps its sessions until the
-//!    provider's connect returns: what they tee after this flush is not
+//!    what was released between the two flushes. A client the limit cut off
+//!    may release its sessions later: what they tee after this flush is not
 //!    flushed,
 //! 7. per client: flush the sink (deliver buffered events, incl. `SessionClosing`),
 //! 8. drop the clients/sinks (service drop),
@@ -30,11 +29,11 @@
 //!    it: one that received it reads a graceful close, one that did not
 //!    reads a lost connection.
 //!
-//! Steps 4 and 5 wait only for the clients that cannot wait on a provider: a
-//! client with a subscribe in flight closes alongside them, under the same
-//! time limit. A client `close-client` was still tearing down is taken back
-//! from its teardown first and drained like any other. The whole drain is wrapped in a timeout by
-//! the caller so a disk-stalled tap-log flush cannot hang shutdown forever.
+//! Steps 4 and 5 do not wait for a client with a command in flight, or for
+//! one `close-client` was still tearing down, which is taken back from its
+//! teardown first: these close alongside them, under the same time limit.
+//! The whole drain is wrapped in a timeout by the caller so a disk-stalled
+//! tap-log flush cannot hang shutdown forever.
 //! The order is the load-bearing contract, exercised by
 //! `tests::shutdown_drain_order` with recording fakes.
 
@@ -81,8 +80,9 @@ pub trait DrainClient: Send {
     /// Flush the per-client sink so buffered events (incl. the terminal ones
     /// drained above) reach subscribers. Called after the tap-log flush.
     async fn flush_sink(&self);
-    /// Whether [`close`](Self::close) may wait on a provider: the drain then
-    /// flushes the tap log without waiting for it.
+    /// Whether the client has a command waiting on a provider, or was taken
+    /// back from a teardown that had not finished: the drain then flushes the
+    /// tap log without waiting for its [`close`](Self::close).
     fn waits_on_provider(&self) -> bool;
     /// Stop whatever a close cut off by the time limit left running, and
     /// wait until it has let go of the client's sink.
@@ -158,7 +158,9 @@ pub async fn drain<A: Send>(
     let ((), waited) = tokio::join!(durable, waiting_closes);
     if waited.is_err() {
         recorder.record("client-close-timeout");
-        tracing::warn!("a client waiting on its provider did not close during shutdown");
+        tracing::warn!(
+            "a client with a command in flight, or already closing, did not close within the time limit during shutdown"
+        );
     }
     let mut clients = ready;
     clients.append(&mut waiting);
@@ -166,7 +168,7 @@ pub async fn drain<A: Send>(
         client.abort().await;
     }
     // What closed behind the first flush released its refcounts after it. A
-    // client still waiting on its provider has not released its own yet.
+    // client the time limit cut off may not have released its own yet.
     flush_tap_log(recorder, tap_log.as_ref()).await;
 
     // Now flush the per-client sinks (delivering buffered events, incl. the
@@ -499,9 +501,9 @@ mod tests {
         );
     }
 
-    /// A close that waits on its provider can end after the first tap-log
-    /// flush and well inside the limit; what it released is covered by the
-    /// second.
+    /// The close of a client waiting on its provider can end after the first
+    /// tap-log flush and well inside the limit; what it released is covered
+    /// by the second.
     #[tokio::test]
     async fn a_waiting_close_that_ends_after_the_first_flush_is_covered_by_the_second() {
         let recorder = DrainRecorder::default();
