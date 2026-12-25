@@ -2299,25 +2299,26 @@ fn a_third_backfill_waits_for_one_of_two_to_finish() {
     drop((subscriber, conn, node));
 }
 
-/// The daemon answers other requests while an `open-client`'s initial
-/// subscriptions wait for their provider, however many there are: more than
-/// one client's session can hold queued are refused, so the actor never
-/// waits on that queue.
+/// The most initial subscriptions one `open-client` takes.
+const MAX_INITIAL_SUBSCRIPTIONS: usize = 1024;
+
+/// An `open-client` with one initial subscription over the limit is refused
+/// at once, without waiting for the provider, and `ping` answers.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_with_more_subscriptions_than_a_session_queues_is_refused() {
-    let (ping, open) = ping_during_a_wide_cold_open(1100);
+fn an_open_client_over_the_subscription_limit_is_refused_at_once() {
+    let (ping, open) = ping_during_a_wide_cold_open(MAX_INITIAL_SUBSCRIPTIONS + 1);
     assert!(ping, "ping went unanswered behind a refused open-client");
     let open = open.expect("the refusal answers at once");
     assert_eq!(open["code"], "bad_request", "{open}");
 }
 
-/// The same open with fewer subscriptions than the queue holds is taken, and
-/// leaves `ping` answering while it waits.
+/// An `open-client` with as many initial subscriptions as the limit allows
+/// leaves `ping` answering while it waits for its provider.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_under_the_queue_bound_leaves_the_actor_answering() {
-    let (ping, open) = ping_during_a_wide_cold_open(1000);
+fn an_open_client_at_the_subscription_limit_leaves_the_actor_answering() {
+    let (ping, open) = ping_during_a_wide_cold_open(MAX_INITIAL_SUBSCRIPTIONS);
     assert!(ping, "ping went unanswered during a wide cold open-client");
     assert!(open.is_none(), "the open is still waiting on its provider");
 }
@@ -2361,12 +2362,29 @@ fn scripted_subscribes(socket: &Path) -> u64 {
         .subscribes
 }
 
-/// An `open-client` refused for more initial subscriptions than a session
-/// queues leaves the provider holding none of those it had begun to open, and
-/// frees its `max_clients` slot.
+/// An `open-client` with as many initial subscriptions as the limit allows
+/// opens them all.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn a_refused_wide_open_leaves_no_provider_subscriptions() {
+fn an_open_client_at_the_subscription_limit_opens_them_all() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 60000\n", "");
+    let mut conn = Conn::connect(daemon.socket());
+    let reply = conn.request(&format!(
+        r#"{{"op":"open-client","client":"wide","subscriptions":[{}]}}"#,
+        trade_subscriptions(MAX_INITIAL_SUBSCRIPTIONS)
+    ));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let calls = scripted_calls(daemon.socket(), Duration::from_secs(5)).expect("snapshot");
+    assert_eq!(calls.active, MAX_INITIAL_SUBSCRIPTIONS as u64, "{calls:?}");
+}
+
+/// An `open-client` refused for one initial subscription over the limit
+/// makes none of them at the provider and takes no `max_clients` slot.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn an_open_client_over_the_subscription_limit_makes_no_provider_subscriptions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_scripted_daemon(
         dir.path(),
@@ -2376,13 +2394,17 @@ fn a_refused_wide_open_leaves_no_provider_subscriptions() {
     let mut conn = Conn::connect(daemon.socket());
     let reply = conn.request(&format!(
         r#"{{"op":"open-client","client":"wide","subscriptions":[{}]}}"#,
-        trade_subscriptions(1100)
+        trade_subscriptions(MAX_INITIAL_SUBSCRIPTIONS + 1)
     ));
     assert_eq!(reply["code"], "bad_request", "{reply}");
     let listed = conn.request(r#"{"op":"list-clients"}"#);
     assert_eq!(listed["clients"], serde_json::json!([]), "{listed}");
 
-    wait_until_none_held(daemon.socket(), Duration::from_secs(10));
+    assert_eq!(
+        wait_until_none_held(daemon.socket(), Duration::from_secs(10)),
+        0,
+        "the refused open-client made subscribes at the provider"
+    );
     let reopen = conn.request(r#"{"op":"open-client","client":"next"}"#);
     assert_eq!(reopen["ok"], true, "{reopen}");
 }

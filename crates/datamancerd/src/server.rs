@@ -220,9 +220,9 @@ impl ClientEntry {
     /// Queue an `open-client`'s initial `subscriptions` on its new `session`,
     /// in order. A refusal drops the answers of the ones already queued, which
     /// undoes them: the session skips those it has not started and cancels the
-    /// opens of the rest. A new session's queue is empty, so a list it cannot
-    /// take is too long for one `open-client`: that is `bad_request`, not a
-    /// refusal to retry.
+    /// opens of the rest. A new session's empty queue holds
+    /// [`MAX_INITIAL_SUBSCRIPTIONS`], so it is not expected to be full here;
+    /// if it is, the list is refused as one over that limit is.
     #[cfg(not(windows))]
     fn queue_initial(
         &self,
@@ -382,7 +382,7 @@ impl DrainClient for ClientEntry {
         }
     }
 
-    fn waits_on_provider(&self) -> bool {
+    fn closes_beside_flush(&self) -> bool {
         self.reclaimed || self.commands_in_flight() > 0
     }
 
@@ -2321,9 +2321,26 @@ fn validate_query_open(
     None
 }
 
-/// Validate every initial subscription before subscribing any.
+/// The most initial subscriptions one `open-client` takes. It must not exceed
+/// what a new client session's command queue holds, or whether a longer list
+/// is refused would depend on how fast the session empties that queue.
+#[cfg(not(windows))]
+const MAX_INITIAL_SUBSCRIPTIONS: usize = 1024;
+
+/// Validate the initial subscriptions, their number and each one, before
+/// subscribing any.
 #[cfg(not(windows))]
 fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<Reply> {
+    if subscriptions.len() > MAX_INITIAL_SUBSCRIPTIONS {
+        return Some(refuse(
+            Code::BadRequest,
+            format!(
+                "open-client has {} initial subscriptions, more than the \
+                 {MAX_INITIAL_SUBSCRIPTIONS} it takes; open with fewer and subscribe the rest",
+                subscriptions.len()
+            ),
+        ));
+    }
     subscriptions
         .iter()
         .find(|spec| !matches!(spec.scope, LiveScope::Live { .. }))
@@ -3729,11 +3746,11 @@ mod tests {
     /// A client opened with initial subscriptions has no command in flight
     /// once its consumer has attached: its pump stops watching the client's
     /// close when the attach wait ends, so an idle client is not taken for
-    /// one waiting on its provider while its pump runs on.
+    /// one with a command in flight while its pump runs on.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
-    async fn an_idle_client_whose_consumer_attached_waits_on_no_provider() {
+    async fn an_idle_client_whose_consumer_attached_does_not_close_beside_the_flush() {
         use datamancer::transport::DataSubscriber;
 
         let node = create_node().expect("node");
@@ -3756,7 +3773,7 @@ mod tests {
         }
         assert!(!entry.pump.is_finished(), "the pump still runs");
         assert_eq!(entry.commands_in_flight(), 0);
-        assert!(!entry.waits_on_provider());
+        assert!(!entry.closes_beside_flush());
         drop(tx);
     }
 
@@ -3781,7 +3798,10 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
-        assert!(!entry.waits_on_provider(), "nothing waits on a provider");
+        assert!(
+            !entry.closes_beside_flush(),
+            "an idle client closes before the flush"
+        );
         drop(tx);
     }
 
@@ -4340,7 +4360,7 @@ mod tests {
         entry.session = Some(session);
         let answer = tokio::spawn(in_flight.answer());
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(entry.waits_on_provider(), "the subscribe is in flight");
+        assert!(entry.closes_beside_flush(), "the subscribe is in flight");
 
         // `close-client`, exactly as `teardown_client` does it.
         entry.closing.send_replace(true);

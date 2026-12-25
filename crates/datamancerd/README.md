@@ -647,15 +647,17 @@ the catalog gets that read's answer rather than reading again.
   in the order the daemon received them, whichever connections sent them: an
   `unsubscribe` of a pair still being opened answers after that open, and one
   of any other pair does not wait for it. At most 1024 of a client's requests
-  wait behind its opens; the next is `session_busy`, to be retried once one of
-  that client's requests has answered.
-- An `open-client` whose initial subscriptions overrun the session's queue
-  (1024, emptied as the session starts on them) is `bad_request`; open with
-  fewer and subscribe the rest. An `open-client` that is refused, for that or
-  for one of its subscriptions, or whose client is closed before it answers,
-  leaves no subscription at the provider: some may have been made by then, and
-  each is released, one whose connect is still under way once that connect
-  returns.
+  wait behind its opens: past that, a request for a pair being opened is
+  `session_busy`, to be retried once one of the waiting ones has answered,
+  while one for any other pair still runs. A request of any pair is also
+  `session_busy` when the session's own command queue is full, and a retry
+  shortly after can succeed.
+- An `open-client` takes at most 1024 initial subscriptions: more is
+  `bad_request`, and nothing is opened; open with fewer and subscribe the
+  rest. An `open-client` refused for one of its subscriptions, or whose client
+  is closed before it answers, leaves no subscription at the provider: some
+  may have been made by then, and each is released, one whose connect is still
+  under way once that connect returns.
 - A client whose `open-client` has not answered yet takes no other
   request: one that names it is `unknown_client`, with a message saying
   it is still opening. A `close-client` is taken meanwhile and answers at
