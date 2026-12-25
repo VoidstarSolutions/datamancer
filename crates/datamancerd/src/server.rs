@@ -4266,11 +4266,9 @@ mod tests {
     }
 
     /// A client whose subscribe waits for its provider does not hold up the
-    /// anchor drop or the first tap-log flush.
-    /// One that `close-client` reached first (its teardown waiting in the
-    /// session close, behind the subscribe) is taken back by the drain with
-    /// no command in flight, so it is closed with the clients the first
-    /// flush waits for.
+    /// anchor drop or the first tap-log flush, when `close-client` reached
+    /// it first: its session close does not wait for the subscribe, and a
+    /// teardown the drain finds still running is taken back.
     #[cfg(feature = "scripted-provider")]
     #[tokio::test]
     async fn a_client_closed_mid_subscribe_does_not_hold_up_the_first_tap_log_flush() {
@@ -4349,10 +4347,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Shutdown, exactly as `run` does it.
-        let entry = closing
+        let clients = closing
             .reclaim()
             .await
-            .expect("the teardown was still running");
+            .map(|entry| Box::new(entry) as Box<dyn DrainClient>)
+            .into_iter()
+            .collect();
         let tap = Arc::new(TimedTapLog {
             flushes: StdMutex::new(Vec::new()),
         });
@@ -4361,7 +4361,7 @@ mod tests {
             &DrainRecorder::default(),
             || {},
             || {},
-            vec![Box::new(entry) as Box<dyn DrainClient>],
+            clients,
             Duration::from_secs(5),
             Vec::<()>::new(),
             Some(tap.clone() as Arc<dyn TapLog>),
