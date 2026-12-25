@@ -426,6 +426,95 @@ async fn a_reopen_that_fails_before_the_old_end_is_read_tells_nothing() {
     assert_eq!(client.subscriptions().await, [(aapl(), EventKind::Trade)]);
 }
 
+/// A pair opened afresh by joining a session already up opens after the old
+/// lifetime's end with that session's state, when its open finishes before
+/// that end is read.
+#[tokio::test(start_paused = true)]
+async fn a_pair_rejoined_before_the_old_end_is_read_is_told_its_sessions_state() {
+    let sink = Sink::default();
+    let (dm, gate) = gated_on(&sink);
+    let (client, mut events) = ended_unread(&sink, &dm, &gate).await;
+    let other = dm.client_session();
+    gate.notify_one();
+    subscribe(&other, aapl()).await.unwrap();
+    let feed = live_sender(&sink).await;
+    feed.send(ProviderEvent::Subscription { active: true })
+        .await
+        .unwrap();
+    tokio::time::sleep(SETTLE).await;
+
+    assert_eq!(
+        subscribe(&client, aapl()).await.unwrap(),
+        Subscribed::joined(SCOPE)
+    );
+    let read = read_quiet(&mut events).await;
+    assert_eq!(after_the_old_lifetime(&read), [UP]);
+}
+
+/// An unsubscribe behind a reopen whose `Pending` still waits ends the pair
+/// once: the new lifetime was told nothing, so the old one's end is the only
+/// one owed.
+#[tokio::test(start_paused = true)]
+async fn an_unsubscribe_behind_an_untold_reopen_ends_the_pair_once() {
+    let sink = Sink::default();
+    let (dm, gate) = gated_on(&sink);
+    let (client, mut events) = ended_unread(&sink, &dm, &gate).await;
+    let mut again = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    assert_unanswered(&mut again).await;
+    assert_unanswered(&mut unsubscribed).await;
+
+    gate.notify_one();
+    assert_eq!(again.await.unwrap(), Subscribed::created(SCOPE));
+    unsubscribed.await.unwrap();
+    assert_ended_once_and_released(&dm, &client, &mut events).await;
+}
+
+/// An unsubscribe behind a reopen that fails before its `Pending` is told
+/// removes the ended subscription the reopen left as it was.
+#[tokio::test(start_paused = true)]
+async fn an_unsubscribe_behind_an_untold_reopen_that_fails_removes_the_ended_one() {
+    let sink = Sink::default();
+    let gate = Arc::new(Notify::new());
+    let provider = EndableProvider {
+        gate: Some(gate.clone()),
+        ..EndableProvider::new(sink.clone())
+    };
+    let dm = datamancer(provider);
+    let (client, mut events) = ended_unread(&sink, &dm, &Notify::new()).await;
+    // The reopen waits for the old session's release, and gives up on it.
+    let mut again = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    assert_unanswered(&mut again).await;
+    assert_unanswered(&mut unsubscribed).await;
+
+    let refused = again.await;
+    assert!(
+        matches!(refused, Err(Error::TeardownPending { .. })),
+        "{refused:?}"
+    );
+    unsubscribed.await.unwrap();
+    gate.notify_one();
+    assert_ended_once_and_released(&dm, &client, &mut events).await;
+}
+
+/// Assert the stream is told one lifetime of AAPL, ended once, and that
+/// neither the client nor the provider holds the pair.
+async fn assert_ended_once_and_released(
+    dm: &Datamancer,
+    client: &ClientSession,
+    events: &mut EventStream,
+) {
+    let read = read_quiet(events).await;
+    assert_eq!(
+        states(&read, &aapl()),
+        [SubscriptionState::Pending, UP, SubscriptionState::Ended]
+    );
+    assert!(client.subscriptions().await.is_empty());
+    assert!(aapl_sessions(dm).is_empty());
+    assert_eq!(fake_requested(&dm.snapshot_live()), 0);
+}
+
 /// A stream taken again opens like a new joiner's: the pair being opened is
 /// told `Pending` again.
 #[tokio::test(start_paused = true)]
@@ -673,6 +762,65 @@ async fn a_command_past_the_queue_cap_is_refused_busy() {
 
         gate.notify_waiters();
         run_queues_out(&client, opens, queued).await;
+    }
+}
+
+/// The opens a session keeps in flight, over all its pairs.
+const OPEN_CAP: usize = 1024;
+
+/// A client's opens in flight are bounded. One past the bound is refused at
+/// once, told nothing of, and accepted once an open has reported.
+#[tokio::test(start_paused = true)]
+async fn a_subscribe_past_the_open_cap_is_refused_busy() {
+    let (_dm, client, gate) = gated();
+    let mut events = client.take_events().await.unwrap();
+    let mut opens = Vec::with_capacity(OPEN_CAP);
+    for n in 0..OPEN_CAP {
+        let nth = Instrument::new(ProviderId::from_static("fake"), format!("S{n}")).unwrap();
+        opens.push(queue_subscribe(&client, nth));
+        tokio::task::yield_now().await;
+    }
+    assert_unanswered(opens.last_mut().unwrap()).await;
+    assert_eq!(read_quiet(&mut events).await.len(), OPEN_CAP);
+
+    let refused = tokio::time::timeout(SETTLE, subscribe(&client, aapl()))
+        .await
+        .expect("a refusal does not wait for an open");
+    assert!(matches!(refused, Err(Error::SessionBusy)), "{refused:?}");
+    let told = read_quiet(&mut events).await;
+    assert!(told.is_empty(), "{told:?}");
+    assert_eq!(client.subscriptions().await.len(), OPEN_CAP);
+
+    gate.notify_one();
+    tokio::time::sleep(SETTLE).await;
+    let mut accepted = queue_subscribe(&client, aapl());
+    assert_unanswered(&mut accepted).await;
+    let read = read_quiet(&mut events).await;
+    assert_eq!(states(&read, &aapl()), [SubscriptionState::Pending]);
+    let refused = subscribe(&client, msft()).await;
+    assert!(matches!(refused, Err(Error::SessionBusy)), "{refused:?}");
+}
+
+/// Opens whose subscribes were dropped do not count toward the bound, even
+/// before the session has let them go.
+#[tokio::test(start_paused = true)]
+async fn opens_whose_subscribes_were_dropped_leave_room_at_once() {
+    // The session may take the next command before it joins a dropped open,
+    // in an order that varies, so one round does not show it.
+    for round in 0..40 {
+        let (_dm, client, _gate) = gated();
+        let mut opens = Vec::with_capacity(OPEN_CAP);
+        for n in 0..OPEN_CAP {
+            let nth = Instrument::new(ProviderId::from_static("fake"), format!("S{n}")).unwrap();
+            opens.push(queue_subscribe(&client, nth));
+            tokio::task::yield_now().await;
+        }
+        assert_unanswered(opens.last_mut().unwrap()).await;
+
+        drop(opens);
+        let mut accepted = queue_subscribe(&client, aapl());
+        let answer = tokio::time::timeout(SETTLE, &mut accepted).await;
+        assert!(answer.is_err(), "round {round}: {answer:?}");
     }
 }
 

@@ -641,8 +641,10 @@ the catalog gets that read's answer rather than reading again.
   other subscriptions keep streaming and the daemon answers other requests. A
   connection's next request is read after the reply, but a client's subscribes
   sent on several connections, like the initial subscriptions of one
-  `open-client`, are opened concurrently, with no cap of their own: a wide
-  `open-client` reaches its provider all at once.
+  `open-client`, are opened concurrently, and none waits on another: a wide
+  `open-client` reaches its provider all at once. At most 1024 of a client's
+  subscribes are being opened at a time: one more is `session_busy`, to be
+  retried once one of them has answered.
 - A client's `subscribe` and `unsubscribe` requests for one pair take effect
   in the order the daemon received them, whichever connections sent them: an
   `unsubscribe` of a pair still being opened answers after that open, and one

@@ -2251,7 +2251,8 @@ struct ClientController {
     /// Per pair opened afresh while the substream of an ended lifetime is
     /// still routed, what waits behind it ([`Parked`]).
     parked: HashMap<(Instrument, EventKind), Parked>,
-    /// The pairs whose open is in flight, each with one task in `opens`.
+    /// The pairs whose open is in flight, each with one task in `opens`: at
+    /// most [`default_buffer`] whose callers still wait.
     opening: HashMap<(Instrument, EventKind), Opening>,
     /// The opens in flight. Dropped with the controller, it aborts them, so
     /// no open outlives its client.
@@ -2990,7 +2991,10 @@ impl ClientController {
     }
 
     /// Whether a subscribe of `key` may be opened: the client holds no
-    /// subscription of it that has not ended, and it would be admitted.
+    /// subscription of it that has not ended, it would be admitted, and the
+    /// client has fewer than [`default_buffer`] opens in flight whose callers
+    /// still wait. One past that is refused as [`Error::SessionBusy`]; none
+    /// waits for another.
     fn check_subscribe(
         &self,
         key: &(Instrument, EventKind),
@@ -3015,7 +3019,18 @@ impl ClientController {
             });
         }
         self.dm
-            .admit_live(instrument, *kind, scope, options, Caller::Client)
+            .admit_live(instrument, *kind, scope, options, Caller::Client)?;
+        if self.opens_waited_for() >= default_buffer() {
+            return Err(Error::SessionBusy);
+        }
+        Ok(())
+    }
+
+    /// The opens in flight whose callers still wait. One whose caller has
+    /// gone comes to no subscription and is let go when it reports.
+    fn opens_waited_for(&self) -> usize {
+        let waited = |opening: &&Opening| !opening.caller.gone();
+        self.opening.values().filter(waited).count()
     }
 
     /// Tell the stream the `Pending` that opens the lifetime of `key`'s open
@@ -3484,10 +3499,10 @@ type InitialSubscription = (
 /// # Errors
 ///
 /// Resolves to the command's own errors, among them [`Error::SessionBusy`]:
-/// the command names a pair being opened, and as many commands as the session
-/// can hold already wait behind its opens. The command was not run and can be
-/// retried. Resolves to [`Error::SessionClosed`] if the session shut down
-/// before answering, or if this is polled again after it resolved.
+/// too many commands wait behind the session's opens, or, for a subscribe, too
+/// many opens are in flight. Resolves to [`Error::SessionClosed`] if the
+/// session shut down before answering, or if this is polled again after it
+/// resolved.
 #[derive(Debug)]
 #[must_use = "dropping the answer loses it, and undoes a subscribe not yet answered"]
 pub struct Queued<T>(Option<Answer<T>>);
@@ -3719,8 +3734,9 @@ impl ClientSession {
     /// [`Error::DuplicateSubscription`], [`Error::SubscriptionDiffers`],
     /// [`Error::UnknownProvider`], [`Error::PersistenceRequired`],
     /// [`Error::BackfillTooOld`], [`Error::BackfillFromNotInPast`],
-    /// [`Error::UnsupportedEventKind`] or [`Error::ProviderDisabled`], and a
-    /// subscribe it refuses tells the stream nothing. One it accepts is in
+    /// [`Error::UnsupportedEventKind`], [`Error::ProviderDisabled`] or
+    /// [`Error::SessionBusy`], and a subscribe it refuses tells the stream
+    /// nothing. One it accepts is in
     /// [`subscriptions`](Self::subscriptions) and the stream is told
     /// [`SubscriptionState::Pending`], before the pair is open and this is
     /// answered. While the pair opens, the events of the client's other pairs
@@ -3798,10 +3814,9 @@ impl ClientSession {
     /// - [`Error::PairClosed`] — the pair's session tore down each time this
     ///   subscribe went to join it. This client's session is still usable
     ///   and a retry is safe.
-    /// - [`Error::SessionBusy`] — the pair is being opened by an earlier
-    ///   subscribe, and as many commands as the session can hold already wait
-    ///   behind its opens. Nothing was done; retry once one of them has been
-    ///   answered.
+    /// - [`Error::SessionBusy`] — the pair is being opened and too many
+    ///   commands wait behind the session's opens, or too many opens are in
+    ///   flight.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn subscribe(
         &self,
@@ -3834,9 +3849,9 @@ impl ClientSession {
     ///
     /// Nothing was queued:
     ///
-    /// - [`Error::SessionBusy`] — the session's command queue is full; a retry
-    ///   shortly can succeed. The [`Queued`] can also resolve to it, for a
-    ///   pair being opened.
+    /// - [`Error::SessionBusy`] — the session's command queue is full. The
+    ///   [`Queued`] can also resolve to it, for the causes
+    ///   [`subscribe`](Self::subscribe) names.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub fn queue_subscribe(
         &self,
@@ -3860,9 +3875,8 @@ impl ClientSession {
     /// # Errors
     ///
     /// - [`Error::NotSubscribed`] — the pair is not in this client's set.
-    /// - [`Error::SessionBusy`] — the pair is being opened, and as many
-    ///   commands as the session can hold already wait behind its opens.
-    ///   Nothing was done; retry once one of them has been answered.
+    /// - [`Error::SessionBusy`] — the pair is being opened and too many
+    ///   commands wait behind the session's opens.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
         self.handle.unsubscribe(instrument, kind).await
@@ -3883,9 +3897,9 @@ impl ClientSession {
     ///
     /// Nothing was queued:
     ///
-    /// - [`Error::SessionBusy`] — the session's command queue is full; a retry
-    ///   shortly can succeed. The [`Queued`] can also resolve to it, for a
-    ///   pair being opened.
+    /// - [`Error::SessionBusy`] — the session's command queue is full. The
+    ///   [`Queued`] can also resolve to it, for the cause
+    ///   [`unsubscribe`](Self::unsubscribe) names.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub fn queue_unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<Queued<()>> {
         self.handle.queue_unsubscribe(instrument, kind)
