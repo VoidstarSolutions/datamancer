@@ -17,6 +17,7 @@ ws = [
 iceoryx2 = [
     "dep:datamancer-transport-iceoryx2",
     "dep:iceoryx2",
+    "dep:tracing",
     "dep:tokio",
     "dep:tokio-stream",
     # win_pipe (the only winsec consumer) is cfg(all(windows, feature =
@@ -46,6 +47,7 @@ tokio-tungstenite = { version = "0.29.0", optional = true }
 # iceoryx2
 datamancer-transport-iceoryx2 = { path = "../datamancer-transport-iceoryx2", version = "0.11.1", optional = true }
 iceoryx2 = { version = "0.10.0", optional = true }
+tracing = { version = "0.1", optional = true }
 
 # shared by both client impls
 tokio = { workspace = true, features = ["io-util", "sync", "rt", "macros", "net", "time"], optional = true }
@@ -54,6 +56,7 @@ tokio-stream = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util", "net"] }
 tempfile = "3"
+tracing-subscriber = "0.3"
 
 # Windows client-side server-identity + integrity checks delegate to the shared,
 # audited FFI crate; this crate itself stays forbid(unsafe_code).
@@ -63,6 +66,10 @@ datamancer-winsec = { path = "../datamancer-winsec", version = "0.11.1", optiona
 [[example]]
 name = "backfill_tape"
 required-features = ["iceoryx2"]
+
+[[example]]
+name = "provision_credentials"
+required-features = ["app"]
 
 [lints]
 workspace = true

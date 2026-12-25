@@ -6,12 +6,19 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Timestamp;
 
-/// How long a replay waits on one consumer: since it last freed a slot, or in
-/// all while another consumer had room. Past it the fan-out stops pacing that
-/// consumer and its loss folds into a
-/// [`ControlKind::Gap`](crate::ControlKind::Gap); a WS sink gives the
-/// connection up.
-pub const REPLAY_STALL_LIMIT: Duration = Duration::from_secs(30);
+/// How long datamancer waits on a reader before it gives up on it. It bounds:
+///
+/// - a transport sink's publish to a reader that takes nothing, as the "Stall
+///   limit" section of [`EventSink::publish`](crate::EventSink::publish)
+///   states;
+/// - a WebSocket writer's send, and its closing handshake, to a peer that has
+///   stopped reading;
+/// - a backfill's pacing on one subscriber. The replay (the history, then the
+///   live arrivals buffered meanwhile) waits for every pacing subscriber to
+///   have room. It stops waiting on one that has freed no room for this long,
+///   or that it has waited on for this long in all while another had room;
+///   that subscriber gets a `Gap` for what it then misses.
+pub const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a live subscription covers. On the wire it is a `scope` name, then
 /// `"seed":false` under an unseeded live or `backfill_from` under a backfill;

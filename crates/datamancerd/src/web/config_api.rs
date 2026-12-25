@@ -324,6 +324,7 @@ mod tests {
     use crate::config::AccountTypeCfg;
     use crate::config::Config;
     use crate::config::REDACTED_SECRET;
+    use crate::provider_entries::{AlpacaEntry, ProviderSeeds, settings_rx};
     use datamancer_provider::Secret;
     use std::path::PathBuf;
 
@@ -338,8 +339,13 @@ mod tests {
     const MINIMAL: &str = "[provider.alpaca]\naccount_type = \"paper\"\n";
 
     fn hub_at(path: PathBuf, boot: Config) -> Arc<ConfigHub> {
+        booted_at(path, boot).0
+    }
+
+    /// [`hub_at`], with the seeds a test reads the settings watches through.
+    fn booted_at(path: PathBuf, boot: Config) -> (Arc<ConfigHub>, ProviderSeeds) {
         let mode_file = crate::mode_file::ModeFile::beside(&path);
-        crate::config_hub::ConfigHub::bootstrap(boot, path, mode_file).0
+        crate::config_hub::ConfigHub::bootstrap(boot, path, mode_file)
     }
 
     /// A config file seeded with `text`, in a directory that lives as long as
@@ -664,7 +670,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let boot = Config::parse("[provider]\n").unwrap();
         boot.seed(&path).unwrap();
-        let hub = hub_at(path.clone(), boot.clone());
+        let (hub, seeds) = booted_at(path, boot.clone());
 
         let mut edited = boot.clone();
         edited.provider.alpaca = Some(crate::config::AlpacaSection {
@@ -676,10 +682,8 @@ mod tests {
             !hub.restart_owed(),
             "hot-only edit must not require restart"
         );
-        assert_ne!(
-            hub.slot_applied(&datamancer::providers::alpaca::PROVIDER_ID)
-                .as_deref(),
-            Some("None"),
+        assert!(
+            settings_rx::<AlpacaEntry>(&seeds).borrow().is_some(),
             "hot edit applies live"
         );
     }

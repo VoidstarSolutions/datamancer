@@ -97,8 +97,8 @@ back `ClientSession`.
 
 Both expose:
 
-- `events()` — the output stream (`Stream<Item = MarketEvent>`). Multi-shot: dropping and
-  re-taking it is the resume primitive, and events missed in between surface as a
+- `take_events().await?` — the output stream (`Stream<Item = MarketEvent>`). Multi-shot:
+  dropping and re-taking it is the resume primitive, and events missed in between surface as a
   `ControlKind::Gap` rather than vanishing.
 - `close()` — explicit shutdown.
 
@@ -205,8 +205,9 @@ stops pacing the replay). Three rules pace the replay:
 
 1. The history and the buffered arrivals are sent only when every pacing subscriber has room. The
    session keeps taking commands and live arrivals meanwhile.
-2. A subscriber the replay waits on stops pacing after 30 s in which it takes nothing, or once the
-   waits on it that began with another subscriber already having room reach 30 s, however it reads.
+2. A subscriber the replay waits on stops pacing after 30 s (`STALL_LIMIT`) in which it takes
+   nothing, or once the waits on it that began with another subscriber already having room reach
+   30 s, however it reads.
    Both belong to the subscription: a client that unsubscribes and subscribes again starts new ones.
 3. A subscriber full at the moment the buffered arrivals have lost a whole resume buffer, while they
    are delivered, stops pacing.
@@ -412,9 +413,9 @@ transport or daemon. It composes three things:
   (the live substreams currently requested: this provider's pairs' current
   authoritative sessions at assembly, not one whose subscription the
   provider ended), `connection_state` (**derived** at
-  assembly from those same substreams' `connection` phases — `Connected` while
-  any is up, else `Unauthenticated`/`Disconnected` from their disconnect
-  causes, else `Unknown`; with none active, the provider's history decides —
+  assembly from those same substreams' `connection` phases — `connected` while
+  any is up, else `unauthenticated`/`disconnected` from their disconnect
+  causes, else `unknown`; with none active, the provider's history decides —
   so it can never disagree with the streams reported beside it), `reconnects`
   (substream down→up transitions; a duplicate connect is not one),
   `gaps_emitted`, `last_error`, and `messages` (live data forwarded to

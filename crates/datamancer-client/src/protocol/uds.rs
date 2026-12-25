@@ -6,8 +6,9 @@
 //! error codes** (the [`codes`](crate::codes) table) — an operator-facing
 //! contract guarded by regression tests.
 //!
-//! Access control is filesystem permissions on the socket path only. This is
-//! **not** a network-safe surface.
+//! The socket is owner-only (0600) and its directory is the operator's to
+//! keep: see "Control transport" in `datamancerd`'s README. This is **not** a
+//! network-safe surface.
 
 use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
@@ -109,8 +110,7 @@ pub enum Request {
         provider: datamancer_core::ProviderId,
     },
     /// Remove stored credentials and withdraw the running provider's
-    /// credentials, whether they came from the store or from the
-    /// environment: its stream ends as unauthenticated and it parks until
+    /// credentials: its stream ends as unauthenticated and it parks until
     /// [`set-credentials`](Self::SetCredentials) delivers new ones. The
     /// provider stays enabled.
     ///
@@ -118,11 +118,6 @@ pub enum Request {
     /// connect or a request already under way can still finish on the old
     /// key. If the store cannot be cleared, the reply is an error and the
     /// running provider keeps its credentials.
-    ///
-    /// If the deprecated `ALPACA_*` environment pair for the provider's
-    /// account type is set, a provider that is still configured takes it
-    /// at the daemon's next start, since the store is then empty; unset
-    /// those too.
     ClearCredentials {
         /// The provider; a malformed id fails the request's decode.
         provider: datamancer_core::ProviderId,

@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use datamancer_core::{BarInterval, Error, EventKind, Result};
+use datamancer_core::{Error, EventKind, Result};
 
 /// Bounded busy-retry budget: writes are serialized by design, so `Busy`
 /// here is unexpected; retry briefly, then fail loudly.
@@ -115,9 +115,10 @@ pub(crate) async fn read_user_version(conn: &::turso::Connection) -> Result<i64>
 /// mechanism; supersedes the prior backends' meta-table markers). Runs
 /// **before any DDL** so a file belonging to another store (or another schema
 /// generation) is refused without polluting it with this store's tables.
-/// Returns `true` when the file is fresh (version 0): the caller must create
-/// its schema and then [`stamp_user_version`]. There is no pre-versioning
-/// turso lineage — version numbering starts fresh per store.
+/// Returns `true` when the file is at version 0: the caller must check whose
+/// tables it holds, then create its schema with [`create_stamped`]. There is
+/// no pre-versioning turso lineage — version numbering starts fresh per
+/// store.
 pub(crate) async fn preflight_user_version(
     conn: &::turso::Connection,
     expected: i64,
@@ -130,11 +131,17 @@ pub(crate) async fn preflight_user_version(
     if version == 0 {
         return Ok(true);
     }
-    Err(Error::Storage(format!(
+    Err(version_mismatch(store, version, expected))
+}
+
+/// The refusal of a `store` file at `version` by a build that writes
+/// `expected`.
+pub(crate) fn version_mismatch(store: &str, version: i64, expected: i64) -> Error {
+    Error::Storage(format!(
         "{store} schema version {version} does not match this build's {expected}; \
          read it with a matching build or delete the file (data is recoverable \
          from providers)"
-    )))
+    ))
 }
 
 /// Runs `sql`, decodes each row, and steps its cursor to the end even after
@@ -166,27 +173,180 @@ pub(crate) async fn query_rows<T>(
     failed.map_or(Ok(decoded), |e| Err(map_err(e)))
 }
 
-/// Stamp a fresh file's `PRAGMA user_version` — call only after schema
-/// creation succeeded, so a half-initialized file is re-checked (and its
-/// `CREATE TABLE IF NOT EXISTS` re-run) on the next open rather than passing
-/// the version gate with missing tables.
-pub(crate) async fn stamp_user_version(conn: &::turso::Connection, expected: i64) -> Result<()> {
-    // PRAGMA assignment cannot be parameterized; `expected` is a trusted
-    // compile-time constant.
-    conn.execute(&format!("PRAGMA user_version = {expected}"), ())
-        .await
-        .map_err(map_err)?;
-    Ok(())
+/// Every table in the file but the engine's own (`sqlite_*`): what a store
+/// judges a file at `user_version` 0 by.
+pub(crate) async fn unstamped_tables(conn: &::turso::Connection) -> Result<Vec<String>> {
+    let tables: Vec<String> = query_rows(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+        (),
+        |row| row.get(0),
+    )
+    .await?;
+    Ok(tables
+        .into_iter()
+        .filter(|name| !name.starts_with("sqlite_"))
+        .collect())
+}
+
+/// The tables no store owns, sorted and comma-joined; `None` when every table
+/// has an owner.
+fn unowned_names(tables: &[String]) -> Option<String> {
+    let mut unowned: Vec<&str> = tables
+        .iter()
+        .map(String::as_str)
+        .filter(|table| owner(table).is_none())
+        .collect();
+    unowned.sort_unstable();
+    (!unowned.is_empty()).then(|| unowned.join(", "))
+}
+
+/// Runs `statements` and stamps `PRAGMA user_version = expected` in one
+/// transaction, so a file carries the version only with the schema it names.
+///
+/// # Errors
+///
+/// `Error::Storage` if any statement, the stamp or the commit fails; the
+/// transaction is rolled back.
+pub(crate) async fn create_stamped(
+    conn: &::turso::Connection,
+    expected: i64,
+    statements: &[String],
+) -> Result<()> {
+    in_transaction(conn, async {
+        for statement in statements {
+            execute_retry(conn, statement, ()).await?;
+        }
+        // PRAGMA assignment cannot be parameterized; `expected` is a trusted
+        // compile-time constant.
+        execute_retry(conn, &format!("PRAGMA user_version = {expected}"), ()).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Runs `body`, which issues its statements on `conn`, inside one
+/// transaction: committed if it succeeds, else rolled back.
+///
+/// # Errors
+///
+/// `Error::Storage` if `BEGIN` or the commit fails, else `body`'s error.
+pub(crate) async fn in_transaction(
+    conn: &::turso::Connection,
+    body: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    execute_retry(conn, "BEGIN", ()).await?;
+    let result = match body.await {
+        Ok(()) => execute_retry(conn, "COMMIT", ()).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    // A failed COMMIT can still leave the transaction open, and every later
+    // BEGIN on this connection would then fail, so it is rolled back too.
+    if result.is_err()
+        && let Err(e) = conn.execute("ROLLBACK", ()).await
+    {
+        // The original error is the story; a connection left inside the
+        // transaction is worth a line of its own.
+        tracing::warn!(error = %e, "rolling back a failed transaction failed");
+    }
+    result
+}
+
+/// The names of every table in the file, sorted.
+#[cfg(test)]
+pub(crate) async fn table_names(conn: &::turso::Connection) -> Vec<String> {
+    query_rows(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+        (),
+        |row| row.get(0),
+    )
+    .await
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------
 // Shared on-disk vocabulary — one definition for both stores.
 //
 // The cache and the tap log are independent files with independent schema
-// versions, but their per-kind row shapes and asset-class tags are the same
-// vocabulary on purpose; defining it once keeps the two from drifting when a
-// kind or class is added.
+// versions, but their per-kind row shapes are the same vocabulary on purpose;
+// defining it once keeps the two from drifting when a kind is added. Their
+// table names are defined together so each store can tell the other's file,
+// and a stranger's, from its own.
 // ---------------------------------------------------------------------------
+
+/// The tap log's fixed tables.
+pub(crate) const TAP_LOG_TABLES: [&str; 2] = ["meta", "streams"];
+
+/// What a tap log's shard table names start with; digits follow.
+pub(crate) const TAP_SHARD_PREFIX: &str = "tap_";
+
+/// The cache's coverage table.
+pub(crate) const CACHE_COVERAGE_TABLE: &str = "coverage";
+
+/// The cache's table for `kind`'s rows, named from core's kind text
+/// (`events_trade`, `events_bar1m`).
+pub(crate) fn cache_event_table(kind: EventKind) -> String {
+    format!("events_{kind}")
+}
+
+/// Whether `name` is exactly a generated shard name: [`TAP_SHARD_PREFIX`]
+/// then digits.
+pub(crate) fn is_shard_table(name: &str) -> bool {
+    name.strip_prefix(TAP_SHARD_PREFIX)
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Which store writes a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Store {
+    Cache,
+    TapLog,
+}
+
+/// The store that writes `table`, or `None` for a table neither does.
+pub(crate) fn owner(table: &str) -> Option<Store> {
+    if TAP_LOG_TABLES.contains(&table) || is_shard_table(table) {
+        Some(Store::TapLog)
+    } else if table == CACHE_COVERAGE_TABLE
+        || EventKind::enumerate().any(|kind| table == cache_event_table(kind))
+    {
+        Some(Store::Cache)
+    } else {
+        None
+    }
+}
+
+/// The tables of a file at `user_version` 0 that `store` may take over,
+/// sorted.
+///
+/// # Errors
+///
+/// `Error::Storage` when the file holds the other store's tables or a table no
+/// store writes, or cannot be read.
+pub(crate) async fn own_unstamped_tables(
+    conn: &::turso::Connection,
+    store: Store,
+) -> Result<Vec<String>> {
+    let (name, other, other_name) = match store {
+        Store::Cache => ("cache", Store::TapLog, "tap log"),
+        Store::TapLog => ("tap log", Store::Cache, "cache"),
+    };
+    let tables = unstamped_tables(conn).await?;
+    if tables.iter().any(|t| owner(t) == Some(other)) {
+        return Err(Error::Storage(format!(
+            "{name}: the file at schema version 0 holds a {other_name}'s tables; \
+             open it as a {other_name} or delete the file"
+        )));
+    }
+    if let Some(names) = unowned_names(&tables) {
+        return Err(Error::Storage(format!(
+            "{name}: the file at schema version 0 holds tables no {name} owns ({names}); \
+             open it with the program that wrote it or delete the file"
+        )));
+    }
+    Ok(tables)
+}
 
 /// Column DDL for a `kind`'s fixed numeric payload (shared by the cache's
 /// per-kind tables and the tap log's shard tables).
@@ -205,24 +365,65 @@ pub(crate) const fn event_columns(kind: EventKind) -> &'static str {
     }
 }
 
-/// Every persistable event kind, for schema-creation loops.
-pub(crate) const ALL_KINDS: [EventKind; 8] = [
-    EventKind::Trade,
-    EventKind::Quote,
-    EventKind::Bar(BarInterval::OneSecond),
-    EventKind::Bar(BarInterval::OneMinute),
-    EventKind::Bar(BarInterval::FiveMinute),
-    EventKind::Bar(BarInterval::FifteenMinute),
-    EventKind::Bar(BarInterval::OneHour),
-    EventKind::Bar(BarInterval::OneDay),
-];
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DbLocation, connect, execute_retry, open_database, preflight_user_version, query_rows,
-        stamp_user_version,
+        DbLocation, Store, connect, create_stamped, execute_retry, is_shard_table, open_database,
+        owner, preflight_user_version, query_rows, read_user_version, table_names,
     };
+
+    /// Only `tap_` and digits name a shard; every other name is judged by
+    /// the fixed tables.
+    #[test]
+    fn a_table_is_owned_by_the_store_that_writes_it() {
+        for shard in ["tap_000000", "tap_1234567"] {
+            assert!(is_shard_table(shard), "{shard}");
+            assert_eq!(owner(shard), Some(Store::TapLog), "{shard}");
+        }
+        for not_shard in ["tap_dances", "tap_", "tap_-1", "tapX000000"] {
+            assert!(!is_shard_table(not_shard), "{not_shard}");
+            assert_eq!(owner(not_shard), None, "{not_shard}");
+        }
+        for tap in ["meta", "streams"] {
+            assert_eq!(owner(tap), Some(Store::TapLog), "{tap}");
+        }
+        for cache in ["coverage", "events_trade", "events_bar1m"] {
+            assert_eq!(owner(cache), Some(Store::Cache), "{cache}");
+        }
+        assert_eq!(owner("users"), None);
+    }
+
+    /// A rebuild whose statements fail leaves the file at its old version
+    /// with its old tables and rows.
+    #[tokio::test]
+    async fn a_failed_rebuild_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = DbLocation::File(dir.path().join("v.db"));
+        {
+            let db = open_database(&loc).await.unwrap();
+            let conn = connect(&db).await.unwrap();
+            for sql in [
+                "CREATE TABLE old (x INTEGER)",
+                "INSERT INTO old VALUES (7)",
+                "PRAGMA user_version = 12",
+            ] {
+                conn.execute(sql, ()).await.unwrap();
+            }
+            let rebuild = [
+                "DROP TABLE old".to_owned(),
+                "CREATE TABLE new (x INTEGER".to_owned(),
+            ];
+            create_stamped(&conn, 13, &rebuild).await.unwrap_err();
+        }
+        let db = open_database(&loc).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        assert_eq!(read_user_version(&conn).await.unwrap(), 12);
+        assert_eq!(table_names(&conn).await, ["old"]);
+        let rows: Vec<i64> = query_rows(&conn, "SELECT x FROM old", (), |row| row.get(0))
+            .await
+            .unwrap();
+        assert_eq!(rows, [7]);
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -246,7 +447,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(fresh, "a new file must read as fresh");
-            stamp_user_version(&conn, 1).await.unwrap();
+            create_stamped(&conn, 1, &[]).await.unwrap();
         }
         let db = open_database(&loc).await.unwrap();
         let conn = connect(&db).await.unwrap();
@@ -263,7 +464,7 @@ mod tests {
         {
             let db = open_database(&loc).await.unwrap();
             let conn = connect(&db).await.unwrap();
-            stamp_user_version(&conn, 999).await.unwrap();
+            create_stamped(&conn, 999, &[]).await.unwrap();
         }
         let db = open_database(&loc).await.unwrap();
         let conn = connect(&db).await.unwrap();
@@ -271,6 +472,30 @@ mod tests {
             .await
             .expect_err("mismatch must refuse");
         assert!(err.to_string().contains("999"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_stamp_rolled_back_with_its_tables_leaves_the_file_unstamped_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = DbLocation::File(dir.path().join("v.db"));
+        {
+            let db = open_database(&loc).await.unwrap();
+            let conn = connect(&db).await.unwrap();
+            for sql in [
+                "BEGIN",
+                "CREATE TABLE t (x INTEGER)",
+                "PRAGMA user_version = 21",
+                "ROLLBACK",
+            ] {
+                conn.execute(sql, ()).await.unwrap();
+            }
+            assert_eq!(read_user_version(&conn).await.unwrap(), 0);
+            assert!(table_names(&conn).await.is_empty());
+        }
+        let db = open_database(&loc).await.unwrap();
+        let conn = connect(&db).await.unwrap();
+        assert_eq!(read_user_version(&conn).await.unwrap(), 0);
+        assert!(table_names(&conn).await.is_empty());
     }
 
     #[tokio::test]

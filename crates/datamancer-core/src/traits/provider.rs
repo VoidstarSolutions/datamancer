@@ -55,8 +55,10 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Whether this provider can serve `kind` for `instrument` on `surface`.
     /// Datamancer asks the provider an instrument names; a provider that
-    /// doesn't know the instrument should return `false` rather than fail
-    /// later.
+    /// knows it does not serve the instrument should return `false` rather
+    /// than fail later. One that cannot tell from the instrument alone may
+    /// answer for the kind and surface, and refuse an instrument it does not
+    /// serve at subscribe or fetch.
     ///
     /// Answer each [`Surface`] independently — they are not required to agree,
     /// and neither contains the other. A `true` for [`Surface::History`] is a

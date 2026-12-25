@@ -15,9 +15,10 @@ owns the listener and the per-connection orchestrator glue
   `datamancer-transport-iceoryx2`, which documents its own narrow EXT-1
   carve-out).
 - **Depends on `datamancer-core` only**, plus `tokio-tungstenite` as this
-  crate's transport library. `datamancer-core` has no I/O and no
-  orchestrator dependency; this crate does not depend on `datamancer` (the
-  orchestrator pulls this crate in, not the reverse).
+  crate's transport library.
+  `datamancer-core` has no I/O and no orchestrator dependency; this crate
+  does not depend on `datamancer` (the orchestrator pulls this crate in, not
+  the reverse).
 - **`tokio-tungstenite` is pinned to `0.29.0`.** `datamancerd`'s `Cargo.toml`
   pins the same version for its `ws` feature (`accept_hdr_async`, the
   handshake types); keep the two in lockstep — this crate's public
@@ -53,16 +54,21 @@ owns the listener and the per-connection orchestrator glue
   the same connection — two writers racing on one `WebSocketStream` half can
   interleave partial frames.
 - **Lossy-on-overrun, by disconnection.** The sink's outbound channel is
-  bounded; `publish` waits 30 s for room, then returns
-  `PublishOutcome::Rejected` rather than silently dropping. The caller
-  (`datamancerd`'s pump) treats a reject as "stop the pump, tear the
-  connection down." There is no drop-oldest/drop-newest buffering inside this
+  bounded; `publish` waits for room within the stall limit `EventSink::publish`
+  states (its "Stall limit" rustdoc is the rule), then fails rather than silently
+  dropping. The caller (`datamancerd`'s pump) treats a failure as "stop the
+  pump, tear the connection down." The sink never returns `Rejected`. There is no drop-oldest/drop-newest buffering inside this
   crate. A consumer that keeps reading stays connected, and its loss arrives
   as an upstream `Gap`.
 - **`run_writer` is transport-generic for testability.** It is generic over
   `Sink<Message> + Unpin` rather than hard-coded to a `WebSocketStream` half,
   so the writer's framing/ordering behavior is unit-testable with a plain
-  `futures::channel::mpsc` sink.
+  `futures::channel::mpsc` sink. Each send, and the closing handshake, is
+  bounded by `datamancer_core::STALL_LIMIT` (the bound `EventSink::publish`
+  states): a peer that stops reading ends the writer within that limit.
+  It returns how it ended (`WriterEnd`, `#[must_use]`, `#[non_exhaustive]`)
+  and logs nothing; the caller, which knows the peer, tells the end. Its end closes the channel, which
+  `datamancerd`'s connection watches, so the connection ends with it.
 
 ## Relationship to `datamancer-transport-iceoryx2`
 
@@ -80,6 +86,6 @@ concrete transport.
 Unit tests in each module (`wire.rs`, `sink.rs`, `writer.rs`) cover wire
 round-trips per frame variant (including every subscription state on a
 `stream` frame, a `gap` with and without its span, and a control's `at` and
-missing `seq`), frame decoding, sink deliver/reject-on-full-channel behavior,
+missing `seq`), frame decoding, sink deliver/fail-on-full-channel behavior,
 and writer framing/shutdown. All run under normal CI — no live socket or
 network required.

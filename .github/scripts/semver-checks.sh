@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Semver gate for the six library crates (datamancerd is a binary).
+# Semver gate for every library crate of the workspace: every package that
+# `cargo metadata` lists with a library target and is not `publish = false`.
+# datamancerd is left out by that rule (it is `publish = false` and has no
+# library target), and a new library crate is picked up with no edit here.
 # Pre-publication baseline is a git rev (normally the PR base); once crates
 # are on crates.io, SP3's release tooling takes over the authoritative check.
 # A crate that does not exist at the baseline rev is new - nothing to break.
@@ -20,20 +23,21 @@ BASELINE_REV="${1:?usage: semver-checks.sh <baseline-rev>}"
 git rev-parse --verify --quiet "${BASELINE_REV}^{commit}" >/dev/null \
   || { echo "::error::baseline rev '${BASELINE_REV}' not found"; exit 1; }
 
-CRATES=(
-  datamancer-core
-  datamancer-provider
-  datamancer-transport-ws
-  datamancer-transport-iceoryx2
-  datamancer-client
-  datamancer
-)
+# "<name> <manifest path relative to the workspace root>", one per line.
+crates=$(cargo metadata --no-deps --format-version 1 | jq -r '
+  .workspace_root as $root
+  | .packages[]
+  | select(.publish != [])
+  | select(any(.targets[]; any(.kind[]; . == "lib" or . == "rlib" or . == "proc-macro")))
+  | "\(.name) \(.manifest_path | ltrimstr($root + "/"))"')
+[[ -n "${crates}" ]] || { echo "::error::cargo metadata listed no library crate"; exit 1; }
 
 breaking=()
 additive=()
 
-for crate in "${CRATES[@]}"; do
-  if ! git cat-file -e "${BASELINE_REV}:crates/${crate}/Cargo.toml" 2>/dev/null; then
+# Read on fd 3, so nothing in the loop body can consume the list from stdin.
+while read -r crate manifest <&3; do
+  if ! git cat-file -e "${BASELINE_REV}:${manifest}" 2>/dev/null; then
     echo "-- ${crate}: absent at ${BASELINE_REV} (new crate), skipping"
     continue
   fi
@@ -59,7 +63,7 @@ for crate in "${CRATES[@]}"; do
     echo "::error::${crate}: cargo semver-checks failed without a semver verdict"
     exit 1
   fi
-done
+done 3<<<"${crates}"
 
 if [[ ${#additive[@]} -gt 0 ]]; then
   echo "-- additive API change (no break): ${additive[*]}"

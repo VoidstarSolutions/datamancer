@@ -6,7 +6,9 @@
 //! time: a value the table lacks stops the build, and a new value must be
 //! given an arm. A code past a table's end decodes to nothing.
 
-use crate::{DisconnectCause, DownCause, MarketDataState, SubscriptionState};
+use crate::{
+    BarInterval, DisconnectCause, DownCause, EventKind, MarketDataState, SubscriptionState,
+};
 
 /// `value`'s index in `table`, compared by `same`, or by discriminant when
 /// no `same` is given (a fieldless enum); for a `const` block, where a value
@@ -32,6 +34,8 @@ macro_rules! code_in {
         }
     }};
 }
+
+pub(crate) use code_in;
 
 /// The value at `code` in `table`, if the table reaches it.
 fn decode<T: Copy>(table: &[T], code: u8) -> Option<T> {
@@ -65,34 +69,6 @@ impl MarketDataState {
     /// [`MarketDataState::Unknown`].
     #[must_use]
     pub(crate) fn from_wire(code: u8) -> Option<Self> {
-        decode(&Self::WIRE, code)
-    }
-}
-
-impl DisconnectCause {
-    const WIRE: [Self; 4] = [
-        Self::Error,
-        Self::Unauthenticated,
-        Self::CompanionUnreachable,
-        Self::Disabled,
-    ];
-
-    /// The cause's wire code.
-    #[must_use]
-    pub const fn to_wire(self) -> u8 {
-        match self {
-            Self::Error => const { code_in!(Self::WIRE, Self::Error) },
-            Self::Unauthenticated => const { code_in!(Self::WIRE, Self::Unauthenticated) },
-            Self::CompanionUnreachable => {
-                const { code_in!(Self::WIRE, Self::CompanionUnreachable) }
-            }
-            Self::Disabled => const { code_in!(Self::WIRE, Self::Disabled) },
-        }
-    }
-
-    /// The cause `code` names, or `None` for a code this build does not know.
-    #[must_use]
-    pub fn from_wire(code: u8) -> Option<Self> {
         decode(&Self::WIRE, code)
     }
 }
@@ -151,6 +127,100 @@ impl DownCause {
     }
 }
 
+impl BarInterval {
+    /// One code per interval. A new interval is appended, never inserted,
+    /// whatever its duration.
+    const WIRE: [Self; 6] = [
+        Self::OneSecond,
+        Self::OneMinute,
+        Self::FiveMinute,
+        Self::FifteenMinute,
+        Self::OneHour,
+        Self::OneDay,
+    ];
+
+    /// The interval's wire code: `0` for `OneSecond`, `1` for `OneMinute`,
+    /// `2` for `FiveMinute`, `3` for `FifteenMinute`, `4` for `OneHour` and
+    /// `5` for `OneDay`.
+    #[must_use]
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::OneSecond => const { code_in!(Self::WIRE, Self::OneSecond) },
+            Self::OneMinute => const { code_in!(Self::WIRE, Self::OneMinute) },
+            Self::FiveMinute => const { code_in!(Self::WIRE, Self::FiveMinute) },
+            Self::FifteenMinute => const { code_in!(Self::WIRE, Self::FifteenMinute) },
+            Self::OneHour => const { code_in!(Self::WIRE, Self::OneHour) },
+            Self::OneDay => const { code_in!(Self::WIRE, Self::OneDay) },
+        }
+    }
+
+    /// The interval `code` names, or `None` for a code this build does not
+    /// know.
+    #[must_use]
+    pub fn from_wire(code: u8) -> Option<Self> {
+        decode(&Self::WIRE, code)
+    }
+}
+
+/// [`EventKind`]'s variant, without its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KindTag {
+    Trade,
+    Quote,
+    Bar,
+}
+
+impl KindTag {
+    const WIRE: [Self; 3] = [Self::Trade, Self::Quote, Self::Bar];
+}
+
+/// An [`EventKind`]'s wire form, as [`EventKind::to_wire`] writes it and
+/// [`EventKind::from_wire`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KindCode {
+    /// The kind's variant, numbered as [`EventKind::to_wire`] numbers it.
+    pub tag: u8,
+    /// The [`BarInterval::to_wire`] code of a `Bar`, and `0` for a kind that
+    /// carries no interval.
+    pub interval: u8,
+}
+
+impl EventKind {
+    /// The kind's wire form. Its [`tag`](KindCode::tag) numbers the variant:
+    /// `0` for `Trade`, `1` for `Quote` and `2` for `Bar`.
+    #[must_use]
+    pub const fn to_wire(self) -> KindCode {
+        match self {
+            Self::Trade => KindCode {
+                tag: const { code_in!(KindTag::WIRE, KindTag::Trade) },
+                interval: 0,
+            },
+            Self::Quote => KindCode {
+                tag: const { code_in!(KindTag::WIRE, KindTag::Quote) },
+                interval: 0,
+            },
+            Self::Bar(interval) => KindCode {
+                tag: const { code_in!(KindTag::WIRE, KindTag::Bar) },
+                interval: interval.to_wire(),
+            },
+        }
+    }
+
+    /// The kind `code` names, as [`to_wire`](Self::to_wire) writes it.
+    ///
+    /// `None` for a tag or a bar interval this build does not know, or a
+    /// nonzero interval on a kind that carries none.
+    #[must_use]
+    pub fn from_wire(code: KindCode) -> Option<Self> {
+        let KindCode { tag, interval } = code;
+        match decode(&KindTag::WIRE, tag)? {
+            KindTag::Trade => (interval == 0).then_some(Self::Trade),
+            KindTag::Quote => (interval == 0).then_some(Self::Quote),
+            KindTag::Bar => BarInterval::from_wire(interval).map(Self::Bar),
+        }
+    }
+}
+
 /// Which kind of control a wire frame carries: the tag a transport encodes a
 /// control's kind by, before the fields that kind carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,7 +254,7 @@ impl ControlTag {
 }
 
 /// [`SubscriptionState`]'s variant, without its payload.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateTag {
     Pending,
     Up,
@@ -260,8 +330,11 @@ impl SubscriptionState {
 mod tests {
     use std::collections::HashSet;
 
-    use super::StateCode;
-    use crate::{ControlTag, DisconnectCause, DownCause, MarketDataState, SubscriptionState};
+    use super::{KindCode, StateCode};
+    use crate::{
+        BarInterval, ControlTag, DisconnectCause, DownCause, EventKind, MarketDataState,
+        SubscriptionState,
+    };
 
     /// Every code a table gives is distinct, reads back as its value, and
     /// the code past the table's end reads as nothing.
@@ -330,12 +403,53 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_causes_round_trip() {
+    fn bar_intervals_keep_the_shared_memory_codes() {
+        use BarInterval as I;
+        // Each interval by name, so that no table's order stands in for it.
+        let codes = [
+            I::OneSecond,
+            I::OneMinute,
+            I::FiveMinute,
+            I::FifteenMinute,
+            I::OneHour,
+            I::OneDay,
+        ]
+        .map(I::to_wire);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5]);
         round_trips(
-            &CAUSES,
-            DisconnectCause::to_wire,
-            DisconnectCause::from_wire,
+            &BarInterval::ALL,
+            BarInterval::to_wire,
+            BarInterval::from_wire,
         );
+    }
+
+    /// A kind's tag and interval code.
+    const fn kc(tag: u8, interval: u8) -> KindCode {
+        KindCode { tag, interval }
+    }
+
+    #[test]
+    fn event_kinds_keep_the_shared_memory_codes() {
+        let codes: Vec<KindCode> = EventKind::enumerate().map(EventKind::to_wire).collect();
+        assert_eq!(
+            codes,
+            [
+                kc(0, 0),
+                kc(1, 0),
+                kc(2, 0),
+                kc(2, 1),
+                kc(2, 2),
+                kc(2, 3),
+                kc(2, 4),
+                kc(2, 5),
+            ]
+        );
+        for kind in EventKind::enumerate() {
+            assert_eq!(EventKind::from_wire(kind.to_wire()), Some(kind), "{kind:?}");
+        }
+        for unknown in [kc(3, 0), kc(2, 6), kc(0, 1), kc(1, 1)] {
+            assert_eq!(EventKind::from_wire(unknown), None, "{unknown:?}");
+        }
     }
 
     #[test]

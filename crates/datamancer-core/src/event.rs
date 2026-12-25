@@ -86,8 +86,8 @@ pub enum BarInterval {
 }
 
 impl BarInterval {
-    /// Every interval, in ascending duration order. `BarInterval` is a small
-    /// closed enum, so the kind space is finitely enumerable — this powers
+    /// Every interval, in ascending duration. `BarInterval` is a small closed
+    /// enum, so the kind space is finitely enumerable — this powers
     /// [`EventKind::enumerate`] and, through it, per-instrument capability
     /// discovery.
     pub const ALL: [BarInterval; 6] = [
@@ -152,7 +152,8 @@ impl FromStr for BarInterval {
 ///
 /// Its text, written by [`Display`](fmt::Display) and read by [`FromStr`],
 /// is `trade`, `quote`, or `bar` followed by the [`BarInterval`]'s text, such
-/// as `bar1m`, and serde writes and reads the same text.
+/// as `bar1m`, and serde writes and reads the same text. A binary transport
+/// carries it as [`EventKind::to_wire`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     Trade,
@@ -1022,6 +1023,20 @@ mod text_tests {
     fn an_unknown_kind_text_is_a_serde_error() {
         let err = serde_json::from_str::<EventKind>("\"bar2m\"").unwrap_err();
         assert!(err.to_string().contains("bar2m"), "{err}");
+    }
+
+    #[test]
+    fn all_lists_the_intervals_in_ascending_duration() {
+        let seconds = |interval| match interval {
+            BarInterval::OneSecond => 1,
+            BarInterval::OneMinute => 60,
+            BarInterval::FiveMinute => 5 * 60,
+            BarInterval::FifteenMinute => 15 * 60,
+            BarInterval::OneHour => 60 * 60,
+            BarInterval::OneDay => 24 * 60 * 60,
+        };
+        let listed = BarInterval::ALL.map(seconds);
+        assert!(listed.is_sorted_by(|a, b| a < b), "{listed:?}");
     }
 
     #[test]

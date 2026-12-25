@@ -40,6 +40,9 @@ pub mod providers;
 pub mod resume;
 mod session;
 pub mod storage;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use client_session::{ClientSession, Queued};
 pub use datamancer_core::traits;
@@ -49,13 +52,13 @@ pub use datamancer_core::{
     ConnectionState, Control, ControlKind, ControlTag, CredentialStanding, DaemonHealth, DataNote,
     DisconnectCause, DownCause, Error, EventKind, GapSpan, HealthView, HistoricalCache,
     HistoryRequest, Instrument, InstrumentCapabilities, InstrumentCatalog, InstrumentEntry,
-    InstrumentInfo, InstrumentMetadata, InvalidProviderId, InvalidSymbol, LatencySummary,
+    InstrumentInfo, InstrumentMetadata, InvalidProviderId, InvalidSymbol, KindCode, LatencySummary,
     LiveHandle, LiveScope, LiveSubscription, Liveness, MarketDataState, MarketEvent, ModeFrom,
     ParseDecimalError, ParseInstrumentError, Price, Provider, ProviderBar, ProviderData,
     ProviderEvent, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes, ProviderNotice,
     ProviderQuote, ProviderSnapshot, ProviderState, ProviderSurfaces, ProviderTrade, Quantity,
-    Quote, REPLAY_STALL_LIMIT, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot,
-    ScopeMismatch, ScopeName, Seq, StartError, StreamConnection, StreamHealth, SubscribeError,
+    Quote, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot, STALL_LIMIT, ScopeMismatch,
+    ScopeName, Seq, StartError, StateCode, StreamConnection, StreamHealth, SubscribeError,
     Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome, Switch,
     SystemSnapshot, TapLog, Timestamp, Trade, UnknownAdjustment, UnknownAssetClass,
     UnknownBarInterval, UnknownEventKind, UnknownSurface,

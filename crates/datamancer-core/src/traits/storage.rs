@@ -2,17 +2,15 @@
 //!
 //! Three concerns, three traits:
 //!
-//! - [`TapLog`] — append-only record of every event a live session emits, so
-//!   the consumer's experience can be replayed bit-for-bit.
+//! - [`TapLog`] — append-only record of the data a live session tees, so that
+//!   data can be replayed.
 //! - [`HistoricalCache`] — keyed read/write store of historical fetches, so
 //!   re-running a research job does not re-hit the upstream provider.
 //! - [`ReplaySource`] — anything that can be opened as an ordered event
 //!   stream. Both a tap log and a historical cache implement this; so does a
 //!   future direct-from-provider replay.
 //!
-//! All three are `dyn`-friendly. None are wired up yet — the API is stubbed
-//! out so the session and configuration layers can take them as parameters
-//! without locking in a particular backend.
+//! All three are `dyn`-friendly.
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -25,10 +23,13 @@ use crate::{
     instrument::Instrument,
 };
 
-/// Append-only log of events received in a live session.
+/// Append-only log of the data a live session receives.
 ///
-/// Implementations capture both `rx_ts` and `seq` so that replay reproduces
-/// the engine's experience exactly (including arrival ordering and gaps).
+/// The log stores the data the session tees, each event's `rx_ts` and source
+/// `seq` verbatim, and no controls. A replay reproduces the logged data's `seq`
+/// and shows a hole, with no `Gap`, wherever data was not logged: a backfill's
+/// data, data evicted at the seam, a stretch with `write_tap_log` off, and a
+/// backfill its provider ended.
 #[async_trait]
 pub trait TapLog: Send + Sync {
     /// Append one event. Implementations may buffer; durability is bounded by

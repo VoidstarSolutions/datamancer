@@ -1,27 +1,24 @@
 //! The channel-backed WS data-plane sink (`impl EventSink`).
 //!
 //! `publish` serializes the event to a JSON frame and sends it into a bounded
-//! channel drained by [`run_writer`](crate::run_writer), waiting up to 30 s
-//! for room, so a replay runs at the speed the remote consumer reads. A
-//! channel still full after that (a remote consumer that stopped reading)
-//! yields `PublishOutcome::Rejected`, handing the event back — the pump
-//! then stops and the connection is torn down. A channel whose writer is gone
-//! yields `PublishOutcome::Failed` at once, and the pump stops the same way.
-//! A consumer that keeps reading
-//! but falls behind stays connected, and its loss arrives upstream as a `Gap`.
-//! Nothing is silently dropped.
+//! channel drained by [`run_writer`](crate::run_writer), waiting for room
+//! within the limit set by the "Stall limit" section of
+//! [`EventSink::publish`], so a replay
+//! runs at the speed the remote consumer reads. A remote consumer that stopped
+//! reading is given up on that way, the event handed back; a channel whose
+//! writer is gone yields [`SinkFailure::Closed`] at once. This sink never
+//! returns `PublishOutcome::Rejected`: it has nothing to refuse for now and
+//! take later. A consumer that keeps reading but falls behind stays connected,
+//! and its loss arrives upstream as a `Gap`. Nothing is silently dropped.
 
 use async_trait::async_trait;
-use datamancer_core::{EventSink, MarketEvent, PublishOutcome, Result as CoreResult, SinkFailure};
-use std::time::Duration;
+use datamancer_core::{
+    EventSink, MarketEvent, PublishOutcome, Result as CoreResult, STALL_LIMIT, SinkFailure,
+};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::SendTimeoutError;
 
 use crate::wire::to_wire;
-
-/// How long `publish` waits for room in the outbound channel: the library's
-/// own limit on a consumer that takes nothing.
-const PUBLISH_WAIT: Duration = datamancer_core::REPLAY_STALL_LIMIT;
 
 /// Per-connection WebSocket data-plane sink. Serializes events to JSON frames
 /// and enqueues them for the connection's single writer task.
@@ -61,10 +58,10 @@ impl EventSink for WsDataSink {
                 );
             }
         };
-        match self.tx.send_timeout(json, PUBLISH_WAIT).await {
+        match self.tx.send_timeout(json, STALL_LIMIT).await {
             Ok(()) => PublishOutcome::Delivered,
             // Still full after the wait: a consumer that stopped reading.
-            Err(SendTimeoutError::Timeout(_)) => PublishOutcome::Rejected(ev),
+            Err(SendTimeoutError::Timeout(_)) => failed(ev, SinkFailure::Stalled),
             // The writer task is gone: the socket will never take it.
             Err(SendTimeoutError::Closed(_)) => failed(ev, SinkFailure::Closed),
         }
@@ -133,7 +130,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn full_channel_rejects_and_hands_event_back() {
+    async fn a_channel_still_full_after_the_wait_fails_and_hands_the_event_back() {
         // Capacity 1, no reader draining: second publish waits, then gives up.
         let (tx, _rx) = tokio::sync::mpsc::channel::<String>(1);
         let sink = WsDataSink::new(tx);
@@ -143,8 +140,11 @@ mod tests {
         ));
         let started = tokio::time::Instant::now();
         match sink.publish(trade()).await {
-            PublishOutcome::Rejected(MarketEvent::Trade(t)) => assert_eq!(t.price, Price(42)),
-            other => panic!("expected Rejected, got {other:?}"),
+            PublishOutcome::Failed {
+                event: MarketEvent::Trade(t),
+                cause: SinkFailure::Stalled,
+            } => assert_eq!(t.price, Price(42)),
+            other => panic!("expected Failed, got {other:?}"),
         }
         assert_eq!(started.elapsed(), Duration::from_secs(30));
     }

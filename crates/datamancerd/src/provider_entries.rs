@@ -1,18 +1,19 @@
 //! The one list of compiled-in provider entries.
 //!
 //! Every per-provider fact the config layer needs (its id, whether its
-//! section is present, whether the legacy `ALPACA_*` env fallback applies,
-//! and its section validation) lives on a [`DaemonProvider`] impl, and
+//! section is present, the brokerage whose key it takes, and its section
+//! validation) lives on a [`DaemonProvider`] impl, and
 //! [`entries`] is the single list that config validation and the id
 //! accessors walk. The config hub (bootstrap, configure, remove, apply)
 //! and runtime construction (`Config::build_runtime`, through the seeds)
 //! walk it too.
 
+use std::any::Any;
 use std::marker::PhantomData;
 
 use datamancer::providers::{
-    AccountType, AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings,
-    AlpacaProvider, AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
+    AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings, AlpacaProvider,
+    AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
 use datamancer::{CredentialsSource, ProviderId};
 use datamancer_provider::Mode;
@@ -38,13 +39,6 @@ pub(crate) trait DaemonProvider: 'static {
 
     /// This provider's section within the provider block, mutably.
     fn section_mut(p: &mut ProviderConfig) -> &mut Option<Self::Section>;
-
-    /// The account type the legacy `ALPACA_*` env fallback applies to, or
-    /// `None` (the default) when that fallback does not apply to this
-    /// provider.
-    fn env_fallback_account(_section: &Self::Section) -> Option<AccountType> {
-        None
-    }
 
     /// The environment, paper or live, the section names for the entry's
     /// key, or `None` (the default) when it names none.
@@ -83,9 +77,6 @@ pub(crate) trait ProviderEntry: Send + Sync {
     fn environment(&self, p: &ProviderConfig) -> Option<Mode>;
     /// Whether the provider's section is present.
     fn enabled(&self, p: &ProviderConfig) -> bool;
-    /// The env-fallback account type, when the section is present and the
-    /// fallback applies.
-    fn env_fallback_account(&self, p: &ProviderConfig) -> Option<AccountType>;
     /// Validate the provider's section; `Ok` when it is absent.
     ///
     /// # Errors
@@ -111,24 +102,14 @@ pub(crate) trait ProviderEntry: Send + Sync {
 
 /// The hub's end of one provider's settings watch.
 pub(crate) trait SettingsSlot: Send + Sync {
-    /// The provider id (the hub looks slots up by it in tests).
-    #[cfg(test)]
-    fn id(&self) -> ProviderId;
     /// Push the provider's settings from `p` (or `None` when its section is
     /// absent) when they differ from the watch's value; an equal value wakes
     /// no receiver.
     fn apply(&self, p: &ProviderConfig);
-    /// The watch's current value, `Debug`-formatted.
-    #[cfg(test)]
-    fn applied(&self) -> String;
-    /// Whether the watch woke its receivers since the last call, as a
-    /// receiver of its own sees it.
-    #[cfg(test)]
-    fn woke(&self) -> bool;
 }
 
 /// The runtime's end of one provider's settings watch, consumed to build it.
-pub(crate) trait ProviderSeed: Send {
+pub(crate) trait ProviderSeed: Any + Send {
     /// The provider id.
     fn id(&self) -> ProviderId;
     /// Build the provider on its watch and `credentials`.
@@ -155,6 +136,22 @@ pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, Provider
     (slots, ProviderSeeds(seeds))
 }
 
+/// The receiving end of `P`'s settings watch, as the provider built from its
+/// seed reads it.
+#[cfg(test)]
+pub(crate) fn settings_rx<P: DaemonProvider>(
+    seeds: &ProviderSeeds,
+) -> watch::Receiver<Option<P::Settings>> {
+    let seed = seeds
+        .0
+        .iter()
+        .find(|s| s.id() == P::ID)
+        .unwrap_or_else(|| panic!("no seed for {}", P::ID));
+    let seed: &dyn Any = seed.as_ref();
+    let seed = seed.downcast_ref::<Seed<P>>().expect("the seed of its id");
+    seed.rx.clone()
+}
+
 /// Alpaca equities.
 pub(crate) struct AlpacaEntry;
 
@@ -170,10 +167,6 @@ impl DaemonProvider for AlpacaEntry {
 
     fn section_mut(p: &mut ProviderConfig) -> &mut Option<AlpacaSection> {
         &mut p.alpaca
-    }
-
-    fn env_fallback_account(section: &AlpacaSection) -> Option<AccountType> {
-        Some(section.account_type.into())
     }
 
     fn environment(section: &AlpacaSection) -> Option<Mode> {
@@ -214,10 +207,6 @@ impl DaemonProvider for AlpacaCryptoEntry {
 
     fn section_mut(p: &mut ProviderConfig) -> &mut Option<AlpacaCryptoSection> {
         &mut p.alpaca_crypto
-    }
-
-    fn env_fallback_account(section: &AlpacaCryptoSection) -> Option<AccountType> {
-        Some(section.account_type.into())
     }
 
     fn environment(section: &AlpacaCryptoSection) -> Option<Mode> {
@@ -263,10 +252,6 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
         P::section(p).is_some()
     }
 
-    fn env_fallback_account(&self, p: &ProviderConfig) -> Option<AccountType> {
-        P::section(p).and_then(P::env_fallback_account)
-    }
-
     fn validate(&self, p: &ProviderConfig) -> Result<()> {
         P::section(p).map_or(Ok(()), P::validate)
     }
@@ -286,30 +271,16 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
 
     fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {
         let (tx, rx) = watch::channel(P::section(p).map(P::settings));
-        (
-            Box::new(Slot::<P> {
-                #[cfg(test)]
-                observer: std::sync::Mutex::new(tx.subscribe()),
-                tx,
-            }),
-            Box::new(Seed::<P> { rx }),
-        )
+        (Box::new(Slot::<P> { tx }), Box::new(Seed::<P> { rx }))
     }
 }
 
 /// The sender half of a provider's settings watch.
 struct Slot<P: DaemonProvider> {
     tx: watch::Sender<Option<P::Settings>>,
-    #[cfg(test)]
-    observer: std::sync::Mutex<watch::Receiver<Option<P::Settings>>>,
 }
 
 impl<P: DaemonProvider> SettingsSlot for Slot<P> {
-    #[cfg(test)]
-    fn id(&self) -> ProviderId {
-        P::ID
-    }
-
     fn apply(&self, p: &ProviderConfig) {
         let next = P::section(p).map(P::settings);
         self.tx.send_if_modified(|current| {
@@ -319,19 +290,6 @@ impl<P: DaemonProvider> SettingsSlot for Slot<P> {
             }
             changed
         });
-    }
-
-    #[cfg(test)]
-    fn applied(&self) -> String {
-        format!("{:?}", *self.tx.borrow())
-    }
-
-    #[cfg(test)]
-    fn woke(&self) -> bool {
-        let mut observer = self.observer.lock().expect("observer lock");
-        let woke = observer.has_changed().expect("the slot holds the sender");
-        observer.mark_unchanged();
-        woke
     }
 }
 
@@ -400,27 +358,21 @@ mod tests {
     }
 
     #[test]
-    fn provider_ids_and_env_fallback_follow_the_sections() {
+    fn provider_ids_and_keyed_providers_follow_the_sections() {
         let cfg = Config::parse("[provider.alpaca_crypto]\naccount_type = \"live\"\n").unwrap();
         assert_eq!(cfg.provider_ids(), vec![alpaca_crypto::PROVIDER_ID]);
-        assert_eq!(
-            cfg.configured_providers(),
-            vec![(alpaca_crypto::PROVIDER_ID, AccountType::Live)]
-        );
+        assert_eq!(cfg.keyed_providers(), vec![alpaca_crypto::PROVIDER_ID]);
     }
 
     #[cfg(feature = "scripted-provider")]
     #[test]
-    fn scripted_is_enabled_but_takes_no_env_fallback() {
+    fn scripted_is_enabled_but_takes_no_key() {
         let cfg = Config::parse("[provider.alpaca]\n\n[provider.scripted]\n").unwrap();
         assert_eq!(
             cfg.provider_ids(),
             vec![alpaca::PROVIDER_ID, crate::scripted::PROVIDER_ID]
         );
-        assert_eq!(
-            cfg.configured_providers(),
-            vec![(alpaca::PROVIDER_ID, AccountType::Paper)]
-        );
+        assert_eq!(cfg.keyed_providers(), vec![alpaca::PROVIDER_ID]);
     }
 
     #[cfg(feature = "scripted-provider")]

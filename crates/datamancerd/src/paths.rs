@@ -173,17 +173,17 @@ port = 9001
 #
 # Generated on first run; edit by hand or through the web UI settings page
 # (http://127.0.0.1:8080/config). UI saves rewrite this file and drop comments.
-# Changes take effect on daemon restart.
+# Changes take effect on daemon restart, except to the `[provider.*]` sections,
+# which `configure-provider` and `remove-provider` apply to a running daemon.
 #
-# Credentials are NEVER read from this file: the Alpaca providers resolve
-# API keys from the environment (see crates/datamancerd/README.md) or the
-# daemon's credential store via `set-credentials`.
+# Credentials are NEVER read from this file or from the environment: the Alpaca
+# providers take API keys from the daemon's credential store, which
+# `set-credentials` writes (see crates/datamancerd/README.md).
 
 # Compiled-in providers start disabled: the daemon boots with zero providers
 # configured and providers are enabled at runtime via `configure-provider`
 # (the config-service control op) or by uncommenting a section below and
-# restarting. `paper` selects the paper-trading credential pair from the
-# environment; `live` the live pair.
+# restarting. `account_type` selects the paper-trading or the live endpoint.
 # [provider.alpaca]
 # account_type = "paper"
 # history_feed = "iex"            # iex | sip; omit to follow the stream feed
@@ -208,10 +208,10 @@ port = 9001
 # path = "/path/to/taplog.db"
 
 [server]
-# UDS control socket (same-host operator surface; filesystem permissions are
-# the access control). Defaults to the datamancer-owned well-known path
-# ($XDG_RUNTIME_DIR/datamancer/control.sock on Linux,
-# ~/Library/Application Support/datamancer/control.sock on macOS) that
+# UDS control socket (same-host operator surface). It is owner-only (0600);
+# its directory is yours to keep (README, "Control transport"). Defaults to the
+# datamancer-owned well-known path ($XDG_RUNTIME_DIR/datamancer/control.sock on
+# Linux, ~/Library/Application Support/datamancer/control.sock on macOS) that
 # consumers resolve by convention. Uncomment only to override.
 # admin_socket = "/path/to/control.sock"
 

@@ -3,11 +3,9 @@
 # Run with:  cargo run -p datamancerd -- --config datamancerd.toml
 #
 # Provider credentials are NOT in this file — they live in the daemon's
-# credential store, provisioned with the `set-credentials` control op. For the
-# deprecated env-var fallback only (read when the store has no entry),
-# `account_type` selects which environment pair is read:
-#   paper -> ALPACA_PAPER_API_KEY_ID / ALPACA_PAPER_API_SECRET_KEY
-#   live  -> ALPACA_LIVE_API_KEY_ID  / ALPACA_LIVE_API_SECRET_KEY
+# credential store, its only source of keys, provisioned with the
+# `set-credentials` control op (the `provision_credentials` example of
+# `datamancer-client` sends it; see README.md, "Credentials").
 #
 # Every section below is optional. With no [provider.*] section the daemon
 # boots with every provider disabled; `configure-provider` enables one at
