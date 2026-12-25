@@ -123,8 +123,13 @@ These are load-bearing design rules — violating them breaks downstream consume
   `Down { cause: DownCause }`, `Ended`; `DownCause` is `Provider(DisconnectCause)`,
   `Link` or `Refused`), told by `ControlKind::Stream { subscription, state }`.
   It opens each subscription on a stream, for its creator and for a joiner
-  alike, and the source raises it only when it changes (a stream behind is
-  owed only the latest; a retaken one may repeat it, per `resume`). The controls are `Stream`,
+  alike: a `ClientSession` tells `Pending` itself when it accepts a subscribe,
+  then the state its session is in (the session's own first `Pending` is
+  dropped as a repeat), or `Ended` if the open fails; the single-pair `Session`
+  opens with its session's state. After that it is told only when it changes
+  (a stream behind is owed only the latest; a retaken one may repeat it, per
+  `resume`). `Pending` means accepted and not yet known to be flowing: the open
+  is in flight, or its provider has not yet acknowledged it. The controls are `Stream`,
   `Gap { subscription, span: Option<GapSpan> }` and `SessionClosing`.
 - **Owed order and loss rule.** A consumer that falls behind is owed what
   it lost, per subscription lifetime, in an order set by what it was told of

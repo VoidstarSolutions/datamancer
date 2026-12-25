@@ -3480,7 +3480,7 @@ type InitialSubscription = (
 );
 
 /// The answer to a command a [`ClientSession`] has queued. The command took
-/// its place in the session's order when it was queued, not when this is
+/// its place in its pair's order when it was queued, not when this is
 /// awaited.
 ///
 /// # Cancel safety
@@ -3498,9 +3498,8 @@ type InitialSubscription = (
 ///
 /// # Errors
 ///
-/// Resolves to the command's own errors, among them [`Error::SessionBusy`]:
-/// too many commands wait behind the session's opens, or, for a subscribe, too
-/// many opens are in flight. Resolves to [`Error::SessionClosed`] if the
+/// Resolves to the command's own errors, among them [`Error::SessionBusy`],
+/// which states its causes. Resolves to [`Error::SessionClosed`] if the
 /// session shut down before answering, or if this is polled again after it
 /// resolved.
 #[derive(Debug)]
@@ -3730,18 +3729,20 @@ impl ClientSession {
     ///
     /// The subscribe is checked at once, or, while the pair is being opened
     /// by an earlier subscribe, once that open and the commands queued before
-    /// this one are done. The check refuses with
-    /// [`Error::DuplicateSubscription`], [`Error::SubscriptionDiffers`],
-    /// [`Error::UnknownProvider`], [`Error::PersistenceRequired`],
-    /// [`Error::BackfillTooOld`], [`Error::BackfillFromNotInPast`],
-    /// [`Error::UnsupportedEventKind`], [`Error::ProviderDisabled`] or
-    /// [`Error::SessionBusy`], and a subscribe it refuses tells the stream
-    /// nothing. One it accepts is in
-    /// [`subscriptions`](Self::subscriptions) and the stream is told
-    /// [`SubscriptionState::Pending`], before the pair is open and this is
-    /// answered. While the pair opens, the events of the client's other pairs
-    /// go on. If the open fails, whatever its error, the stream told `Pending`
-    /// is told [`SubscriptionState::Ended`] before the error is returned.
+    /// this one are done. One the check refuses tells the stream nothing
+    /// ([Errors](#errors) marks those refusals). One it accepts is in
+    /// [`subscriptions`](Self::subscriptions) while the pair opens, and the
+    /// events of the client's other pairs go on meanwhile. What the stream is
+    /// told of it, and of an open that fails or is cancelled, is in the
+    /// guarantees of [`crate::resume`].
+    ///
+    /// The answer is not ordered against what the stream has delivered: when
+    /// this returns, a state the stream is owed may still be on its way.
+    /// An error does not say whether the stream was told of this subscribe:
+    /// a refusal at the check tells it nothing, and a failed open is told as
+    /// the guarantees say. Either way every `Pending` the stream was told of
+    /// the pair is followed by its [`SubscriptionState::Ended`], and the pair
+    /// can be subscribed again without reading on to it.
     ///
     /// A subscribe that creates the session waits up to
     /// [`LIVE_TURN_LIMIT`](crate::LIVE_TURN_LIMIT) for the pair's previous
@@ -3750,13 +3751,10 @@ impl ClientSession {
     ///
     /// A subscription this client holds that has ended (its provider ended
     /// it, or its session ended under it) is opened afresh at once, without
-    /// waiting on the old one or on the consumer. The old subscription's
-    /// rest and its [`SubscriptionState::Ended`] reach the stream before the
-    /// new one's events, its `Pending` included. That `Pending` can so come
-    /// after the answer, and does not come if the open fails first. If the
-    /// fresh open fails or is cancelled, the ended subscription stays as it
-    /// was: its rest and its `Ended` still told, and, if its provider ended
-    /// it, still in [`subscriptions`](Self::subscriptions).
+    /// waiting on the old one or on the consumer. An open that fails or is
+    /// cancelled leaves the ended subscription as it was: what is left of it
+    /// is still told, and, if its provider ended it, it is still in
+    /// [`subscriptions`](Self::subscriptions).
     ///
     /// # Cancel safety
     ///
@@ -3769,32 +3767,39 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// - [`Error::DuplicateSubscription`] — this client already holds
-    ///   `(instrument, kind)`, not ended, and asked for it with this `scope`
-    ///   and `options`; the error carries what that subscription opened.
-    /// - [`Error::SubscriptionDiffers`] — this client holds
+    /// Those marked *(check)* are the check's refusals. What it looked at can
+    /// change before the pair is open, and a provider can refuse for a like
+    /// reason, so an accepted subscribe can fail with some of them too, as a
+    /// failed open.
+    ///
+    /// - [`Error::DuplicateSubscription`] *(check)* — this client already
+    ///   holds `(instrument, kind)`, not ended, and asked for it with this
+    ///   `scope` and `options`; the error carries what that subscription
+    ///   opened.
+    /// - [`Error::SubscriptionDiffers`] *(check)* — this client holds
     ///   `(instrument, kind)`, not ended, and asked for it with another
     ///   `scope` or `options`.
-    /// - [`Error::UnknownProvider`] — no registered provider has the
+    /// - [`Error::UnknownProvider`] *(check)* — no registered provider has the
     ///   instrument's [`provider`](Instrument::provider) id.
-    /// - [`Error::PersistenceRequired`] — `options` needs a cache or tap log
-    ///   that is not configured, on a joiner as on a creator.
-    /// - [`Error::BackfillTooOld`] — a backfill starts before the limit set by
+    /// - [`Error::PersistenceRequired`] *(check)* — `options` needs a cache
+    ///   or tap log that is not configured, on a joiner as on a creator.
+    /// - [`Error::BackfillTooOld`] *(check)* — a backfill starts before the
+    ///   limit set by
     ///   [`DatamancerBuilder::max_client_backfill`](crate::DatamancerBuilder::max_client_backfill),
     ///   on a joiner as on a creator.
-    /// - [`Error::BackfillFromNotInPast`] — this subscribe would create a
-    ///   session whose backfill starts at or past the live edge. A joiner is
-    ///   not checked.
+    /// - [`Error::BackfillFromNotInPast`] *(check)* — this subscribe would
+    ///   create a session whose backfill starts at or past the live edge. A
+    ///   joiner is not checked.
     /// - [`Error::Unauthenticated`] — the provider has no credentials, or
     ///   rejected the ones it has; new credentials are needed first.
-    /// - [`Error::UnsupportedEventKind`] — this subscribe would create a
-    ///   session and that provider lacks a surface the scope needs (live, plus
-    ///   history under backfill). A joiner is not checked: a
+    /// - [`Error::UnsupportedEventKind`] *(check)* — this subscribe would
+    ///   create a session and that provider lacks a surface the scope needs
+    ///   (live, plus history under backfill). A joiner is not checked: a
     ///   [`LiveScope::LiveBackfill`] subscribe on a pair a live-only provider
     ///   already holds under [`LiveScope::Live`] answers
     ///   [`Subscribed::Joined`] with that `Live` session.
-    /// - [`Error::ProviderDisabled`] — the session's provider is disabled,
-    ///   whether this subscribe would create or join.
+    /// - [`Error::ProviderDisabled`] *(check)* — the session's provider is
+    ///   disabled, whether this subscribe would create or join.
     /// - [`Error::Provider`] — the provider failed the subscribe; it may
     ///   succeed later.
     /// - [`Error::ProviderRefused`] — the provider refused the subscribe for
@@ -3814,9 +3819,9 @@ impl ClientSession {
     /// - [`Error::PairClosed`] — the pair's session tore down each time this
     ///   subscribe went to join it. This client's session is still usable
     ///   and a retry is safe.
-    /// - [`Error::SessionBusy`] — the pair is being opened and too many
-    ///   commands wait behind the session's opens, or too many opens are in
-    ///   flight.
+    /// - [`Error::SessionBusy`] *(check)* — too many opens are in flight; or,
+    ///   refused before the check, the pair is being opened and too many
+    ///   commands wait, which tells the stream nothing either.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn subscribe(
         &self,
@@ -3830,9 +3835,11 @@ impl ClientSession {
             .await
     }
 
-    /// Queue a subscribe without waiting, so a caller can fix the order of
-    /// its commands without waiting for each to finish. On `Ok` the subscribe
-    /// has its place in the session's order, and the returned [`Queued`]
+    /// Queue a subscribe without waiting, so a caller can fix the order of a
+    /// pair's commands without waiting for each to finish. On `Ok` the
+    /// subscribe has its place in its pair's order: the commands for one pair
+    /// run in the order queued, and different pairs open concurrently. The
+    /// returned [`Queued`]
     /// resolves to what [`subscribe`](Self::subscribe) returns, errors
     /// included; it undoes the subscribe if it is dropped before the session
     /// has answered.
@@ -3876,7 +3883,7 @@ impl ClientSession {
     ///
     /// - [`Error::NotSubscribed`] — the pair is not in this client's set.
     /// - [`Error::SessionBusy`] — the pair is being opened and too many
-    ///   commands wait behind the session's opens.
+    ///   commands wait.
     /// - [`Error::SessionClosed`] — the controller has shut down.
     pub async fn unsubscribe(&self, instrument: Instrument, kind: EventKind) -> Result<()> {
         self.handle.unsubscribe(instrument, kind).await

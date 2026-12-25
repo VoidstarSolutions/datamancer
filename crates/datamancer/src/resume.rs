@@ -1,8 +1,9 @@
 //! Resume: what a consumer that was away or fell behind is owed, and in what order.
 //!
 //! This is the one written copy of the resume contract, as a consumer sees
-//! it; the crate README and the docs of [`ClientSession::take_events`],
-//! [`Session::take_events`] and [`LiveScope::backfill`] point here.
+//! it; the crate README and the docs of [`ClientSession::subscribe`],
+//! [`ClientSession::take_events`], [`Session::take_events`] and
+//! [`LiveScope::backfill`] point here.
 //! "Guarantees" is the contract: everything a consumer can rely on is stated
 //! there, in terms of what a stream it reads will and will not receive. The
 //! sections after it explain the mechanisms those guarantees come from.
@@ -16,6 +17,17 @@
 //! - Its first event on a stream is its state, and no data goes out under a
 //!   state the stream was not told. A stream taken again may first repeat a
 //!   `Gap` or an `Ended` the dropped stream was sent (see [Loss rule](#loss-rule)).
+//! - A subscribe a [`ClientSession`] accepts opens its subscription with
+//!   `Pending`, told by the client without waiting for the pair to open, even
+//!   for a pair already up; the state the pair's session is in follows, when
+//!   it is another. A pair subscribed again while an earlier lifetime's
+//!   `Ended` is still to be told opens after that `Ended`: with `Pending`,
+//!   or, if the pair has opened meanwhile, with the state its session is in.
+//! - An `Ended` can close a subscription that never opened at its provider:
+//!   an accepted subscribe whose open fails or is cancelled is told
+//!   `Pending`, then `Ended`, or, folded as any lifetime that lost nothing
+//!   and ended may be, its `Ended` alone. If an earlier lifetime's `Ended`
+//!   was still to be told by then, nothing is told of the new one.
 //! - Every loss is a [`Gap`] naming its subscription, told before the data
 //!   after the loss and in the lifetime the loss happened in, so before that
 //!   lifetime's `Ended`. A loss whose span is not known is still a `Gap`,
@@ -124,7 +136,9 @@
 //!
 //! [`Gap`]: crate::ControlKind::Gap
 //! [`Session`]: crate::Session
+//! [`ClientSession`]: crate::ClientSession
 //! [`Session::take_events`]: crate::Session::take_events
+//! [`ClientSession::subscribe`]: crate::ClientSession::subscribe
 //! [`ClientSession::take_events`]: crate::ClientSession::take_events
 //! [`ClientSession::close`]: crate::ClientSession::close
 //! [`DatamancerBuilder::resume_buffer_events`]: crate::DatamancerBuilder::resume_buffer_events

@@ -62,9 +62,9 @@ codes! {
     UnknownProvider => "unknown_provider",
     /// The underlying session has shut down.
     SessionClosed => "session_closed",
-    /// The client's session already has as many `subscribe` and `unsubscribe`
-    /// requests waiting as it queues; this one was not taken. Retry once one of
-    /// the client's own requests has answered.
+    /// The client's session has no room for the request, which was not
+    /// taken; retry later. [`datamancer_core::Error::SessionBusy`] gives the
+    /// causes and when each clears.
     SessionBusy => "session_busy",
     /// The event stream is already held.
     EventsAlreadyTaken => "events_already_taken",
