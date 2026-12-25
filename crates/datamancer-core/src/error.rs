@@ -35,7 +35,8 @@ pub enum Error {
     SessionClosed,
 
     /// The session already holds as many queued commands as it can; the
-    /// command was not queued. Retry once an earlier one has been answered.
+    /// command was not queued and is not run. A retry can succeed shortly, or,
+    /// for a pair being opened, once an open of the session has finished.
     #[error("session has too many commands queued")]
     SessionBusy,
 
