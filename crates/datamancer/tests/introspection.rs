@@ -15,9 +15,9 @@ use datamancer::{
     BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
     GapSpan, HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
-    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, QueryRequest, Result, Scope,
-    StartError, StreamConnection, SubscribeError, SubscriptionRef, SubscriptionState,
-    SurfaceOutcome, Timestamp,
+    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, QueryRequest, Result, StartError,
+    StreamConnection, SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome,
+    Timestamp,
 };
 use datamancer_core::{AuthoritativeSessionSnapshot, CredentialStanding, HistoryRequest};
 use futures::StreamExt;
@@ -55,8 +55,8 @@ fn trade(symbol: &str, source_ts: i64, rx_ts: i64) -> ProviderData {
     })
 }
 
-fn live() -> Scope {
-    Scope::live()
+fn live() -> LiveScope {
+    LiveScope::live()
 }
 
 fn provider_snap(snap: &datamancer_core::SystemSnapshot, id: &str) -> ProviderSnapshot {
@@ -705,8 +705,8 @@ async fn snapshot_until(
     .unwrap_or_else(|_| panic!("snapshot never showed: {what}"))
 }
 
-fn backfilled() -> Scope {
-    Scope::live_backfill(Timestamp(0))
+fn backfilled() -> LiveScope {
+    LiveScope::backfill(Timestamp(0))
 }
 
 #[tokio::test]
@@ -1764,7 +1764,7 @@ async fn snapshot_reflects_backfilling_flag_while_seam_pending() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await

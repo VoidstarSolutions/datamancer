@@ -80,11 +80,11 @@
 //! session reads first is a race. When it is the seed, the subscribe's bar
 //! follows it, and the consumer receives the same daily bar twice: identical
 //! but for its `seq` and `rx_ts`. A session opened with
-//! [`Scope::live_unseeded`](crate::Scope::live_unseeded) asks once and
+//! [`LiveScope::unseeded`](crate::LiveScope::unseeded) asks once and
 //! receives the bar once.
 //!
 //! A live session opened with a backfill
-//! ([`Scope::live_backfill`](crate::Scope::live_backfill)) always receives
+//! ([`LiveScope::backfill`](crate::LiveScope::backfill)) always receives
 //! the day in progress twice: as the last bar of the history, then as the
 //! subscribe's bar, with the same `source_ts`, in that order. No scope gives
 //! a backfilled live session that day once.

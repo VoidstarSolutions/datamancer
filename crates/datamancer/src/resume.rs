@@ -112,7 +112,7 @@
 //!
 //! # Backfill seam
 //!
-//! [`Scope::live_backfill`]`(t)` stitches history ahead of the live tail: the
+//! [`LiveScope::backfill`]`(t)` stitches history ahead of the live tail: the
 //! window `[t, live-edge)` is served through the historical read-through path
 //! (cache + provider gap-fetch, honoring the session's
 //! `read_cache`/`write_cache` axes) while live arrivals buffer; the seam
@@ -151,7 +151,6 @@
 //! [`ClientSession::take_events`]: crate::ClientSession::take_events
 //! [`ClientSession::close`]: crate::ClientSession::close
 //! [`DatamancerBuilder::resume_buffer_events`]: crate::DatamancerBuilder::resume_buffer_events
-//! [`Scope::live_backfill`]: crate::Scope::live_backfill
 //! [`LiveScope::backfill`]: crate::LiveScope::backfill
 //! [`LiveHandle::subscribe`]: crate::LiveHandle::subscribe
 //! [`ProviderHealth::notices`]: crate::ProviderHealth::notices

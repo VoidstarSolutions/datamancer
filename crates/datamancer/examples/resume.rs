@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription,
-    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
-    ProviderTrade, Result, Scope, StartError, SubscribeError, Timestamp,
+    CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
+    LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider, ProviderData,
+    ProviderEvent, ProviderId, ProviderTrade, Result, StartError, SubscribeError, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -181,7 +181,7 @@ async fn main() -> Result<()> {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await?;

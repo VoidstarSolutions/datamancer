@@ -13,7 +13,7 @@ use datamancer::{
     BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, DownCause,
     EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketDataState, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
-    ProviderQuote, ProviderTrade, QueryRequest, ReplayRequest, Result, Scope, Seq, StartError,
+    ProviderQuote, ProviderTrade, QueryRequest, ReplayRequest, Result, Seq, StartError,
     SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
@@ -248,7 +248,7 @@ async fn live_session_assigns_monotonic_seq_and_passes_events_through() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -320,7 +320,7 @@ async fn a_live_session_drops_data_that_is_not_its_subscriptions() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -557,7 +557,7 @@ async fn persist_true_without_persistence_layer_errors() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::cached(),
         )
         .await
@@ -584,7 +584,7 @@ async fn second_live_open_shares_authoritative_session() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -593,7 +593,7 @@ async fn second_live_open_shares_authoritative_session() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -636,7 +636,7 @@ async fn a_live_pair_reopens_after_the_first_session_is_dropped() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -648,7 +648,7 @@ async fn a_live_pair_reopens_after_the_first_session_is_dropped() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -667,7 +667,7 @@ async fn a_live_pair_reopens_after_the_first_session_is_closed() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -678,7 +678,7 @@ async fn a_live_pair_reopens_after_the_first_session_is_closed() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -704,13 +704,13 @@ async fn a_query_and_a_live_session_of_one_pair_coexist() {
         .session(
             inst("AAPL"),
             EventKind::Bar(BarInterval::OneMinute),
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
     assert!(
-        matches!(live.subscribed(), Some(Subscribed::Created { .. })),
+        matches!(live.subscribed(), Subscribed::Created { .. }),
         "{:?}",
         live.subscribed()
     );
@@ -735,7 +735,7 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -821,7 +821,7 @@ async fn take_events_twice_concurrently_errors() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -879,7 +879,7 @@ async fn live_session_tees_data_events_to_tap_log() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -926,7 +926,7 @@ async fn tap_log_disabled_captures_nothing() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(), // write_tap_log off
         )
         .await
@@ -963,7 +963,7 @@ async fn dropping_the_session_ends_a_held_stream() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1001,7 +1001,7 @@ async fn write_tap_log_without_a_log_is_rejected() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -1040,7 +1040,7 @@ async fn seed_wins_when_no_live_data_yet() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1083,7 +1083,7 @@ async fn connect_control_does_not_cancel_seed() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1149,7 +1149,7 @@ async fn seed_discarded_when_live_data_wins() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1189,7 +1189,7 @@ async fn no_seed_when_latest_returns_none() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1232,12 +1232,12 @@ async fn unseeded_session_delivers_nothing_before_the_first_live_print() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(UNSEEDED),
+            UNSEEDED,
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
-    assert_eq!(session.scope(), Scope::Live(UNSEEDED));
+    assert_eq!(session.scope(), UNSEEDED);
     let mut stream = session.take_events().await.expect("take events");
 
     ctrl.push_data(trade("AAPL", 100, 10.0)).await;
@@ -1766,7 +1766,7 @@ async fn no_seed_under_backfill() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(1)),
+            LiveScope::backfill(Timestamp(1)),
             PersistenceOptions::none(),
         )
         .await
@@ -1801,7 +1801,7 @@ async fn seed_is_teed_to_tap_log() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -1883,7 +1883,7 @@ async fn seed_is_not_recorded_as_a_live_arrival() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -1939,7 +1939,7 @@ async fn first_live_event_after_seed_sets_live_stats() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -2057,7 +2057,7 @@ async fn a_provider_error_on_each_subscription_is_one_notice_and_on_no_stream() 
             .session(
                 inst(symbol),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await
@@ -2097,7 +2097,7 @@ async fn a_seed_of_another_pair_is_not_numbered_into_the_pair() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -2208,7 +2208,7 @@ async fn the_controller_keeps_one_state_per_subscription_sent_on_change() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -2298,7 +2298,7 @@ async fn a_live_arrival_brings_a_subscription_up_with_an_unknown_data_state() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -2330,7 +2330,7 @@ async fn a_seed_that_answers_after_the_provider_end_is_not_delivered() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await

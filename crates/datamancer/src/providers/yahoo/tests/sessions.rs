@@ -8,7 +8,9 @@ use futures::StreamExt;
 use super::super::test_support::{answer, read_head};
 use super::*;
 use crate::session::Unnumbered;
-use crate::{Datamancer, DatamancerBuilder, Error, PersistenceOptions, Query, QueryRequest, Scope};
+use crate::{
+    Datamancer, DatamancerBuilder, Error, LiveScope, PersistenceOptions, Query, QueryRequest,
+};
 
 fn control(ev: &MarketEvent) -> Option<&ControlKind> {
     match ev {
@@ -167,7 +169,7 @@ const QUIET: Duration = Duration::from_millis(250);
 /// The daily bars AAPL's live session with `scope` gives its consumer as it
 /// opens, on a fresh instance whose provider's first request is answered
 /// after `first_delay`, and how many requests the opening made.
-async fn opening_bars(scope: Scope, first_delay: Duration) -> (Vec<Bar>, usize) {
+async fn opening_bars(scope: LiveScope, first_delay: Duration) -> (Vec<Bar>, usize) {
     let (base, mut asked) = first_answer_delayed(first_delay).await;
     let datamancer = instance(&base, |builder| builder);
     let session = datamancer
@@ -225,7 +227,7 @@ async fn a_seeded_live_open_can_give_the_last_daily_bar_twice() {
     for _ in 0..SEEDED_OPENS {
         // The subscribe's request is the first to the gate; the seed's
         // follows a request gap later and is answered first.
-        let (bars, requests) = opening_bars(Scope::live(), 2 * MIN_REQUEST_GAP).await;
+        let (bars, requests) = opening_bars(LiveScope::live(), 2 * MIN_REQUEST_GAP).await;
         assert_eq!(requests, 2, "the seed's latest and the subscribe");
         assert!(matches!(bars.len(), 1 | 2), "{bars:?}");
         for bar in &bars {
@@ -243,7 +245,7 @@ async fn a_seeded_live_open_can_give_the_last_daily_bar_twice() {
 /// gets the last daily bar once.
 #[tokio::test]
 async fn an_unseeded_live_open_gives_the_last_daily_bar_once() {
-    let (bars, requests) = opening_bars(Scope::live_unseeded(), Duration::ZERO).await;
+    let (bars, requests) = opening_bars(LiveScope::unseeded(), Duration::ZERO).await;
     assert_eq!(requests, 1, "the subscribe alone");
     assert_eq!(bars.len(), 1, "{bars:?}");
     assert_eq!(unstamped(&bars[0]), last_daily_bar());
@@ -264,7 +266,7 @@ async fn a_backfilled_live_open_gives_the_day_in_progress_twice_in_order() {
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(from),
+            LiveScope::backfill(from),
             PersistenceOptions::none(),
         )
         .await
@@ -328,7 +330,7 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(Timestamp(stamps[0] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(stamps[0] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await
@@ -379,7 +381,7 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
 }
 
 /// Module doc: "A live session opened with a backfill
-/// (`Scope::live_backfill`) always receives the day in progress twice: as
+/// (`LiveScope::backfill`) always receives the day in progress twice: as
 /// the last bar of the history, then as the subscribe's bar, with the same
 /// `source_ts`, in that order." A stock whose day before is an empty row,
 /// opened in the first half hour of its day: its history leaves the last
@@ -403,7 +405,7 @@ async fn a_backfilled_stock_open_after_an_empty_day_gets_its_bars_in_order() {
         .session(
             aapl(),
             DAILY,
-            Scope::live_backfill(Timestamp(row_starts(AAPL)[1] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(row_starts(AAPL)[1] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await
@@ -446,7 +448,7 @@ async fn a_backfilled_crypto_open_just_before_midnight_gets_its_bars_in_order() 
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(Timestamp(row_starts(ROLLOVER)[0] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(row_starts(ROLLOVER)[0] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await

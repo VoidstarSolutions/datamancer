@@ -16,8 +16,8 @@ use datamancer::Surface;
 use datamancer::{
     CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, MarketDataState, MarketEvent, PersistenceOptions, Price, Provider,
-    ProviderData, ProviderEvent, ProviderId, ProviderTrade, QueryRequest, Result, Scope, Seq,
-    StartError, SubscribeError, Subscribed, SubscriptionState, Timestamp,
+    ProviderData, ProviderEvent, ProviderId, ProviderTrade, QueryRequest, Result, Seq, StartError,
+    SubscribeError, Subscribed, SubscriptionState, Timestamp,
 };
 use datamancer_core::{
     CacheCoverage, CacheKey, HistoricalCache, HistoryRequest, ReplaySource, TapLog,
@@ -1547,7 +1547,7 @@ async fn a_cancelled_join_leaves_no_referrer() {
         let mut join = Box::pin(dm.session(
             inst("AAPL"),
             EventKind::Trade,
-            datamancer::Scope::live(),
+            datamancer::LiveScope::live(),
             PersistenceOptions::none(),
         ));
         assert!(
@@ -2582,25 +2582,24 @@ async fn a_session_reports_what_it_opened() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(scope),
+            scope,
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
-    assert_eq!(created.subscribed(), Some(Subscribed::created(scope)));
+    assert_eq!(created.scope(), scope);
+    assert_eq!(created.subscribed(), Subscribed::created(scope));
     let joined = dm
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(scope),
+            scope,
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
     assert!(
-        joined
-            .subscribed()
-            .is_some_and(|outcome| common::joined_as(outcome, scope, false)),
+        common::joined_as(joined.subscribed(), scope, false),
         "{:?}",
         joined.subscribed()
     );
@@ -2627,7 +2626,7 @@ async fn a_sessions_backfill_is_outside_the_client_limit() {
         .session(
             inst("MSFT"),
             EventKind::Trade,
-            datamancer::Scope::live_backfill(Timestamp(0)),
+            datamancer::LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -3242,7 +3241,7 @@ async fn a_client_backfill_past_the_limit_is_refused() {
     dm.session(
         inst("MSFT"),
         EventKind::Trade,
-        datamancer::Scope::live_backfill(Timestamp(0)),
+        datamancer::LiveScope::backfill(Timestamp(0)),
         none,
     )
     .await
@@ -4524,7 +4523,7 @@ async fn client_subscribe_refuses_a_backfill_from_at_or_past_the_live_edge() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(backfill),
+            backfill,
             PersistenceOptions::none(),
         )
         .await
@@ -4995,7 +4994,7 @@ async fn a_repeat_is_judged_by_what_the_client_asked_not_by_the_pairs_shared_per
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(live()),
+            live(),
             PersistenceOptions::none(),
         )
         .await
