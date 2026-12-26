@@ -66,10 +66,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
+#[cfg(not(windows))]
+use crate::control::Refusal;
+#[cfg(any(not(windows), test))]
+use crate::control::Verdict;
 use crate::control::{
-    Code, Push, Refusal, Reply, Request, RequestFrame, RequestId, SubscriptionSpec, Verdict,
-    is_outcome_unknown, outcome_unknown, refuse, reply_from_library_error, subscribe_refused,
-    unsubscribe_refusal,
+    Code, Push, Reply, Request, RequestFrame, RequestId, SubscriptionSpec, is_outcome_unknown,
+    outcome_unknown, refuse, reply_from_library_error, subscribe_refused, unsubscribe_refusal,
 };
 use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
@@ -7099,11 +7102,18 @@ always_on = true
     async fn next_reply(
         replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     ) -> Option<Reply> {
-        tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let line = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
             .await
-            .expect("the daemon writes a line or closes")
-            .expect("read")
-            .map(|line| serde_json::from_str(&line).expect("a whole reply line"))
+            .expect("the daemon writes a line or closes");
+        // A socket the daemon closed with lines of the peer's still unread
+        // ends, on Linux, with a reset where another system reports a plain
+        // end. Either way every line written before it has been read.
+        match line {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+            line => line
+                .expect("read")
+                .map(|line| serde_json::from_str(&line).expect("a whole reply line")),
+        }
     }
 
     /// Check that `refusal` is that of a request that carried `id`, if any, and

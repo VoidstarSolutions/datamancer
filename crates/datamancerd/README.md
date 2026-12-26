@@ -717,8 +717,10 @@ on.
 out.** Take the close as the end, and send what was not answered again on
 another connection. The daemon may go on reading a connection for a while after
 its session has ended, and answers what it takes, but it does not promise to
-read anything more. In two cases an unanswered request may have been carried
-out:
+read anything more. Where it closes with lines of the peer's still unread, the
+peer's read may end in a connection reset, not a plain end of the stream (Linux
+reports it so); the lines the daemon wrote are read before it either way. In
+two cases an unanswered request may have been carried out:
 
 - the peer did not take a line within 30 s;
 - the daemon's process ended, at the end of a [shutdown](#shutdown) or
