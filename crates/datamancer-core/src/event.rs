@@ -387,9 +387,9 @@ pub struct Bar {
 /// control sits between data events where it was delivered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Control {
-    /// The wall clock when datamancer raised the control, in a live or a
-    /// historical session alike, as a data event's `rx_ts` is the wall clock
-    /// when it was received. A `Gap`'s source time is its span alone.
+    /// The wall clock when datamancer raised the control, as a data event's
+    /// `rx_ts` is the wall clock when it was received. A `Gap`'s source time
+    /// is its span alone.
     /// Observability only: engine logic must never depend on it.
     pub at: Timestamp,
     pub kind: ControlKind,
@@ -505,7 +505,9 @@ pub enum ControlKind {
         /// The source-time span the lost data falls in, when it is known.
         span: Option<GapSpan>,
     },
-    /// The session is closing in response to an explicit `close()`.
+    /// On a session's stream: the session is closing in response to an
+    /// explicit `close()`. On the stream of a query a daemon serves: the whole
+    /// range was delivered. A query that stops early ends without one.
     SessionClosing,
 }
 

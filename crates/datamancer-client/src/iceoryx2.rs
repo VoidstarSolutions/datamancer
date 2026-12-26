@@ -519,11 +519,12 @@ enum QueryState {
 /// A bounded historical event stream.
 ///
 /// It yields the query's events and ends after its terminal
-/// [`ControlKind::SessionClosing`]. If the query does not get that far, the
-/// last item is the error that ended it: [`ClientError::QueryDropped`], or
-/// [`ClientError::Transport`] when receiving failed or an announcement was
-/// malformed ([`TransportError::Announcement`]). A query whose control
-/// connection closes, a killed daemon's included, first yields what was
+/// [`ControlKind::SessionClosing`], which means the whole range was delivered.
+/// If the query does not get that far, the last item is the error that ended
+/// it: [`ClientError::QueryDropped`], which lists why a daemon stops a query
+/// early, or [`ClientError::Transport`] when receiving failed or an
+/// announcement was malformed ([`TransportError::Announcement`]). A query whose
+/// control connection closes, a killed daemon's included, first yields what was
 /// already published and then ends the same way: cleanly if that held its
 /// terminal event, with [`ClientError::QueryDropped`] if not.
 ///
