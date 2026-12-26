@@ -217,7 +217,7 @@ async fn main() -> Result<()> {
         .await?;
     let mut replayed = Vec::new();
     while let Some(event) = replay.next().await {
-        if let MarketEvent::Trade(t) = event {
+        if let MarketEvent::Trade(t) = event? {
             replayed.push(t.source_ts.0);
         }
     }

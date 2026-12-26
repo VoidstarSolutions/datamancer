@@ -1,8 +1,8 @@
 //! Per-provider call accounting for the Phase 3 introspection snapshot.
 //!
 //! [`ProviderAccounting`] is a lock-free struct of atomics held per provider id
-//! in `DatamancerInner` and cloned into each authoritative/historical
-//! controller. It collects counters at three points:
+//! in `DatamancerInner` and shared with the controller of each live session and
+//! each query. It collects counters at three points:
 //!
 //! - **Cold call sites** (`session.rs`): `start_live`, `subscribe`,
 //!   `unsubscribe`, and each `fetch_history` spawn — these run where the
@@ -83,7 +83,8 @@ impl Default for ProviderAccounting {
 impl ProviderAccounting {
     // --- write side ---------------------------------------------------------
 
-    /// One upstream `fetch_history` call (per gap *segment*, not per `session()`).
+    /// One upstream `fetch_history` call (per gap *segment*, not per `query()`
+    /// or `session()` call).
     pub(crate) fn record_history_fetch(&self) {
         self.history_fetches.fetch_add(1, Ordering::Relaxed);
     }
