@@ -6,10 +6,17 @@
 //! drop — including task cancellation — so a winner that is dropped mid-fetch
 //! never strands its waiters.
 //!
-//! This is the read-through coalescer: it bounds a cold-cache parameter sweep
-//! to one provider fetch per key instead of one per session. It is in-process
-//! only (one `Datamancer` instance); cross-process coalescing is the parked
-//! consumer-transport design, explicitly out of scope.
+//! The holder also drops its guard once its consumer has left it waiting for
+//! room for [`STALL_LIMIT`](datamancer_core::STALL_LIMIT), and runs on without
+//! it. The slot saves fetches and guards no data: two holders' work may
+//! overlap then, at the cost of a repeated fetch.
+//!
+//! This is the read-through coalescer: it usually bounds a cold-cache
+//! parameter sweep to one provider fetch per key instead of one per query.
+//! Only a query that reads the cache takes a slot: `refresh()` queries and
+//! backfills fetch without one. It is in-process only (one `Datamancer` instance);
+//! cross-process coalescing is the parked consumer-transport design,
+//! explicitly out of scope.
 
 use std::collections::HashMap;
 use std::hash::Hash;

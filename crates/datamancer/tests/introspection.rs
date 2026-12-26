@@ -15,7 +15,7 @@ use datamancer::{
     BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, EventKind,
     GapSpan, HealthView, Instrument, LiveHandle, LiveScope, LiveSubscription, Liveness,
     MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
-    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, Result, Scope, StartError,
+    ProviderId, ProviderSnapshot, ProviderState, ProviderTrade, QueryRequest, Result, StartError,
     StreamConnection, SubscribeError, SubscriptionRef, SubscriptionState, SurfaceOutcome,
     Timestamp,
 };
@@ -55,8 +55,8 @@ fn trade(symbol: &str, source_ts: i64, rx_ts: i64) -> ProviderData {
     })
 }
 
-fn live() -> Scope {
-    Scope::live()
+fn live() -> LiveScope {
+    LiveScope::live()
 }
 
 fn provider_snap(snap: &datamancer_core::SystemSnapshot, id: &str) -> ProviderSnapshot {
@@ -116,21 +116,27 @@ impl Provider for ServingProvider {
     }
 }
 
-/// Drain a historical session's stream until `SessionClosing` (the controller
-/// waits for the consumer to finish, so reading to `None` would deadlock).
-async fn drain_historical(session: &datamancer::Session) {
-    let mut stream = session.take_events().await.unwrap();
-    while let Some(ev) = stream.next().await {
-        if matches!(
-            ev,
-            MarketEvent::Control(Control {
-                kind: ControlKind::SessionClosing,
-                ..
-            })
-        ) {
-            break;
-        }
-    }
+/// A query for AAPL's one-minute bars over the 1000 ns from `from`.
+fn bars_query(from: i64, persistence: PersistenceOptions) -> QueryRequest {
+    QueryRequest::new(
+        inst("AAPL"),
+        EventKind::Bar(BarInterval::OneMinute),
+        Timestamp(from),
+        Timestamp(from + 1000),
+    )
+    .with_persistence(persistence)
+}
+
+/// Read a query for [`bars_query`] to its end, and answer the error it ended
+/// with, if it did.
+async fn run_history(
+    dm: &Datamancer,
+    persistence: PersistenceOptions,
+    from: i64,
+) -> Option<datamancer::Error> {
+    let query = dm.query(bars_query(from, persistence)).await.unwrap();
+    let items: Vec<_> = query.collect().await;
+    items.into_iter().find_map(std::result::Result::err)
 }
 
 struct NoopLive;
@@ -163,21 +169,10 @@ async fn provider_accounting_counts_fetches() {
         .build()
         .unwrap();
 
-    // Three sequential uncached historical sessions = three upstream fetches.
+    // Three sequential uncached queries = three upstream fetches.
     for _ in 0..3 {
-        let session = dm
-            .session(
-                inst("AAPL"),
-                EventKind::Bar(BarInterval::OneMinute),
-                Scope::Historical {
-                    from: Timestamp(0),
-                    to: Timestamp(1000),
-                },
-                PersistenceOptions::none(),
-            )
-            .await
-            .unwrap();
-        drain_historical(&session).await;
+        let failure = run_history(&dm, PersistenceOptions::none(), 0).await;
+        assert!(failure.is_none(), "{failure:?}");
     }
 
     let snap = dm.snapshot().await.unwrap();
@@ -256,19 +251,8 @@ async fn provider_accounting_counts_coalesced_fetches() {
     for _ in 0..N {
         let dm = dm.clone();
         handles.push(tokio::spawn(async move {
-            let session = dm
-                .session(
-                    inst("AAPL"),
-                    EventKind::Bar(BarInterval::OneMinute),
-                    Scope::Historical {
-                        from: Timestamp(0),
-                        to: Timestamp(1000),
-                    },
-                    PersistenceOptions::cached(),
-                )
-                .await
-                .unwrap();
-            drain_historical(&session).await;
+            let failure = run_history(&dm, PersistenceOptions::cached(), 0).await;
+            assert!(failure.is_none(), "{failure:?}");
         }));
     }
 
@@ -283,7 +267,7 @@ async fn provider_accounting_counts_coalesced_fetches() {
     let p = provider_snap(&snap, "fake");
     // The hard single-flight guarantee, independent of scheduling: the shared
     // uncovered range is fetched from the provider exactly once, so the other
-    // N-1 sessions never hit the provider.
+    // N-1 queries never hit the provider.
     assert_eq!(p.history_fetches, 1, "exactly one upstream fetch");
     // How each non-winner avoided the fetch is scheduler-dependent: one parked
     // on the single-flight slot coalesces at the re-tile; one that only reaches
@@ -291,10 +275,10 @@ async fn provider_accounting_counts_coalesced_fetches() {
     // Both are valid single-flight outcomes, so assert the bound rather than an
     // exact count (the exact count was the source of flakiness): at most N-1
     // can coalesce, and `history_fetches + non-winner-avoidance` accounts for
-    // all N sessions.
+    // all N queries.
     assert!(
         p.history_fetch_coalesced <= (N - 1) as u64,
-        "coalesced ({}) cannot exceed the N-1 non-winner sessions",
+        "coalesced ({}) cannot exceed the N-1 non-winner queries",
         p.history_fetch_coalesced
     );
 }
@@ -721,8 +705,8 @@ async fn snapshot_until(
     .unwrap_or_else(|_| panic!("snapshot never showed: {what}"))
 }
 
-fn backfilled() -> Scope {
-    Scope::live_backfill(Timestamp(0))
+fn backfilled() -> LiveScope {
+    LiveScope::backfill(Timestamp(0))
 }
 
 #[tokio::test]
@@ -1780,7 +1764,7 @@ async fn snapshot_reflects_backfilling_flag_while_seam_pending() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -1871,22 +1855,6 @@ impl Provider for FlakyHistoryProvider {
     }
 }
 
-async fn run_history(dm: &Datamancer, persistence: PersistenceOptions, from: i64) {
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(from),
-                to: Timestamp(from + 1000),
-            },
-            persistence,
-        )
-        .await
-        .unwrap();
-    drain_historical(&session).await;
-}
-
 fn surfaces_of(snap: &datamancer::SystemSnapshot) -> datamancer::ProviderSurfaces {
     HealthView::from_snapshot(snap, HealthView::DEFAULT_QUIET_AFTER_NS)
         .providers
@@ -1910,7 +1878,11 @@ async fn history_surface_story(
 
     // A failing fetch: Failing with the error, stamped; live untouched.
     fail.store(true, Ordering::SeqCst);
-    run_history(dm, p, 0).await;
+    let failure = run_history(dm, p, 0).await;
+    assert!(
+        matches!(&failure, Some(datamancer::Error::Provider { message, .. }) if message == "HTTP 401 from the history endpoint"),
+        "{failure:?}"
+    );
     let snap = dm.snapshot().await.unwrap();
     let s = surfaces_of(&snap);
     let SurfaceOutcome::Failing {
@@ -1943,7 +1915,8 @@ async fn history_surface_story(
     // The next success clears the error; a fresh range so the cached path
     // fetches again rather than replaying.
     fail.store(false, Ordering::SeqCst);
-    run_history(dm, p, 10_000).await;
+    let failure = run_history(dm, p, 10_000).await;
+    assert!(failure.is_none(), "{failure:?}");
     let snap = dm.snapshot().await.unwrap();
     let s = surfaces_of(&snap);
     assert!(

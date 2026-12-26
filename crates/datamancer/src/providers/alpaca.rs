@@ -597,6 +597,11 @@ impl Provider for AlpacaProvider {
         request: HistoryRequest,
         sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
+        if !self.enabled() {
+            return Err(Error::ProviderDisabled {
+                provider: PROVIDER_ID,
+            });
+        }
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
             return Err(Error::ProviderRefused {
                 provider: PROVIDER_ID,
@@ -1759,6 +1764,29 @@ pub(super) mod tests {
         }
     }
 
+    /// Disabled is the answer even for a symbol an enabled provider refuses.
+    #[tokio::test]
+    async fn a_disabled_provider_refuses_an_unshaped_symbols_fetch_as_disabled() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            settings: SettingsSource::Watch(rx),
+            ..Default::default()
+        });
+        let (sink, _events) = tokio::sync::mpsc::channel(8);
+        let request = HistoryRequest {
+            instrument: provider_instrument("BTC/USD"),
+            kind: EventKind::Trade,
+            from: Timestamp(0),
+            to: Timestamp(1),
+            adjustment: datamancer_core::Adjustment::default(),
+        };
+        let err = p
+            .fetch_history(request, sink)
+            .await
+            .expect_err("a disabled provider fetches nothing");
+        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
+    }
+
     #[tokio::test]
     async fn disabled_provider_parks_and_fails_subscribes_fast() {
         let (_tx, rx) = tokio::sync::watch::channel(None);
@@ -2157,7 +2185,7 @@ pub(super) mod tests {
         use crate::providers::hub::tests::{
             FakeConnector, FakeUpstream, Refused, test_credentials,
         };
-        use crate::{Datamancer, PersistenceOptions, Scope};
+        use crate::{Datamancer, LiveScope, PersistenceOptions};
         use std::sync::atomic::Ordering;
 
         let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
@@ -2203,7 +2231,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;
@@ -2233,7 +2261,7 @@ pub(super) mod tests {
         use crate::providers::credentials::{KeyIdentity, Refusals};
         use crate::providers::hub::HubSources;
         use crate::providers::hub::tests::{FakeConnector, Refused, test_credentials};
-        use crate::{CredentialStanding, Datamancer, PersistenceOptions, Scope};
+        use crate::{CredentialStanding, Datamancer, LiveScope, PersistenceOptions};
         use std::sync::atomic::Ordering;
 
         let refusals = Refusals::new();
@@ -2280,7 +2308,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;
@@ -2327,7 +2355,7 @@ pub(super) mod tests {
         use crate::providers::hub::tests::{
             FakeConnector, FakeUpstream, Refused, test_credentials,
         };
-        use crate::{Datamancer, PersistenceOptions, Scope};
+        use crate::{Datamancer, LiveScope, PersistenceOptions};
 
         let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
         let p = AlpacaProvider::new(AlpacaProviderConfig {
@@ -2358,7 +2386,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;

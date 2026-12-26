@@ -564,7 +564,10 @@ struct TursoTapReplaySource {
     reason = "linear query/decode/merge pipeline kept inline; extraction would obscure the per-kind handling"
 )]
 impl ReplaySource for TursoTapReplaySource {
-    async fn open(&self, request: ReplayRequest) -> Result<BoxStream<'static, MarketEvent>> {
+    async fn open(
+        &self,
+        request: ReplayRequest,
+    ) -> Result<BoxStream<'static, Result<MarketEvent>>> {
         let from = request.from.0;
         let to = request.to.0;
         if from >= to {
@@ -690,7 +693,7 @@ impl ReplaySource for TursoTapReplaySource {
         // One sort by the globally unique append ordinal IS the k-way merge:
         // it reproduces original arrival order across shards and symbols.
         all.sort_by_key(|(ord, _)| *ord);
-        Ok(stream::iter(all.into_iter().map(|(_, ev)| ev)).boxed())
+        Ok(stream::iter(all.into_iter().map(|(_, ev)| Ok(ev))).boxed())
     }
 }
 

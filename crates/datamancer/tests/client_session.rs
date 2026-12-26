@@ -16,7 +16,7 @@ use datamancer::Surface;
 use datamancer::{
     CloseOutcome, ControlKind, Datamancer, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, MarketDataState, MarketEvent, PersistenceOptions, Price, Provider,
-    ProviderData, ProviderEvent, ProviderId, ProviderTrade, Result, Scope, Seq, StartError,
+    ProviderData, ProviderEvent, ProviderId, ProviderTrade, QueryRequest, Result, Seq, StartError,
     SubscribeError, Subscribed, SubscriptionState, Timestamp,
 };
 use datamancer_core::{
@@ -1547,7 +1547,7 @@ async fn a_cancelled_join_leaves_no_referrer() {
         let mut join = Box::pin(dm.session(
             inst("AAPL"),
             EventKind::Trade,
-            datamancer::Scope::live(),
+            datamancer::LiveScope::live(),
             PersistenceOptions::none(),
         ));
         assert!(
@@ -2569,8 +2569,7 @@ async fn a_backfill_waiting_for_its_permit_does_not_read_backfilling() {
     let _ = second.close().await;
 }
 
-/// A session reports what its open reported; a historical one opened no
-/// subscription.
+/// A session reports what its open reported.
 #[tokio::test]
 async fn a_session_reports_what_it_opened() {
     let (provider, _ctrl) = FakeProvider::new("fake", false);
@@ -2583,41 +2582,27 @@ async fn a_session_reports_what_it_opened() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(scope),
+            scope,
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
-    assert_eq!(created.subscribed(), Some(Subscribed::created(scope)));
+    assert_eq!(created.scope(), scope);
+    assert_eq!(created.subscribed(), Subscribed::created(scope));
     let joined = dm
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(scope),
+            scope,
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
     assert!(
-        joined
-            .subscribed()
-            .is_some_and(|outcome| common::joined_as(outcome, scope, false)),
+        common::joined_as(joined.subscribed(), scope, false),
         "{:?}",
         joined.subscribed()
     );
-    let historical = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(historical.subscribed(), None);
 }
 
 /// A `Session`'s backfill takes no room: it fetches while a client's backfill
@@ -2641,7 +2626,7 @@ async fn a_sessions_backfill_is_outside_the_client_limit() {
         .session(
             inst("MSFT"),
             EventKind::Trade,
-            datamancer::Scope::live_backfill(Timestamp(0)),
+            datamancer::LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -3256,7 +3241,7 @@ async fn a_client_backfill_past_the_limit_is_refused() {
     dm.session(
         inst("MSFT"),
         EventKind::Trade,
-        datamancer::Scope::live_backfill(Timestamp(0)),
+        datamancer::LiveScope::backfill(Timestamp(0)),
         none,
     )
     .await
@@ -4038,73 +4023,36 @@ async fn a_close_during_a_held_store_leaves_the_provider_free() {
     wait_until(|| stored.load(Ordering::SeqCst) == 1).await;
 }
 
-fn historical() -> Scope {
-    Scope::Historical {
-        from: Timestamp(0),
-        to: Timestamp(10),
-    }
-}
-
-/// A historical session answers a close while its cache plans the range.
-#[tokio::test]
-async fn a_historical_close_is_answered_while_the_cache_plans() {
-    let (provider, _ctrl) = FakeProvider::new("fake", false);
+/// A query dropped while its cache plans the range ends there, and never
+/// reaches the provider.
+#[tokio::test(start_paused = true)]
+async fn a_query_dropped_while_the_cache_plans_stops() {
+    let (provider, ctrl) = FakeProvider::new("fake", false);
+    let gate = Arc::new(tokio::sync::Notify::new());
     let dm = Datamancer::builder()
         .provider_arc(provider)
         .historical_cache(Box::new(GatedCache {
-            gate: Arc::default(),
+            gate: gate.clone(),
             gate_store: false,
             stored: Arc::default(),
         }))
         .build()
         .unwrap();
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            historical(),
-            PersistenceOptions::cached(),
-        )
-        .await
-        .unwrap();
+    let request = QueryRequest::new(inst("AAPL"), EventKind::Trade, Timestamp(0), Timestamp(10))
+        .with_persistence(PersistenceOptions::cached());
+    let query = dm.query(request).await.unwrap();
+    // The paused clock moves only once every task is blocked, so the plan is
+    // waiting on its cache when the sleep returns.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    tokio::time::timeout(Duration::from_secs(1), session.close())
-        .await
-        .expect("the close must not wait on the cache")
-        .unwrap();
-}
+    drop(query);
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-/// A historical session queued behind another's fetch answers a close.
-#[tokio::test]
-async fn a_close_queued_behind_the_fetch_slot_is_answered() {
-    let (provider, ctrl) = FakeProvider::new("fake", false);
-    let gate = Arc::new(tokio::sync::Notify::new());
-    ctrl.gate_history(gate.clone()).await;
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .historical_cache(Box::new(GatedCache {
-            gate: Arc::default(),
-            gate_store: true,
-            stored: Arc::default(),
-        }))
-        .build()
-        .unwrap();
-    let cached = PersistenceOptions::cached();
-    let holder = dm
-        .session(inst("AAPL"), EventKind::Trade, historical(), cached)
+    // The gate keeps the permit no waiter took: the plan is not waiting.
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), gate.notified())
         .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let queued = dm
-        .session(inst("AAPL"), EventKind::Trade, historical(), cached)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    tokio::time::timeout(Duration::from_secs(1), queued.close())
-        .await
-        .expect("the close must not wait on the slot")
-        .unwrap();
-    drop(holder);
+        .expect("the dropped query still waits on its cache");
+    assert_eq!(ctrl.fetches().await, 0);
 }
 
 /// The seam ring keeps the subscription's state when its prints overflow it:
@@ -4575,7 +4523,7 @@ async fn client_subscribe_refuses_a_backfill_from_at_or_past_the_live_edge() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(backfill),
+            backfill,
             PersistenceOptions::none(),
         )
         .await
@@ -5046,7 +4994,7 @@ async fn a_repeat_is_judged_by_what_the_client_asked_not_by_the_pairs_shared_per
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Live(live()),
+            live(),
             PersistenceOptions::none(),
         )
         .await

@@ -1,5 +1,5 @@
-//! The provider behind a real [`Datamancer`]: what a session's consumer
-//! receives. The provider reads the clock each test names; the session
+//! The provider behind a real [`Datamancer`]: what a session's or a query's
+//! consumer receives. The provider reads the clock each test names; the session
 //! layer around it reads the real one.
 
 use datamancer_core::{Bar, Control, ControlKind, MarketEvent, Seq};
@@ -8,7 +8,9 @@ use futures::StreamExt;
 use super::super::test_support::{answer, read_head};
 use super::*;
 use crate::session::Unnumbered;
-use crate::{Datamancer, DatamancerBuilder, EventStream, PersistenceOptions, Scope};
+use crate::{
+    Datamancer, DatamancerBuilder, Error, LiveScope, PersistenceOptions, Query, QueryRequest,
+};
 
 fn control(ev: &MarketEvent) -> Option<&ControlKind> {
     match ev {
@@ -29,7 +31,7 @@ fn bars(events: &[MarketEvent]) -> Vec<&Bar> {
 }
 
 /// The provider's notices, as their texts, and its last error: a fetch's
-/// error is the provider's, never in a consumer's stream.
+/// error is the provider's, never in a live consumer's stream.
 async fn provider_errors(datamancer: &Datamancer) -> (Vec<String>, Option<String>) {
     let snapshot = datamancer.snapshot().await.unwrap();
     let provider = snapshot
@@ -59,68 +61,59 @@ fn instance(base: &str, build: impl FnOnce(DatamancerBuilder) -> DatamancerBuild
         .unwrap()
 }
 
-/// What a historical session's `stream` gives its consumer, up to the
-/// control that ends it.
-async fn until_closing(stream: &mut EventStream) -> Vec<MarketEvent> {
-    let mut events = Vec::new();
-    loop {
-        let event = tokio::time::timeout(REAL_WAIT, stream.next())
-            .await
-            .expect("a historical session ends its stream with a closing control")
-            .expect("the stream stays open until the closing control");
-        if matches!(control(&event), Some(ControlKind::SessionClosing)) {
-            return events;
-        }
-        events.push(event);
-    }
-}
-
-/// What a historical session of `datamancer` for AAPL's daily bars over the
-/// fixtures' days gives its consumer, up to the control that ends it.
-async fn aapl_history(datamancer: &Datamancer) -> Vec<MarketEvent> {
-    let HistoryRequest { from, to, .. } = history(aapl(), DAILY, Adjustment::All);
-    let session = datamancer
-        .session(
-            aapl(),
-            DAILY,
-            Scope::Historical { from, to },
-            PersistenceOptions::none(),
-        )
+/// What `query` gives its consumer: its bars, and the error it ended with, if
+/// it did.
+async fn drained(query: Query) -> (Vec<Bar>, Option<Error>) {
+    let items: Vec<_> = tokio::time::timeout(REAL_WAIT, query.collect())
         .await
-        .unwrap();
-    until_closing(&mut session.take_events().await.unwrap()).await
+        .expect("a query ends its stream");
+    let mut bars = Vec::new();
+    let mut failure = None;
+    for item in items {
+        assert!(failure.is_none(), "an item after the error: {item:?}");
+        match item {
+            Ok(MarketEvent::Bar(bar)) => bars.push(bar),
+            Ok(other) => panic!("not a bar: {other:?}"),
+            Err(error) => failure = Some(error),
+        }
+    }
+    (bars, failure)
 }
 
-/// The adjustment is the instance's, set by its builder, and a session's
+/// What a query of `datamancer` for AAPL's daily bars over the fixtures' days
+/// gives its consumer.
+async fn aapl_history(datamancer: &Datamancer) -> (Vec<Bar>, Option<Error>) {
+    let HistoryRequest { from, to, .. } = history(aapl(), DAILY, Adjustment::All);
+    let request = QueryRequest::new(aapl(), DAILY, from, to);
+    drained(datamancer.query(request).await.unwrap()).await
+}
+
+/// The adjustment is the instance's, set by its builder, and a query's
 /// history request carries it: at the default the consumer of a stock's
-/// history gets a `Gap` over the range and no bar, and the provider's
-/// refusal is its notice.
+/// history gets the provider's refusal and no bar, and the refusal is its
+/// notice too.
 #[tokio::test]
 async fn a_stocks_history_at_the_instances_default_adjustment_is_one_error_and_no_bar() {
     let mut script = serve_script(vec![(200, AAPL.to_vec())]).await;
     let datamancer = instance(&script.base, |builder| builder);
 
-    let events = aapl_history(&datamancer).await;
+    let (bars, failure) = aapl_history(&datamancer).await;
 
-    assert!(bars(&events).is_empty(), "{events:?}");
+    assert!(bars.is_empty(), "{bars:?}");
     let refusal = "AAPL: daily bars are split-adjusted only; ask with Adjustment::Split";
     assert_eq!(
         provider_errors(&datamancer).await,
         (vec![refusal.to_string()], Some(refusal.to_string()))
     );
     assert!(
-        matches!(
-            control(&events[0]),
-            Some(ControlKind::Gap { span: Some(_), .. })
-        ),
-        "{events:?}"
+        matches!(&failure, Some(Error::ProviderRefused { message, .. }) if message == refusal),
+        "{failure:?}"
     );
-    assert_eq!(events.len(), 1, "{events:?}");
     // The starter list knows AAPL is a stock, so Yahoo is not asked.
     assert!(script.served.try_recv().is_err());
 }
 
-/// The same session on an instance built with [`Adjustment::Split`] gets the
+/// The same query on an instance built with [`Adjustment::Split`] gets the
 /// bars.
 #[tokio::test]
 async fn a_stocks_history_on_an_instance_built_at_split_is_its_daily_bars() {
@@ -129,15 +122,15 @@ async fn a_stocks_history_on_an_instance_built_at_split_is_its_daily_bars() {
         builder.adjustment(Adjustment::Split)
     });
 
-    let events = aapl_history(&datamancer).await;
+    let (bars, failure) = aapl_history(&datamancer).await;
 
-    let starts: Vec<i64> = bars(&events)
+    let starts: Vec<i64> = bars
         .iter()
         .map(|bar| bar.source_ts.0 / NANOS_PER_SECOND)
         .collect();
     assert_eq!(starts, row_starts(AAPL));
-    assert_eq!(events.len(), starts.len(), "bars only: {events:?}");
-    let seqs: Vec<u64> = bars(&events).iter().map(|bar| bar.seq.0).collect();
+    assert!(failure.is_none(), "{failure:?}");
+    let seqs: Vec<u64> = bars.iter().map(|bar| bar.seq.0).collect();
     assert_eq!(seqs, [0, 1, 2, 3, 4]);
     assert_eq!(asked(&served(&mut script).await.head), "AAPL");
 }
@@ -176,7 +169,7 @@ const QUIET: Duration = Duration::from_millis(250);
 /// The daily bars AAPL's live session with `scope` gives its consumer as it
 /// opens, on a fresh instance whose provider's first request is answered
 /// after `first_delay`, and how many requests the opening made.
-async fn opening_bars(scope: Scope, first_delay: Duration) -> (Vec<Bar>, usize) {
+async fn opening_bars(scope: LiveScope, first_delay: Duration) -> (Vec<Bar>, usize) {
     let (base, mut asked) = first_answer_delayed(first_delay).await;
     let datamancer = instance(&base, |builder| builder);
     let session = datamancer
@@ -234,7 +227,7 @@ async fn a_seeded_live_open_can_give_the_last_daily_bar_twice() {
     for _ in 0..SEEDED_OPENS {
         // The subscribe's request is the first to the gate; the seed's
         // follows a request gap later and is answered first.
-        let (bars, requests) = opening_bars(Scope::live(), 2 * MIN_REQUEST_GAP).await;
+        let (bars, requests) = opening_bars(LiveScope::live(), 2 * MIN_REQUEST_GAP).await;
         assert_eq!(requests, 2, "the seed's latest and the subscribe");
         assert!(matches!(bars.len(), 1 | 2), "{bars:?}");
         for bar in &bars {
@@ -252,7 +245,7 @@ async fn a_seeded_live_open_can_give_the_last_daily_bar_twice() {
 /// gets the last daily bar once.
 #[tokio::test]
 async fn an_unseeded_live_open_gives_the_last_daily_bar_once() {
-    let (bars, requests) = opening_bars(Scope::live_unseeded(), Duration::ZERO).await;
+    let (bars, requests) = opening_bars(LiveScope::unseeded(), Duration::ZERO).await;
     assert_eq!(requests, 1, "the subscribe alone");
     assert_eq!(bars.len(), 1, "{bars:?}");
     assert_eq!(unstamped(&bars[0]), last_daily_bar());
@@ -273,7 +266,7 @@ async fn a_backfilled_live_open_gives_the_day_in_progress_twice_in_order() {
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(from),
+            LiveScope::backfill(from),
             PersistenceOptions::none(),
         )
         .await
@@ -337,7 +330,7 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(Timestamp(stamps[0] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(stamps[0] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await
@@ -388,7 +381,7 @@ async fn a_backfilled_live_open_inside_the_hold_keeps_its_settled_days() {
 }
 
 /// Module doc: "A live session opened with a backfill
-/// (`Scope::live_backfill`) always receives the day in progress twice: as
+/// (`LiveScope::backfill`) always receives the day in progress twice: as
 /// the last bar of the history, then as the subscribe's bar, with the same
 /// `source_ts`, in that order." A stock whose day before is an empty row,
 /// opened in the first half hour of its day: its history leaves the last
@@ -412,7 +405,7 @@ async fn a_backfilled_stock_open_after_an_empty_day_gets_its_bars_in_order() {
         .session(
             aapl(),
             DAILY,
-            Scope::live_backfill(Timestamp(row_starts(AAPL)[1] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(row_starts(AAPL)[1] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await
@@ -455,7 +448,7 @@ async fn a_backfilled_crypto_open_just_before_midnight_gets_its_bars_in_order() 
         .session(
             btc(),
             DAILY,
-            Scope::live_backfill(Timestamp(row_starts(ROLLOVER)[0] * NANOS_PER_SECOND)),
+            LiveScope::backfill(Timestamp(row_starts(ROLLOVER)[0] * NANOS_PER_SECOND)),
             PersistenceOptions::none(),
         )
         .await
@@ -500,29 +493,34 @@ mod cached {
             .unwrap()
     }
 
-    /// What a cached historical session of `datamancer` for BTC-USD over
-    /// `[from, to)`, in seconds, gives its consumer, up to the control that
-    /// ends it.
-    async fn cached_events(datamancer: &Datamancer, from: i64, to: i64) -> Vec<MarketEvent> {
-        let session = datamancer
-            .session(
-                btc(),
-                DAILY,
-                Scope::Historical {
-                    from: Timestamp(from * NANOS_PER_SECOND),
-                    to: Timestamp(to * NANOS_PER_SECOND),
-                },
-                PersistenceOptions::cached(),
-            )
-            .await
-            .unwrap();
-        until_closing(&mut session.take_events().await.unwrap()).await
+    /// What a cached query of `datamancer` for BTC-USD over `[from, to)`, in
+    /// seconds, gives its consumer.
+    async fn cached_query(
+        datamancer: &Datamancer,
+        from: i64,
+        to: i64,
+    ) -> (Vec<Bar>, Option<Error>) {
+        let request = QueryRequest::new(
+            btc(),
+            DAILY,
+            Timestamp(from * NANOS_PER_SECOND),
+            Timestamp(to * NANOS_PER_SECOND),
+        )
+        .with_persistence(PersistenceOptions::cached());
+        drained(datamancer.query(request).await.unwrap()).await
     }
 
-    /// The daily bars among [`cached_events`].
+    /// The daily bars of a [`cached_query`] that must not fail.
     async fn cached_history(datamancer: &Datamancer, from: i64, to: i64) -> Vec<Bar> {
-        let events = cached_events(datamancer, from, to).await;
-        bars(&events).into_iter().cloned().collect()
+        let (bars, failure) = cached_query(datamancer, from, to).await;
+        assert!(failure.is_none(), "{failure:?}");
+        bars
+    }
+
+    /// Whether a query ended with the provider's error for days it does not
+    /// serve yet.
+    fn is_not_settled(failure: Option<&Error>) -> bool {
+        matches!(failure, Some(Error::Provider { message, .. }) if message == NOT_SETTLED)
     }
 
     /// The days, in seconds, `bars` are of.
@@ -554,11 +552,10 @@ mod cached {
 
         // Five minutes into the new day: the rollover answer, inside the hold.
         ROLLOVER_CLOCK.store(new_day + 300, Ordering::SeqCst);
-        let during = cached_events(&datamancer, from, to).await;
+        let (settled, failure) = cached_query(&datamancer, from, to).await;
         served(&mut script).await;
-        let settled: Vec<Bar> = bars(&during).into_iter().cloned().collect();
         assert_eq!(days(&settled), stamps[..3], "the settled days");
-        assert!(only_gaps_and_states(&during), "{during:?}");
+        assert!(is_not_settled(failure.as_ref()), "{failure:?}");
         assert_eq!(
             provider_errors(&datamancer).await,
             (vec![NOT_SETTLED.to_string()], Some(NOT_SETTLED.to_string()))
@@ -566,7 +563,7 @@ mod cached {
 
         // Two hours into the new day Yahoo answers with the days split.
         ROLLOVER_CLOCK.store(new_day + 7200, Ordering::SeqCst);
-        let after = cached_events(&datamancer, from, to).await;
+        let complete = cached_history(&datamancer, from, to).await;
         let head = served(&mut script).await.head;
         assert!(
             head.contains(&format!("period1={}", stamps[2])),
@@ -577,7 +574,6 @@ mod cached {
             (vec![NOT_SETTLED.to_string()], None),
             "the fetch that succeeded clears the detail; the notice stays"
         );
-        let complete: Vec<Bar> = bars(&after).into_iter().cloned().collect();
         assert_eq!(days(&complete), stamps, "every day, each once");
         assert!(days(&complete).contains(&finished_day));
 
@@ -647,11 +643,12 @@ mod cached {
         let (from, to) = (stamps[0], new_day);
 
         MIDNIGHT_CLOCK.store(new_day + 300, Ordering::SeqCst);
-        let during = cached_events(&datamancer, from, to).await;
+        let (during, failure) = cached_query(&datamancer, from, to).await;
         assert!(
-            !days(&bars(&during).into_iter().cloned().collect::<Vec<_>>()).contains(&finished_day),
+            !days(&during).contains(&finished_day),
             "the finished day is an empty row inside the hold"
         );
+        assert!(is_not_settled(failure.as_ref()), "{failure:?}");
 
         MIDNIGHT_CLOCK.store(new_day + 7200, Ordering::SeqCst);
         let after = cached_history(&datamancer, from, to).await;
@@ -693,11 +690,12 @@ mod cached {
         let (from, to) = (stamps[0], finished_day + SECS_PER_DAY / 2);
 
         MIDDAY_CLOCK.store(new_day + 300, Ordering::SeqCst);
-        let during = cached_events(&datamancer, from, to).await;
+        let (during, failure) = cached_query(&datamancer, from, to).await;
         assert!(
-            !days(&bars(&during).into_iter().cloned().collect::<Vec<_>>()).contains(&finished_day),
+            !days(&during).contains(&finished_day),
             "the finished day is an empty row inside the hold"
         );
+        assert!(is_not_settled(failure.as_ref()), "{failure:?}");
 
         MIDDAY_CLOCK.store(new_day + 7200, Ordering::SeqCst);
         let after = cached_history(&datamancer, from, to).await;
@@ -712,11 +710,10 @@ mod cached {
     /// moves under it.
     static STAMP_CLOCK: AtomicI64 = AtomicI64::new(0);
 
-    /// A historical session's `Gap` is raised on the same clock its bars
-    /// were received on, the wall clock, and carries its source time in its
-    /// span alone.
+    /// A query's bars are stamped as received on the wall clock, not on the
+    /// provider's own.
     #[tokio::test]
-    async fn a_historical_gap_is_stamped_on_its_bars_clock() {
+    async fn a_querys_bars_are_stamped_on_the_wall_clock() {
         let stamps = row_starts(ROLLOVER);
         let (_finished_day, new_day) = rollover_days();
         let mut script = serve_script(vec![(200, ROLLOVER.to_vec())]).await;
@@ -726,23 +723,13 @@ mod cached {
         .await;
         STAMP_CLOCK.store(new_day + 300, Ordering::SeqCst);
         let before = crate::providers::runtime::wall_clock_ts();
-        let events = cached_events(&datamancer, stamps[0], new_day + SECS_PER_DAY).await;
+        let (bars, _) = cached_query(&datamancer, stamps[0], new_day + SECS_PER_DAY).await;
         served(&mut script).await;
-        let bar_wall: Vec<bool> = bars(&events).iter().map(|b| b.rx_ts >= before).collect();
-        let gap_wall: Vec<(bool, Timestamp)> = events
-            .iter()
-            .filter_map(|ev| match ev {
-                MarketEvent::Control(Control {
-                    at,
-                    kind: ControlKind::Gap { .. },
-                }) => Some((*at >= before, *at)),
-                _ => None,
-            })
-            .collect();
-        assert!(!bar_wall.is_empty() && !gap_wall.is_empty(), "{events:?}");
+        let received: Vec<Timestamp> = bars.iter().map(|b| b.rx_ts).collect();
+        assert!(!received.is_empty());
         assert!(
-            bar_wall.iter().all(|w| *w) && gap_wall.iter().all(|g| g.0),
-            "bars on the wall clock: {bar_wall:?}; gaps on the wall clock: {gap_wall:?} (before = {before:?})"
+            received.iter().all(|rx_ts| *rx_ts >= before),
+            "{received:?} (before = {before:?})"
         );
     }
 }

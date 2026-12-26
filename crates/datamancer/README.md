@@ -16,7 +16,7 @@ The supported providers are Alpaca equities and Alpaca crypto. Provider integrat
 - **Typed event production.** Provider-native messages are converted into datamancer's public event types. Consumers never see provider-specific shapes.
 - **Subscription management.** A live session's subscription set is mutable at runtime: instruments and event kinds can be added or removed without tearing down the underlying connection.
 - **Historical fetch.** Pulling bar (and eventually trade and quote) history for an instrument set over a date range, with pagination and rate-limit handling abstracted away.
-- **Replay.** Presenting historical or persisted data as an ordered event stream that is indistinguishable in shape from a live stream. Replay always runs as fast as the consumer can drain it.
+- **Replay.** Presenting historical or persisted data as ordered events of the same types as live data. Replay always runs as fast as the consumer can drain it.
 - **Stitched streams.** "Backfill the last N days, then continue with live" is a first-class operation, not something the consumer assembles by hand.
 - **Connectivity reporting.** Gaps, reconnects and subscription state changes are reported in-band as event-stream entries, not via side channels. A provider's errors are notices of its health (`ProviderHealth.notices`), never on a subscription's stream.
 - **Persistence.** A live tap log of received events and a local cache of historical fetches are implemented and first-class. Replay from a tap log is in scope; the session API is kept free of choices that would preclude it.
@@ -62,37 +62,32 @@ Every data variant carries three timestamp/identifier fields, with distinct role
 
 There are two consumption handles, both fed by the same authoritative machinery.
 
-**`Session`** is the single-pair case — one `(instrument, kind)`. It is opened from a built
-`Datamancer`, and what would once have been three separate constructors is one call whose
-`Scope` argument selects the shape:
+**`Session`** is the single-pair case — one `(instrument, kind)`. It is live only, opened from
+a built `Datamancer` with a `LiveScope`:
 
 ```rust
 let dm = Datamancer::builder().provider_arc(provider).build()?;
 
-// bounded replay: the stream completes when `to` is reached
-let backtest = dm.session(instrument.clone(), kind, Scope::Historical { from, to },
-                          PersistenceOptions::cached()).await?;
-
 // pure live, from "now", the provider's latest value first
-let live = dm.session(instrument.clone(), kind, Scope::live(),
+let live = dm.session(instrument.clone(), kind, LiveScope::live(),
                       PersistenceOptions::cached().with_tap_log(true)).await?;
 
 // pure live with no data event ahead of the first live print
-let bare = dm.session(instrument.clone(), kind, Scope::live_unseeded(),
+let bare = dm.session(instrument.clone(), kind, LiveScope::unseeded(),
                       PersistenceOptions::none()).await?;
 
 // stitched: backfill from `t` to the live edge, then seam into the live tail
-let warm_start = dm.session(instrument, kind, Scope::live_backfill(t),
+let warm_start = dm.session(instrument, kind, LiveScope::backfill(t),
                             PersistenceOptions::cached()).await?;
 ```
 
-Opening is **eager** — the live subscription or historical fetch begins before the call
-returns. A second live open for the same pair *shares* the authoritative session rather
-than conflicting with it.
+Opening is **eager** — the live subscription begins before the call
+returns. A second open of a session for the same pair *shares* the authoritative session
+rather than conflicting with it.
 
 **`ClientSession`** (`dm.client_session()`) is the primary consumer handle: it holds a
 mutable `(instrument, kind)` subscription set and presents one multiplexed stream over all
-of it. `Session`'s live path is a referrer onto the same shared authoritative sessions that
+of it. A `Session` is a referrer onto the same shared authoritative sessions that
 back `ClientSession`.
 
 Both expose:
@@ -124,6 +119,43 @@ or awaited, and is not run. The opens in flight are bounded too: a subscribe pas
 answered the same, and tells the stream nothing.
 
 The choice of explicit `close` over reference-counted lifetime keeps subscription teardown visible in code, which matters once persistence is wired up and shutdown order affects whether buffered events make it to disk.
+
+### Bounded ranges
+
+A bounded range of history is not a session. `Datamancer::query` reads one `(instrument, kind)`
+pair over the source-time range `[from, to)` and returns a `Query`, a stream of
+`Result<MarketEvent, Error>`. The read begins when `query` returns.
+
+```rust
+let request = QueryRequest::new(instrument, kind, from, to)
+    .with_persistence(PersistenceOptions::cached());
+let mut query = dm.query(request).await?;
+
+while let Some(item) = query.next().await {
+    let event = item?; // an `Err` is the last item
+    // …
+}
+```
+
+- **It yields data alone**, in source-time order, numbered by consecutive `seq` from 0 — never
+  a `Control`: no `Gap`, no state, no `SessionClosing`.
+- **It ends** after its last event, when the whole range was delivered, or after one `Err`, the
+  failure that stopped it. The events before an `Err` are a prefix of the range: nothing after
+  the failure is delivered, cached or not. The `Err` is the provider's own error for a failed
+  fetch, `Error::ProviderDisabled` when the provider is disabled as an uncached stretch comes
+  due, the cache's error when the read of a cached stretch fails, at its start or part-way,
+  `Error::Provider` when the fetch panics, or `Error::QueryInterrupted` when the query's own
+  task panics or is cancelled (its runtime shutting down).
+- **Dropping it cancels it**: its provider fetch is stopped. There is no close call. A query
+  held and not read waits, and loses nothing.
+- **It is no subscription**: it is separate from the pair's live session. Identical queries that
+  read the cache usually share one provider fetch, which is not guaranteed; one stops holding
+  the others up once a single wait for its reader to make room lasts `STALL_LIMIT` (30 s), while
+  a reader that makes room within that limit each time holds them up for its whole range
+  ([Single-flight fetch](#single-flight-fetch)).
+
+A range whose start is after its end is refused with `Error::InvertedRange`. An empty range
+(`from == to`) ends with no item and asks nothing of the provider.
 
 ## The `Provider` trait
 
@@ -185,7 +217,7 @@ it, for up to 30 s.
 
 Routing is exact: a session is served only by the registered provider whose `id()` is the
 instrument's `provider()`. An id no registered provider owns is `Error::UnknownProvider`,
-live or historical.
+for a session and a query alike.
 
 `Surface::{Live, History}` is the axis that keeps the two data paths honest. They genuinely
 differ and neither contains the other — Alpaca's equity websocket streams only minute and
@@ -215,8 +247,7 @@ raised meanwhile); or
 `LiveScope::backfill(from)`, a backfill from `from` to the live edge seamed ahead of the live tail.
 The session subscribes upstream first, buffers live arrivals while the backfill runs, and delivers
 the history, then those arrivals in arrival order, then the live tail, with a `Gap` only for real
-loss (a failed fetch, a buffer overflow bounded by the resume buffer's setting, or a consumer that
-stops pacing the replay). Three rules pace the replay:
+loss (the `resume` module docs list the causes). Three rules pace the replay:
 
 1. The history and the buffered arrivals are sent only when every pacing subscriber has room. The
    session keeps taking commands and live arrivals meanwhile.
@@ -238,7 +269,8 @@ opens the pair afresh.
 type's docs say what a joiner receives. A start at or past the live edge is
 `Error::BackfillFromNotInPast`. The builder can limit how far back a client backfill may start
 (`max_client_backfill`, past it `Error::BackfillTooOld`) and how many client backfills fetch at
-once (`max_concurrent_client_backfills`). Bounded ranges are a `Session` concern (`Scope::Historical`).
+once (`max_concurrent_client_backfills`). A bounded range is a query (`Datamancer::query`,
+see [Bounded ranges](#bounded-ranges)).
 
 Subscriptions accumulate; the client session's multiplexed stream **interleaves** everything that has been requested — deterministic per `(instrument, kind)` pair (`(instrument, kind, seq)`, source-stamped within each subscription of the pair), arrival-order across pairs, never globally merge-sorted. Each `(instrument, kind)` pair is backed by a refcounted shared **authoritative session**, so two consumers of the same pair observe identical `(seq, source_ts)`. Adding the same instrument with a new event kind extends the subscription set rather than duplicating it.
 
@@ -250,12 +282,12 @@ There is no monolithic session config. What a session needs is split across thre
 and `TapLog`, and process-wide knobs such as the per-client resume-buffer size and the
 client backfill limits.
 
-**Per-session arguments** — `Scope` (`LiveScope` for `subscribe()`) and `PersistenceOptions`
-— are passed at `session()` / `subscribe()` time, so one `Datamancer` serves bounded-replay,
-pure-live, and stitched consumers simultaneously. Datamancer owns the backfill→live seam: a
-failed fetch, a buffer overflow or a subscriber that stops pacing the replay there is a
-`ControlKind::Gap`, and at the live edge an event can arrive twice or be missing with no `Gap` (see
-`resume` module docs).
+**Per-call arguments** — `LiveScope` and `PersistenceOptions` are passed at `session()` /
+`subscribe()` time, and a `QueryRequest` carries a query's range and options, so one
+`Datamancer` serves bounded reads, pure-live and stitched consumers simultaneously.
+Datamancer owns the backfill→live seam. An event stamped at or after the live edge arrives only
+from the live stream; around the edge an event can still arrive twice or be missing with no
+`ControlKind::Gap`. The `resume` module docs list what a `Gap` there reports.
 
 **Per-provider configuration** is the provider's own struct, carrying two hot-reloadable
 sources rather than being fixed at build time:
@@ -329,9 +361,10 @@ such as IBKR is the use case most likely to ask for more, and the recorded posit
 
 ## Persistence — Historical Cache
 
-Datamancer can back a historical session with a `HistoricalCache` (the bundled
+Datamancer can back a query or a live backfill with a `HistoricalCache` (the bundled
 `TursoCache` stores to a Turso/SQLite-compatible database file on disk, or
-in-memory for tests). Caching is controlled per-session by `PersistenceOptions`:
+in-memory for tests). Caching is controlled per query and per session by
+`PersistenceOptions`:
 
 | `read_cache` | `write_cache` | mode      | behavior                                        |
 |--------------|---------------|-----------|-------------------------------------------------|
@@ -346,36 +379,45 @@ let dm = Datamancer::builder()
     .historical_cache(Box::new(TursoCache::open(cfg).await?))
     .build()?;
 
-let mut session = dm
-    .session(instrument, kind, scope, PersistenceOptions::cached())
-    .await?;
+let request = QueryRequest::new(instrument, kind, from, to)
+    .with_persistence(PersistenceOptions::cached());
+let mut query = dm.query(request).await?;
 ```
 
 ### How read-through works
 
-For a `cached()` historical session over `[from, to)`, the cache's `gaps()`
+For a `cached()` read over `[from, to)`, the cache's `gaps()`
 report tiles the range into ordered, disjoint segments: covered subranges
 replay from disk; the uncovered gaps are fetched from the provider, forwarded
-to the consumer, and stored back. Because segments are emitted in time order,
-the merged stream is `source_ts`-ordered and `seq` is monotonic — requesting a
+to the consumer, and stored back. A fetch or a cache read keeps only the data
+inside the range it asked for, for a query and a live backfill alike: whatever
+else the source yields is dropped, neither delivered nor stored. Because segments are
+emitted in time order, the merged stream is `source_ts`-ordered and `seq` is monotonic — requesting a
 year and later requesting ten years only ever fetches the missing nine.
 
 Coverage is recorded honestly: a range is "covered" only once its fetch
 completes. If a provider fetch fails partway, only the confirmed prefix is
-stored and an in-band `ControlKind::Gap` marks the rest of that span. The
-prefix stops short of the last instant received, since the failure may have
-cut between two events of that instant: that instant is not stored, and the
-`Gap` starts there. A fetch
-whose data reached the end of its span before it failed still gets a `Gap`,
-with no span (`span: None`): the failure may have cut its last instant short,
-but no stretch is known to be missing. Every failed or
-skipped fetch has a `Gap`, with no cache as well, and its error is recorded
-on the provider's history surface (`surfaces.history`). The read
-goes on through its range: cached spans are still served, and each later
-uncached span gets its own `Gap` with no further fetch, so the whole range is
-delivered or gapped. A later request re-fetches what is still missing. An
+stored, when the options write the cache, so asking again fetches only the rest.
+The prefix stops short of the last instant received, since the failure may have
+cut between two events of that instant: that instant is not stored. An
 empty result over a successfully-fetched range is legitimately covered
 (markets close; symbols have an inception date).
+
+A query ends at its first failure: its stream yields the `Err` after the events
+it had, serving no later cached span and fetching no later uncached one.
+
+A live backfill reports a failure in-band instead. A failed or skipped fetch
+ends the backfill's history with one `ControlKind::Gap` from the end of the
+confirmed prefix to the live edge. The `Gap` always has a span: it starts at
+the last instant received inside the fetch's range, or at the range's start
+when there is none. A cached span that cannot be read is a `Gap` over that span, and one whose read
+fails part-way is a `Gap` from the last instant read inside the span, or its start when there is
+none, to the span's end. Either way the backfill goes on.
+
+A failed fetch's error is recorded on the provider's history surface
+(`surfaces.history`). A fetch skipped because the provider is disabled was not
+made, and records nothing. A failed cache read is not the provider's failure,
+and records nothing there.
 
 The cache keeps every event of an instant: several trades or quotes can share
 one `source_ts`, and a cached range replays all of them in the order they
@@ -386,14 +428,35 @@ a file from a newer version, or a tap-log file, is refused.
 
 ### Single-flight fetch
 
-Within one `Datamancer` process, at most one provider fetch is outstanding per
-`CacheKey`. Concurrent `cached()` sessions requesting the same uncovered range
-do not each hit the provider: the first to need a fetch takes a per-key slot
-and fetches; the rest wait, then re-evaluate coverage and serve from cache what
-the winner just stored (re-fetching only any still-uncovered remainder). A
-cold-cache parameter sweep that opens hundreds of sessions over the same window
-therefore fetches it once. This is in-process only; coordinating fetches across
-processes is out of scope (see the consumer-transport design).
+Within one `Datamancer` process, identical queries (the same `CacheKey`, range
+included) that read the cache take turns at a per-key fetch slot. A query takes
+the slot when it plans with something to fetch from a provider that is enabled,
+and others that plan the same wait for it. Once it has the slot it reads the
+coverage and the provider again, and lets go at once if nothing is left to fetch
+or the provider is disabled. Otherwise it holds the slot until it has delivered
+its whole range into its own result buffer and stored what it fetched, it fails
+or is dropped, or a single wait for its reader to make room in that buffer lasts
+`STALL_LIMIT` (30 s). A reader that makes room within that limit each time keeps
+the slot for the query's whole range. A provider that is slow to answer is not such a
+wait: the slot is held for as long as the fetch takes. The timed wait needs a
+runtime with time enabled (`enable_time` or `enable_all`); without it, a query
+that must wait for room while it holds the slot ends with
+`Error::QueryInterrupted`. The next
+then fetches only what is still uncovered. A query that let the slot go because
+it was left unread still delivers its whole range as it is read, and stores what
+it fetches; the next may fetch the same range meanwhile, and the cache keeps one
+copy of it. Behind a `cached()` query that stored the whole range there is
+nothing left, so a cold-cache parameter sweep that opens hundreds of queries over
+the same window, and reads them, fetches it once; a `read_only()` query stores
+nothing, so the next one fetches again.
+
+A query that finds its provider disabled, as it plans or once its wait ends,
+holds no slot. An uncached stretch at the start of its range is then refused.
+One behind a cached stretch is fetched without a slot if the provider is enabled
+before it comes due, and an identical query may fetch it too.
+
+This is in-process only; coordinating fetches across processes is out of scope
+(see the consumer-transport design).
 
 ### Deferred
 
@@ -420,7 +483,7 @@ consolidated, `Serialize + Deserialize` view of runtime state, with no
 transport or daemon. It composes three things:
 
 - **Provider accounting** (`ProviderSnapshot`) — per-provider counters:
-  `history_fetches` (counted per gap *segment*, not per `session()` call),
+  `history_fetches` (counted per gap *segment*, not per `query()` or `session()` call),
   `history_fetch_coalesced` (single-flight dedups; backfill bypasses the
   coalescer and never counts here), `live_starts`, `subscribes`/`unsubscribes`
   (call counts, **not** active-subscription deltas — stock subscribe is a

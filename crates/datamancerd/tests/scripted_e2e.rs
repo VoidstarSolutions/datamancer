@@ -747,6 +747,36 @@ fn drain_trade_query(subscriber: &mut DataSubscriber) -> Vec<f64> {
     prices
 }
 
+/// A query whose fetch fails ends its service with no `SessionClosing`, so its
+/// consumer cannot take it for an empty range, and it is reaped.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_failed_query_ends_without_session_closing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(
+        dir.path(),
+        "history_delay_ms = 0\nfailing_symbol = \"FAIL\"\n",
+        "",
+    );
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("node");
+    let mut conn = Conn::connect(daemon.socket());
+
+    let (id, service) = open_trade_query(&mut conn, "FAIL");
+    let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Polled::Events(events) = subscriber.poll().expect("poll") {
+        assert!(events.is_empty(), "nothing is published: {events:?}");
+        assert!(Instant::now() < deadline, "the service never closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    wait_until_reaped(&daemon, id);
+    let listed = conn.request(r#"{"op":"list-queries"}"#);
+    assert_eq!(listed["queries"], serde_json::json!([]), "{listed}");
+}
+
 /// Poll `list-queries` until `id` is gone, within 30 s.
 fn wait_until_reaped(daemon: &Daemon, id: u64) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1970,7 +2000,7 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
                 .await
                 .expect("replay");
             let mut replayed = 0_u64;
-            while events.next().await.is_some() {
+            while events.next().await.transpose().expect("replay").is_some() {
                 replayed += 1;
             }
             replayed

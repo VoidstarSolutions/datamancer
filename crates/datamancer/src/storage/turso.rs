@@ -582,7 +582,10 @@ impl ReplaySource for TursoCacheReplaySource {
                   splitting per-kind would scatter the shared row-decode shape across \
                   several small functions for no clarity gain"
     )]
-    async fn open(&self, request: ReplayRequest) -> Result<BoxStream<'static, MarketEvent>> {
+    async fn open(
+        &self,
+        request: ReplayRequest,
+    ) -> Result<BoxStream<'static, Result<MarketEvent>>> {
         // `ReplayRequest` may narrow the cache key; intersect from/to,
         // instruments, and kinds exactly as the prior source did.
         let kind = self.key.kind;
@@ -690,7 +693,7 @@ impl ReplaySource for TursoCacheReplaySource {
                 .await?
             }
         };
-        Ok(stream::iter(events).boxed())
+        Ok(stream::iter(events.into_iter().map(Ok)).boxed())
     }
 }
 

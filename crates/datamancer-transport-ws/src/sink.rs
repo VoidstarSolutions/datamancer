@@ -10,6 +10,9 @@
 //! returns `PublishOutcome::Rejected`: it has nothing to refuse for now and
 //! take later. A consumer that keeps reading but falls behind stays connected,
 //! and its loss arrives upstream as a `Gap`. Nothing is silently dropped.
+//!
+//! `flush` is always `Ok`: the writer task drains the channel, so the sink has
+//! nothing to force.
 
 use async_trait::async_trait;
 use datamancer_core::{

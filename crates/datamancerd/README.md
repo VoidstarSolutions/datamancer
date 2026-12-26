@@ -742,22 +742,24 @@ How a backfill seams into the live tail is in the
 `open-query` opens a **bounded historical query** over
 `from..to` (inclusive `from`, `to >= from` or `bad_request`) — **ungated**,
 like `snapshot`, and, unlike `open-client`/`subscribe`, it needs **no** prior
-`open-client`: the daemon opens its own historical `Session`, allocates its
+`open-client`: the daemon runs its own query (`Datamancer::query`), allocates its
 own short-lived data service
 (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}`, the same id space
 and name shape as `open-client`'s per-client services, advertised verbatim in
-the reply's `service`), and pumps the bounded stream into it once a
+the reply's `service`), and pumps the query's stream into it once a
 subscriber has attached. A query nobody attaches to within a few seconds is
 reaped without publishing anything, holding its `max_queries` slot until then.
-A query that runs to completion ends with a terminal `SessionClosing` control
-on its data stream and the daemon reaps the entry (and the service) on its
-own — no `cancel-query` needed. A provider's errors are no control and never
-ride the data plane: a fetch failure's error is the provider's notice. Under
-every query policy a `Gap` rides
-the data plane with the span each failed or skipped fetch left unserved,
-ahead of the terminal `SessionClosing`, so a failed fetch is never mistaken
-for a legitimately empty range; the error itself is on the provider's history
-surface and in its `notices` in the health view, and in the daemon log. A failure is never a control-socket
+A query that delivers its whole range ends with a terminal `SessionClosing`
+control on its data stream; an empty range (`from == to`) is that control alone,
+and asks nothing of the provider. A query whose fetch fails ends with no
+`SessionClosing` after the events it had, which the `datamancer-client` library
+reports as `ClientError::QueryDropped`; so does one that cannot read its cache,
+or whose provider is disabled when an uncached stretch comes due. Delivered or
+not, the daemon reaps the entry (and the service) on its own — no `cancel-query`
+needed.
+The data plane does not carry the error: the daemon log has it, and a failed
+fetch's is also on the provider's history surface and in its `notices` in the
+health view. A failure is never a control-socket
 error after the reply. `cancel-query` stops an in-flight query's fetch, ends
 its data stream and frees its service and `max_queries` slot at once, even
 while its subscriber has stopped reading; a stale/finished/unknown id answers

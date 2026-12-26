@@ -18,7 +18,7 @@ use datamancer::providers::{
 };
 use datamancer::{
     Adjustment, AssetClass, BarInterval, Datamancer, DisconnectCause, EventKind, HistoryRequest,
-    Instrument, MarketEvent, PersistenceOptions, Provider, ProviderData, ProviderId, Scope,
+    Instrument, LiveScope, MarketEvent, PersistenceOptions, Provider, ProviderData, ProviderId,
     Timestamp,
 };
 use futures::StreamExt;
@@ -43,7 +43,7 @@ async fn live_test_feed_yields_an_event() {
         .session(
             Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -90,7 +90,7 @@ async fn live_test_feed_delivers_a_trade() {
         .session(
             Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -198,7 +198,7 @@ async fn paper_keys_authenticate_on_the_iex_stream() {
         .session(
             aapl.clone(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -272,7 +272,14 @@ async fn two_live_sessions_share_one_stream_connection() {
         .build()
         .unwrap();
     let fakepaca = || Instrument::from_static(ProviderId::from_static("alpaca"), "FAKEPACA");
-    let open = |kind| dm.session(fakepaca(), kind, Scope::live(), PersistenceOptions::none());
+    let open = |kind| {
+        dm.session(
+            fakepaca(),
+            kind,
+            LiveScope::live(),
+            PersistenceOptions::none(),
+        )
+    };
     let trades = open(EventKind::Trade).await.expect("trade session open");
     let quotes = open(EventKind::Quote).await.expect("quote session open");
     let mut trade_stream = trades.take_events().await.unwrap();

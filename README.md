@@ -37,8 +37,9 @@ Every data event carries three distinct timestamp/identity fields:
 | `seq: u64` | per-`(instrument, kind)` ordering, stamped **once at the source**; the sole ordering field, identical across consumers |
 | `rx_ts` | wall-clock at byte receipt — **observability only**, never feeds engine logic |
 
-Loss is never silent: an evicted or missed span is surfaced in-band as `ControlKind::Gap`, so
-a delivered stream is contiguous only while nothing was lost.
+Loss is never silent: on a live stream an evicted or missed span is surfaced in-band as
+`ControlKind::Gap`, so a delivered stream is contiguous only while nothing was lost. A query
+over a bounded range that cannot deliver all of it ends with an `Err`.
 
 ## Workspace layout
 
@@ -47,7 +48,7 @@ Cargo workspace (resolver 3, edition 2024), ten crates.
 | Crate | What it is |
 | --- | --- |
 | [`datamancer-core`](crates/datamancer-core) | Pure types + trait surface (`Provider`, `LiveHandle`, `HistoricalCache`, `EventSink`, …), the event model, and the app-facing `HealthView`. No I/O. |
-| [`datamancer`](crates/datamancer/README.md) | The session orchestrator. Re-exports core, adds `Datamancer`, provider integrations, and storage backends behind features. |
+| [`datamancer`](crates/datamancer/README.md) | The session orchestrator. Re-exports core, adds `Datamancer`, `Query`, provider integrations, and storage backends behind features. |
 | [`datamancer-transport-iceoryx2`](crates/datamancer-transport-iceoryx2) | Optional same-host zero-copy iceoryx2 transport (data + diagnostics planes). |
 | [`datamancer-transport-ws`](crates/datamancer-transport-ws/README.md) | Optional remote WebSocket client transport (one connection = one client; JSON frames, no interning). |
 | [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait, and the `app` facade (`AppHandle::ensure`). |

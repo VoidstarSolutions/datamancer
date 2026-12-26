@@ -123,6 +123,30 @@ pub enum Error {
         edge: crate::Timestamp,
     },
 
+    /// A bounded range was asked for with its start after its end.
+    #[error("range start {from:?} is after its end {to:?}")]
+    InvertedRange {
+        /// The requested start of the range.
+        from: crate::Timestamp,
+        /// The requested end of the range.
+        to: crate::Timestamp,
+    },
+
+    /// A bounded read ended through no answer of its provider's: the read's
+    /// own task stopped before it finished, as `cause` says. The events before
+    /// this are a prefix of the range.
+    ///
+    /// It does not say that events are missing. A task that delivered its last
+    /// event and was then stopped before it finished its own work, such as
+    /// storing to the cache, ends this way too.
+    #[error("query interrupted: {message}")]
+    QueryInterrupted {
+        /// What ended the task.
+        message: String,
+        /// Which way the task ended.
+        cause: Interruption,
+    },
+
     /// The session's event stream has already been taken and is still live.
     /// After the previous `EventStream` is dropped, `take_events` can be called
     /// again.
@@ -200,6 +224,16 @@ pub enum Error {
     /// Generic catch-all for I/O.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// How the task of an [`Error::QueryInterrupted`] ended.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interruption {
+    /// The task panicked: a defect, likely to recur, so bound retries.
+    Panicked,
+    /// The task's runtime went away, or its fetch was cancelled with it; asking again is safe.
+    Cancelled,
 }
 
 /// Why [`Provider::start_live`](crate::Provider::start_live) started no live

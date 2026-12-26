@@ -17,9 +17,10 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    CloseOutcome, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, LiveSubscription,
-    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
-    ProviderTrade, ReplayRequest, Result, Scope, StartError, SubscribeError, TapLog, Timestamp,
+    CloseOutcome, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, LiveScope,
+    LiveSubscription, MarketEvent, PersistenceOptions, Price, Provider, ProviderData,
+    ProviderEvent, ProviderId, ProviderTrade, ReplayRequest, Result, StartError, SubscribeError,
+    TapLog, Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::{Mutex, mpsc};
@@ -178,7 +179,7 @@ async fn main() -> Result<()> {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await?;
@@ -217,7 +218,7 @@ async fn main() -> Result<()> {
         .await?;
     let mut replayed = Vec::new();
     while let Some(event) = replay.next().await {
-        if let MarketEvent::Trade(t) = event {
+        if let MarketEvent::Trade(t) = event? {
             replayed.push(t.source_ts.0);
         }
     }

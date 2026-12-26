@@ -96,7 +96,8 @@ pub struct SystemSnapshot {
 /// Call counts are **not** active-subscription deltas (stock subscribe is a
 /// full-snapshot and a reconnect re-applies the full list); `messages` counts
 /// live data forwarded to consumers only (not cache-replay/backfill);
-/// `history_fetches` counts per gap *segment*, not per `session()` call.
+/// `history_fetches` counts per gap *segment*, not per `query()` or
+/// `session()` call.
 /// `bytes`/`rate_limit_hits` are `None` until a provider's
 /// [`crate::ProviderMetrics`] hook reports them.
 #[non_exhaustive]

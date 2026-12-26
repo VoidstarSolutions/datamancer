@@ -27,8 +27,9 @@
 //!   boundary; per-message decode loops stay monomorphic inside each
 //!   provider), and [`TapLog`], [`HistoricalCache`], [`ReplaySource`] for the
 //!   persistence layer.
-//! - [`Datamancer`] / [`ClientSession`] / [`Session`] — orchestrator, the
-//!   primary multiplexing consumer handle, and the single-pair handle.
+//! - [`Datamancer`] / [`ClientSession`] / [`Session`] / [`Query`] —
+//!   orchestrator, the primary multiplexing consumer handle, the single-pair
+//!   live handle, and the stream of a bounded range of history.
 
 #![forbid(unsafe_code)]
 
@@ -37,6 +38,7 @@ mod accounting;
 mod client_session;
 mod fetch_locks;
 pub mod providers;
+mod query;
 pub mod resume;
 mod session;
 pub mod storage;
@@ -52,16 +54,16 @@ pub use datamancer_core::{
     ConnectionState, Control, ControlKind, ControlTag, CredentialStanding, DaemonHealth, DataNote,
     DisconnectCause, DownCause, Error, EventKind, GapSpan, HealthView, HistoricalCache,
     HistoryRequest, Instrument, InstrumentCapabilities, InstrumentCatalog, InstrumentEntry,
-    InstrumentInfo, InstrumentMetadata, InvalidProviderId, InvalidSymbol, KindCode, LatencySummary,
-    LiveHandle, LiveScope, LiveSubscription, Liveness, MarketDataState, MarketEvent, ModeFrom,
-    ParseDecimalError, ParseInstrumentError, Price, Provider, ProviderBar, ProviderData,
-    ProviderEvent, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes, ProviderNotice,
-    ProviderQuote, ProviderSnapshot, ProviderState, ProviderSurfaces, ProviderTrade, Quantity,
-    Quote, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot, STALL_LIMIT, ScopeMismatch,
-    ScopeName, Seq, StartError, StateCode, StreamConnection, StreamHealth, SubscribeError,
-    Subscribed, SubscriptionRef, SubscriptionState, Surface, SurfaceOutcome, Switch,
-    SystemSnapshot, TapLog, Timestamp, Trade, UnknownAdjustment, UnknownAssetClass,
-    UnknownBarInterval, UnknownEventKind, UnknownSurface,
+    InstrumentInfo, InstrumentMetadata, Interruption, InvalidProviderId, InvalidSymbol, KindCode,
+    LatencySummary, LiveHandle, LiveScope, LiveSubscription, Liveness, MarketDataState,
+    MarketEvent, ModeFrom, ParseDecimalError, ParseInstrumentError, Price, Provider, ProviderBar,
+    ProviderData, ProviderEvent, ProviderHealth, ProviderId, ProviderMetrics, ProviderNotes,
+    ProviderNotice, ProviderQuote, ProviderSnapshot, ProviderState, ProviderSurfaces,
+    ProviderTrade, Quantity, Quote, ReplayRequest, ReplaySource, Result, ResumeBufferSnapshot,
+    STALL_LIMIT, ScopeMismatch, ScopeName, Seq, StartError, StateCode, StreamConnection,
+    StreamHealth, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, Surface,
+    SurfaceOutcome, Switch, SystemSnapshot, TapLog, Timestamp, Trade, UnknownAdjustment,
+    UnknownAssetClass, UnknownBarInterval, UnknownEventKind, UnknownSurface,
 };
 #[cfg(feature = "provider-alpaca")]
 pub use datamancer_provider::{ProviderCredentials, Secret};
@@ -74,9 +76,10 @@ pub use providers::{
     AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource, KeyIdentity,
     Refusals,
 };
+pub use query::{Query, QueryRequest};
 pub use session::{
     Datamancer, DatamancerBuilder, EventStream, LIVE_TURN_LIMIT, PersistenceOptions,
-    ReconnectPolicy, Scope, Session,
+    ReconnectPolicy, Session,
 };
 
 /// iceoryx2 zero-copy transport (data + diagnostics planes), gated behind the

@@ -139,18 +139,15 @@ pub trait Client: Sized + Send {
 
     /// A bounded historical event stream. Yields the query's events in source
     /// order, then ends after a terminal
-    /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing). A stream
-    /// that does not get that far yields the error that ended it as its last
-    /// item ([`ClientError::QueryDropped`], or [`ClientError::Transport`]), so
-    /// a stream that ends without one delivered everything the daemon
-    /// published.
+    /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing), which
+    /// means the whole range was delivered. A stream that does not get that
+    /// far yields the error that ended it as its last item:
+    /// [`ClientError::QueryDropped`], which lists why a daemon stops a query
+    /// early, or [`ClientError::Transport`]. A stream that ends without an
+    /// error delivered everything the daemon published.
     ///
-    /// The terminal `SessionClosing` does NOT distinguish success from provider
-    /// failure: a provider's error, a failed fetch's own included, is a
-    /// notice of its health and never on the stream, so a failed fetch is
-    /// delivered as a `Gap` over what it did not confirm and a clean
-    /// `SessionClosing`. Consult the health view's provider `notices` (or the
-    /// daemon log) for the error; per-query error surfacing is a follow-up.
+    /// A failed fetch's error is not on the stream: it is among the provider's
+    /// `notices` in the health view, and in the daemon log.
     type Query: Stream<Item = Result<MarketEvent, ClientError<Self::Error>>>
         + Send
         + Unpin

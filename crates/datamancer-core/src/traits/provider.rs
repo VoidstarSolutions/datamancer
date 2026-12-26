@@ -104,8 +104,12 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Box<dyn LiveHandle>, StartError>;
 
     /// Fetch a bounded historical range, pushing its data into `sink` in
-    /// source-timestamp order. Returns once the range is exhausted; pagination
-    /// and rate-limit handling are the provider's responsibility.
+    /// source-timestamp order. The provider should send the data whose source
+    /// time is inside the request's range, `from` included and `to` excluded.
+    /// Datamancer drops anything outside it, for a query and for a live
+    /// backfill alike: it is not delivered, not cached and takes no `seq`.
+    /// Returns once the range is exhausted; pagination and rate-limit handling
+    /// are the provider's responsibility.
     ///
     /// # Arguments
     ///
@@ -116,16 +120,19 @@ pub trait Provider: Send + Sync + 'static {
     ///   [`MarketEvent`](crate::MarketEvent).
     ///
     /// Datamancer does not call this while the provider is not
-    /// [`Self::enabled`]; it reports that range as a failed fetch. A provider
-    /// that is disabled when a fetch reaches it refuses with an error, never an
-    /// `Ok` for a range it did not fetch.
+    /// [`Self::enabled`]. A provider that is disabled when a fetch reaches it
+    /// returns [`Error::ProviderDisabled`](crate::Error::ProviderDisabled),
+    /// never an `Ok` for a range it did not fetch.
     ///
     /// # Errors
     ///
     /// [`Error::Provider`](crate::Error::Provider),
-    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused) or
-    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated); each
+    /// [`Error::ProviderRefused`](crate::Error::ProviderRefused),
+    /// [`Error::Unauthenticated`](crate::Error::Unauthenticated) or
+    /// [`Error::ProviderDisabled`](crate::Error::ProviderDisabled); each
     /// variant says what its caller may do, so which one is returned matters.
+    ///
+    /// A fetch refused with `ProviderDisabled` is not recorded as a failure.
     async fn fetch_history(
         &self,
         request: HistoryRequest,
@@ -592,7 +599,9 @@ impl std::fmt::Debug for dyn LiveSubscription {
 pub struct HistoryRequest {
     pub instrument: Instrument,
     pub kind: EventKind,
+    /// Start of the source-time range, included.
     pub from: Timestamp,
+    /// End of the source-time range, excluded.
     pub to: Timestamp,
     /// Corporate-action adjustment mode the provider should fetch under.
     /// Descends from the session's single source of truth; the provider reads

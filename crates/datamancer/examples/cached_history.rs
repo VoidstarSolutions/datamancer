@@ -1,7 +1,7 @@
 //! Historical read-through cache demo (no credentials, no network).
 //!
 //! A synthetic provider serves a fixed set of daily bars and counts how many
-//! times it is asked to fetch. We open the same historical session twice
+//! times it is asked to fetch. We run the same query twice
 //! against an embedded Turso cache:
 //!
 //! 1. Cold run — the cache is empty, so the provider is hit once and the data
@@ -22,9 +22,9 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig};
 use datamancer::{
-    BarInterval, ControlKind, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle,
-    MarketEvent, PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent,
-    ProviderId, Result, Scope, Session, StartError, Timestamp,
+    BarInterval, Datamancer, EventKind, HistoryRequest, Instrument, LiveHandle, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
+    QueryRequest, Result, StartError, Timestamp,
 };
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -42,7 +42,7 @@ impl SyntheticProvider {
         const DAY_NS: i64 = 86_400 * 1_000_000_000;
         let bars = (0..count)
             .map(|i| {
-                // No seq: datamancer stamps the session's at receipt.
+                // No seq: datamancer stamps the query's at receipt.
                 ProviderBar {
                     instrument: instrument(symbol),
                     interval: BarInterval::OneDay,
@@ -104,30 +104,25 @@ fn instrument(symbol: &str) -> Instrument {
     Instrument::new(ProviderId::from_static(PROVIDER), symbol).expect("a well-formed symbol")
 }
 
-async fn run_once(dm: &Datamancer, label: &str) -> usize {
-    let session: Session = dm
-        .session(
-            instrument("ACME"),
-            EventKind::Bar(BarInterval::OneDay),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(i64::MAX),
-            },
-            PersistenceOptions::cached(),
-        )
-        .await
-        .expect("open session");
-    let mut stream = session.take_events().await.expect("take events");
+/// Run the query to the end of its stream and count its bars. A failed fetch
+/// is the stream's `Err`, so a count is of the whole range.
+async fn run_once(dm: &Datamancer, label: &str) -> Result<usize> {
+    let request = QueryRequest::new(
+        instrument("ACME"),
+        EventKind::Bar(BarInterval::OneDay),
+        Timestamp(0),
+        Timestamp(i64::MAX),
+    )
+    .with_persistence(PersistenceOptions::cached());
+    let mut query = dm.query(request).await?;
     let mut bars = 0usize;
-    while let Some(ev) = stream.next().await {
-        match ev {
-            MarketEvent::Bar(_) => bars += 1,
-            MarketEvent::Control(c) if matches!(c.kind, ControlKind::SessionClosing) => break,
-            _ => {}
+    while let Some(event) = query.next().await {
+        if let MarketEvent::Bar(_) = event? {
+            bars += 1;
         }
     }
     println!("{label}: received {bars} bars");
-    bars
+    Ok(bars)
 }
 
 #[tokio::main]
@@ -145,8 +140,8 @@ async fn main() -> Result<()> {
         .historical_cache(Box::new(cache))
         .build()?;
 
-    let cold = run_once(&dm, "cold run").await;
-    let warm = run_once(&dm, "warm run").await;
+    let cold = run_once(&dm, "cold run").await?;
+    let warm = run_once(&dm, "warm run").await?;
 
     let fetches = fetch_count.load(Ordering::SeqCst);
     println!("\nprovider fetches total: {fetches}");
