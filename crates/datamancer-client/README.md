@@ -54,13 +54,15 @@ task without contention.
 `query(&QuerySpec)` opens a **bounded** historical range and returns
 `(QueryId, Self::Query)` — a second, query-scoped stream that is independent of
 the client's subscription stream. It needs no prior subscription: the daemon
-opens its own historical session, allocates a dedicated data service for it, and
+runs its own query, allocates a dedicated data service for it, and
 pumps the bounded range into it. The stream's items are `Result`s: a query
-that runs to completion ends after a terminal `SessionClosing` control, and one
-that does not get that far ends with an `Err` as its last item
-(`ClientError::QueryDropped` when the daemon dropped the query first, or
-`ClientError::Transport` when receiving failed). `cancel_query(QueryId)` aborts
-one in flight;
+that delivers its whole range ends after a terminal `SessionClosing` control. One
+that does not get that far, because its fetch failed or the daemon could not
+otherwise deliver its range, among other causes, ends with an `Err` as its last
+item (`ClientError::QueryDropped` when the daemon dropped the query first, or
+`ClientError::Transport` when receiving failed). The error of a failed fetch is
+not on the stream: read it from the provider's `notices`, or the daemon log.
+`cancel_query(QueryId)` aborts one in flight;
 `unknown_query` back means it had already finished, which is not an error for
 most callers.
 
@@ -74,8 +76,8 @@ most callers.
 
 Because the `app` facade uses WS for its data plane on Windows, an `AppHandle`
 on Windows cannot run historical queries at all. Consumers that need history on
-Windows must currently go through an in-process `datamancer` session rather than
-the daemon.
+Windows must currently go through an in-process `datamancer` query
+(`Datamancer::query`) rather than the daemon.
 
 ## Refusals: codes and verdicts
 

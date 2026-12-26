@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Cargo workspace (resolver 3, edition 2024) with ten crates:
 
 - **`datamancer-core`** — pure types and trait surface (`Provider`, `LiveHandle`, `LiveSubscription`, `TapLog`, `HistoricalCache`, `ReplaySource`, `EventSink`) plus the event model (`MarketEvent`, `Trade`, `Bar`, `Quote`, `Control`), `Instrument`, `Price`, and `health.rs`'s `HealthView` (schema 5: a versioned, per-pair-only reduction of `SystemSnapshot` for app-facing health rendering, judged on evidence rather than silence, with per-provider `ProviderState` — `Connected`/`Connecting`/`Disconnected`/`Unauthenticated`/`CompanionUnreachable`/`Disabled`/`Idle` — `surfaces` (`history` and `live` judged apart), `detail` (its last error) and `notices` (its recent errors, bounded at 16), per-stream `state` (the subscription's `SubscriptionState`) and `Liveness` — `AwaitingData`/`Live`/`Stale`/`Quiet`/`Gapped`/`Backfilling` — and `daemon.credential_backend` and `daemon.switch`, the live/paper `Switch` with its mode as a wire string). No I/O, minimal deps. Provider/storage/transport implementation crates depend only on this — never on the orchestrator.
-- **`datamancer`** — the session orchestrator. Re-exports the core surface and adds `Datamancer`, `DatamancerBuilder`, `Session`. Holds provider integrations (`providers/alpaca*`; both Alpaca providers run their one shared upstream stream connection on the generic hub in `providers/hub.rs`, which retries a connect refused in a way that may be a rejected watched credential or a busy one (the Alpaca client cannot tell a connection-limit refusal from a rejected key at connect) a few times after a backoff, then parks on it until it rotates (a clear rejection, and a rejection on a stream already up, parks at once), recording the refused key's identity (`KeyIdentity`, never its secret) in the source's `Refusals` for its owner, and backs off on other failures; `providers/yahoo` is a keyless, polled demo provider of delayed daily bars with one shared poller per provider) and storage backends (`storage/turso`) behind cargo features. Per-provider settings arrive via `SettingsSource<T>` (`Static` or `Watch`, alongside the credential-source `CredentialsSource` API) — `Watch(None)` parks a compiled-in provider disabled without tearing it down, so a settings hot-apply (daemon `configure-provider`/`remove-provider`) enables/disables it without a restart.
+- **`datamancer`** — the session orchestrator. Re-exports the core surface and adds `Datamancer`, `DatamancerBuilder`, `Session` (live only) and `Query` (the results of a bounded range of history). Holds provider integrations (`providers/alpaca*`; both Alpaca providers run their one shared upstream stream connection on the generic hub in `providers/hub.rs`, which retries a connect refused in a way that may be a rejected watched credential or a busy one (the Alpaca client cannot tell a connection-limit refusal from a rejected key at connect) a few times after a backoff, then parks on it until it rotates (a clear rejection, and a rejection on a stream already up, parks at once), recording the refused key's identity (`KeyIdentity`, never its secret) in the source's `Refusals` for its owner, and backs off on other failures; `providers/yahoo` is a keyless, polled demo provider of delayed daily bars with one shared poller per provider) and storage backends (`storage/turso`) behind cargo features. Per-provider settings arrive via `SettingsSource<T>` (`Static` or `Watch`, alongside the credential-source `CredentialsSource` API) — `Watch(None)` parks a compiled-in provider disabled without tearing it down, so a settings hot-apply (daemon `configure-provider`/`remove-provider`) enables/disables it without a restart.
 - **`datamancer-transport-iceoryx2`** — optional same-host zero-copy iceoryx2 transport (data + diagnostics planes). Depends on `datamancer-core` only; isolates the heavy iceoryx2 dependency tree behind a hard crate boundary. `datamancer` pulls it in via the `transport-iceoryx2` feature and re-exports it as `datamancer::transport`. `SymbolId`/interning are sink-local, never core.
 - **`datamancer-transport-ws`** — optional remote WebSocket client transport (one connection = one client; JSON control + event frames, instrument carried inline, no interning). Depends on `datamancer-core` only. `datamancer` pulls it in via the `transport-ws` feature and re-exports it as `datamancer::transport_ws`; `datamancerd` gates its listener/connection glue behind its own `ws` feature. Both features are **off by default**. Alongside `datamancer-transport-iceoryx2`, the two worked examples for a future unified client-transport trait.
 - **`datamancer-winsec`** — shared Windows security-primitives crate: token/handle identity (process token user SID, pipe owner SID) and process integrity-level reading, plus the pure cross-platform integrity classifier that carries the CI coverage. The workspace's single audited `unsafe` surface for these primitives (`forbid(unsafe_code)` off Windows, `deny` + one scoped `ffi` allow on Windows). `datamancer-client` and `datamancerd` depend on it (Windows only); `datamancer-core` and `datamancer-credentials` never do.
@@ -117,7 +117,7 @@ These are load-bearing design rules — violating them breaks downstream consume
     off, and a backfill its provider ended (it writes nothing to the tap log
     after it gives up the pair, so those prints are delivered but not logged).
   - `rx_ts` — wall-clock at byte receipt. **Observability only.** Engine decision logic must never depend on it (re-introduces wall-clock non-determinism). Datamancer stamps the history it fetches with the wall clock; a control has no `rx_ts`, its `at` is the wall clock when datamancer raised it.
-- **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`; `ProviderNotice`'s rustdoc holds how many are kept and how a repeat folds) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
+- **`Control` events ride the data stream.** A subscription's state and its gaps are in-band, not a side channel. A query's stream carries data alone and ends with an `Err` when it fails. A provider's errors are not stream controls: they are health notices (`ProviderHealth.notices`; `ProviderNotice`'s rustdoc holds how many are kept and how a repeat folds) and the provider's `detail`; a failed fetch records `Failing` on `surfaces.history`.
 - **One state per subscription.** Each `SubscriptionRef` has one
   `SubscriptionState` (`Pending`, `Up { data: MarketDataState }`,
   `Down { cause: DownCause }`, `Ended`; `DownCause` is `Provider(DisconnectCause)`,
@@ -134,14 +134,14 @@ These are load-bearing design rules — violating them breaks downstream consume
 - **Owed order and loss rule.** A consumer that falls behind is owed what
   it lost, per subscription lifetime, in an order set by what it was told of
   that lifetime; every loss is a `Gap` (`span: None` when the span is not
-  known), every failed fetch sends one, and a stream taken again opens like
-  a new joiner. The contract as a consumer sees it is the rustdoc of the `resume`
-  module (`crates/datamancer/src/resume.rs`), whose "Guarantees" section is
-  the normative part; the per-case order the client keeps, which is not
-  contract, is on the private types that link back to it (`Lifetime`'s
-  variants and `Owed`, `SentTo::owed_again` for a retake, `Backlog`, `Sent`,
-  `SeamRing`). Read both before touching the client ring, the
-  fan-out or the backfill seam. The seam's pending ring holds each state
+  known), every failed backfill fetch or read of a cached span sends one,
+  and a stream taken again opens like a new joiner. The contract as a
+  consumer sees it is the rustdoc of the `resume` module (`crates/datamancer/src/resume.rs`), whose
+  "Guarantees" section is the normative part; the per-case order the client
+  keeps, which is not contract, is on the private types that link back to it
+  (`Lifetime`'s variants and `Owed`, `SentTo::owed_again` for a retake,
+  `Backlog`, `Sent`, `SeamRing`). Read both before touching the client ring,
+  the fan-out or the backfill seam. The seam's pending ring holds each state
   where it arrived, so its data goes out under the state it arrived under; a
   state is never evicted, and an evicted control leaves no hole.
   The iceoryx2 sink refuses a sample when no subscriber is attached, and the
@@ -163,7 +163,8 @@ Sources are shown, never reconciled. Providers adjust and standardise price hist
 
 The data UI is datamancer's own and lives in this repo. Today it is the daemon's read-only introspection surface plus settings (`datamancerd`'s `web` module). The intended design is views for looking across instruments: any served field can be added to a view, every shown column sorts and filters, and a user's arrangement is kept.
 
-Persistence is wired: historical read-through cache, live tap-log
+Persistence is wired: historical read-through cache (a query and a live
+backfill read through it), live tap-log
 write-through, and the resume primitive (multi-shot `take_events`,
 historical→live backfill seam) are implemented. The tap log stores the
 data a live session tees, with its source `seq` and no controls (appends are
