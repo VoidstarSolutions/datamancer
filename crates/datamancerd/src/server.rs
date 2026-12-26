@@ -41,10 +41,15 @@ use datamancer::LiveScope;
 // `unused_imports` on Windows.
 #[cfg(not(windows))]
 use datamancer::Timestamp;
-// `ControlKind` only names the query pump's terminal-event check, which is
-// unix/macOS only (the iceoryx2 data plane has no Windows node).
+// These only name the query, its pump and the terminal control the pump
+// publishes, which are unix/macOS only (the iceoryx2 data plane has no
+// Windows node).
 #[cfg(not(windows))]
-use datamancer::ControlKind;
+use crate::control::refusal_from_library_error;
+#[cfg(not(windows))]
+use datamancer::providers::runtime::wall_clock_ts;
+#[cfg(not(windows))]
+use datamancer::{Control, ControlKind, MarketEvent, QueryRequest};
 // `QuerySpec` names both `open_query` arms (unix and the Windows stub both take
 // one), so it's imported unconditionally. `QueryId` is a plain `u64` alias
 // (not itself cfg-gated) and now also names the platform-agnostic EOF
@@ -439,10 +444,10 @@ impl ClosingClient {
 
 /// One in-flight historical query. Dropping it cancels the query: the pump
 /// ends at once, even mid-publish to a subscriber that has stopped reading,
-/// the sink goes (releasing the service), and the session is closed.
+/// dropping the [`Query`](datamancer::Query) it reads, which stops the fetch,
+/// and the sink goes, releasing the service.
 #[cfg(not(windows))]
 struct QueryEntry {
-    session: Option<datamancer::Session>,
     #[allow(dead_code)] // held to keep the service alive for the pump's lifetime
     sink: Arc<dyn EventSink>,
     pump: JoinHandle<()>,
@@ -453,9 +458,6 @@ struct QueryEntry {
 impl Drop for QueryEntry {
     fn drop(&mut self) {
         self.pump.abort();
-        if let Some(session) = self.session.take() {
-            close_query_session(session);
-        }
     }
 }
 
@@ -467,8 +469,11 @@ const QUERY_ATTACH_GRACE: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryOutcome {
-    /// Everything up to the terminal `SessionClosing` was published.
+    /// The whole range was published, then a `SessionClosing`.
     Completed,
+    /// The query yielded an error. What came before it was published, and no
+    /// `SessionClosing`.
+    FetchFailed,
     /// No client attached within [`QUERY_ATTACH_GRACE`]; nothing was published.
     Expired,
     /// The sink refused an event part-way through.
@@ -1862,7 +1867,7 @@ impl Server {
         });
     }
 
-    /// Open a bounded historical query: validate the range, open the session,
+    /// Open a bounded historical query: validate the range, open the query,
     /// then allocate its own short-lived iceoryx2 data service and pump the
     /// bounded stream into it. Unix/macOS only — this is the iceoryx2 data
     /// flow, which has no node on Windows.
@@ -1875,56 +1880,35 @@ impl Server {
     /// `Iceoryx2Client::query`'s "Attach race" for the client-side contract.
     #[cfg(not(windows))]
     async fn open_query(&mut self, spec: QuerySpec, cmd_tx: &mpsc::Sender<ServerCommand>) -> Reply {
-        // Validate and open the session BEFORE allocating the sink, so every
+        // Validate and open the query BEFORE allocating the sink, so every
         // fail-fast path is reachable without an iceoryx2 node.
         if let Some(reply) =
             validate_query_open(spec.from, spec.to, self.queries.len(), self.max_queries)
         {
             return reply;
         }
-        let instrument = spec.instrument.clone();
-        let scope = Scope::Historical {
-            from: spec.from,
-            to: spec.to,
-        };
-        let session = match self
-            .dm
-            .session(instrument, spec.kind, scope, self.query_persistence)
-            .await
-        {
-            Ok(session) => session,
+        let request = QueryRequest::new(spec.instrument, spec.kind, spec.from, spec.to)
+            .with_persistence(self.query_persistence);
+        // Returning on an error below drops the query, which stops its fetch.
+        let query = match self.dm.query(request).await {
+            Ok(query) => query,
             Err(e) => return reply_from_library_error(&e),
         };
 
         let id = self.next_client_id;
-        // Past this point the session is live and its fetch task is running, so
-        // every error path must `close_query_session` — dropping the handle
-        // leaves the controller (and the provider fetch) running with nobody
-        // draining it. See `close_query_session`.
         let name = DataServiceName::new(&self.service_prefix, id);
         let sink = match Iceoryx2DataSink::new(&self.node, name) {
             Ok(sink) => sink,
-            Err(e) => {
-                close_query_session(session);
-                return refuse(Code::Internal, format!("query data sink: {e:?}"));
-            }
+            Err(e) => return refuse(Code::Internal, format!("query data sink: {e:?}")),
         };
         let service = sink.data_service_name().to_string();
         let sink = Arc::new(sink);
-        let stream = match session.take_events().await {
-            Ok(stream) => stream,
-            Err(e) => {
-                close_query_session(session);
-                return reply_from_library_error(&e);
-            }
-        };
-        let pump = spawn_query_pump(stream, sink.clone(), id, cmd_tx.clone());
+        let pump = spawn_query_pump(query, sink.clone(), id, cmd_tx.clone());
 
         self.next_client_id += 1;
         self.queries.insert(
             id,
             QueryEntry {
-                session: Some(session),
                 sink,
                 pump,
                 service: service.clone(),
@@ -2292,11 +2276,11 @@ fn answer_from_task<T: Send + 'static>(
     }
 }
 
-/// Validate an `open-query` request *before* any session or sink is
+/// Validate an `open-query` request *before* any query or sink is
 /// allocated: the range must not be inverted, and the concurrent-query cap
 /// must not already be met. `Some(reply)` means reject with that reply;
 /// `None` means the caller may proceed. Callers must run this before
-/// `Datamancer::session` and before `Iceoryx2DataSink::new` — that ordering is
+/// `Datamancer::query` and before `Iceoryx2DataSink::new` — that ordering is
 /// what makes both fail-fast paths reachable without a live iceoryx2 node.
 /// Unix/macOS only — its sole non-test caller is the unix `open_query`.
 #[cfg(not(windows))]
@@ -2542,25 +2526,6 @@ where
     })
 }
 
-/// Close a query's `Session` off the actor task.
-///
-/// Dropping a `Session` handle does **not** stop its historical fetch: the
-/// controller owns its own `Arc<SessionInner>`, so the command channel stays
-/// open and the provider keeps paging. `Session::close()` sends
-/// `SessionCommand::Close`, which the controller's `select!` observes and
-/// answers with `fetch_task.abort()` — that is the only path that actually
-/// cancels the fetch. It is spawned rather than awaited because every caller
-/// runs on the daemon actor, where an inline await would block all other
-/// control ops; with no runtime left to spawn on, the fetch is ending with it.
-#[cfg(not(windows))]
-fn close_query_session(session: datamancer::Session) {
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(async move {
-            let _ = session.close().await;
-        });
-    }
-}
-
 /// Pump a query's bounded stream into its own sink, then tell the actor to reap
 /// the entry. Unlike the client pump, this one **must** report its exit: a
 /// completed query has to release its data service without the consumer having
@@ -2570,7 +2535,7 @@ fn close_query_session(session: datamancer::Session) {
 /// "Attach race".
 #[cfg(not(windows))]
 fn spawn_query_pump(
-    stream: datamancer::EventStream,
+    stream: datamancer::Query,
     sink: Arc<Iceoryx2DataSink>,
     query: QueryId,
     cmd_tx: mpsc::Sender<ServerCommand>,
@@ -2592,7 +2557,8 @@ fn spawn_reporting(
             .catch_unwind()
             .await
             .unwrap_or(QueryOutcome::Panicked);
-        if outcome != QueryOutcome::Completed {
+        // A failed query was already warned of, with its error.
+        if !matches!(outcome, QueryOutcome::Completed | QueryOutcome::FetchFailed) {
             tracing::warn!(query, ?outcome, "query ended early");
         }
         let _ = cmd_tx
@@ -2604,7 +2570,7 @@ fn spawn_reporting(
 /// Publish a query's stream into `sink` once a subscriber has attached.
 #[cfg(not(windows))]
 async fn pump_query(
-    stream: datamancer::EventStream,
+    stream: datamancer::Query,
     sink: Arc<Iceoryx2DataSink>,
     query: QueryId,
 ) -> QueryOutcome {
@@ -2615,60 +2581,82 @@ async fn pump_query(
 }
 
 /// The body of [`pump_query`], once a subscriber has attached: publish until
-/// the terminal `SessionClosing`, a publish the sink does not take, or one it
-/// has not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT), then flush.
+/// the stream ends, yields an error, or the sink does not take an event, then
+/// flush.
 ///
-/// # Why this stops at `SessionClosing` rather than reading to `None`
+/// # How the consumer learns the end
 ///
-/// A historical session's controller does **not** close the event channel when
-/// its fetch completes: it emits the terminal `SessionClosing` and then parks
-/// on `tx.closed()`, waiting for the *consumer* to drop the stream before it
-/// shuts down (`Controller::finish_historical`). Reading to `None` therefore
-/// deadlocks — the pump would wait for a close that only the pump's own drop
-/// can trigger — and the entry would never be reaped, permanently consuming a
-/// `max_queries` slot. So the pump publishes the terminal control and returns,
-/// dropping the stream, which lets the controller finish.
+/// The query's stream carries data alone and ends when its range is
+/// delivered, so this pump publishes the terminal `SessionClosing` itself
+/// once it has read to `None`. A `SessionClosing` tells the consumer that it
+/// holds the whole range. A query that yields an error is sent none: its
+/// service closes without one, which the client reports as a dropped query,
+/// and the error is logged here. A fetch that ran and failed is also on the
+/// provider's history surface; the other errors (a disabled provider, a cache
+/// that could not be read, an interrupted query) are not.
 #[cfg(not(windows))]
 async fn publish_query<S>(mut stream: S, sink: &dyn EventSink, query: QueryId) -> QueryOutcome
 where
-    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin,
+    S: futures::Stream<Item = datamancer::Result<MarketEvent>> + Send + Unpin,
 {
-    let mut outcome = QueryOutcome::Completed;
-    while let Some(ev) = stream.next().await {
-        let terminal = matches!(
-            &ev,
-            datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing
-        );
-        // Bounds a sink that does not keep the publish stall limit.
-        match tokio::time::timeout(datamancer_core::STALL_LIMIT, sink.publish(ev)).await {
-            Ok(PublishOutcome::Delivered) => {}
-            Err(_)
-            | Ok(PublishOutcome::Failed {
-                cause: datamancer::traits::SinkFailure::Stalled,
-                ..
-            }) => {
-                outcome = QueryOutcome::Stalled;
-                break;
+    let outcome = loop {
+        let (event, last) = match stream.next().await {
+            Some(Ok(event)) => (event, false),
+            Some(Err(e)) => {
+                let refusal = refusal_from_library_error(&e);
+                tracing::warn!(
+                    query,
+                    code = ?refusal.code,
+                    error = %refusal.message,
+                    "query failed; ending it without SessionClosing"
+                );
+                break QueryOutcome::FetchFailed;
             }
-            Ok(PublishOutcome::Rejected(_)) => {
-                outcome = QueryOutcome::Rejected;
-                break;
+            None => {
+                let closing = Control {
+                    at: wall_clock_ts(),
+                    kind: ControlKind::SessionClosing,
+                };
+                (MarketEvent::Control(closing), true)
             }
-            Ok(PublishOutcome::Failed { cause, .. }) => {
-                tracing::warn!(query, %cause, "query sink failed; stopping pump");
-                outcome = QueryOutcome::Failed;
-                break;
-            }
+        };
+        if let Some(stopped) = publish_query_event(sink, event, query).await {
+            break stopped;
         }
-        if terminal {
-            break;
+        if last {
+            break QueryOutcome::Completed;
         }
-    }
+    };
     drop(stream);
     if let Err(e) = sink.flush().await {
         tracing::warn!(query, error = %e, "final query sink flush failed");
     }
     outcome
+}
+
+/// Publish one event of a query, within
+/// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT). `Some` is how the query ends
+/// when the sink did not take it.
+#[cfg(not(windows))]
+async fn publish_query_event(
+    sink: &dyn EventSink,
+    event: MarketEvent,
+    query: QueryId,
+) -> Option<QueryOutcome> {
+    // Bounds a sink that does not keep the publish stall limit.
+    match tokio::time::timeout(datamancer_core::STALL_LIMIT, sink.publish(event)).await {
+        Ok(PublishOutcome::Delivered) => None,
+        Err(_)
+        | Ok(PublishOutcome::Failed {
+            cause: datamancer::traits::SinkFailure::Stalled,
+            ..
+        }) => Some(QueryOutcome::Stalled),
+        Ok(PublishOutcome::Rejected(_)) => Some(QueryOutcome::Rejected),
+        Ok(PublishOutcome::Failed { cause, .. }) => {
+            tracing::warn!(query, %cause, "query sink failed; stopping pump");
+            Some(QueryOutcome::Failed)
+        }
+    }
 }
 
 /// Where [`bind_owner_only`] binds the control socket before linking it to
@@ -4143,7 +4131,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test(start_paused = true)]
     async fn a_query_whose_reader_stops_ends_stalled_after_the_limit() {
-        let publishing = publish_query(futures::stream::iter([one_trade()]), &HungSink, 7);
+        let publishing = publish_query(futures::stream::iter([Ok(one_trade())]), &HungSink, 7);
         tokio::pin!(publishing);
 
         tokio::time::timeout(Duration::from_secs(29), &mut publishing)
@@ -4162,8 +4150,64 @@ mod tests {
     async fn a_query_whose_sink_gives_up_on_its_reader_ends_stalled() {
         let sink = FailingSink::new(datamancer::traits::SinkFailure::Stalled);
 
-        let outcome = publish_query(futures::stream::iter([one_trade()]), &sink, 7).await;
+        let outcome = publish_query(futures::stream::iter([Ok(one_trade())]), &sink, 7).await;
         assert_eq!(outcome, QueryOutcome::Stalled);
+    }
+
+    /// Keeps every event published to it.
+    #[cfg(not(windows))]
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<datamancer::MarketEvent>>);
+
+    #[cfg(not(windows))]
+    #[async_trait]
+    impl EventSink for RecordingSink {
+        async fn publish(&self, ev: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            self.0.lock().unwrap().push(ev);
+            datamancer::traits::PublishOutcome::Delivered
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_stream_that_ends_is_closed_with_session_closing() {
+        let sink = RecordingSink::default();
+
+        let stream = futures::stream::iter([Ok(one_trade()), Ok(one_trade())]);
+        let outcome = publish_query(stream, &sink, 7).await;
+
+        assert_eq!(outcome, QueryOutcome::Completed);
+        let published = sink.0.into_inner().unwrap();
+        assert_eq!(published[..2], [one_trade(), one_trade()]);
+        assert!(
+            matches!(
+                &published[2..],
+                [datamancer::MarketEvent::Control(c)] if c.kind == ControlKind::SessionClosing
+            ),
+            "{published:?}"
+        );
+    }
+
+    /// A consumer reads a `SessionClosing` as the whole range delivered, so a
+    /// query that failed is sent none.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_stream_that_fails_is_not_closed_cleanly() {
+        let sink = RecordingSink::default();
+        let failure = datamancer::Error::Provider {
+            provider: ProviderId::from_static("fake"),
+            message: "HTTP 500".to_string(),
+        };
+
+        let stream = futures::stream::iter([Ok(one_trade()), Err(failure)]);
+        let outcome = publish_query(stream, &sink, 7).await;
+
+        assert_eq!(outcome, QueryOutcome::FetchFailed);
+        assert_eq!(*sink.0.lock().unwrap(), [one_trade()]);
     }
 
     /// A sink that fails, rather than refuses, ends its client's pump at

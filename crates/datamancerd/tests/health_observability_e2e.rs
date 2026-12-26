@@ -318,6 +318,30 @@ async fn drain_query(handle: &mut AppHandle, symbol: &str) -> usize {
     data
 }
 
+/// Run one history query whose fetch fails through the facade: its stream
+/// must yield [`ClientError::QueryDropped`] and nothing else, then end.
+#[cfg(feature = "scripted-provider")]
+async fn drain_failed_query(handle: &mut AppHandle, symbol: &str) {
+    use datamancer_client::ClientError;
+    use datamancer_client::spec::QuerySpec;
+    use datamancer_core::{EventKind, Timestamp};
+
+    let spec = QuerySpec::new(
+        scripted_instrument(symbol),
+        EventKind::Trade,
+        Timestamp(1_000_000_000),
+        Timestamp(2_000_000_000),
+    );
+    let (_id, stream) = handle.query(&spec).await.expect("query accepted");
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(10), stream.collect())
+        .await
+        .expect("the query stream must end within 10s");
+    assert!(
+        matches!(&items[..], [Err(ClientError::QueryDropped { .. })]),
+        "{items:?}"
+    );
+}
+
 /// Per-surface health over the daemon's `health` op and push plane: the
 /// scripted provider's history surface fails on the `FAILING_SYMBOL` query and
 /// recovers on the next ordinary query while its live surface stays `Unknown`,
@@ -374,10 +398,9 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         .state;
     assert_eq!(scripted_state, ProviderState::Idle);
 
-    // 2. A failing history fetch: the query completes with no data (the
-    // failure is in-band), and the history surface alone reads Failing with
-    // the provider's message.
-    assert_eq!(drain_query(&mut handle, FAILING_SYMBOL).await, 0);
+    // 2. A failing history fetch: the query is dropped with no data, and the
+    // history surface alone reads Failing with the provider's message.
+    drain_failed_query(&mut handle, FAILING_SYMBOL).await;
     let health = handle.health().await.expect("health after the failure");
     let s = scripted_surfaces(&health);
     let SurfaceOutcome::Failing {

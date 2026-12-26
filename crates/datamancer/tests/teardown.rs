@@ -329,3 +329,123 @@ async fn a_cancelled_open_is_released_before_its_pair_subscribes_again() {
         "the pair subscribed again before its cancelled open was released: {seen:?}"
     );
 }
+
+/// A provider whose history fetch never answers, logging the close of its
+/// live subscription.
+struct EndlessHistory {
+    calls: CallLog,
+    fetching: Arc<Notify>,
+    closed: Arc<Notify>,
+}
+
+#[async_trait]
+impl Provider for EndlessHistory {
+    fn id(&self) -> ProviderId {
+        ProviderId::from_static("hub")
+    }
+    fn supports(&self, _instrument: &Instrument, _kind: EventKind, _surface: Surface) -> bool {
+        true
+    }
+    async fn start_live(
+        &self,
+        sink: mpsc::Sender<ProviderEvent>,
+    ) -> Result<Box<dyn LiveHandle>, StartError> {
+        Ok(Box::new(EndlessHistoryLive {
+            calls: Arc::clone(&self.calls),
+            closed: Arc::clone(&self.closed),
+            _sink: sink,
+        }))
+    }
+    async fn fetch_history(
+        &self,
+        _request: HistoryRequest,
+        _sink: mpsc::Sender<ProviderData>,
+    ) -> Result<()> {
+        self.fetching.notify_one();
+        std::future::pending().await
+    }
+}
+
+struct EndlessHistoryLive {
+    calls: CallLog,
+    closed: Arc<Notify>,
+    /// Held so the live stream stays open.
+    _sink: mpsc::Sender<ProviderEvent>,
+}
+
+#[async_trait]
+impl LiveHandle for EndlessHistoryLive {
+    async fn subscribe(
+        self: Box<Self>,
+        _i: Instrument,
+        _k: EventKind,
+    ) -> Result<Box<dyn LiveSubscription>, SubscribeError> {
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl LiveSubscription for EndlessHistoryLive {
+    async fn close(self: Box<Self>) -> CloseOutcome {
+        self.calls.lock().unwrap().push("close");
+        self.closed.notify_one();
+        CloseOutcome::Released
+    }
+}
+
+/// A tap log that logs each flush.
+struct LoggedFlush(CallLog);
+
+#[async_trait]
+impl TapLog for LoggedFlush {
+    async fn append(&self, _ev: &MarketEvent) -> Result<()> {
+        Ok(())
+    }
+    async fn flush(&self) -> Result<()> {
+        self.0.lock().unwrap().push("flush");
+        Ok(())
+    }
+    fn as_replay_source(&self) -> Box<dyn ReplaySource> {
+        unreachable!("the test replays nothing")
+    }
+}
+
+/// A live session whose last referrer leaves during its backfill flushes the
+/// tap log before it waits on the provider's close, which may be slow. The
+/// session's wait picks among what is ready at random, so one round proves
+/// little.
+#[tokio::test]
+async fn a_backfill_its_last_referrer_leaves_flushes_the_tap_log_before_the_close() {
+    for round in 0..64 {
+        let calls = CallLog::default();
+        let fetching = Arc::new(Notify::new());
+        let closed = Arc::new(Notify::new());
+        let dm = Datamancer::builder()
+            .provider_arc(Arc::new(EndlessHistory {
+                calls: Arc::clone(&calls),
+                fetching: Arc::clone(&fetching),
+                closed: Arc::clone(&closed),
+            }))
+            .tap_log(Box::new(LoggedFlush(Arc::clone(&calls))))
+            .build()
+            .expect("build");
+        let session = dm
+            .session(
+                inst(),
+                EventKind::Trade,
+                Scope::live_backfill(Timestamp(0)),
+                PersistenceOptions::none().with_tap_log(true),
+            )
+            .await
+            .expect("live session opens");
+        fetching.notified().await;
+
+        drop(session);
+
+        tokio::time::timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("the session closes its subscription");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[..2], ["flush", "close"], "round {round}");
+    }
+}

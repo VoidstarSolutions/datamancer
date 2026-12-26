@@ -84,10 +84,13 @@
 //!
 //! # Loss rule
 //!
-//! - Every failed fetch sends a `Gap` (see the read-through section of the
-//!   crate README). A backfill whose provider ends the subscription stops
-//!   fetching there, and tells the span it had not fetched as a failed
-//!   fetch's `Gap`, before the `Ended`.
+//! - Every failed fetch of a backfill sends a `Gap` (see the read-through
+//!   section of the crate README). A backfill whose provider ends the
+//!   subscription stops fetching there, and tells the span it had not fetched
+//!   as a failed fetch's `Gap`, before the `Ended`.
+//! - A cached span whose read fails sends a `Gap` from the last instant read
+//!   inside the span, or the span's start, to the span's end, and the backfill
+//!   goes on.
 //! - Events still unread in a dropped stream's channel are lost, and how many
 //!   is not known, so a stream taken again opens like a new joiner, whatever
 //!   was read of the dropped one. Per subscription it may first repeat the
@@ -118,16 +121,22 @@
 //! ([`LiveHandle::subscribe`] returned), so a provider that connects lazily
 //! on the first subscribe has its socket up and the pair acknowledged by
 //! then. Coverage for the segment touching the live edge is claimed only up
-//! to the last instant the fetch received (history endpoints lag the live
-//! feed and may not yet hold every event of that instant). That instant and
-//! the sliver after it are not stored, and a later request re-fetches them;
-//! the fetch succeeded, so no `Gap` is sent. Nothing dedupes at the seam: an
-//! event between the provider's acknowledgement and the local clock reading
-//! can arrive on both sides, and with clock skew or a lagging history
-//! endpoint events can be missing. None of these is known loss, so none is a
-//! `Gap`; a `Gap` reports a failed fetch, a buffer overflow or a subscriber
-//! that stops pacing the replay. The tap log captures only the live tail;
-//! backfill data belongs to the cache. Live arrivals buffered for the seam
+//! to the last instant before the edge the fetch received (history endpoints
+//! lag the live feed and may not yet hold every event of that instant). That
+//! instant and the sliver after it are not stored, and a later request
+//! re-fetches them; the fetch succeeded, so no `Gap` is sent.
+//!
+//! Every fetch and every cache read delivers only the data inside the range
+//! it asked for, whatever the source yields, so an event stamped at or after
+//! the live edge arrives only from the live stream. With a venue clock ahead
+//! of the local one, such an event can come before the provider's acknowledgement and be
+//! missing, with no `Gap`. Nothing dedupes at the seam: an event between the
+//! provider's acknowledgement and the local clock reading can arrive on both
+//! sides, and with clock skew or a lagging history endpoint events can be
+//! missing. None of these is known loss, so none is a
+//! `Gap`; a `Gap` reports a failed fetch or cache read, a buffer overflow or a
+//! subscriber that stops pacing the replay. The tap log captures only the
+//! live tail; backfill data belongs to the cache. Live arrivals buffered for the seam
 //! are logged at the seam; those the provider's end of the subscription
 //! finds still buffered are delivered but not logged, since the pair is let
 //! go at the end and its next session may log first.

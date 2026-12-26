@@ -70,7 +70,7 @@ fn full_request(symbol: &str, kind: EventKind) -> ReplayRequest {
 async fn replay_count(source: &dyn datamancer_core::ReplaySource, req: ReplayRequest) -> usize {
     let mut stream = source.open(req).await.unwrap();
     let mut n = 0;
-    while stream.next().await.is_some() {
+    while stream.next().await.transpose().unwrap().is_some() {
         n += 1;
     }
     n
@@ -96,7 +96,7 @@ async fn append_then_flush_persists_and_replays_in_order() {
         .await
         .unwrap();
     let mut got = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             got.push((t.source_ts.0, t.size, t.seq.0));
         }
@@ -153,7 +153,7 @@ async fn open_empty_log_replays_nothing() {
         .open(full_request("AAPL", EventKind::Trade))
         .await
         .unwrap();
-    assert!(stream.next().await.is_none());
+    assert!(stream.next().await.transpose().unwrap().is_none());
 }
 
 fn quote(symbol: &str, source_ts: i64, rx_ts: i64, seq: u64, bid: f64, ask: f64) -> MarketEvent {
@@ -194,7 +194,7 @@ async fn replay_preserves_arrival_order_not_source_ts_order() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut order = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         match ev {
             MarketEvent::Quote(q) => order.push(("q", q.source_ts.0, q.seq.0)),
             MarketEvent::Trade(t) => order.push(("t", t.source_ts.0, t.seq.0)),
@@ -225,7 +225,7 @@ async fn replay_merges_shards_by_seq_across_instruments() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut seqs = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             seqs.push((t.instrument.symbol().to_string(), t.seq.0));
         }
@@ -264,7 +264,7 @@ async fn replay_windows_by_source_ts() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut tss = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             tss.push(t.source_ts.0);
         }
@@ -297,7 +297,7 @@ async fn awkward_symbol_round_trips() {
         to: Timestamp(i64::MAX),
     };
     let mut stream = source.open(request).await.unwrap();
-    let ev = stream.next().await.expect("one event");
+    let ev = stream.next().await.expect("one event").unwrap();
     match ev {
         MarketEvent::Trade(t) => {
             assert_eq!(t.instrument, crypto);
@@ -350,7 +350,7 @@ async fn embedded_round_trip_persists_and_continues_seq() {
         .await
         .unwrap();
     let mut seqs = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             seqs.push(t.seq.0);
         }
@@ -381,7 +381,7 @@ async fn replay_empty_when_window_is_degenerate() {
         };
         let mut stream = source.open(request).await.unwrap();
         assert!(
-            stream.next().await.is_none(),
+            stream.next().await.transpose().unwrap().is_none(),
             "degenerate window [{from}, {to}) must replay nothing"
         );
     }
@@ -405,7 +405,7 @@ async fn replay_empty_kinds_matches_all_kinds() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut seen = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         match ev {
             MarketEvent::Trade(t) => seen.push(("trade", t.seq.0)),
             MarketEvent::Bar(b) => seen.push(("bar", b.seq.0)),

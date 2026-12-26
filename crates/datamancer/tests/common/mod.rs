@@ -16,3 +16,6 @@ pub fn joined_as(outcome: Subscribed, session: LiveScope, backfill_in_flight: bo
     reason = "not every test file ends or holds up a live stream"
 )]
 pub mod endable;
+
+#[allow(dead_code, reason = "not every test file reads bounded history")]
+pub mod history;

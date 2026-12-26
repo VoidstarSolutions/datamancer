@@ -1,5 +1,4 @@
-//! End-to-end Session tests using a fake provider. Exercises historical and
-//! live scopes against the new per-(instrument, kind) Session surface.
+//! End-to-end tests of live sessions and queries using a fake provider.
 
 #![cfg(feature = "storage-turso")]
 
@@ -14,8 +13,8 @@ use datamancer::{
     BarInterval, CloseOutcome, Control, ControlKind, Datamancer, DisconnectCause, DownCause,
     EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketDataState, MarketEvent,
     PersistenceOptions, Price, Provider, ProviderBar, ProviderData, ProviderEvent, ProviderId,
-    ProviderQuote, ProviderTrade, ReplayRequest, Result, Scope, Seq, StartError, SubscribeError,
-    Subscribed, SubscriptionRef, SubscriptionState, TapLog, Timestamp,
+    ProviderQuote, ProviderTrade, QueryRequest, ReplayRequest, Result, Scope, Seq, StartError,
+    SubscribeError, Subscribed, SubscriptionRef, SubscriptionState, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::StreamExt;
@@ -379,8 +378,19 @@ async fn a_live_session_drops_data_that_is_not_its_subscriptions() {
     let _ = session.close().await;
 }
 
+/// AAPL's one-minute bars over `[0, 1000)`.
+fn aapl_bars_query(persistence: PersistenceOptions) -> QueryRequest {
+    QueryRequest::new(
+        inst("AAPL"),
+        EventKind::Bar(BarInterval::OneMinute),
+        Timestamp(0),
+        Timestamp(1000),
+    )
+    .with_persistence(persistence)
+}
+
 #[tokio::test]
-async fn historical_session_streams_provider_fetch_in_order() {
+async fn a_query_streams_the_providers_fetch_in_order() {
     let (provider, ctrl) = FakeProvider::new("fake");
     ctrl.set_history(vec![
         bar("AAPL", 100, 10.0),
@@ -393,31 +403,21 @@ async fn historical_session_streams_provider_fetch_in_order() {
         .build()
         .unwrap();
 
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
+    let mut stream = dm
+        .query(aapl_bars_query(PersistenceOptions::none()))
         .await
         .unwrap();
-
-    let mut stream = session.take_events().await.unwrap();
     let mut bars = Vec::new();
-    for _ in 0..3 {
-        let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
-        match ev {
-            MarketEvent::Bar(b) => bars.push(b),
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+    {
+        match item {
+            Ok(MarketEvent::Bar(b)) => bars.push(b),
             other => panic!("expected Bar, got {other:?}"),
         }
     }
+    assert_eq!(bars.len(), 3);
     assert_eq!(bars[0].source_ts.0, 100);
     assert_eq!(bars[1].source_ts.0, 200);
     assert_eq!(bars[2].source_ts.0, 300);
@@ -428,13 +428,12 @@ async fn historical_session_streams_provider_fetch_in_order() {
 }
 
 #[tokio::test]
-async fn a_failed_history_fetch_is_a_gap_in_band_and_a_notice_of_its_provider() {
+async fn a_failed_history_fetch_is_an_error_and_a_notice_of_its_provider() {
     // A provider whose `fetch_history` returns `Err` (e.g. missing
-    // credentials) must not end the stream silently: the stream carries a
-    // `Gap` over what the fetch did not confirm, and the error is the
-    // provider's notice and history surface, never a control. The non-cached
-    // historical path spawns the fetch detached, so this is the seam that
-    // would otherwise drop the error.
+    // credentials) must not end the stream silently: the query's stream yields
+    // the error, which is the provider's notice and on its history surface
+    // too. The fetch runs on a task of its own, so this is the seam that would
+    // otherwise drop the error.
     let (provider, ctrl) = FakeProvider::new("fake");
     ctrl.set_history_error("REST client not initialized (credentials missing?)")
         .await;
@@ -443,41 +442,11 @@ async fn a_failed_history_fetch_is_a_gap_in_band_and_a_notice_of_its_provider() 
         .build()
         .unwrap();
 
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-
-    let mut stream = session.take_events().await.unwrap();
-    let mut controls = Vec::new();
-    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-        if let MarketEvent::Control(c) = ev {
-            controls.push(c.kind);
-        }
-    }
+    let (bars, failure) = history_of(&dm, PersistenceOptions::none()).await;
 
     let message = "REST client not initialized (credentials missing?)";
-    assert!(
-        controls
-            .iter()
-            .any(|kind| matches!(kind, ControlKind::Gap { span: Some(_), .. })),
-        "expected a Gap over the range; got {controls:?}"
-    );
-    assert!(
-        controls.iter().all(|kind| matches!(
-            kind,
-            ControlKind::Gap { .. } | ControlKind::Stream { .. } | ControlKind::SessionClosing
-        )),
-        "{controls:?}"
-    );
+    assert!(bars.is_empty(), "{bars:?}");
+    assert!(is_provider_error(failure.as_ref(), message), "{failure:?}");
     let snap = dm.snapshot().await.unwrap();
     let p = snap
         .providers
@@ -499,51 +468,35 @@ async fn a_failed_history_fetch_is_a_gap_in_band_and_a_notice_of_its_provider() 
     );
 }
 
-/// A history session's bars, and its controls in order as marks: `G(from,
-/// to)` for a `Gap` of known span, `G(?)` for one of unknown span.
-async fn history_marks(
-    dm: &Datamancer,
-    persistence: PersistenceOptions,
-) -> (Vec<i64>, Vec<String>) {
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            persistence,
-        )
-        .await
-        .unwrap();
-    let mut stream = session.take_events().await.unwrap();
-    let mut bars = Vec::new();
-    let mut marks = Vec::new();
-    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-        match ev {
-            MarketEvent::Bar(b) => bars.push(b.source_ts.0),
-            MarketEvent::Control(c) => match c.kind {
-                ControlKind::Gap {
-                    span: Some(span), ..
-                } => marks.push(format!(
-                    "G({}, {})",
-                    span.from_source_ts.0, span.to_source_ts.0
-                )),
-                ControlKind::Gap { span: None, .. } => marks.push("G(?)".to_string()),
-                ControlKind::SessionClosing => break,
-                ControlKind::Stream { .. } => {}
-            },
-            _ => {}
-        }
-    }
-    (bars, marks)
+/// Whether a query ended with a provider's error of exactly `message`.
+fn is_provider_error(failure: Option<&datamancer::Error>, message: &str) -> bool {
+    matches!(failure, Some(datamancer::Error::Provider { message: told, .. }) if told == message)
 }
 
-/// A failed fetch with no cache is a `Gap` over what it did not confirm; its
-/// error is the provider's notice, not in the stream.
+/// A query's bars, and the error it ended with, if it did.
+async fn history_of(
+    dm: &Datamancer,
+    persistence: PersistenceOptions,
+) -> (Vec<i64>, Option<datamancer::Error>) {
+    let query = dm.query(aapl_bars_query(persistence)).await.unwrap();
+    let mut items: Vec<_> = tokio::time::timeout(Duration::from_secs(2), query.collect())
+        .await
+        .expect("the query ends");
+    let failure = items.pop_if(|last| last.is_err()).and_then(Result::err);
+    let bars = items
+        .into_iter()
+        .map(|item| match item {
+            Ok(MarketEvent::Bar(b)) => b.source_ts.0,
+            other => panic!("expected a bar, got {other:?}"),
+        })
+        .collect();
+    (bars, failure)
+}
+
+/// A fetch with no cache that fails part-way yields what it sent, then its
+/// error.
 #[tokio::test]
-async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
+async fn a_failed_uncached_fetch_yields_its_bars_then_its_error() {
     let (provider, ctrl) = FakeProvider::new("fake");
     ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 200, 2.0)])
         .await;
@@ -553,17 +506,20 @@ async fn a_failed_uncached_fetch_sends_a_gap_over_what_it_did_not_confirm() {
         .build()
         .unwrap();
 
-    let (bars, marks) = history_marks(&dm, PersistenceOptions::none()).await;
+    let (bars, failure) = history_of(&dm, PersistenceOptions::none()).await;
 
     assert_eq!(bars, [100, 200]);
-    assert_eq!(marks, ["G(200, 1000)"]);
+    assert!(
+        is_provider_error(failure.as_ref(), "HTTP 500"),
+        "{failure:?}"
+    );
 }
 
-/// A failed fetch whose data reached the end of its range sends a `Gap` of
-/// no span: it may have cut the last instant short, and no stretch is known
-/// to be missing.
+/// A failed fetch whose data reached the end of its range still ends the
+/// query with its error: it may have cut an instant short. The event at the
+/// end itself lies outside the range, and is not delivered.
 #[tokio::test]
-async fn a_failed_fetch_that_reached_its_end_sends_a_gap_with_no_span() {
+async fn a_failed_fetch_that_reached_its_end_still_yields_its_error() {
     for persistence in [PersistenceOptions::none(), PersistenceOptions::cached()] {
         let (provider, ctrl) = FakeProvider::new("fake");
         ctrl.set_history(vec![bar("AAPL", 100, 1.0), bar("AAPL", 1000, 2.0)])
@@ -580,10 +536,13 @@ async fn a_failed_fetch_that_reached_its_end_sends_a_gap_with_no_span() {
             .build()
             .unwrap();
 
-        let (bars, marks) = history_marks(&dm, persistence).await;
+        let (bars, failure) = history_of(&dm, persistence).await;
 
-        assert_eq!(bars, [100, 1000], "{persistence:?}");
-        assert_eq!(marks, ["G(?)"], "{persistence:?}");
+        assert_eq!(bars, [100], "{persistence:?}");
+        assert!(
+            is_provider_error(failure.as_ref(), "HTTP 500"),
+            "{persistence:?}: {failure:?}"
+        );
     }
 }
 
@@ -727,62 +686,7 @@ async fn a_live_pair_reopens_after_the_first_session_is_closed() {
 }
 
 #[tokio::test]
-async fn historical_sessions_for_same_pair_are_concurrent() {
-    let (provider, ctrl) = FakeProvider::new("fake");
-    ctrl.set_history(vec![bar("AAPL", 100, 10.0), bar("AAPL", 200, 11.0)])
-        .await;
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-
-    // Two concurrent Historical sessions for the same pair both succeed and
-    // each independently receive the full fake history.
-    let a = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let b = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-
-    let mut sa = a.take_events().await.unwrap();
-    let mut sb = b.take_events().await.unwrap();
-    for stream in [&mut sa, &mut sb] {
-        let mut tss = Vec::new();
-        for _ in 0..2 {
-            let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
-                .await
-                .unwrap()
-                .unwrap();
-            match ev {
-                MarketEvent::Bar(b) => tss.push(b.source_ts.0),
-                other => panic!("expected Bar, got {other:?}"),
-            }
-        }
-        assert_eq!(tss, vec![100, 200]);
-    }
-}
-
-#[tokio::test]
-async fn historical_and_live_sessions_for_same_pair_coexist() {
+async fn a_query_and_a_live_session_of_one_pair_coexist() {
     let (provider, ctrl) = FakeProvider::new("fake");
     ctrl.set_history(vec![bar("AAPL", 100, 10.0)]).await;
     let dm = Datamancer::builder()
@@ -790,31 +694,34 @@ async fn historical_and_live_sessions_for_same_pair_coexist() {
         .build()
         .unwrap();
 
-    // Historical and Live for the same pair share no registry slot — different
-    // EventKind for one (Bar vs Trade) and even same-kind would be allowed
-    // since Historical doesn't participate in the registry.
-    let _hist = dm
+    // A query takes no part in the live registry, so the pair's live session
+    // is still the first of its pair.
+    let query = dm
+        .query(aapl_bars_query(PersistenceOptions::none()))
+        .await
+        .unwrap();
+    let live = dm
         .session(
             inst("AAPL"),
             EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let _live = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
             Scope::live(),
             PersistenceOptions::none(),
         )
         .await
         .unwrap();
-    drop(ctrl);
+    assert!(
+        matches!(live.subscribed(), Some(Subscribed::Created { .. })),
+        "{:?}",
+        live.subscribed()
+    );
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(2), query.collect())
+        .await
+        .expect("the query ends");
+    assert!(
+        matches!(&items[..], [Ok(MarketEvent::Bar(b))] if b.source_ts.0 == 100),
+        "{items:?}"
+    );
+    let _ = live.close().await;
 }
 
 #[tokio::test]
@@ -901,38 +808,6 @@ async fn live_stream_retake_resumes_with_contiguous_seq() {
     // take none).
     assert_eq!(seqs, vec![(100, 0), (200, 1), (300, 2), (400, 3)]);
     let _ = session.close().await;
-}
-
-#[tokio::test]
-async fn historical_session_with_no_consumer_terminates() {
-    // Regression for the run_historical hang: if the consumer never calls
-    // take_events, the controller used to wait on events_tx.closed() forever
-    // because the receiver is still parked in events_holder. After the fix,
-    // close() returns promptly even though the stream was never taken.
-    let (provider, ctrl) = FakeProvider::new("fake");
-    ctrl.set_history(vec![bar("AAPL", 100, 10.0), bar("AAPL", 200, 11.0)])
-        .await;
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    // Don't call take_events. Closing should return promptly.
-    tokio::time::timeout(Duration::from_secs(2), session.close())
-        .await
-        .expect("close should return promptly when stream was never taken")
-        .unwrap();
 }
 
 #[tokio::test]
@@ -1029,7 +904,7 @@ async fn live_session_tees_data_events_to_tap_log() {
         .await
         .unwrap();
     let mut tss = Vec::new();
-    while let Some(ev) = replay.next().await {
+    while let Some(ev) = replay.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             tss.push(t.source_ts.0);
         }
@@ -1071,36 +946,10 @@ async fn tap_log_disabled_captures_nothing() {
         })
         .await
         .unwrap();
-    assert!(replay.next().await.is_none(), "nothing should be captured");
-}
-
-#[tokio::test]
-async fn historical_take_events_stays_single_shot() {
-    let (provider, ctrl) = FakeProvider::new("fake");
-    ctrl.set_history(vec![bar("AAPL", 100, 10.0)]).await;
-    let dm = Datamancer::builder()
-        .provider_arc(provider)
-        .build()
-        .unwrap();
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Bar(BarInterval::OneMinute),
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
-        .await
-        .unwrap();
-    let stream = session.take_events().await.unwrap();
-    drop(stream);
-    match session.take_events().await {
-        Err(datamancer::Error::EventsAlreadyTaken) => {}
-        Err(other) => panic!("expected EventsAlreadyTaken, got {other:?}"),
-        Ok(_) => panic!("expected EventsAlreadyTaken, got Ok"),
-    }
+    assert!(
+        replay.next().await.transpose().unwrap().is_none(),
+        "nothing should be captured"
+    );
 }
 
 #[tokio::test]
@@ -1974,7 +1823,7 @@ async fn seed_is_teed_to_tap_log() {
         .await
         .unwrap();
     let mut tss = Vec::new();
-    while let Some(ev) = replay.next().await {
+    while let Some(ev) = replay.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             tss.push(t.source_ts.0);
         }
@@ -2273,8 +2122,8 @@ async fn a_seed_of_another_pair_is_not_numbered_into_the_pair() {
 }
 
 /// History the provider answers with a trade of another pair is not the
-/// session's data: it is dropped like live data of another pair, so the
-/// session's own trades are numbered from the start of its `seq`.
+/// query's data: it is dropped like live data of another pair, so the
+/// query's own trades are numbered from the start of its `seq`.
 #[tokio::test]
 async fn a_history_trade_of_another_pair_is_not_numbered_into_the_pair() {
     let (provider, ctrl) = FakeProvider::new("fake");
@@ -2284,23 +2133,20 @@ async fn a_history_trade_of_another_pair_is_not_numbered_into_the_pair() {
         .provider_arc(provider)
         .build()
         .unwrap();
-    let session = dm
-        .session(
+    let mut stream = dm
+        .query(QueryRequest::new(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1000),
-            },
-            PersistenceOptions::none(),
-        )
+            Timestamp(0),
+            Timestamp(1000),
+        ))
         .await
         .unwrap();
-    let mut stream = session.take_events().await.expect("take events");
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .expect("an event")
-        .expect("the stream is open");
+        .expect("the stream is open")
+        .expect("the fetch does not fail");
     let MarketEvent::Trade(t) = &first else {
         panic!("expected a trade, got {first:?}");
     };

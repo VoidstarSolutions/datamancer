@@ -597,6 +597,11 @@ impl Provider for AlpacaProvider {
         request: HistoryRequest,
         sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
+        if !self.enabled() {
+            return Err(Error::ProviderDisabled {
+                provider: PROVIDER_ID,
+            });
+        }
         let Some(symbol) = AlpacaSymbol::stock(request.instrument.symbol()) else {
             return Err(Error::ProviderRefused {
                 provider: PROVIDER_ID,
@@ -1757,6 +1762,29 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// Disabled is the answer even for a symbol an enabled provider refuses.
+    #[tokio::test]
+    async fn a_disabled_provider_refuses_an_unshaped_symbols_fetch_as_disabled() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaProvider::new(AlpacaProviderConfig {
+            settings: SettingsSource::Watch(rx),
+            ..Default::default()
+        });
+        let (sink, _events) = tokio::sync::mpsc::channel(8);
+        let request = HistoryRequest {
+            instrument: provider_instrument("BTC/USD"),
+            kind: EventKind::Trade,
+            from: Timestamp(0),
+            to: Timestamp(1),
+            adjustment: datamancer_core::Adjustment::default(),
+        };
+        let err = p
+            .fetch_history(request, sink)
+            .await
+            .expect_err("a disabled provider fetches nothing");
+        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
     }
 
     #[tokio::test]

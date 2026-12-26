@@ -394,6 +394,11 @@ impl Provider for AlpacaCryptoProvider {
         _request: HistoryRequest,
         _sink: mpsc::Sender<ProviderData>,
     ) -> Result<()> {
+        if !self.enabled() {
+            return Err(Error::ProviderDisabled {
+                provider: PROVIDER_ID,
+            });
+        }
         Err(Error::ProviderRefused {
             provider: PROVIDER_ID,
             message: "crypto historical fetch is not wired up in this provider".to_string(),
@@ -968,6 +973,29 @@ mod tests {
             .market_data()
             .expect_err("taken without credentials");
         assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
+    }
+
+    /// Disabled is the answer although no crypto history is wired up.
+    #[tokio::test]
+    async fn a_disabled_provider_refuses_a_fetch_as_disabled() {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+            settings: SettingsSource::Watch(rx),
+            ..Default::default()
+        });
+        let (sink, _events) = tokio::sync::mpsc::channel(8);
+        let request = HistoryRequest {
+            instrument: provider_instrument("BTC/USD"),
+            kind: EventKind::Trade,
+            from: Timestamp(0),
+            to: Timestamp(1),
+            adjustment: datamancer_core::Adjustment::default(),
+        };
+        let err = p
+            .fetch_history(request, sink)
+            .await
+            .expect_err("a disabled provider fetches nothing");
+        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
     }
 
     #[tokio::test]
