@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{ConfigHub, HubState, Locked, task_failed};
+use super::{ConfigHub, HubState, Locked};
 use crate::config::{Config, EchoedConfig, Resolved};
 use crate::error::Result;
 
@@ -58,7 +58,10 @@ pub(crate) struct ConfigView {
     pub(crate) revision: Revision,
 }
 
-/// Why a whole-config save was not made. Nothing was written either way.
+/// Why a whole-config save was not answered as made. Nothing was written,
+/// except that after
+/// [`DaemonError::ConfigWriteLost`](crate::error::DaemonError::ConfigWriteLost)
+/// the file may have been.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NotReplaced {
     /// The save was not made from the config as it now stands: read it
@@ -152,7 +155,7 @@ impl ConfigHub {
             })
         })
         .await
-        .map_err(|e| task_failed(&e))?
+        .map_err(|e| std::io::Error::other(format!("config task failed: {e}")))?
     }
 
     /// Whether `precondition` admits the revision current now: what a save
@@ -191,9 +194,10 @@ impl ConfigHub {
     /// when a secret was echoed and the stored config cannot be read (nothing
     /// is written then, rather than clearing a secret it could not read),
     /// [`DaemonError::ConfigInvalid`](crate::error::DaemonError::ConfigInvalid)
-    /// for a config that fails validation, else an I/O-shaped
-    /// [`DaemonError`](crate::error::DaemonError) (the write's task panicked
-    /// among them).
+    /// for a config that fails validation,
+    /// [`DaemonError::ConfigWriteLost`](crate::error::DaemonError::ConfigWriteLost)
+    /// when the save's task panicked or was cancelled, else an I/O-shaped
+    /// [`DaemonError`](crate::error::DaemonError).
     pub(crate) async fn replace(
         self: &Arc<Self>,
         echoed: EchoedConfig,
@@ -217,7 +221,7 @@ impl ConfigHub {
             })
         })
         .await
-        .map_err(|e| NotReplaced::Failed(task_failed(&e)))?
+        .map_err(crate::error::DaemonError::ConfigWriteLost)?
     }
 }
 

@@ -103,6 +103,19 @@ codes! {
     /// it again:
     ///
     /// - a subscription or a query ended with its session, so open it again;
+    /// - a change to the stored credentials, a provider's config or the mode
+    ///   sets one whole value, over whatever another client has set since, so
+    ///   repeating it is safe, and once it is answered `ok` the change is both
+    ///   stored and running.
+    ///
+    /// Reading such a change back does not settle it, since it can be stored
+    /// and not running:
+    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// answers the stored value, and
+    /// [`Request::GetConfig`](crate::protocol::uds::Request::GetConfig) and the
+    /// `switch` that [`Request::Ping`](crate::protocol::uds::Request::Ping) and
+    /// [`Request::Health`](crate::protocol::uds::Request::Health) report are
+    /// the running one.
     ///
     /// With [`Verdict::Later`] the connection goes on, and the same request
     /// may be sent again. A

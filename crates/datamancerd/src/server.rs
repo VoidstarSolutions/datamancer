@@ -68,7 +68,8 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::control::{
     Code, Push, Refusal, Reply, Request, RequestFrame, RequestId, SubscriptionSpec, Verdict,
-    refuse, reply_from_library_error, subscribe_refused, unsubscribe_refusal,
+    is_outcome_unknown, outcome_unknown, refuse, reply_from_library_error, subscribe_refused,
+    unsubscribe_refusal,
 };
 use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
@@ -3167,8 +3168,10 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// close, or the shutdown drain) and, for the connection that asked for the
 /// shutdown, session or not, the end of the drain (see
 /// [`Connection::shutdown_hold`]), the writer ending (see [`spawn_writer`]), or
-/// a request that got no answer. Such a request is refused `internal`, with its
-/// id if it carried one, and its connection ends rather than go on without it.
+/// a request that got no answer, or whose write ended without a result. Such a
+/// request is refused `internal` (see
+/// [`outcome_unknown`]), with its id if it carried one, and its connection
+/// ends rather than go on without it.
 ///
 /// Once the daemon has let go of the connection, the lines found ready to
 /// read are still taken and answered, up to [`READ_AFTER_END`], so a peer that
@@ -3182,8 +3185,8 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// A session still live is then ended, behind every command already handed to
 /// the actor, which answers that session's commands still in flight. A lookup
 /// still in flight is dropped unanswered; every other request is waited for,
-/// the admin ops already queued among them. The admin ops queued behind one
-/// that gave no answer are not run: each is refused `internal`. Once the writer
+/// the admin ops already queued among them. The admin ops queued behind such
+/// a request are not run: each is refused `internal`. Once the writer
 /// has given up on the peer, the admin op running finishes with nobody to
 /// answer, and the ones queued behind it are not run either.
 ///
@@ -3323,29 +3326,24 @@ async fn answer_or_lost(
 
 /// Queue the reply `answer` gives, echoing `id`, and report on `written` once
 /// it is out. An `answer` that gives none, or panics, has its request refused
-/// `internal`. Yields whether `answer` gave a reply and it was queued.
+/// `internal`. Yields whether the connection goes on: `answer` gave a reply
+/// that knows the request's outcome (see [`is_outcome_unknown`]), and it was
+/// queued.
 async fn queue_answer(
     outbound: &Outbound,
     id: Option<RequestId>,
     written: Option<ReplyWritten>,
     answer: impl std::future::Future<Output = Option<Reply>>,
 ) -> bool {
-    if let Some(reply) = answer_or_lost(id, answer).await {
-        outbound.queue(id, reply, written).await
-    } else {
-        let _ = outbound.queue(id, unanswered(), written).await;
-        false
-    }
+    let reply = answer_or_lost(id, answer).await.unwrap_or_else(unanswered);
+    let known = !is_outcome_unknown(&reply);
+    outbound.queue(id, reply, written).await && known
 }
 
 /// The refusal of a request that got no answer. Its connection is ending, so
 /// it says to connect again.
 fn unanswered() -> Reply {
-    Reply::refused(Refusal::new(
-        Code::Internal,
-        Verdict::Relink,
-        "the request ended without an answer",
-    ))
+    outcome_unknown("the request ended without an answer")
 }
 
 /// Refuse a request that got no answer, echoing its `id` if it carried one,
@@ -3723,8 +3721,9 @@ where
 
 /// Run one connection's admin ops one at a time, in the order handed over,
 /// queueing each reply before the next op starts. Ends when the connection
-/// hands over no more, or once an op gives no answer or its reply cannot be
-/// queued. The ops behind that one are not run, and each is refused
+/// hands over no more, or once an op gives no answer, is refused with its
+/// outcome unknown (a write that ended without a result), or its reply cannot
+/// be queued. The ops behind that one are not run, and each is refused
 /// `internal` while refusals can be queued. Yields whether every op was
 /// answered and its reply queued.
 async fn run_admin(
@@ -5394,9 +5393,17 @@ mod tests {
 
     /// The backends of a daemon that runs `dm` and keeps its files in `dir`.
     fn backends_in(dm: Datamancer, dir: &std::path::Path) -> Backends {
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.join("creds.json")),
-        ));
+        let credentials = datamancer_credentials::FileBackend::new(dir.join("creds.json"));
+        backends_over(dm, dir, credentials)
+    }
+
+    /// [`backends_in`], with its credentials kept in `credentials`.
+    fn backends_over(
+        dm: Datamancer,
+        dir: &std::path::Path,
+        credentials: impl datamancer_credentials::CredentialBackend + 'static,
+    ) -> Backends {
+        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(credentials));
         let (hub, _sources) =
             CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
@@ -7616,6 +7623,162 @@ always_on = true
         let clients = next_reply(&mut conn.replies).await.expect("a reply");
         assert_eq!(clients.clients(), Some(&["a".to_string()][..]));
         actor.abort();
+    }
+
+    /// A credential store whose calls panic while `cut_off` is set, a write
+    /// after it was made.
+    #[derive(Default)]
+    struct CutOffStore {
+        cut_off: Arc<std::sync::atomic::AtomicBool>,
+        kept: std::sync::Mutex<Option<datamancer_provider::ProviderCredentials>>,
+    }
+
+    impl CutOffStore {
+        fn check(&self) {
+            assert!(!self.cut_off.load(Ordering::SeqCst), "the call is cut off");
+        }
+    }
+
+    impl datamancer_credentials::CredentialBackend for CutOffStore {
+        fn name(&self) -> &'static str {
+            "cut-off"
+        }
+
+        fn get(
+            &self,
+            _: &str,
+        ) -> std::result::Result<
+            Option<datamancer_provider::ProviderCredentials>,
+            datamancer_credentials::CredentialError,
+        > {
+            self.check();
+            Ok(self.kept.lock().expect("lock").clone())
+        }
+
+        fn set(
+            &self,
+            _: &str,
+            creds: &datamancer_provider::ProviderCredentials,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            *self.kept.lock().expect("lock") = Some(creds.clone());
+            self.check();
+            Ok(())
+        }
+
+        fn clear(
+            &self,
+            _: &str,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            *self.kept.lock().expect("lock") = None;
+            self.check();
+            Ok(())
+        }
+    }
+
+    /// The backends of a daemon that keeps its files in `dir` and its
+    /// credentials in a [`CutOffStore`], and that store's switch, not yet set.
+    fn cut_off_backends(dir: &std::path::Path) -> (Backends, Arc<std::sync::atomic::AtomicBool>) {
+        let store = CutOffStore::default();
+        let cut_off = Arc::clone(&store.cut_off);
+        (backends_over(unlisted(false), dir, store), cut_off)
+    }
+
+    /// A `get-credentials` whose read ends without a result is refused
+    /// `internal` with the verdict `later`, and its connection goes on, with a
+    /// session or without: asked again, it is answered.
+    #[tokio::test]
+    async fn a_get_credentials_with_no_result_is_refused_later_and_the_connection_goes_on() {
+        for session in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (backends, cut_off) = cut_off_backends(dir.path());
+            let streams = tokio::io::duplex(8192);
+            let mut conn = spawn_connection_with(streams, dir, backends, Peer::owner());
+            let mut _entry_holds = None;
+            if session {
+                _entry_holds = Some(conn.say_hello().await);
+            }
+
+            cut_off.store(true, Ordering::SeqCst);
+            conn.send(r#"{"op":"get-credentials","provider":"alpaca","id":1}"#)
+                .await;
+            let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+            assert_read_cut_off(&refusal, 1);
+
+            cut_off.store(false, Ordering::SeqCst);
+            conn.send(r#"{"op":"get-credentials","provider":"alpaca","id":2}"#)
+                .await;
+            let read = next_reply(&mut conn.replies).await.expect("a reply");
+            assert!(read.is_ok(), "{read:?}");
+        }
+    }
+
+    /// After a `set-credentials` whose write ended without a result, the key
+    /// read back is the stored one, which the provider may not have been
+    /// given. The same request sent again gives it to the provider.
+    #[tokio::test]
+    async fn a_set_with_no_result_is_settled_by_sending_it_again_not_by_reading_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, cut_off) = cut_off_backends(dir.path());
+        let hub = Arc::clone(&backends.hub);
+        let in_use = || {
+            hub.held(&datamancer::providers::alpaca::PROVIDER_ID)
+                .map(|key| key.key_id)
+        };
+        let streams = tokio::io::duplex(8192);
+        let mut conn = spawn_connection_with(streams, dir, backends.clone(), Peer::owner());
+
+        cut_off.store(true, Ordering::SeqCst);
+        conn.send(&set_key(1)).await;
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_unanswered(&refusal, Some(1));
+        assert!(next_reply(&mut conn.replies).await.is_none());
+
+        cut_off.store(false, Ordering::SeqCst);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let streams = tokio::io::duplex(8192);
+        let mut conn = spawn_connection_with(streams, dir, backends, Peer::owner());
+        conn.send(r#"{"op":"get-credentials","provider":"alpaca","id":1}"#)
+            .await;
+        let read = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(read.credentials(), Some(&key_pair(1)), "what is stored");
+        assert_eq!(in_use(), None, "what the provider was given");
+
+        conn.send(&set_key(1)).await;
+        let set = next_reply(&mut conn.replies).await.expect("a reply");
+        assert!(set.is_ok(), "{set:?}");
+        assert_eq!(in_use().as_deref(), Some("K1"), "sent again");
+    }
+
+    /// A credential write that ends without a result may have been made, so
+    /// it is refused as a request whose answer was lost is, and ends its
+    /// connection as that does, with a session or without.
+    #[tokio::test]
+    async fn a_credential_write_with_no_result_is_refused_and_ends_the_connection() {
+        for request in [
+            r#""op":"set-credentials","provider":"alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}"#,
+            r#""op":"clear-credentials","provider":"alpaca""#,
+        ] {
+            for session in [true, false] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (backends, cut_off) = cut_off_backends(dir.path());
+                let streams = tokio::io::duplex(8192);
+                let mut conn = spawn_connection_with(streams, dir, backends, Peer::owner());
+                let mut entry_holds = None;
+                if session {
+                    entry_holds = Some(conn.say_hello().await);
+                }
+                cut_off.store(true, Ordering::SeqCst);
+                conn.send(&format!("{{{request},\"id\":1}}")).await;
+                let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+                assert_unanswered(&refusal, Some(1));
+                drop(entry_holds);
+                let more = next_reply(&mut conn.replies).await;
+                assert!(more.is_none(), "{request}: {more:?}");
+                conn.task.await.expect("serve_connection task joins");
+                let hung_up = session.then_some(SessionId(7));
+                assert_one_hangup(&mut conn.cmd_rx, hung_up).await;
+            }
+        }
     }
 
     /// An admin op read once the worker has stopped is refused `internal` and

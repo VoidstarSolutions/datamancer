@@ -324,8 +324,8 @@ impl AppHandle {
 
     /// Set the live/paper mode the whole daemon runs in. `Ok` means the
     /// daemon persisted the mode sent and now runs in it; the daemon persists
-    /// the choice before it applies it, so a refusal leaves the mode as it
-    /// was. [`health`](Self::health) reports the switch as it stands.
+    /// the choice before it applies it. [`health`](Self::health) reports the
+    /// switch as it stands.
     ///
     /// # Arguments
     ///
@@ -335,8 +335,12 @@ impl AppHandle {
     ///
     /// [`ClientError::Refused`] for a refusal, among them
     /// [`Code::PermissionDenied`], [`Code::Config`] (here it means only that
-    /// the daemon could not write the mode file) or [`Code::Internal`] (the
-    /// daemon's write task failed); or a transport failure.
+    /// the daemon could not write the mode file) or [`Code::Internal`]; or a
+    /// transport failure. After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the choice may be
+    /// persisted and not running: connect again and set it again.
+    /// [`health`](Self::health) shows only the mode running. Every other
+    /// refusal leaves the mode as it was.
     pub async fn set_mode(
         &mut self,
         mode: datamancer_provider::Mode,
@@ -441,6 +445,11 @@ impl AppHandle {
     /// [`Code::BadRequest`], [`Code::KeyUnsendable`] (a key no check would
     /// send), [`Code::CredentialBackendUnavailable`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
     pub async fn set_credentials(
         &mut self,
         provider: &ProviderId,
@@ -485,6 +494,11 @@ impl AppHandle {
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
     /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`]; or
     /// a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
     pub async fn clear_credentials(
         &mut self,
         provider: &ProviderId,
@@ -516,6 +530,11 @@ impl AppHandle {
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
     /// [`Code::UnknownConfigField`], [`Code::BadRequest`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_config`](Self::get_config) shows only what is running.
     pub async fn configure_provider(
         &mut self,
         provider: &ProviderId,
@@ -537,6 +556,11 @@ impl AppHandle {
     ///
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_config`](Self::get_config) shows only what is running.
     pub async fn remove_provider(
         &mut self,
         provider: &ProviderId,
