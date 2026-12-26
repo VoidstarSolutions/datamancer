@@ -43,7 +43,8 @@ pub enum ClientError<E: std::error::Error> {
     /// - its fetch failed, or its provider was disabled when an uncached
     ///   stretch came due;
     /// - its cache could not be read, or its own task was interrupted;
-    /// - it was cancelled, or the daemon shut down;
+    /// - it was cancelled, the client that opened it was closed or dropped, or
+    ///   the daemon shut down;
     /// - its events could not be published, as when a reader stopped taking
     ///   them.
     ///

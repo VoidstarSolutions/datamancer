@@ -18,6 +18,8 @@ mod client;
 #[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
 pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
+#[cfg(any(feature = "app", feature = "iceoryx2"))]
+mod version;
 
 #[cfg(feature = "app")]
 pub mod app;

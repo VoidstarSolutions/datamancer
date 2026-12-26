@@ -86,12 +86,10 @@ codes! {
     Provider => "provider",
     /// The named provider is registered but disabled.
     ProviderDisabled => "provider_disabled",
-    /// The named client is not connected/registered.
-    UnknownClient => "unknown_client",
-    /// A client tried to `open-client` a name already in use.
+    /// A `hello` named a client that a live session already has.
     DuplicateClient => "duplicate_client",
-    /// A daemon-wide cap would be exceeded: `max_clients` by this `open-client`
-    /// (open clients plus closed ones still holding their slots), or the query
+    /// A daemon-wide cap would be exceeded: `max_clients` by this `hello`
+    /// (live sessions plus ended ones still holding their slots), or the query
     /// cap by this `open-query`.
     ServiceCapExceeded => "service_cap_exceeded",
     /// The request was malformed or named an unsupported op.
@@ -99,6 +97,19 @@ codes! {
     /// The daemon is shutting down and is no longer accepting requests.
     ShuttingDown => "shutting_down",
     /// An unexpected internal error.
+    ///
+    /// With [`Verdict::Relink`] the daemon lost the request's answer, and the
+    /// request may or may not have been carried out. Connect again, and send
+    /// it again:
+    ///
+    /// - a subscription or a query ended with its session, so open it again;
+    ///
+    /// With [`Verdict::Later`] the connection goes on, and the same request
+    /// may be sent again. A
+    /// [`Request::Snapshot`](crate::protocol::uds::Request::Snapshot) or
+    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// whose read ended without a result is refused so, since it changed
+    /// nothing.
     Internal => "internal",
     /// The credential-store backend failed or is unavailable.
     CredentialBackendUnavailable => "credential_backend_unavailable",
@@ -110,7 +121,7 @@ codes! {
     /// The connected process is not at Medium integrity, so the control channel
     /// refuses it (Windows only).
     IntegrityRejected => "integrity_rejected",
-    /// The requested op is not available on Windows. Returned for `open-client`
+    /// The requested op is not available on Windows. Returned for `hello`
     /// (the iceoryx2 same-host data flow): on Windows the control plane is the
     /// admin surface only and data rides the WS-loopback transport.
     UnsupportedOnWindows => "unsupported_on_windows",
@@ -164,7 +175,9 @@ codes! {
 pub enum Verdict {
     /// The state asked for already holds. A caller may treat it as success.
     AlreadySo,
-    /// This session is finished; connect again.
+    /// This session is finished; connect again. With [`Code::Internal`] the
+    /// request may have been carried out all the same: that code says what
+    /// to do then.
     Relink,
     /// The same request may succeed later, unchanged.
     Later,
@@ -276,7 +289,6 @@ mod tests {
                 "config",
                 "provider",
                 "provider_disabled",
-                "unknown_client",
                 "duplicate_client",
                 "service_cap_exceeded",
                 "bad_request",

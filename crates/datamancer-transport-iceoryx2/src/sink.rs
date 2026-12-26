@@ -105,7 +105,7 @@ struct State {
 /// close (after [`flush`](EventSink::flush)).
 pub struct Iceoryx2DataSink {
     /// The data service's name, exactly as created; what the daemon
-    /// advertises in its `open-client` / `open-query` reply.
+    /// advertises in its `hello` / `open-query` reply.
     name: DataServiceName,
     data_service: PortFactory<ipc_threadsafe::Service, DataPayload, ()>,
     ann_service: PortFactory<ipc_threadsafe::Service, SymbolAnnouncement, ()>,

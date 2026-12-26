@@ -26,16 +26,18 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   in-band as `ControlKind::Gap` (a numbered `seq` hole). On both
 ///   transports, a consumer that takes nothing for
 ///   [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) is disconnected: the
-///   stream ends, on iceoryx2 with the control connection still open. On
+///   stream ends, and the daemon closes the control connection. On
 ///   WebSocket, on an event frame of a
 ///   known `type` that the client cannot decode, or a text that is not JSON,
 ///   the client closes the connection: the stream ends, pending and later
 ///   control calls fail, and the daemon drops the client's subscriptions.
 ///   A frame of a `type` the client does not know (one
 ///   a newer server added) is skipped, and if it was data its `seq` slot
-///   reads as a hole, as the WS wire's `WS_SUBPROTOCOL` documents. A stream that ends after
-///   a `SessionClosing` control closed gracefully; one that ends without it
-///   lost its connection or was given up on. Reconnect policy is the consumer's choice.
+///   reads as a hole, as the WS wire's `WS_SUBPROTOCOL` documents. A stream
+///   that ends after a `SessionClosing` control closed gracefully; one that
+///   ends without it lost its connection, was given up on, failed inside the
+///   daemon, or was stopped by its own client, as [`close`](Client::close)
+///   says. Reconnect policy is the consumer's choice.
 /// - A provider's errors are no control and never ride the stream; read
 ///   them, with connectivity, from [`Client::snapshot`] (the provider's
 ///   `notices` and `last_error`).
@@ -132,9 +134,18 @@ pub trait Client: Sized + Send {
         instruments: &[Instrument],
     ) -> impl Future<Output = Result<Vec<InstrumentEntry>, ClientError<Self::Error>>> + Send;
 
-    /// Graceful close: the daemon emits a terminal `SessionClosing` on the
-    /// event stream and tears the client down. This returns when the teardown
-    /// starts, not when it ends.
+    /// Graceful close: the daemon ends the session, whose stream it ends with
+    /// a terminal `SessionClosing`. This returns when the teardown starts, not
+    /// when it ends.
+    ///
+    /// Whether this client's own event stream yields the rest of the session
+    /// and that `SessionClosing` depends on the transport:
+    ///
+    /// - the WebSocket client reads on until the daemon closes the connection,
+    ///   so its stream yields them, unless the connection is lost first;
+    /// - the iceoryx2 client stops receiving before it asks for the close, and
+    ///   does the same when it is dropped: its stream yields what it had
+    ///   already received and ends, usually without `SessionClosing`.
     fn close(self) -> impl Future<Output = Result<(), ClientError<Self::Error>>> + Send;
 
     /// A bounded historical event stream. Yields the query's events in source
@@ -160,6 +171,9 @@ pub trait Client: Sized + Send {
     /// **Dropping the returned stream cancels the query**, so an abandoned
     /// backtest does not keep consuming provider rate limit. Call
     /// [`Client::cancel_query`] to abort one whose stream is still held.
+    ///
+    /// **Closing or dropping the client ends its running queries**: a stream
+    /// still held then yields [`ClientError::QueryDropped`].
     ///
     /// # Errors
     ///

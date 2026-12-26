@@ -9,7 +9,7 @@
 //! `Reply`).
 
 pub use datamancer_client::codes::{Code, Refusal, Verdict};
-pub use datamancer_client::protocol::uds::{Reply, Request};
+pub use datamancer_client::protocol::uds::{Push, Reply, Request, RequestFrame, RequestId};
 pub use datamancer_client::spec::SubscriptionSpec;
 
 /// Map a library [`datamancer::Error`] to a stable JSON error code.
@@ -385,7 +385,6 @@ mod tests {
             Code::IntegrityRejected,
             Code::UnsupportedOnWindows,
             Code::UnsupportedTransport,
-            Code::UnknownClient,
             Code::Unknown,
         ];
         let table = [

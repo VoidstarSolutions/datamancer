@@ -1,7 +1,7 @@
-//! The daemon supervisor: process lifecycle, the per-client registry, the
+//! The daemon supervisor: process lifecycle, the session registry, the
 //! control listener, the diagnostics ticker, and graceful shutdown.
 //!
-//! A single async **actor task** (`run`) owns the client registry and (on
+//! A single async **actor task** (`run`) owns the session registry and (on
 //! unix/macOS) the iceoryx2 `Node`; the control listener and per-connection
 //! readers send it [`ServerCommand`]s over an `mpsc`, so no lock is ever held
 //! across an `.await`. One iceoryx2 node per process; per-client sinks own
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,9 +33,6 @@ use datamancer::{
     ClientSession, Datamancer, HealthView, Instrument, ProviderId, Session, TapLog,
     traits::EventSink,
 };
-// Named only by the unix `open-client` arm.
-#[cfg(not(windows))]
-use datamancer::LiveScope;
 // `Timestamp` only appears in `validate_query_open`'s signature and its
 // tests, both unix/macOS only — importing it unconditionally would be
 // `unused_imports` on Windows.
@@ -50,11 +47,7 @@ use crate::control::refusal_from_library_error;
 use datamancer::providers::runtime::wall_clock_ts;
 #[cfg(not(windows))]
 use datamancer::{Control, ControlKind, MarketEvent, QueryRequest};
-// `QuerySpec` names both `open_query` arms (unix and the Windows stub both take
-// one), so it's imported unconditionally. `QueryId` is a plain `u64` alias
-// (not itself cfg-gated) and now also names the platform-agnostic EOF
-// teardown state (`opened_queries` in `serve_connection`,
-// `ServerCommand::Hangup`), so it too is imported unconditionally.
+// The specs and the query id are what [`SessionOp`] carries, on every platform.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
 // pump (`spawn_pump`), which is unix-only (WS has its own pump in `ws/conn.rs`).
@@ -74,8 +67,8 @@ use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::control::{
-    Code, Refusal, Reply, Request, SubscriptionSpec, Verdict, refuse, reply_from_library_error,
-    subscribe_refused, unsubscribe_refusal,
+    Code, Push, Refusal, Reply, Request, RequestFrame, RequestId, SubscriptionSpec, Verdict,
+    refuse, reply_from_library_error, subscribe_refused, unsubscribe_refusal,
 };
 use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
@@ -166,92 +159,69 @@ impl Stamp {
     }
 }
 
-/// One connected client: its multiplexing session, its per-client data-plane
-/// sink, the pump task feeding the sink, and its service name. Dropping the
-/// entry aborts the pump.
-struct ClientEntry {
+/// Keeps a control connection open until it is dropped. The connection waits
+/// on the other half, a [`HoldEnd`].
+struct Hold {
+    /// Never sent on, so only the drop ends the wait.
+    _open: oneshot::Sender<()>,
+}
+
+impl Hold {
+    fn pair() -> (Self, HoldEnd) {
+        let (open, end) = oneshot::channel();
+        (Self { _open: open }, HoldEnd(end))
+    }
+}
+
+/// The connection's side of a [`Hold`].
+struct HoldEnd(oneshot::Receiver<()>);
+
+impl HoldEnd {
+    /// Resolves once the [`Hold`] is dropped, however often that is asked.
+    async fn reached(&mut self) {
+        if !self.0.is_terminated() {
+            let _ = (&mut self.0).await;
+        }
+    }
+}
+
+/// One control connection's session: its client's name and multiplexing
+/// session, its data-plane sink, the pump task feeding the sink, and its
+/// service name. Dropping the entry aborts the pump.
+struct SessionEntry {
     name: String,
     session: Option<ClientSession>,
     sink: Arc<dyn EventSink>,
     pump: JoinHandle<()>,
     service: String,
-    /// Set once the client is torn down; each [`InFlight`] command watches
+    /// Set once the session is torn down; each [`InFlight`] command watches
     /// it, and so does a pump still waiting for its consumer.
     closing: watch::Sender<bool>,
     /// The commands still waiting for their answer: each [`InFlight`]
     /// command holds one count.
     commands: CommandCount,
-    /// Whether `open-client` has answered `ok`. Until then the client takes
-    /// no other command.
-    opened: Arc<AtomicBool>,
-    /// Whether the shutdown drain took this client back from a teardown,
+    /// Whether the shutdown drain took this session back from a teardown,
     /// which may have been waiting for a consumer that stopped reading.
     reclaimed: bool,
-    /// How the connection that opened this client learns that it is gone.
-    /// Dropped unsent, the daemon ended the client itself and the
-    /// connection closes: the shutdown drain takes it and drops it after
-    /// the entry. Sent, the connection stays as it is: a `close-client` or the
-    /// connection's own EOF ended the client. A failed pump's teardown, which
-    /// the daemon ends itself but tells the consumer on the data plane only
-    /// (`Polled::Closed { .. }`), keeps it unsent in [`Server::finished`], so
-    /// the connection and its queries stay and the client's later requests
-    /// hear `session_closed`.
-    ended: Option<oneshot::Sender<()>>,
+    /// Where the session is told what it did not ask for.
+    pushes: PushQueue,
+    /// Keeps the session's connection open. Whoever ends the session takes it
+    /// and drops it after the entry, so the connection closes only once the
+    /// sink is flushed and dropped.
+    connection: Option<Hold>,
 }
 
-impl ClientEntry {
-    /// How many commands of this client are still waiting for their answer.
+impl SessionEntry {
+    /// How many commands of this session are still waiting for their answer.
     fn commands_in_flight(&self) -> usize {
         self.commands.get()
     }
 
-    /// The session, for a command other than the client's own open: the
-    /// refusal if the client is still opening or already closing.
+    /// The client session, or the refusal if it is closing.
     fn open_session(&self) -> Refused<&ClientSession> {
-        if !self.opened.load(Ordering::Acquire) {
-            // The open ends by itself, and the same command is then taken
-            // or answered for good.
-            return Err(Box::new(Reply::refused(Refusal::new(
-                Code::UnknownClient,
-                Verdict::Later,
-                format!("client {:?} is still opening", self.name),
-            ))));
-        }
         self.session
             .as_ref()
             .ok_or_else(|| Box::new(session_closing()))
-    }
-
-    /// Queue an `open-client`'s initial `subscriptions` on its new `session`,
-    /// in order. A refusal drops the answers of the ones already queued, which
-    /// undoes them: the session skips those it has not started and cancels the
-    /// opens of the rest. A new session's empty queue holds
-    /// [`MAX_INITIAL_SUBSCRIPTIONS`], so it is not expected to be full here;
-    /// if it is, the list is refused as one over that limit is.
-    #[cfg(not(windows))]
-    fn queue_initial(
-        &self,
-        session: &ClientSession,
-        subscriptions: &[SubscriptionSpec],
-    ) -> Refused<Vec<InFlight<datamancer::Subscribed>>> {
-        subscriptions
-            .iter()
-            .map(|spec| self.queue_subscribe(session, spec))
-            .collect::<Refused<Vec<_>>>()
-            .map_err(|refusal| {
-                if refusal.code() == Some(Code::SessionBusy) {
-                    Box::new(refuse(
-                        Code::BadRequest,
-                        format!(
-                            "open-client has {} initial subscriptions, more than a session \
-                             queues; open with fewer and subscribe the rest",
-                            subscriptions.len()
-                        ),
-                    ))
-                } else {
-                    refusal
-                }
-            })
     }
 
     /// Queue a subscribe to `spec` on `session`, in the order this is called.
@@ -345,14 +315,14 @@ impl<T> InFlight<T> {
     }
 }
 
-impl Drop for ClientEntry {
+impl Drop for SessionEntry {
     fn drop(&mut self) {
         self.pump.abort();
     }
 }
 
 #[async_trait]
-impl DrainClient for ClientEntry {
+impl DrainClient for SessionEntry {
     fn name(&self) -> &str {
         &self.name
     }
@@ -401,31 +371,47 @@ impl DrainClient for ClientEntry {
     }
 
     fn take_connection(&mut self) -> Option<ConnectionHold> {
-        let ended = self.ended.take()?;
-        Some(Box::new(ended))
+        let connection = self.connection.take()?;
+        Some(Box::new(connection))
     }
 }
 
-/// A torn-down client whose flush and close run on a task of their own. It
+/// A torn-down session whose flush and close run on a task of their own. It
 /// counts toward `max_clients` until that task ends.
 struct ClosingClient {
     task: JoinHandle<()>,
     /// The entry, until the task has finished with it and dropped it.
-    entry: Arc<tokio::sync::Mutex<Option<ClientEntry>>>,
+    entry: Arc<tokio::sync::Mutex<Option<SessionEntry>>>,
 }
 
 impl ClosingClient {
-    /// Flush and close `entry` on a task of its own, then drop it.
-    fn start(entry: ClientEntry) -> Self {
+    /// Flush and close `entry` on a task of its own, then drop it, which lets
+    /// its connection go. A flush or close that panics is given up on, and the
+    /// entry dropped all the same, once its pump has let go of the sink.
+    fn start(entry: SessionEntry) -> Self {
+        use futures::FutureExt as _;
+
         let entry = Arc::new(tokio::sync::Mutex::new(Some(entry)));
         let held = Arc::clone(&entry);
         let task = tokio::spawn(async move {
             let mut held = held.lock().await;
             if let Some(entry) = held.as_mut() {
-                entry.flush_sink().await;
-                entry.close().await;
+                let teardown = async {
+                    entry.flush_sink().await;
+                    entry.close().await;
+                };
+                // After a panic the entry is only stopped and dropped.
+                let ended = std::panic::AssertUnwindSafe(teardown).catch_unwind().await;
+                if ended.is_err() {
+                    tracing::warn!(client = %entry.name, "a session's teardown panicked; dropping it");
+                    entry.abort().await;
+                }
             }
-            *held = None;
+            if let Some(mut entry) = held.take() {
+                let connection = entry.take_connection();
+                drop(entry);
+                drop(connection);
+            }
         });
         Self { task, entry }
     }
@@ -433,7 +419,7 @@ impl ClosingClient {
     /// Stop the teardown where it is and take the entry back, so the
     /// shutdown drain flushes its sink and drops its service in the drain's
     /// own order. `None` if the teardown had already finished.
-    async fn reclaim(self) -> Option<ClientEntry> {
+    async fn reclaim(self) -> Option<SessionEntry> {
         self.task.abort();
         let _ = self.task.await;
         let mut entry = self.entry.lock().await.take()?;
@@ -448,6 +434,8 @@ impl ClosingClient {
 /// and the sink goes, releasing the service.
 #[cfg(not(windows))]
 struct QueryEntry {
+    /// The session it was opened on, which it ends with.
+    session: SessionId,
     #[allow(dead_code)] // held to keep the service alive for the pump's lifetime
     sink: Arc<dyn EventSink>,
     pump: JoinHandle<()>,
@@ -486,34 +474,43 @@ enum QueryOutcome {
     Stalled,
 }
 
-/// One opening of a client: its name and the data service it was opened
-/// with. A name can be opened again once its teardown has started, so the
-/// pair, not the name, says which client is meant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ClientKey {
-    name: String,
-    service: String,
-}
+/// Names one session for as long as the daemon runs. Minted by the actor
+/// when the session is created and never reused, so it names one opening of
+/// a client name and no later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(windows, allow(dead_code, reason = "no session is opened on Windows"))]
+struct SessionId(u64);
 
 /// What a client's pump needs to have its client torn down.
 #[cfg(not(windows))]
 struct TearDown {
-    key: ClientKey,
+    session: SessionId,
     cmd_tx: mpsc::Sender<ServerCommand>,
 }
 
 #[cfg(not(windows))]
 impl TearDown {
-    fn new(client: &str, service: &str, cmd_tx: &mpsc::Sender<ServerCommand>) -> Self {
+    fn new(session: SessionId, cmd_tx: &mpsc::Sender<ServerCommand>) -> Self {
         Self {
-            key: ClientKey {
-                name: client.to_string(),
-                service: service.to_string(),
-            },
+            session,
             cmd_tx: cmd_tx.clone(),
         }
     }
+
+    /// Ask the actor to tear the client down, unless it is `closing` already.
+    async fn ask_unless(&self, closing: &watch::Receiver<bool>) {
+        if !*closing.borrow() {
+            // The actor gone, there is no client left to tear down.
+            let _ = self
+                .cmd_tx
+                .send(ServerCommand::EndSession(self.session))
+                .await;
+        }
+    }
 }
+
+/// A session just created, and the reply that welcomes its connection.
+type Opened = (SessionId, Reply);
 
 /// A command handed to the server actor by a control connection.
 enum ServerCommand {
@@ -521,47 +518,40 @@ enum ServerCommand {
     Request {
         request: ActorRequest,
         reply: oneshot::Sender<Reply>,
-        /// With an `open-client`: what the entry of the client it opens
-        /// holds as [`ClientEntry::ended`]. Dropped at once if none is opened.
-        ended: Option<oneshot::Sender<()>>,
     },
-    /// A same-uid shutdown asked on a control connection, with what `run`
-    /// waits on to learn its reply is out (see
-    /// [`ExitDeadlines::after_shutdown_reply`]).
+    /// Create a session for the connection that said `hello`.
+    Hello {
+        client: String,
+        /// Kept by the session's entry; see [`SessionEntry::connection`].
+        hold: Hold,
+        /// Kept by the session's entry.
+        pushes: PushQueue,
+        reply: oneshot::Sender<Refused<Opened>>,
+    },
+    /// A same-uid shutdown asked on a control connection.
     Shutdown {
         reply: oneshot::Sender<Reply>,
+        /// What `run` waits on to learn the reply is out (see
+        /// [`ExitDeadlines::after_shutdown_reply`]).
         written: AwaitReplyWritten,
+        /// Keeps the asking connection open: `run` drops it after the drain
+        /// (see [`Connection::shutdown_hold`]).
+        asker: Hold,
     },
-    /// Tear down the client this key names, if that opening of it is still
-    /// the one open: one of its initial subscriptions was refused.
-    #[cfg(not(windows))]
-    Disconnect(ClientKey),
-    /// The pump of the client this key names failed to publish: tear the
-    /// client down, if that opening of it is still the one open, and
-    /// remember it as finished (see [`Server::finished`]).
-    #[cfg(not(windows))]
-    PumpFailed(ClientKey),
     /// A query's pump ended on its own; reap the entry.
     #[cfg(not(windows))]
     QueryFinished {
         query: QueryId,
         outcome: QueryOutcome,
     },
-    /// A control connection ended, sent once for every connection whatever
-    /// it did: tear down the client it still had open (if that opening of
-    /// it is still the one open), cancel every query it opened, and forget
-    /// the finished clients no connection waits on any more. Unconditional
-    /// (not `#[cfg(not(windows))]`) because `serve_connection` — the shared,
-    /// platform-agnostic connection loop — is what sends it; on Windows
-    /// `open-query` always fails, so `queries` is always empty there in
-    /// practice, but the variant itself must compile on both platforms.
-    Hangup {
-        client: Option<ClientKey>,
-        queries: Vec<QueryId>,
-    },
+    /// Tear this session down, if it is still open, and cancel its queries:
+    /// its pump failed to publish, its event stream ended without a close, or
+    /// its connection ended, which sends this behind every command it handed
+    /// over.
+    EndSession(SessionId),
 }
 
-use reply_written::{AwaitReplyWritten, ReplyWrite};
+use reply_written::{AwaitReplyWritten, ReplyWrite, ReplyWritten};
 
 /// A control request sorted, once, by what its connection does with it:
 /// answers it itself, gates it on whether the peer is the daemon's owner (see
@@ -582,13 +572,29 @@ enum Route {
     GetConfig,
     /// Its op leaves the [`Gated`] only through [`Gated::authorize`].
     Owner(Gated),
-    /// Answered by the actor (see [`ActorRequest`]).
+    /// Makes the connection a session.
+    Hello {
+        client: String,
+    },
+    /// Answered by the actor, on the connection's session.
+    Session(SessionOp),
+    /// Answered by the actor, with or without a session (see
+    /// [`ActorRequest`]).
     Actor(ActorRequest),
 }
 
 /// An op only the daemon's owner may ask for (see [`Route::Owner`]).
 #[derive(Debug)]
 enum OwnerOp {
+    Settings(SettingsOp),
+    /// Put to the actor as [`ServerCommand::Shutdown`] once authorized: the
+    /// actor answers it, since ending the run loop is its decision.
+    Shutdown,
+}
+
+/// An op that reads or changes the daemon's credentials, config or switch.
+#[derive(Debug)]
+enum SettingsOp {
     Credential(CredentialOp),
     Config(ConfigOp),
     /// Put to the config hub, which keeps the switch but moves no revision.
@@ -603,15 +609,12 @@ enum OwnerOp {
     },
     /// Names key ids.
     ProviderStatus,
-    /// Put to the actor as [`ServerCommand::Shutdown`] once authorized: the
-    /// actor answers it, since ending the run loop is its decision.
-    Shutdown,
 }
 
 /// The owner gate, in a module of its own so that nothing else can take an
 /// [`OwnerOp`] out of a [`Gated`].
 mod owner_gate {
-    use super::{Code, OwnerOp, Peer, Refused, Route, refuse};
+    use super::{Code, OwnerOp, Peer, Refused, Route, SettingsOp, refuse};
 
     /// An owner-only op not yet checked against its connection's [`Peer`].
     #[derive(Debug)]
@@ -623,6 +626,12 @@ mod owner_gate {
         }
     }
 
+    impl From<SettingsOp> for Route {
+        fn from(op: SettingsOp) -> Self {
+            Self::from(OwnerOp::Settings(op))
+        }
+    }
+
     impl Gated {
         /// The op, if the peer is the daemon's owner; otherwise the
         /// `permission_denied` reply that refuses it.
@@ -631,13 +640,15 @@ mod owner_gate {
                 return Ok(self.0);
             }
             let message = match self.0 {
-                OwnerOp::Credential(_) => "credential ops require the daemon owner's uid",
-                OwnerOp::Config(_) => "config mutation ops require the daemon owner's uid",
-                OwnerOp::SetMode { .. } => "set-mode requires the daemon owner's uid",
-                OwnerOp::CheckCredentials { .. } => {
-                    "check-credentials requires the daemon owner's uid"
-                }
-                OwnerOp::ProviderStatus => "provider-status requires the daemon owner's uid",
+                OwnerOp::Settings(op) => match op {
+                    SettingsOp::Credential(_) => "credential ops require the daemon owner's uid",
+                    SettingsOp::Config(_) => "config mutation ops require the daemon owner's uid",
+                    SettingsOp::SetMode { .. } => "set-mode requires the daemon owner's uid",
+                    SettingsOp::CheckCredentials { .. } => {
+                        "check-credentials requires the daemon owner's uid"
+                    }
+                    SettingsOp::ProviderStatus => "provider-status requires the daemon owner's uid",
+                },
                 OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
             };
             Err(Box::new(refuse(Code::PermissionDenied, message)))
@@ -650,26 +661,10 @@ use owner_gate::Gated;
 /// A request the actor answers (see [`Route`]).
 #[derive(Debug)]
 enum ActorRequest {
-    OpenClient {
-        client: String,
-        subscriptions: Vec<SubscriptionSpec>,
-    },
-    Subscribe {
-        client: String,
-        spec: SubscriptionSpec,
-    },
-    Unsubscribe {
-        client: String,
-        spec: UnsubscribeSpec,
-    },
-    CloseClient {
-        client: String,
-    },
-    OpenQuery {
-        spec: QuerySpec,
-    },
-    CancelQuery {
-        query: QueryId,
+    /// An op on the session of the connection that sent it.
+    Session {
+        session: SessionId,
+        op: SessionOp,
     },
     ListQueries,
     ListClients,
@@ -678,7 +673,30 @@ enum ActorRequest {
     Health,
 }
 
-/// A credential broker op (see [`OwnerOp::Credential`]).
+/// An op that acts on its connection's session.
+#[derive(Debug)]
+enum SessionOp {
+    Subscribe { spec: SubscriptionSpec },
+    Unsubscribe { spec: UnsubscribeSpec },
+    OpenQuery { spec: QuerySpec },
+    CancelQuery { query: QueryId },
+    Close,
+}
+
+impl SessionOp {
+    /// The op's name on the wire, for a refusal that names it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Subscribe { .. } => "subscribe",
+            Self::Unsubscribe { .. } => "unsubscribe",
+            Self::OpenQuery { .. } => "open-query",
+            Self::CancelQuery { .. } => "cancel-query",
+            Self::Close => "close",
+        }
+    }
+}
+
+/// A credential broker op (see [`SettingsOp::Credential`]).
 #[derive(Debug)]
 enum CredentialOp {
     Set {
@@ -693,7 +711,7 @@ enum CredentialOp {
     },
 }
 
-/// A config-hub mutation (see [`OwnerOp::Config`]).
+/// A config-hub mutation (see [`SettingsOp::Config`]).
 #[derive(Debug)]
 enum ConfigOp {
     Configure {
@@ -708,61 +726,54 @@ enum ConfigOp {
 impl From<Request> for Route {
     fn from(request: Request) -> Self {
         match request {
+            Request::Hello { client } => Self::Hello { client },
+            Request::Subscribe { spec } => Self::Session(SessionOp::Subscribe { spec }),
+            Request::Unsubscribe { spec } => Self::Session(SessionOp::Unsubscribe { spec }),
+            Request::OpenQuery { spec } => Self::Session(SessionOp::OpenQuery { spec }),
+            Request::CancelQuery { query } => Self::Session(SessionOp::CancelQuery { query }),
+            Request::Close => Self::Session(SessionOp::Close),
             Request::Instruments { provider } => Self::Instruments { provider },
             Request::Capabilities { instruments } => Self::Capabilities { instruments },
             Request::GetConfig => Self::GetConfig,
             Request::SetCredentials {
                 provider,
                 credentials,
-            } => Self::from(OwnerOp::Credential(CredentialOp::Set {
+            } => Self::from(SettingsOp::Credential(CredentialOp::Set {
                 provider,
                 credentials,
             })),
             Request::GetCredentials { provider } => {
-                Self::from(OwnerOp::Credential(CredentialOp::Get { provider }))
+                Self::from(SettingsOp::Credential(CredentialOp::Get { provider }))
             }
             Request::ClearCredentials { provider } => {
-                Self::from(OwnerOp::Credential(CredentialOp::Clear { provider }))
+                Self::from(SettingsOp::Credential(CredentialOp::Clear { provider }))
             }
             Request::ConfigureProvider { provider, settings } => {
-                Self::from(OwnerOp::Config(ConfigOp::Configure { provider, settings }))
+                Self::from(SettingsOp::Config(ConfigOp::Configure {
+                    provider,
+                    settings,
+                }))
             }
             Request::RemoveProvider { provider } => {
-                Self::from(OwnerOp::Config(ConfigOp::Remove { provider }))
+                Self::from(SettingsOp::Config(ConfigOp::Remove { provider }))
             }
             Request::Shutdown => Self::from(OwnerOp::Shutdown),
-            Request::OpenClient {
-                client,
-                subscriptions,
-            } => Self::Actor(ActorRequest::OpenClient {
-                client,
-                subscriptions,
-            }),
-            Request::Subscribe { client, spec } => {
-                Self::Actor(ActorRequest::Subscribe { client, spec })
-            }
-            Request::Unsubscribe { client, spec } => {
-                Self::Actor(ActorRequest::Unsubscribe { client, spec })
-            }
-            Request::CloseClient { client } => Self::Actor(ActorRequest::CloseClient { client }),
-            Request::OpenQuery { spec } => Self::Actor(ActorRequest::OpenQuery { spec }),
-            Request::CancelQuery { query } => Self::Actor(ActorRequest::CancelQuery { query }),
             Request::ListQueries => Self::Actor(ActorRequest::ListQueries),
             Request::ListClients => Self::Actor(ActorRequest::ListClients),
             Request::Snapshot => Self::Actor(ActorRequest::Snapshot),
             Request::Ping => Self::Actor(ActorRequest::Ping),
             Request::Health => Self::Actor(ActorRequest::Health),
-            Request::SetMode { mode } => Self::from(OwnerOp::SetMode { mode }),
+            Request::SetMode { mode } => Self::from(SettingsOp::SetMode { mode }),
             Request::CheckCredentials {
                 brokerage,
                 mode,
                 credentials,
-            } => Self::from(OwnerOp::CheckCredentials {
+            } => Self::from(SettingsOp::CheckCredentials {
                 brokerage,
                 mode,
                 credentials,
             }),
-            Request::ProviderStatus => Self::from(OwnerOp::ProviderStatus),
+            Request::ProviderStatus => Self::from(SettingsOp::ProviderStatus),
         }
     }
 }
@@ -771,33 +782,31 @@ impl From<Request> for Route {
 mod reply_written {
     use tokio::sync::oneshot;
 
-    use super::{Reply, write_reply};
-
-    /// A connection's report that the reply to its shutdown is written.
-    /// Dropping it reports that the connection gave up, which ends
-    /// [`AwaitReplyWritten`]'s wait just the same.
+    /// The report that a reply is written: a writer's to its connection, or
+    /// a connection's to `run` for its shutdown. Dropping it reports that the
+    /// reply was given up on, which ends [`AwaitReplyWritten`]'s wait just
+    /// the same.
     pub(super) struct ReplyWritten(oneshot::Sender<()>);
 
     impl ReplyWritten {
-        /// Write `reply` to the peer and, once it is out, report it written.
-        /// A failed write drops the report instead.
-        pub(super) async fn write<W>(self, write: &mut W, reply: &Reply) -> std::io::Result<()>
-        where
-            W: tokio::io::AsyncWrite + Unpin,
-        {
-            write_reply(write, reply).await?;
+        /// Report that the whole reply line is out.
+        pub(super) fn report(self) {
             let _ = self.0.send(());
-            Ok(())
         }
     }
 
-    /// `run`'s side of a [`ReplyWritten`].
+    /// The waiting side of a [`ReplyWritten`].
     pub(super) struct AwaitReplyWritten(oneshot::Receiver<()>);
 
     impl AwaitReplyWritten {
         pub(super) fn pair() -> (ReplyWritten, Self) {
             let (tx, rx) = oneshot::channel();
             (ReplyWritten(tx), Self(rx))
+        }
+
+        /// Whether the report was made, once it is made or given up on.
+        pub(super) async fn reported(self) -> bool {
+            self.0.await.is_ok()
         }
 
         /// Wait until the report is made or given up on, or `deadline` passes.
@@ -856,17 +865,14 @@ pub struct Server {
     tap_log: Option<Arc<dyn TapLog>>,
     /// Startup-session anchors, held for the process lifetime.
     anchors: Vec<Session>,
-    clients: HashMap<String, ClientEntry>,
-    /// The clients the daemon ended itself (a failed pump), each with its
-    /// [`ClientEntry::ended`], held unsent while the connection that opened
-    /// the client waits on it. A request that names one hears
-    /// `session_closed`, and its `close-client` answers `ok` and sends the
-    /// signal. One is forgotten when the connection that waits on it ends
-    /// ([`ServerCommand::Hangup`], sent however the connection ended), or
-    /// once its name is opened again, so there are never more than
-    /// connections.
-    finished: HashMap<String, oneshot::Sender<()>>,
-    /// Clients torn down whose close is still running.
+    /// The live sessions.
+    sessions: HashMap<SessionId, SessionEntry>,
+    /// Each live session's client name, one row per entry of `sessions`.
+    names: HashMap<String, SessionId>,
+    /// The id of the next session.
+    #[cfg(not(windows))]
+    next_session_id: u64,
+    /// Sessions torn down whose close is still running.
     closing: Vec<ClosingClient>,
     /// The sessions of the WS surface's connections.
     #[cfg(feature = "ws")]
@@ -874,8 +880,8 @@ pub struct Server {
     /// The snapshots waiting on the cache catalog read in flight, if one is.
     snapshot_waiters: SnapshotWaiters,
     /// In-flight historical queries, keyed by id. Ids share `next_client_id`
-    /// with clients, so a query's data-service name can never collide with a
-    /// client's.
+    /// with sessions' data services, so a query's data-service name can never
+    /// collide with a session's.
     #[cfg(not(windows))]
     queries: HashMap<QueryId, QueryEntry>,
     /// Bounds concurrent queries (see `[iceoryx2] max_queries`). Unix/macOS
@@ -886,13 +892,13 @@ pub struct Server {
     /// only, for the same reason as `max_queries`.
     #[cfg(not(windows))]
     query_persistence: datamancer::PersistenceOptions,
-    /// Monotonic id for the next iceoryx2 data service (`open-client`); unix-only
-    /// since Windows opens no iceoryx2 clients.
+    /// Monotonic id for the next iceoryx2 data service (a session's or a query's);
+    /// unix-only since Windows has no iceoryx2 data service.
     #[cfg(not(windows))]
     next_client_id: u64,
-    // `service_prefix`/`max_clients` name and bound the per-client iceoryx2
-    // data services; the whole `open-client` flow is unix-only (Windows data
-    // rides WS), so both are `#[cfg(not(windows))]`.
+    // `service_prefix`/`max_clients` name and bound the sessions' iceoryx2
+    // data services; `hello` makes no session on Windows (data rides WS
+    // there), so both are `#[cfg(not(windows))]`.
     #[cfg(not(windows))]
     service_prefix: BootScopedPrefix,
     #[cfg(not(windows))]
@@ -1137,8 +1143,10 @@ impl Server {
             node,
             tap_log,
             anchors,
-            clients: HashMap::new(),
-            finished: HashMap::new(),
+            sessions: HashMap::new(),
+            names: HashMap::new(),
+            #[cfg(not(windows))]
+            next_session_id: 0,
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -1253,7 +1261,7 @@ impl Server {
         let mut terminate = unix_terminate()?;
         #[cfg(windows)]
         let mut terminate = tokio::signal::windows::ctrl_shutdown()?;
-        let shutdown_reply_written = loop {
+        let shutdown = loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("SIGINT received; shutting down");
@@ -1269,10 +1277,10 @@ impl Server {
                 maybe = cmd_rx.recv() => {
                     match maybe {
                         Some(cmd) => {
-                            if let std::ops::ControlFlow::Break(written) =
+                            if let std::ops::ControlFlow::Break(shutdown) =
                                 self.handle(cmd, &cmd_tx).await
                             {
-                                break Some(written);
+                                break Some(shutdown);
                             }
                         }
                         None => break None,
@@ -1281,7 +1289,10 @@ impl Server {
             }
         };
 
+        let (shutdown_reply_written, asker) = shutdown.unzip();
+
         self.draining = true;
+        self.tell_sessions_closing();
         let deadlines =
             ExitDeadlines::after_shutdown_reply(self.shutdown_timeout, shutdown_reply_written)
                 .await;
@@ -1324,10 +1335,11 @@ impl Server {
 
         let recorder = DrainRecorder::default();
         let mut clients: Vec<Box<dyn DrainClient>> = self
-            .clients
+            .sessions
             .drain()
             .map(|(_, entry)| Box::new(entry) as Box<dyn DrainClient>)
             .collect();
+        self.names.clear();
         for closing in self.closing.drain(..) {
             if let Some(entry) = closing.reclaim().await {
                 clients.push(Box::new(entry));
@@ -1349,6 +1361,12 @@ impl Server {
             std::mem::take(&mut self.anchors),
             self.tap_log.clone(),
         );
+        // The connection that asked for the shutdown closes after every
+        // session's stream has ended.
+        let drain_fut = async move {
+            drain_fut.await;
+            drop(asker);
+        };
 
         // Drop the supervisor's own `cmd_tx` clone so `cmd_rx` closes once the
         // accept loop and connection tasks release theirs.
@@ -1474,9 +1492,7 @@ impl Server {
         Ok(tokio::spawn(accept_loop(
             listener,
             cmd_tx,
-            self.dm.clone(),
-            self.hub.clone(),
-            self.config_hub.clone(),
+            self.backends(),
             own_euid,
         )))
     }
@@ -1535,10 +1551,16 @@ impl Server {
             first,
             self.allow_any_integrity,
             cmd_tx,
-            self.dm.clone(),
-            self.hub.clone(),
-            self.config_hub.clone(),
+            self.backends(),
         )))
+    }
+
+    fn backends(&self) -> Backends {
+        Backends {
+            dm: self.dm.clone(),
+            hub: Arc::clone(&self.hub),
+            config_hub: Arc::clone(&self.config_hub),
+        }
     }
 
     #[cfg(unix)]
@@ -1606,41 +1628,53 @@ impl Server {
         Ok(())
     }
 
+    /// Tell every open session that the daemon is closing, before its stream
+    /// is drained, so a client that sees its connection end knows why. A
+    /// session whose connection has no room for the line is not waited for:
+    /// it reads the connection's end alone.
+    fn tell_sessions_closing(&self) {
+        for entry in self.sessions.values() {
+            if !entry.pushes.push(&Push::closing()) {
+                tracing::debug!(
+                    client = %entry.name,
+                    "session not told closing: its peer is gone or not reading"
+                );
+            }
+        }
+    }
+
+    /// Act on one command. Breaks on a shutdown, with its `written` and
+    /// `asker`.
     async fn handle(
         &mut self,
         cmd: ServerCommand,
         cmd_tx: &mpsc::Sender<ServerCommand>,
-    ) -> std::ops::ControlFlow<AwaitReplyWritten> {
+    ) -> std::ops::ControlFlow<(AwaitReplyWritten, Hold)> {
         match cmd {
-            ServerCommand::Request {
-                request,
-                reply,
-                ended,
-            } => {
-                self.dispatch(request, reply, ended, cmd_tx).await;
+            ServerCommand::Request { request, reply } => {
+                self.dispatch(request, reply, cmd_tx).await;
             }
-            ServerCommand::Shutdown { reply, written } => {
+            ServerCommand::Hello {
+                client,
+                hold,
+                pushes,
+                reply,
+            } => {
+                let opened = self.hello(client, hold, pushes, cmd_tx).await;
+                // With the connection gone, nobody holds the session and its
+                // end would never be asked for.
+                if let Err(Ok((session, _))) = reply.send(opened) {
+                    self.teardown_session(session);
+                }
+            }
+            ServerCommand::Shutdown {
+                reply,
+                written,
+                asker,
+            } => {
                 tracing::info!("shutdown requested via control op");
                 let _ = reply.send(Reply::ok());
-                return std::ops::ControlFlow::Break(written);
-            }
-            #[cfg(not(windows))]
-            ServerCommand::Disconnect(key) => {
-                self.teardown_if_open(&key);
-            }
-            #[cfg(not(windows))]
-            ServerCommand::PumpFailed(key) => {
-                if self.is_open(&key) {
-                    let ended = self
-                        .clients
-                        .get_mut(&key.name)
-                        .and_then(|entry| entry.ended.take());
-                    self.teardown_client(&key.name);
-                    if let Some(ended) = ended {
-                        self.finished.insert(key.name, ended);
-                    }
-                    self.finished.retain(|_, ended| !ended.is_closed());
-                }
+                return std::ops::ControlFlow::Break((written, asker));
             }
             #[cfg(not(windows))]
             ServerCommand::QueryFinished { query, outcome } => {
@@ -1648,17 +1682,7 @@ impl Server {
                     tracing::debug!(query, service = %entry.service, ?outcome, "query finished");
                 }
             }
-            ServerCommand::Hangup { client, queries } => {
-                if let Some(key) = client {
-                    self.teardown_if_open(&key);
-                }
-                for query in queries {
-                    let _ = self.cancel_query(query);
-                }
-                // The connection has dropped every signal it held, so a
-                // finished client it waited on is closed now.
-                self.finished.retain(|_, ended| !ended.is_closed());
-            }
+            ServerCommand::EndSession(session) => self.teardown_session(session),
         }
         std::ops::ControlFlow::Continue(())
     }
@@ -1669,7 +1693,6 @@ impl Server {
         &mut self,
         request: ActorRequest,
         reply: oneshot::Sender<Reply>,
-        ended: Option<oneshot::Sender<()>>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.draining {
@@ -1677,45 +1700,21 @@ impl Server {
             return;
         }
         let response = match request {
-            // A subscribe waits on its provider, a cold one's connect
-            // included, and the client's other commands for that pair wait
-            // behind it, so these answer from a task of their own.
-            ActorRequest::OpenClient {
-                client,
-                subscriptions,
-            } => {
-                return self
-                    .open_client(client, subscriptions, reply, ended, cmd_tx)
-                    .await;
-            }
-            ActorRequest::Subscribe { client, spec } => {
-                return self.subscribe(&client, &spec, reply);
-            }
-            ActorRequest::Unsubscribe { client, spec } => {
-                return self.unsubscribe(&client, spec, reply);
+            ActorRequest::Session { session, op } => {
+                return self.session_op(session, op, reply, cmd_tx).await;
             }
             // A snapshot waits on the cache catalog's disk read.
             ActorRequest::Snapshot => return self.snapshot(reply),
-            ActorRequest::CloseClient { client } => {
-                if self.clients.contains_key(&client) {
-                    self.teardown_client(&client);
-                    Reply::ok()
-                } else if self.forget_finished(&client) {
-                    Reply::ok()
-                } else {
-                    unknown_client(&client)
-                }
-            }
             ActorRequest::ListClients => {
-                Reply::from_clients(self.clients.keys().cloned().collect())
+                let mut names: Vec<String> = self.names.keys().cloned().collect();
+                names.sort_unstable();
+                Reply::from_clients(names)
             }
             ActorRequest::Ping => Reply::pong(
                 env!("CARGO_PKG_VERSION"),
                 self.stamp.credential_backend(),
                 self.stamp.switch(),
             ),
-            ActorRequest::OpenQuery { spec } => self.open_query(spec, cmd_tx).await,
-            ActorRequest::CancelQuery { query } => self.cancel_query(query),
             ActorRequest::ListQueries => self.list_queries(),
             ActorRequest::Health => {
                 let view = stamped_health_view(&self.dm.snapshot_live(), &self.stamp);
@@ -1725,152 +1724,123 @@ impl Server {
         let _ = reply.send(response);
     }
 
-    /// Open an iceoryx2 same-host client: create a per-client data service +
-    /// sink and pump the session's stream to it. Unix/macOS only — this is the
-    /// iceoryx2 data flow, which has no node on Windows.
-    #[cfg(windows)]
-    #[allow(clippy::unused_async)] // symmetric with the unix (async) arm the actor awaits
-    async fn open_client(
+    /// Answer an op on `session`, on `reply`: at once, or for the ones that
+    /// wait on a provider from a task of their own.
+    async fn session_op(
         &mut self,
-        _client: String,
-        _subscriptions: Vec<SubscriptionSpec>,
+        session: SessionId,
+        op: SessionOp,
         reply: oneshot::Sender<Reply>,
-        _ended: Option<oneshot::Sender<()>>,
-        _cmd_tx: &mpsc::Sender<ServerCommand>,
-    ) {
-        // On Windows the control plane is the admin surface only; data rides the
-        // WS-loopback transport, so there is no iceoryx2 data service to open.
-        let _ = reply.send(refuse(
-            Code::UnsupportedOnWindows,
-            "open-client (iceoryx2 data plane) is unavailable on Windows; use the WS data surface",
-        ));
-    }
-
-    /// Open an iceoryx2 same-host client. The entry, its sink and its pump
-    /// exist before the initial subscriptions are made, from a task that
-    /// replies once they all are; on a refusal the task tears the client down
-    /// and replies the refusal.
-    #[cfg(not(windows))]
-    async fn open_client(
-        &mut self,
-        client: String,
-        subscriptions: Vec<SubscriptionSpec>,
-        reply: oneshot::Sender<Reply>,
-        ended: Option<oneshot::Sender<()>>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
-        if self.clients.contains_key(&client) {
-            let _ = reply.send(refuse(
+        let response = match op {
+            // A subscribe waits on its provider, a cold one's connect
+            // included, and the session's other commands for that pair wait
+            // behind it, so these answer from a task of their own.
+            SessionOp::Subscribe { spec } => return self.subscribe(session, &spec, reply),
+            SessionOp::Unsubscribe { spec } => return self.unsubscribe(session, spec, reply),
+            SessionOp::OpenQuery { spec } => self.open_query(spec, session, cmd_tx).await,
+            SessionOp::CancelQuery { query } => self.cancel_query(query, session),
+            SessionOp::Close => {
+                self.teardown_session(session);
+                Reply::ok()
+            }
+        };
+        let _ = reply.send(response);
+    }
+
+    /// Windows: a session streams over the iceoryx2 data plane, which has no
+    /// node there. The control plane is the admin surface only, and data
+    /// rides the WS-loopback transport.
+    #[cfg(windows)]
+    #[allow(clippy::unused_async)] // symmetric with the unix (async) arm the actor awaits
+    async fn hello(
+        &mut self,
+        _client: String,
+        _hold: Hold,
+        _pushes: PushQueue,
+        _cmd_tx: &mpsc::Sender<ServerCommand>,
+    ) -> Refused<Opened> {
+        Err(Box::new(refuse(
+            Code::UnsupportedOnWindows,
+            "hello (the iceoryx2 data plane) is unavailable on Windows; use the WS data surface",
+        )))
+    }
+
+    /// Create the session of the connection that said `hello`: its data
+    /// service and sink, and the pump of its stream into them. Unix/macOS
+    /// only — this is the iceoryx2 data flow, which has no node on Windows.
+    #[cfg(not(windows))]
+    async fn hello(
+        &mut self,
+        client: String,
+        hold: Hold,
+        pushes: PushQueue,
+        cmd_tx: &mpsc::Sender<ServerCommand>,
+    ) -> Refused<Opened> {
+        if self.names.contains_key(&client) {
+            return Err(Box::new(refuse(
                 Code::DuplicateClient,
-                format!("client {client:?} already open"),
-            ));
-            return;
+                format!("client {client:?} already has a session"),
+            )));
         }
         self.closing.retain(|closing| !closing.task.is_finished());
         if let Some(refusal) =
-            client_cap_refusal(self.max_clients, self.clients.len(), self.closing.len())
+            client_cap_refusal(self.max_clients, self.sessions.len(), self.closing.len())
         {
-            let _ = reply.send(refusal);
-            return;
-        }
-        if let Some(refusal) = validate_initial_subscriptions(&subscriptions) {
-            let _ = reply.send(refusal);
-            return;
+            return Err(Box::new(refusal));
         }
 
-        let id = self.next_client_id;
-        let name = DataServiceName::new(&self.service_prefix, id);
-        let sink = match Iceoryx2DataSink::new(&self.node, name) {
-            Ok(sink) => sink,
-            Err(e) => {
-                let _ = reply.send(refuse(Code::Internal, format!("data sink: {e:?}")));
-                return;
-            }
-        };
+        let name = DataServiceName::new(&self.service_prefix, self.next_client_id);
+        let sink = Iceoryx2DataSink::new(&self.node, name)
+            .map_err(|e| Box::new(refuse(Code::Internal, format!("data sink: {e:?}"))))?;
         let service = sink.data_service_name().to_string();
-        let sink = Arc::new(sink);
+        let sink = Arc::new(sink) as Arc<dyn EventSink>;
 
-        let session = self.dm.client_session();
-        let stream = match session.take_events().await {
-            Ok(stream) => stream,
-            Err(e) => {
-                let _ = reply.send(reply_from_library_error(&e));
-                return;
-            }
-        };
+        let client_session = self.dm.client_session();
+        let stream = client_session
+            .take_events()
+            .await
+            .map_err(|e| Box::new(reply_from_library_error(&e)))?;
         let (closing, _) = watch::channel(false);
-        let tear_down = TearDown::new(&client, &service, cmd_tx);
-        let pump = if subscriptions.is_empty() {
-            spawn_pump(stream, sink.clone(), closing.subscribe(), tear_down)
-        } else {
-            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe(), tear_down)
-        };
-        let sink = sink as Arc<dyn EventSink>;
-        let opened = Arc::new(AtomicBool::new(subscriptions.is_empty()));
-        let mut entry = ClientEntry {
-            name: client.clone(),
-            session: None,
-            sink,
-            pump,
-            service: service.clone(),
-            closing,
-            commands: CommandCount::default(),
-            opened: Arc::clone(&opened),
-            reclaimed: false,
-            ended,
-        };
-        let initial = match entry.queue_initial(&session, &subscriptions) {
-            Ok(initial) => initial,
-            Err(refusal) => {
-                let _ = reply.send(*refusal);
-                return;
-            }
-        };
-        entry.session = Some(session);
-
+        // Minted before the pump starts: the pump names its session by it.
+        let session = SessionId(self.next_session_id);
+        self.next_session_id += 1;
         self.next_client_id += 1;
-        self.insert_client(client.clone(), entry);
-        if initial.is_empty() {
-            let _ = reply.send(Reply::from_service(service));
-            return;
-        }
-
-        let cmd_tx = cmd_tx.clone();
-        tokio::spawn(async move {
-            // In the order they answer, so a refusal ends the open at once
-            // even when it is not the first subscription's.
-            let mut answers: futures::stream::FuturesUnordered<_> =
-                initial.into_iter().map(InFlight::answer).collect();
-            while let Some(answer) = answers.next().await {
-                match answer {
-                    None => {
-                        let _ = reply.send(session_closing());
-                        return;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => {
-                        // Queued ahead of anything the opener sends after the
-                        // reply.
-                        let _ = cmd_tx
-                            .send(ServerCommand::Disconnect(ClientKey {
-                                name: client,
-                                service,
-                            }))
-                            .await;
-                        let _ = reply.send(initial_subscription_refused(&e));
-                        return;
-                    }
-                }
-            }
-            opened.store(true, Ordering::Release);
-            let _ = reply.send(Reply::from_service(service));
-        });
+        let pump = spawn_pump(
+            stream,
+            Arc::clone(&sink),
+            closing.subscribe(),
+            TearDown::new(session, cmd_tx),
+        );
+        self.insert_session(
+            session,
+            SessionEntry {
+                name: client,
+                session: Some(client_session),
+                sink,
+                pump,
+                service: service.clone(),
+                closing,
+                commands: CommandCount::default(),
+                reclaimed: false,
+                pushes,
+                connection: Some(hold),
+            },
+        );
+        let welcome = Reply::welcome(
+            env!("CARGO_PKG_VERSION"),
+            millis(HEARTBEAT),
+            millis(ANSWER_WITHIN),
+            service,
+        );
+        Ok((session, welcome))
     }
 
-    /// Open a bounded historical query: validate the range, open the query,
-    /// then allocate its own short-lived iceoryx2 data service and pump the
-    /// bounded stream into it. Unix/macOS only — this is the iceoryx2 data
-    /// flow, which has no node on Windows.
+    /// Open a bounded historical query on `session`: validate the range, open
+    /// the query, then allocate its own short-lived iceoryx2 data service and
+    /// pump the bounded stream into it. Unix/macOS only — this is the
+    /// iceoryx2 data flow, which has no node on Windows.
     ///
     /// # Attach race
     ///
@@ -1879,7 +1849,16 @@ impl Server {
     /// is reaped unpublished, and holds its `max_queries` slot until then. See
     /// `Iceoryx2Client::query`'s "Attach race" for the client-side contract.
     #[cfg(not(windows))]
-    async fn open_query(&mut self, spec: QuerySpec, cmd_tx: &mpsc::Sender<ServerCommand>) -> Reply {
+    async fn open_query(
+        &mut self,
+        spec: QuerySpec,
+        session: SessionId,
+        cmd_tx: &mpsc::Sender<ServerCommand>,
+    ) -> Reply {
+        // Only a live session's teardown reaps its queries.
+        if !self.sessions.contains_key(&session) {
+            return session_closing();
+        }
         // Validate and open the query BEFORE allocating the sink, so every
         // fail-fast path is reachable without an iceoryx2 node.
         if let Some(reply) =
@@ -1909,6 +1888,7 @@ impl Server {
         self.queries.insert(
             id,
             QueryEntry {
+                session,
                 sink,
                 pump,
                 service: service.clone(),
@@ -1917,26 +1897,31 @@ impl Server {
         Reply::from_query(id, service)
     }
 
-    /// Windows: historical queries also ride the iceoryx2 data plane, which
-    /// has no node on Windows.
+    /// Windows: `hello` opens no session there, so a connection refuses
+    /// `open-query` for want of one and nothing reaches this. It gives that
+    /// same refusal.
     #[cfg(windows)]
     #[allow(clippy::unused_async)] // symmetric with the unix arm the dispatcher awaits
     async fn open_query(
         &mut self,
-        _spec: QuerySpec,
+        spec: QuerySpec,
+        _session: SessionId,
         _cmd_tx: &mpsc::Sender<ServerCommand>,
     ) -> Reply {
-        refuse(
-            Code::UnsupportedOnWindows,
-            "historical queries ride the iceoryx2 data plane, which has no Windows node",
-        )
+        needs_session(&SessionOp::OpenQuery { spec })
     }
 
-    /// Cancel an in-flight query, releasing its data service and its
-    /// `max_queries` slot at once, whether or not a subscriber is reading.
+    /// Cancel an in-flight query of `session`, releasing its data service and
+    /// its `max_queries` slot at once, whether or not a subscriber is reading.
+    /// Another session's query is unknown to this one.
     #[cfg(not(windows))]
-    fn cancel_query(&mut self, query: QueryId) -> Reply {
-        if self.queries.remove(&query).is_some() {
+    fn cancel_query(&mut self, query: QueryId, session: SessionId) -> Reply {
+        let owned = self
+            .queries
+            .get(&query)
+            .is_some_and(|entry| entry.session == session);
+        if owned {
+            self.queries.remove(&query);
             tracing::debug!(query, "query cancelled");
             Reply::ok()
         } else {
@@ -1957,14 +1942,12 @@ impl Server {
         Reply::from_queries(ids)
     }
 
-    /// Windows has no iceoryx2 node, so no query can ever be in flight.
+    /// Windows: refused for want of a session, as `open_query` is, before it
+    /// reaches this.
     #[cfg(windows)]
     #[allow(clippy::unused_self)] // symmetric with the unix arm's `&mut self`
-    fn cancel_query(&mut self, _query: QueryId) -> Reply {
-        refuse(
-            Code::UnsupportedOnWindows,
-            "historical queries are unavailable on Windows",
-        )
+    fn cancel_query(&mut self, query: QueryId, _session: SessionId) -> Reply {
+        needs_session(&SessionOp::CancelQuery { query })
     }
 
     /// Windows has no iceoryx2 node, so the in-flight query list is always empty.
@@ -2010,31 +1993,36 @@ impl Server {
         });
     }
 
-    /// Queue `client`'s subscribe on its session, then answer from a task once
-    /// the provider has the pair, or `session_closed` if the client is torn
-    /// down first. Queueing here, on the actor, is what applies a client's
-    /// commands for a pair in the order the daemon received them, whichever
-    /// connection sent them. A session that cannot take one more command
-    /// answers `session_busy` at once.
-    fn subscribe(&self, client: &str, spec: &SubscriptionSpec, reply: oneshot::Sender<Reply>) {
-        let queued = self
-            .open_client_entry(client)
-            .and_then(|(entry, session)| entry.queue_subscribe(session, spec));
-        answer_from_task(queued, reply, Reply::from_subscribed, subscribe_refused);
-    }
-
-    /// Queue `client`'s unsubscribe on its session, then answer from a task
-    /// once the session has handled it, which for a pair being opened is
-    /// after that open, or `session_closed` if the client is torn down first.
-    fn unsubscribe(
+    /// Queue a subscribe on `session`, then answer from a task once the
+    /// provider has the pair, or `session_closed` if the session is torn down
+    /// first. Queueing here, on the actor, is what applies a session's
+    /// commands for a pair in the order its connection sent them. None is
+    /// refused `session_busy`: a connection has at most [`CONNECTION_WINDOW`]
+    /// requests in flight, fewer than the commands a session has room for.
+    fn subscribe(
         &self,
-        client: &str,
-        spec: datamancer_client::spec::UnsubscribeSpec,
+        session: SessionId,
+        spec: &SubscriptionSpec,
         reply: oneshot::Sender<Reply>,
     ) {
         let queued = self
-            .open_client_entry(client)
-            .and_then(|(entry, session)| entry.queue_unsubscribe(session, spec));
+            .session_entry(session)
+            .and_then(|(entry, client)| entry.queue_subscribe(client, spec));
+        answer_from_task(queued, reply, Reply::from_subscribed, subscribe_refused);
+    }
+
+    /// Queue an unsubscribe on `session`, then answer from a task once the
+    /// session has handled it, which for a pair being opened is after that
+    /// open, or `session_closed` if the session is torn down first.
+    fn unsubscribe(
+        &self,
+        session: SessionId,
+        spec: UnsubscribeSpec,
+        reply: oneshot::Sender<Reply>,
+    ) {
+        let queued = self
+            .session_entry(session)
+            .and_then(|(entry, client)| entry.queue_unsubscribe(client, spec));
         answer_from_task(
             queued,
             reply,
@@ -2043,86 +2031,60 @@ impl Server {
         );
     }
 
-    /// `client`'s entry and session, or the refusal for a client that is
-    /// unknown, still opening or closing.
-    fn open_client_entry(&self, client: &str) -> Refused<(&ClientEntry, &ClientSession)> {
+    /// `session`'s entry and client session, or `session_closed` once it is
+    /// torn down.
+    fn session_entry(&self, session: SessionId) -> Refused<(&SessionEntry, &ClientSession)> {
         let entry = self
-            .clients
-            .get(client)
-            .ok_or_else(|| Box::new(self.not_open(client)))?;
+            .sessions
+            .get(&session)
+            .ok_or_else(|| Box::new(session_closing()))?;
         Ok((entry, entry.open_session()?))
     }
 
-    /// Whether `key` names the opening of its client that is open.
-    fn is_open(&self, key: &ClientKey) -> bool {
-        self.clients
-            .get(&key.name)
-            .is_some_and(|entry| entry.service == key.service)
-    }
-
-    /// Tear down the client `key` names, if that opening of it is still the
-    /// one open.
-    fn teardown_if_open(&mut self, key: &ClientKey) {
-        if self.is_open(key) {
-            self.teardown_client(&key.name);
-        }
-    }
-
-    /// The refusal for a request naming `client`, which is not open:
-    /// `session_closed` if the daemon ended it and its connection still waits
-    /// on it, `unknown_client` otherwise.
-    fn not_open(&self, client: &str) -> Reply {
-        if self
-            .finished
-            .get(client)
-            .is_some_and(|ended| !ended.is_closed())
-        {
-            refuse(
-                Code::SessionClosed,
-                format!("client {client:?} was ended by the daemon"),
-            )
-        } else {
-            unknown_client(client)
-        }
-    }
-
-    /// Put `entry` in as the open `client`, which is no longer finished.
+    /// Put `entry` in as the live `session`, under a name no live session has.
     #[cfg(not(windows))]
-    fn insert_client(&mut self, client: String, entry: ClientEntry) {
-        self.forget_finished(&client);
-        self.clients.insert(client, entry);
+    fn insert_session(&mut self, session: SessionId, entry: SessionEntry) {
+        let taken = self.names.insert(entry.name.clone(), session);
+        debug_assert!(taken.is_none(), "{:?} has a live session", entry.name);
+        self.sessions.insert(session, entry);
     }
 
-    /// Forget `client` as finished and tell its connection it is gone, which
-    /// keeps that connection open. Whether a connection still waited on it.
-    fn forget_finished(&mut self, client: &str) -> bool {
-        self.finished
-            .remove(client)
-            .is_some_and(|ended| ended.send(()).is_ok())
-    }
-
-    /// Remove `client` and flush and close it on a task of its own, which
-    /// counts toward `max_clients` until it ends. A subscribe or unsubscribe
-    /// in flight answers `session_closed`. The close cancels the opens in
-    /// flight and does not wait for their providers: a subscription a
-    /// provider still returns for one is released then.
-    fn teardown_client(&mut self, client: &str) {
-        if let Some(mut entry) = self.clients.remove(client) {
-            tracing::info!(client, service = %entry.service, "tearing down client");
-            entry.closing.send_replace(true);
-            // Asked for: the opening connection stays open, as it may hold
-            // queries or open another client. A failed pump's signal was
-            // taken first, for `finished`.
-            if let Some(ended) = entry.ended.take() {
-                let _ = ended.send(());
-            }
-            self.closing.push(ClosingClient::start(entry));
-        }
+    /// End `session`, if it is still live: cancel its queries, then flush and
+    /// close it on a task of its own, which counts toward `max_clients` until
+    /// it ends and then lets the session's connection close. A subscribe or
+    /// unsubscribe in flight answers `session_closed`. The close cancels the
+    /// opens in flight and does not wait for their providers: a subscription
+    /// a provider still returns for one is released then.
+    fn teardown_session(&mut self, session: SessionId) {
+        let Some(entry) = self.sessions.remove(&session) else {
+            return;
+        };
+        self.names.remove(&entry.name);
+        tracing::info!(client = %entry.name, service = %entry.service, "tearing down session");
+        entry.closing.send_replace(true);
+        #[cfg(not(windows))]
+        self.queries.retain(|_, query| query.session != session);
+        self.closing.push(ClosingClient::start(entry));
     }
 }
 
-/// The refusal for an `open-client` at the `max` client cap, with `open`
-/// clients listed and `closing` more still holding their slots.
+/// The beat interval `hello` tells a session.
+#[cfg(not(windows))]
+const HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// The bound `hello` tells a session for an answer: the longest a subscribe
+/// waits for its pair's turn, and a margin.
+#[cfg(not(windows))]
+const ANSWER_WITHIN: Duration = datamancer::LIVE_TURN_LIMIT.saturating_add(Duration::from_secs(5));
+
+/// `duration` in whole milliseconds, as `hello` tells it.
+#[cfg(not(windows))]
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The refusal of a `hello` at the `max` client cap, with `open`
+/// sessions live and `closing` more still holding their slots.
 #[cfg(not(windows))]
 fn client_cap_refusal(max: usize, open: usize, closing: usize) -> Option<Reply> {
     if open + closing < max {
@@ -2224,31 +2186,9 @@ impl Drop for SnapshotRead {
     }
 }
 
-/// The reply to an `open-client` one of whose subscriptions failed. The
-/// client is not opened, so a pair the request names twice is a fault in the
-/// request, not a state that already holds.
-#[cfg(not(windows))]
-fn initial_subscription_refused(err: &datamancer::Error) -> Reply {
-    match err {
-        datamancer::Error::DuplicateSubscription {
-            instrument, kind, ..
-        }
-        | datamancer::Error::SubscriptionDiffers { instrument, kind } => refuse(
-            Code::BadRequest,
-            format!("open-client names {kind} on {instrument} more than once"),
-        ),
-        _ => reply_from_library_error(err),
-    }
-}
-
-/// The reply to a request on a client that is being torn down.
+/// The reply to a request on a session that is torn down.
 fn session_closing() -> Reply {
     refuse(Code::SessionClosed, "client session is closing")
-}
-
-/// The reply to a request that names a client the daemon does not have open.
-fn unknown_client(client: &str) -> Reply {
-    refuse(Code::UnknownClient, format!("no such client {client:?}"))
 }
 
 /// Send `reply` the refusal, or spawn a task that sends it the queued
@@ -2305,57 +2245,23 @@ fn validate_query_open(
     None
 }
 
-/// The most initial subscriptions one `open-client` takes. It must not exceed
-/// what a new client session's command queue holds, or whether a longer list
-/// is refused would depend on how fast the session empties that queue.
-#[cfg(not(windows))]
-const MAX_INITIAL_SUBSCRIPTIONS: usize = 1024;
-
-/// Validate the initial subscriptions, their number and each one, before
-/// subscribing any.
-#[cfg(not(windows))]
-fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<Reply> {
-    if subscriptions.len() > MAX_INITIAL_SUBSCRIPTIONS {
-        return Some(refuse(
-            Code::BadRequest,
-            format!(
-                "open-client has {} initial subscriptions, more than the \
-                 {MAX_INITIAL_SUBSCRIPTIONS} it takes; open with fewer and subscribe the rest",
-                subscriptions.len()
-            ),
-        ));
-    }
-    subscriptions
-        .iter()
-        .find(|spec| !matches!(spec.scope, LiveScope::Live { .. }))
-        .map(|spec| {
-            refuse(
-                Code::BadRequest,
-                format!(
-                    "open-client subscription {} is not live; subscribe after opening to backfill",
-                    spec.instrument.symbol()
-                ),
-            )
-        })
-}
-
 /// Reject a control request that carries unknown JSON keys at its top level.
 /// `serde`'s `deny_unknown_fields` cannot cover `Request` (it is an
 /// internally-tagged enum, which disables the attribute), so compare the
-/// input object's keys against the keys the parsed request round-trips to.
+/// input object's keys, `id` among them, against the keys the parsed frame
+/// round-trips to.
 /// Any input key absent from the canonical form was silently ignored and is
 /// reported as an error. A request that flattens a spec needs no comparison:
 /// the spec refuses every key left over while decoding
-/// ([`datamancer_client::spec::NoOtherKeys`]), as does each `open-client`
-/// subscriptions element.
-fn reject_unknown_keys(line: &str, request: &Request) -> std::result::Result<(), String> {
+/// ([`datamancer_client::spec::NoOtherKeys`]).
+fn reject_unknown_keys(line: &str, frame: &RequestFrame) -> std::result::Result<(), String> {
     if matches!(
-        request,
+        frame.request,
         Request::Subscribe { .. } | Request::Unsubscribe { .. } | Request::OpenQuery { .. }
     ) {
         return Ok(());
     }
-    reject_keys_not_round_tripped(line, request)
+    reject_keys_not_round_tripped(line, frame)
 }
 
 /// The first key of the JSON object `line` that `parsed` (what `line`
@@ -2375,10 +2281,10 @@ pub(crate) fn reject_keys_not_round_tripped(
     Ok(())
 }
 
-/// Pump a client's multiplexed stream into its per-client sink, in arrival
+/// Pump a session's multiplexed stream into its sink, in arrival
 /// order (`(instrument, kind, seq)`; no cross-pair order is created). A single
 /// sequential pump preserves the stream's existing order. Unix/macOS only —
-/// this drives the iceoryx2 `open-client` sink; the WS surface has its own
+/// this drives a session's iceoryx2 sink; the WS surface has its own
 /// pump (`ws/conn.rs`).
 ///
 /// An event the sink refuses, as the iceoryx2 sink does while no consumer is
@@ -2388,7 +2294,9 @@ pub(crate) fn reject_keys_not_round_tripped(
 /// nothing more, so the client session holds what follows and tells its own
 /// loss there, as a `Gap` per subscription. A publish that fails, rather than
 /// is refused, is a broken transport: the pump logs it, asks the actor through
-/// `tear_down` to tear its client down, and stops.
+/// `tear_down` to tear its client down, and stops. So does a stream that ends
+/// with its client not `closing`: the client session is gone, and nothing more
+/// can come of it.
 #[cfg(not(windows))]
 fn spawn_pump<S>(
     stream: S,
@@ -2468,19 +2376,20 @@ async fn pump<S>(
 ) where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    while let Some(ev) = stream.next().await {
+    loop {
+        let Some(ev) = stream.next().await else {
+            if !*closing.borrow() {
+                tracing::warn!("client's event stream ended without a close; stopping pump");
+            }
+            tear_down.ask_unless(&closing).await;
+            break;
+        };
         match publish_held(sink.as_ref(), ev, &mut closing).await {
             Held::Delivered => {}
             Held::Closing => break,
             Held::Failed(cause) => {
                 tracing::warn!(%cause, "sink failed; stopping pump");
-                if !*closing.borrow() {
-                    // The actor gone, there is no client left to tear down.
-                    let _ = tear_down
-                        .cmd_tx
-                        .send(ServerCommand::PumpFailed(tear_down.key))
-                        .await;
-                }
+                tear_down.ask_unless(&closing).await;
                 break;
             }
         }
@@ -2488,42 +2397,6 @@ async fn pump<S>(
     if let Err(e) = sink.flush().await {
         tracing::warn!(error = %e, "final sink flush failed");
     }
-}
-
-/// [`spawn_pump`] for a client opened with initial subscriptions, whose
-/// events can come before its consumer attaches: that is only after the
-/// reply. The pump publishes nothing until the consumer has attached, or
-/// [`QUERY_ATTACH_GRACE`] has passed, as a query's pump waits, or the client
-/// is `closing`, whose close then waits on no consumer; the client session
-/// holds the events meanwhile. Past the wait the pump publishes as
-/// [`spawn_pump`] does: the sink refuses an event while no consumer is
-/// attached, and the pump holds it until one is, so the first state still
-/// reaches a consumer that attaches after the grace.
-#[cfg(not(windows))]
-fn spawn_pump_after_attach<S>(
-    stream: S,
-    sink: Arc<Iceoryx2DataSink>,
-    mut closing: watch::Receiver<bool>,
-    tear_down: TearDown,
-) -> JoinHandle<()>
-where
-    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
-{
-    tokio::spawn(async move {
-        tokio::select! {
-            attached = sink.wait_for_subscriber(QUERY_ATTACH_GRACE) => {
-                if !attached {
-                    tracing::debug!(
-                        service = %sink.data_service_name(),
-                        "no consumer attached within the grace; holding what it refuses"
-                    );
-                }
-            }
-            // A sender gone counts as closing: its client is gone.
-            _ = closing.wait_for(|closing| *closing) => {}
-        }
-        pump(stream, sink, closing, tear_down).await;
-    })
 }
 
 /// Pump a query's bounded stream into its own sink, then tell the actor to reap
@@ -2750,14 +2623,20 @@ fn clear_stale_bind_dir(private: &Path, staged: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(private)
 }
 
+/// What a control connection answers from without the actor.
+#[derive(Clone)]
+struct Backends {
+    dm: Datamancer,
+    hub: Arc<CredentialHub>,
+    config_hub: Arc<crate::config_hub::ConfigHub>,
+}
+
 /// Accept control connections and spawn a reader per connection.
 #[cfg(unix)]
 async fn accept_loop(
     listener: UnixListener,
     cmd_tx: mpsc::Sender<ServerCommand>,
-    dm: Datamancer,
-    hub: Arc<CredentialHub>,
-    config_hub: Arc<crate::config_hub::ConfigHub>,
+    backends: Backends,
     own_euid: u32,
 ) {
     loop {
@@ -2766,9 +2645,7 @@ async fn accept_loop(
                 tokio::spawn(handle_connection(
                     stream,
                     cmd_tx.clone(),
-                    dm.clone(),
-                    hub.clone(),
-                    config_hub.clone(),
+                    backends.clone(),
                     own_euid,
                 ));
             }
@@ -2776,6 +2653,15 @@ async fn accept_loop(
                 tracing::warn!(error = %e, "control accept failed");
             }
         }
+    }
+}
+
+/// List the instruments of `provider`, or of every provider (see
+/// [`Route::Instruments`]).
+async fn dispatch_instruments(dm: &Datamancer, provider: Option<&ProviderId>) -> Reply {
+    match dm.instrument_catalog(provider).await {
+        Ok(catalog) => Reply::from_instruments(catalog),
+        Err(e) => reply_from_library_error(&e),
     }
 }
 
@@ -2807,9 +2693,7 @@ async fn win_accept_loop(
     first: tokio::net::windows::named_pipe::NamedPipeServer,
     allow_any: bool,
     cmd_tx: mpsc::Sender<ServerCommand>,
-    dm: Datamancer,
-    hub: Arc<CredentialHub>,
-    config_hub: Arc<crate::config_hub::ConfigHub>,
+    backends: Backends,
 ) {
     use std::os::windows::io::AsRawHandle as _;
 
@@ -2866,9 +2750,7 @@ async fn win_accept_loop(
                     write,
                     Peer::of_owner_only_pipe(),
                     cmd_tx.clone(),
-                    dm.clone(),
-                    hub.clone(),
-                    config_hub.clone(),
+                    backends.clone(),
                 ));
             }
             Ok(rid) => {
@@ -2934,33 +2816,14 @@ async fn dispatch_config_op(op: ConfigOp, config_hub: &Arc<crate::config_hub::Co
     }
 }
 
-/// Put an already-gated shutdown to the actor and write its reply to the
-/// peer, reporting it written for the drain. Breaks once the connection
-/// should end: the actor is gone or the write failed.
-async fn answer_shutdown<W>(
-    cmd_tx: &mpsc::Sender<ServerCommand>,
-    write: &mut W,
-) -> std::ops::ControlFlow<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    use std::ops::ControlFlow::{Break, Continue};
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let (written_tx, written_rx) = AwaitReplyWritten::pair();
-    let shutdown = ServerCommand::Shutdown {
-        reply: reply_tx,
-        written: written_rx,
-    };
-    if cmd_tx.send(shutdown).await.is_err() {
-        return Break(());
-    }
-    let Ok(reply) = reply_rx.await else {
-        return Break(());
-    };
-    match written_tx.write(write, &reply).await {
-        Ok(()) => Continue(()),
-        Err(_) => Break(()),
+/// Put an authorized mode change to the config hub.
+async fn dispatch_set_mode(
+    mode: datamancer_provider::Mode,
+    config_hub: &Arc<crate::config_hub::ConfigHub>,
+) -> Reply {
+    match config_hub.set_mode(mode).await {
+        Ok(state) => Reply::switched(wire_switch(state)),
+        Err(not_kept) => not_kept.into_reply(),
     }
 }
 
@@ -2971,110 +2834,41 @@ where
 async fn handle_connection(
     stream: UnixStream,
     cmd_tx: mpsc::Sender<ServerCommand>,
-    dm: Datamancer,
-    hub: Arc<CredentialHub>,
-    config_hub: Arc<crate::config_hub::ConfigHub>,
+    backends: Backends,
     own_euid: u32,
 ) {
     let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
     let peer = Peer::of_uid(peer_uid, own_euid);
     let (read, write) = stream.into_split();
-    serve_connection(read, write, peer, cmd_tx, dm, hub, config_hub).await;
+    serve_connection(read, write, peer, cmd_tx, backends).await;
 }
 
-/// The EOF-teardown state one request/reply pair may arm or disarm, captured
-/// from the request before it is forwarded to the actor (which consumes it).
-struct TeardownArm {
-    /// For an `open-client`: the client's name, and what resolves once the
-    /// client it opened is gone.
-    open_client: Option<(String, oneshot::Receiver<()>)>,
-    is_open_query: bool,
-    cancelled_query: Option<QueryId>,
-}
-
-/// The client a connection opened, and what resolves once it is gone.
-///
-/// A connection keeps only the last client it opened: the daemon ending an
-/// earlier one does not close the connection, and its EOF tears down only
-/// the last.
-struct OpenedClient {
-    key: ClientKey,
-    ended: oneshot::Receiver<()>,
-}
-
-impl TeardownArm {
-    /// The arm for `request`, and for an `open-client` the sender its
-    /// client's entry holds until it is dropped.
-    fn of(request: &ActorRequest) -> (Self, Option<oneshot::Sender<()>>) {
-        let (ended, open_client) = match request {
-            ActorRequest::OpenClient { client, .. } => {
-                let (tx, rx) = oneshot::channel();
-                (Some(tx), Some((client.clone(), rx)))
-            }
-            _ => (None, None),
-        };
-        let arm = Self {
-            open_client,
-            is_open_query: matches!(request, ActorRequest::OpenQuery { .. }),
-            cancelled_query: match request {
-                ActorRequest::CancelQuery { query } => Some(*query),
-                _ => None,
-            },
-        };
-        (arm, ended)
-    }
-
-    /// Fold this pair's outcome into the connection's teardown state.
-    fn apply(
-        self,
-        reply: &Reply,
-        opened_client: &mut Option<OpenedClient>,
-        opened_queries: &mut Vec<QueryId>,
-    ) {
-        // Arm teardown only after a *successful* open, so a rejected open
-        // (e.g. duplicate-name) never causes the EOF path to tear down the
-        // existing client/query it did not actually create.
-        if reply.is_ok() {
-            if let Some((name, ended)) = self.open_client
-                && let Some(service) = reply.service()
-            {
-                *opened_client = Some(OpenedClient {
-                    key: ClientKey {
-                        name,
-                        service: service.to_owned(),
-                    },
-                    ended,
-                });
-            }
-            if self.is_open_query
-                && let Some(id) = reply.query()
-            {
-                opened_queries.push(id);
-            }
-        }
-        // Disarm on a cancel the daemon acted on, so a long-lived connection
-        // issuing many queries does not accumulate every id it ever opened and
-        // then send them all as no-op cancels at EOF. `unknown_query` disarms
-        // too: it means the id is definitively no longer in flight (already
-        // completed, reaped or cancelled).
-        if let Some(id) = self.cancelled_query
-            && (reply.is_ok() || reply.code() == Some(Code::UnknownQuery))
-        {
-            opened_queries.retain(|open| *open != id);
-        }
-    }
+/// A connection's session, as its connection holds it.
+struct SessionHandle {
+    id: SessionId,
+    /// Reached once the session's entry is dropped: the daemon closes the
+    /// connection then.
+    ended: HoldEnd,
 }
 
 /// The longest request line a control connection takes, in bytes, its newline
 /// aside; a `\r` before the newline counts.
 const MAX_REQUEST_LINE: usize = 1024 * 1024;
 
+/// The most bytes of request lines, their newlines counted, a connection
+/// still takes once the daemon has let go of it. None of them is promised to
+/// be read. That is room for one longest line partly read and what a
+/// transport's default buffer holds, and a bound on a peer that goes on
+/// sending. The line that would pass it is dropped, not carried out.
+const READ_AFTER_END: usize = MAX_REQUEST_LINE + 256 * 1024;
+
 /// What [`read_request_line`] found.
 enum RequestLine {
     /// One line, without its line ending.
     Text(String),
     /// The line runs past [`MAX_REQUEST_LINE`]; the rest of it is unread.
-    TooLong,
+    /// `id` is its request's, if the part read holds it whole.
+    TooLong { id: Option<RequestId> },
     /// The peer has sent all it will.
     End,
 }
@@ -3100,7 +2894,9 @@ where
             buf.pop();
         }
     } else if buf.len() > MAX_REQUEST_LINE {
-        return Ok(RequestLine::TooLong);
+        return Ok(RequestLine::TooLong {
+            id: recover_id(buf),
+        });
     } else if buf.is_empty() {
         return Ok(RequestLine::End);
     }
@@ -3109,30 +2905,225 @@ where
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// The request line a connection is to answer, or `None` when it takes no
-/// more: the peer has sent all it will, the read failed, or the line is past
-/// [`MAX_REQUEST_LINE`], which is refused on `write` first.
-async fn line_to_answer<W>(read: std::io::Result<RequestLine>, write: &mut W) -> Option<String>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
+/// The request line a connection is to answer, or how the connection ends
+/// when it takes no more: the peer has sent all it will, the line could not
+/// be read, or it is past [`MAX_REQUEST_LINE`], which is refused on
+/// `outbound` first.
+async fn line_to_answer(
+    read: std::io::Result<RequestLine>,
+    outbound: &Outbound,
+) -> std::result::Result<String, End> {
     match read {
-        Ok(RequestLine::Text(line)) => Some(line),
-        Ok(RequestLine::TooLong) => {
+        Ok(RequestLine::Text(line)) => Ok(line),
+        Ok(RequestLine::TooLong { id }) => {
             let refusal = refuse(
                 Code::BadRequest,
                 format!("request line longer than {MAX_REQUEST_LINE} bytes"),
             );
             // The connection ends whether or not the peer takes this.
-            let _ = write_reply(write, &refusal).await;
-            None
+            let _ = outbound.reply(id, refusal).await;
+            Err(End::Broken)
         }
-        Ok(RequestLine::End) | Err(_) => None,
+        Ok(RequestLine::End) => Err(End::Peer),
+        Err(_) => Err(End::Broken),
     }
 }
 
+/// How many lines a connection's outbound queue holds, and how many tasks may
+/// be answering its requests before the reader takes no further line. The
+/// [`run_admin`] worker is one such task, with a queue of its own
+/// ([`ADMIN_QUEUE`]). With that many the reader reads nothing at all, so a
+/// peer's EOF is seen only once one of them ends.
+const CONNECTION_WINDOW: usize = 256;
+
+/// How many ops wait for a connection's [`run_admin`] worker before the reader
+/// waits too.
+const ADMIN_QUEUE: usize = 64;
+
+/// One encoded line for a connection's peer.
+struct OutLine {
+    bytes: Vec<u8>,
+    /// Told once the whole line is out; dropped if it is not.
+    written: Option<ReplyWritten>,
+}
+
+impl OutLine {
+    /// `line` as JSON with its newline, or `None` if it does not encode.
+    fn new(line: &impl serde::Serialize, written: Option<ReplyWritten>) -> Option<Self> {
+        let mut bytes = serde_json::to_vec(line).ok()?;
+        bytes.push(b'\n');
+        Some(Self { bytes, written })
+    }
+}
+
+/// The sending side of a connection's writer task. Everything
+/// [`serve_connection`] writes to its peer goes through one, so two lines
+/// never interleave.
+#[derive(Clone)]
+struct Outbound {
+    tx: mpsc::Sender<OutLine>,
+}
+
+impl Outbound {
+    /// Queue `reply`, echoing `id`, and wait until the whole line is written
+    /// to the peer. `false` when it is not: the writer has ended or gave up
+    /// on the peer.
+    async fn reply(&self, id: Option<RequestId>, reply: Reply) -> bool {
+        let (written, awaiting) = AwaitReplyWritten::pair();
+        self.queue(id, reply, Some(written)).await && awaiting.reported().await
+    }
+
+    /// Queue `reply`, echoing `id`, waiting for room for as long as the writer
+    /// runs, and report on `written` once the line is out. `false` when the
+    /// line was not queued: the writer has ended.
+    ///
+    /// The wait has no limit of its own. The writer gives each line
+    /// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) to be taken, so it either
+    /// makes room or ends; a limit here would count the lines ahead of this
+    /// one against a peer that takes each of them in time.
+    async fn queue(
+        &self,
+        id: Option<RequestId>,
+        reply: Reply,
+        written: Option<ReplyWritten>,
+    ) -> bool {
+        match OutLine::new(&reply.with_id(id), written) {
+            Some(line) => self.tx.send(line).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// The queue as a session's entry holds it.
+    fn pushes(&self) -> PushQueue {
+        PushQueue(self.tx.downgrade())
+    }
+
+    /// Resolves once the writer has ended: nothing more reaches the peer.
+    async fn closed(&self) {
+        self.tx.closed().await;
+    }
+}
+
+/// A connection's outbound queue, for the lines its peer did not ask for. It
+/// does not keep the writer running: a connection whose peer is gone does not
+/// wait for its session's teardown to let go of this.
+struct PushQueue(mpsc::WeakSender<OutLine>);
+
+impl PushQueue {
+    /// Queue `push` if there is room, without waiting: a peer that is not
+    /// reading is told nothing more. Whether it was queued.
+    fn push(&self, push: &Push) -> bool {
+        let (Some(tx), Some(line)) = (self.0.upgrade(), OutLine::new(push, None)) else {
+            return false;
+        };
+        tx.try_send(line).is_ok()
+    }
+}
+
+/// Start the task that writes a connection's lines to `write`, in the order
+/// they were queued. It ends when every [`Outbound`] is dropped and the queue
+/// is written out, when a write fails, or when one write is not taken within
+/// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT); it then shuts `write` down.
+fn spawn_writer<W>(write: W) -> (Outbound, JoinHandle<()>)
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(CONNECTION_WINDOW);
+    (Outbound { tx }, tokio::spawn(write_lines(write, rx)))
+}
+
+/// The body of the task [`spawn_writer`] starts.
+async fn write_lines<W>(mut write: W, mut rx: mpsc::Receiver<OutLine>)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(line) = rx.recv().await {
+        let outcome =
+            tokio::time::timeout(datamancer_core::STALL_LIMIT, write.write_all(&line.bytes)).await;
+        match outcome {
+            Ok(Ok(())) => {
+                if let Some(written) = line.written {
+                    written.report();
+                }
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {
+                tracing::warn!(
+                    "control peer did not take a line within the stall limit; closing it"
+                );
+                break;
+            }
+        }
+    }
+    // Refuse what is still queued, so every sender learns the peer is gone.
+    rx.close();
+    let _ = write.shutdown().await;
+}
+
+/// Read one request line: the id its reply echoes, and where the request
+/// goes, or why the line is refused. The refusal of a line that does not
+/// decode echoes the id [`recover_id`] finds in it.
+fn read_route(line: &str) -> (Option<RequestId>, std::result::Result<Route, String>) {
+    match serde_json::from_str::<RequestFrame>(line) {
+        Ok(frame) => {
+            let known = reject_unknown_keys(line, &frame);
+            (frame.id, known.map(|()| Route::from(frame.request)))
+        }
+        Err(e) => (
+            recover_id(line.as_bytes()),
+            Err(format!("invalid request: {e}")),
+        ),
+    }
+}
+
+/// The `id` of a request line that is refused, so its sender learns which
+/// request the refusal answers. `line` may break off or stop being JSON after
+/// the id. `None` when it is no JSON object, or its `id` is absent, given
+/// twice, not an unsigned integer, or not followed by a further key or the
+/// object's end: a number the line breaks off in may be only part of the id.
+fn recover_id(line: &[u8]) -> Option<RequestId> {
+    use serde::Deserializer as _;
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+    /// Keeps the id it has read when the line fails after it.
+    struct IdIn<'a>(&'a mut Option<RequestId>);
+
+    impl<'de> Visitor<'de> for IdIn<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            let mut key = map.next_key::<String>()?;
+            while let Some(name) = key {
+                if name == "id" {
+                    let twice = self.0.take().is_some();
+                    let id = map.next_value()?;
+                    key = map.next_key()?;
+                    if twice {
+                        return Ok(());
+                    }
+                    *self.0 = Some(id);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                    key = map.next_key()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut id = None;
+    // An error only says where the reading stopped.
+    let _ = serde_json::Deserializer::from_slice(line).deserialize_map(IdIn(&mut id));
+    id
+}
+
 /// Serve one control connection over any byte transport: read newline-JSON
-/// requests, dispatch each, write the reply line. Transport-agnostic — Unix
+/// requests, dispatch each, and have the connection's writer task write the
+/// reply line, echoing the request's `id`. Transport-agnostic — Unix
 /// drives it with the two halves of a `UnixStream`, Windows with the two
 /// halves of a `NamedPipeServer` — so the control vocabulary and its gating
 /// live in exactly one place.
@@ -3141,193 +3132,691 @@ where
 /// is the daemon's owner). It is computed once by the transport arm — Unix from
 /// `SO_PEERCRED`, Windows from the connect-time owner-DACL — because it cannot
 /// change over a connection's life. [`Route`] says which ops it gates and
-/// which are answered here rather than by the actor. A line past
-/// [`MAX_REQUEST_LINE`] is refused and ends the connection. When the
-/// connection ends, if it had opened a client, an emergency teardown is
-/// signalled.
+/// which are answered here rather than by the actor.
+///
+/// # With a session, and without
+///
+/// A connection starts without a session: each request is served alone, the
+/// next line read only once its reply is written, so a peer that sends
+/// without reading stops being served once the transport's own buffer is
+/// full. An op that needs a session is refused `bad_request`.
+///
+/// `hello` makes the connection a session, for as long as it lasts. Its
+/// requests carry an `id` each, or are refused `bad_request`, and are served
+/// beside one another: the next line is read while answers are pending, and
+/// replies come in the order the answers do. `hello`, `close` and `shutdown`
+/// hold the next line until they are answered. A session op read once the
+/// session has ended goes to the actor as any other does, and is answered the
+/// same way whoever ended the session.
+///
+/// Line order still holds where it matters. The reader itself hands the actor
+/// each request, before it reads the next line, and only the wait for the
+/// answer runs on a task, so the actor takes a connection's commands in the
+/// order sent. Credential, config and mode ops, and `get-config`, run on one
+/// worker ([`run_admin`]) one at a time, whichever way they are served.
+///
+/// At most [`CONNECTION_WINDOW`] tasks answer one connection's requests; with
+/// that many, nothing is read, an EOF included, until one ends.
+///
+/// # How it ends
+///
+/// On EOF, a line past [`MAX_REQUEST_LINE`] (which is refused), a line that
+/// cannot be read, one that is not UTF-8 among them (which is not), the
+/// connection's session having ended, its sink flushed and dropped (whoever
+/// ended it: its `close`, its pump, once that fails or its stream ends with no
+/// close, or the shutdown drain) and, for the connection that asked for the
+/// shutdown, session or not, the end of the drain (see
+/// [`Connection::shutdown_hold`]), the writer ending (see [`spawn_writer`]), or
+/// a request that got no answer. Such a request is refused `internal`, with its
+/// id if it carried one, and its connection ends rather than go on without it.
+///
+/// Once the daemon has let go of the connection, the lines found ready to
+/// read are still taken and answered, up to [`READ_AFTER_END`], so a peer that
+/// goes on sending does not put off the end. This is best effort: a line can
+/// wait in the transport and the read not find it yet, and it is then left
+/// unread. With [`CONNECTION_WINDOW`] tasks answering, lines are read as the
+/// tasks end: the lookups among them are dropped for that at once, and the
+/// others are waited for, as they are at any end (below), with no limit of the
+/// connection's own.
+///
+/// A session still live is then ended, behind every command already handed to
+/// the actor, which answers that session's commands still in flight. A lookup
+/// still in flight is dropped unanswered; every other request is waited for,
+/// the admin ops already queued among them. The admin ops queued behind one
+/// that gave no answer are not run: each is refused `internal`. Once the writer
+/// has given up on the peer, the admin op running finishes with nobody to
+/// answer, and the ones queued behind it are not run either.
+///
+/// So every request taken is answered before the connection closes, the
+/// lookups dropped at its end aside, and one with no reply by then was not
+/// carried out. That does not hold for a peer the writer gave up on, or once
+/// the daemon's process ends, which waits for no connection: each may leave a
+/// request carried out and its peer without the reply.
+///
+/// A connection the daemon ends is shut only once its session's sink is
+/// flushed and dropped, so nothing is published for the session after the
+/// peer reads that end, and, if it asked for the shutdown, only once the drain
+/// has ended. Whether the stream is whole is told by its terminal
+/// `SessionClosing`, not by this. Nothing more is read meanwhile. The
+/// exceptions are a peer the writer gave up on, whose connection is shut at
+/// once, a peer that ended the connection itself, and a session whose teardown
+/// panicked, whose sink is dropped without a whole flush.
+///
+/// This returns once the writer has ended, and the writer first writes every
+/// line already queued: the replies to the requests waited for, and the pushes
+/// queued while the connection waited for its session's end. Only a peer the
+/// writer gave up on is not sent them all.
 async fn serve_connection<R, W>(
     read: R,
-    mut write: W,
+    write: W,
     peer: Peer,
     cmd_tx: mpsc::Sender<ServerCommand>,
-    dm: Datamancer,
-    hub: Arc<CredentialHub>,
-    config_hub: Arc<crate::config_hub::ConfigHub>,
+    backends: Backends,
 ) where
     R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let mut reader = BufReader::new(read);
-    let mut partial_line = Vec::new();
-    let mut opened_client: Option<OpenedClient> = None;
-    let mut opened_queries: Vec<QueryId> = Vec::new();
+    let (outbound, writer) = spawn_writer(write);
+    let mut connection = Connection::new(read, outbound, peer, cmd_tx, backends);
+    let end = connection.serve().await;
+    connection.finish(end, writer).await;
+}
 
-    loop {
-        let line = tokio::select! {
-            // A request line already received is read before the end signal.
-            biased;
-            line = read_request_line(&mut reader, &mut partial_line) => line,
-            by_the_daemon = ended(&mut opened_client) => {
-                if by_the_daemon {
-                    // In a drain that ran to its end its sink is flushed and
-                    // dropped: nothing more reaches the peer, so the close
-                    // tells it the stream is whole. A drain cut off at the
-                    // exit deadline keeps no such order: a pump in
-                    // mid-publish can still publish after this close.
-                    break;
+/// One control connection being served (see [`serve_connection`]).
+struct Connection<R> {
+    reader: BufReader<R>,
+    /// The part of the next line read so far.
+    partial_line: Vec<u8>,
+    peer: Peer,
+    cmd_tx: mpsc::Sender<ServerCommand>,
+    backends: Backends,
+    outbound: Outbound,
+    /// The session, once this connection has said `hello`.
+    session: Option<SessionHandle>,
+    /// Set once this connection has asked for a shutdown: reached when the
+    /// connection is let go after the drain, or when the ask was refused because
+    /// another shutdown came first. The connection closes then, or at its
+    /// session's end if that comes later.
+    shutdown_hold: Option<HoldEnd>,
+    /// The tasks answering requests off the reader, the admin worker among
+    /// them and the lookups aside. Each yields whether every request it took
+    /// was answered and its reply queued.
+    in_flight: tokio::task::JoinSet<bool>,
+    /// The `instruments` and `capabilities` lookups, which change nothing and
+    /// so are aborted when the connection ends. Each yields as `in_flight`'s
+    /// tasks do.
+    lookups: tokio::task::JoinSet<bool>,
+    /// The queue of this connection's [`run_admin`] worker, started with the
+    /// first op for it.
+    admin: Option<mpsc::Sender<AdminJob>>,
+}
+
+/// One op for a connection's [`run_admin`] worker.
+struct AdminJob {
+    /// The id its reply echoes.
+    id: Option<RequestId>,
+    op: AdminOp,
+    /// Told once the reply is written, if the reader waits for that.
+    written: Option<ReplyWritten>,
+}
+
+/// What a [`run_admin`] worker runs.
+enum AdminOp {
+    /// Already authorized.
+    Settings(SettingsOp),
+    GetConfig,
+}
+
+/// How a connection's reader stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The peer sent all it will.
+    Peer,
+    /// The daemon has let go of the connection (see [`closed_by_daemon`]): its
+    /// session has ended, and the drain is done with it if it asked for a
+    /// shutdown. A shutdown refused because another came first holds it no
+    /// longer than its refusal.
+    Daemon,
+    /// The daemon ends the connection, its session perhaps still live: a line
+    /// was past the bound or could not be read, a request got no answer, or
+    /// the writer gave up on the peer.
+    Broken,
+}
+
+/// Go on serving if a reply is out, or end the connection.
+fn go_on_if(replied: bool) -> std::ops::ControlFlow<End> {
+    if replied {
+        std::ops::ControlFlow::Continue(())
+    } else {
+        std::ops::ControlFlow::Break(End::Broken)
+    }
+}
+
+/// What a finished reply task yielded; `false` for one that panicked.
+fn all_replied(finished: std::result::Result<bool, tokio::task::JoinError>) -> bool {
+    finished.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "a control request's task failed");
+        false
+    })
+}
+
+/// The reply `answer` gives to the request that carried `id`, or `None` if it
+/// gives none or panics, which is logged.
+async fn answer_or_lost(
+    id: Option<RequestId>,
+    answer: impl std::future::Future<Output = Option<Reply>>,
+) -> Option<Reply> {
+    use futures::FutureExt as _;
+
+    // What `answer` held is dropped with it, so nothing a panic left half
+    // changed is used after it.
+    let answer = std::panic::AssertUnwindSafe(answer).catch_unwind().await;
+    let reply = answer.ok().flatten();
+    if reply.is_none() {
+        tracing::error!(
+            id = id.map(RequestId::get),
+            "a control request ended without an answer"
+        );
+    }
+    reply
+}
+
+/// Queue the reply `answer` gives, echoing `id`, and report on `written` once
+/// it is out. An `answer` that gives none, or panics, has its request refused
+/// `internal`. Yields whether `answer` gave a reply and it was queued.
+async fn queue_answer(
+    outbound: &Outbound,
+    id: Option<RequestId>,
+    written: Option<ReplyWritten>,
+    answer: impl std::future::Future<Output = Option<Reply>>,
+) -> bool {
+    if let Some(reply) = answer_or_lost(id, answer).await {
+        outbound.queue(id, reply, written).await
+    } else {
+        let _ = outbound.queue(id, unanswered(), written).await;
+        false
+    }
+}
+
+/// The refusal of a request that got no answer. Its connection is ending, so
+/// it says to connect again.
+fn unanswered() -> Reply {
+    Reply::refused(Refusal::new(
+        Code::Internal,
+        Verdict::Relink,
+        "the request ended without an answer",
+    ))
+}
+
+/// Refuse a request that got no answer, echoing its `id` if it carried one,
+/// and end its connection. A refusal without an `id` can only be of the one
+/// request outstanding: a session's requests carry an `id` each, and off a
+/// session a request is served alone.
+async fn end_unanswered(outbound: &Outbound, id: Option<RequestId>) -> std::ops::ControlFlow<End> {
+    // The connection ends whether or not the peer takes this.
+    let _ = outbound.queue(id, unanswered(), None).await;
+    std::ops::ControlFlow::Break(End::Broken)
+}
+
+impl<R> Connection<R>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    /// A connection that has read nothing yet.
+    fn new(
+        read: R,
+        outbound: Outbound,
+        peer: Peer,
+        cmd_tx: mpsc::Sender<ServerCommand>,
+        backends: Backends,
+    ) -> Self {
+        Self {
+            reader: BufReader::new(read),
+            partial_line: Vec::new(),
+            peer,
+            cmd_tx,
+            backends,
+            outbound,
+            session: None,
+            shutdown_hold: None,
+            in_flight: tokio::task::JoinSet::new(),
+            lookups: tokio::task::JoinSet::new(),
+            admin: None,
+        }
+    }
+
+    /// Take request lines until the connection ends.
+    async fn serve(&mut self) -> End {
+        use futures::FutureExt as _;
+
+        let mut left_after_end = READ_AFTER_END;
+        loop {
+            let has_room = self.in_flight.len() + self.lookups.len() < CONNECTION_WINDOW;
+            let line = tokio::select! {
+                // Nothing more is taken from a peer that cannot be answered.
+                // Otherwise a request line found ready is read before the
+                // end signal, up to `READ_AFTER_END`.
+                biased;
+                () = self.outbound.closed() => return End::Broken,
+                Some(finished) = self.in_flight.join_next() => {
+                    if all_replied(finished) {
+                        continue;
+                    }
+                    return End::Broken;
                 }
+                Some(finished) = self.lookups.join_next() => {
+                    if all_replied(finished) {
+                        continue;
+                    }
+                    return End::Broken;
+                }
+                line = read_request_line(&mut self.reader, &mut self.partial_line),
+                    if has_room => line,
+                // Without room only a lookup to drop makes this worth asking:
+                // the other requests are waited for either way.
+                () = closed_by_daemon(&mut self.session, &mut self.shutdown_hold),
+                    if has_room || !self.lookups.is_empty() =>
+                {
+                    if !has_room {
+                        // The end drops these unanswered. Dropped here, they
+                        // make room for the lines ready to read.
+                        self.lookups.shutdown().await;
+                        continue;
+                    }
+                    // A session's sink is flushed and dropped: nothing more
+                    // is published for it after this close. A drain cut off
+                    // at the exit deadline keeps no such order: a pump in
+                    // mid-publish can still publish after this close.
+                    return End::Daemon;
+                }
+            };
+            let line = match line_to_answer(line, &self.outbound).await {
+                Ok(line) => line,
+                Err(end) => return end,
+            };
+            // With a line always ready the select never comes to its last arm.
+            let let_go = closed_by_daemon(&mut self.session, &mut self.shutdown_hold);
+            if let_go.now_or_never().is_some() {
+                match left_after_end.checked_sub(line.len() + 1) {
+                    Some(left) => left_after_end = left,
+                    None => return End::Daemon,
+                }
+            }
+            if line.trim().is_empty() {
                 continue;
             }
-        };
-        let Some(line) = line_to_answer(line, &mut write).await else {
-            break;
-        };
-        if line.trim().is_empty() {
-            continue;
+            if let std::ops::ControlFlow::Break(end) = self.take(&line).await {
+                return end;
+            }
         }
-        let reply = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => {
-                if let Err(detail) = reject_unknown_keys(&line, &request) {
-                    refuse(Code::BadRequest, detail)
-                } else {
-                    match Route::from(request) {
-                        Route::Instruments { provider } => {
-                            match dm.instrument_catalog(provider.as_ref()).await {
-                                Ok(catalog) => Reply::from_instruments(catalog),
-                                Err(e) => reply_from_library_error(&e),
-                            }
-                        }
-                        Route::Capabilities { instruments } => {
-                            dispatch_capabilities(&dm, &instruments).await
-                        }
-                        Route::GetConfig => config_hub.get_config().await,
-                        Route::Owner(gated) => match gated.authorize(peer) {
-                            Err(refusal) => *refusal,
-                            Ok(OwnerOp::Credential(op)) => dispatch_credential_op(op, &hub).await,
-                            Ok(OwnerOp::Config(op)) => dispatch_config_op(op, &config_hub).await,
-                            Ok(OwnerOp::SetMode { mode }) => {
-                                match config_hub.set_mode(mode).await {
-                                    Ok(state) => Reply::switched(wire_switch(state)),
-                                    Err(not_kept) => not_kept.into_reply(),
-                                }
-                            }
-                            Ok(OwnerOp::CheckCredentials {
-                                brokerage,
-                                mode,
-                                credentials,
-                            }) => {
-                                crate::key_check::check_credentials(
-                                    brokerage,
-                                    mode,
-                                    credentials,
-                                    &hub,
-                                )
-                                .await
-                            }
-                            Ok(OwnerOp::ProviderStatus) => {
-                                crate::key_check::provider_status(&hub, &config_hub, &dm).await
-                            }
-                            Ok(OwnerOp::Shutdown) => {
-                                match answer_shutdown(&cmd_tx, &mut write).await {
-                                    std::ops::ControlFlow::Continue(()) => continue,
-                                    std::ops::ControlFlow::Break(()) => break,
-                                }
-                            }
-                        },
-                        Route::Actor(request) => {
-                            // The next line is read only once this reply is in, so a
-                            // connection's requests are answered in the order sent.
-                            let Some(reply) = ask_actor(
-                                request,
-                                &cmd_tx,
-                                &mut opened_client,
-                                &mut opened_queries,
-                            )
-                            .await
-                            else {
-                                break;
-                            };
-                            reply
-                        }
-                    }
+    }
+
+    /// Serve one request line: alone on a connection without a session, whose
+    /// reply is written before this returns, and beside the ones in flight on
+    /// a session (see [`serve_connection`]). What a session's actor or admin
+    /// worker answers is handed to it here, on the reader, so each takes these
+    /// requests in line order.
+    async fn take(&mut self, line: &str) -> std::ops::ControlFlow<End> {
+        let (id, route) = read_route(line);
+        let reply = match route {
+            Err(detail) => refuse(Code::BadRequest, detail),
+            Ok(Route::Hello { client }) if self.session.is_none() => {
+                return self.hello(id, client).await;
+            }
+            Ok(Route::Hello { .. }) => {
+                refuse(Code::BadRequest, "this connection is a session already")
+            }
+            Ok(_) if self.session.is_some() && id.is_none() => {
+                refuse(Code::BadRequest, "a request on a session carries an id")
+            }
+            Ok(Route::Instruments { provider }) => {
+                let dm = self.backends.dm.clone();
+                let lookup = async move { dispatch_instruments(&dm, provider.as_ref()).await };
+                return self.look_up(id, lookup).await;
+            }
+            Ok(Route::Capabilities { instruments }) => {
+                let dm = self.backends.dm.clone();
+                let lookup = async move { dispatch_capabilities(&dm, &instruments).await };
+                return self.look_up(id, lookup).await;
+            }
+            Ok(Route::GetConfig) => return self.admin(id, AdminOp::GetConfig).await,
+            Ok(Route::Owner(gated)) => match gated.authorize(self.peer) {
+                Err(refusal) => *refusal,
+                Ok(OwnerOp::Settings(op)) => return self.admin(id, AdminOp::Settings(op)).await,
+                Ok(OwnerOp::Shutdown) => return self.shutdown(id).await,
+            },
+            Ok(Route::Session(op)) => return self.session_op(id, op).await,
+            Ok(Route::Actor(request)) => return self.ask(id, request).await,
+        };
+        self.answer(id, reply).await
+    }
+
+    /// Send `reply`, echoing `id`: queued on a session, and written before
+    /// this returns without one or without an id.
+    async fn answer(&self, id: Option<RequestId>, reply: Reply) -> std::ops::ControlFlow<End> {
+        go_on_if(if self.session.is_some() && id.is_some() {
+            self.outbound.queue(id, reply, None).await
+        } else {
+            self.outbound.reply(id, reply).await
+        })
+    }
+
+    /// Send `reply` as [`Self::answer`] does, or end the connection if the
+    /// request got none.
+    async fn answer_or_end(
+        &self,
+        id: Option<RequestId>,
+        reply: Option<Reply>,
+    ) -> std::ops::ControlFlow<End> {
+        match reply {
+            Some(reply) => self.answer(id, reply).await,
+            None => end_unanswered(&self.outbound, id).await,
+        }
+    }
+
+    /// Answer with what `lookup` finds: from a task on a session, and here
+    /// without one.
+    async fn look_up(
+        &mut self,
+        id: Option<RequestId>,
+        lookup: impl std::future::Future<Output = Reply> + Send + 'static,
+    ) -> std::ops::ControlFlow<End> {
+        if self.session.is_none() {
+            let reply = answer_or_lost(id, async { Some(lookup.await) }).await;
+            return self.answer_or_end(id, reply).await;
+        }
+        let outbound = self.outbound.clone();
+        self.lookups.spawn(async move {
+            queue_answer(&outbound, id, None, async { Some(lookup.await) }).await
+        });
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Put `request` to the actor, leaving the wait for its answer to a task
+    /// on a session.
+    async fn ask(
+        &mut self,
+        id: Option<RequestId>,
+        request: ActorRequest,
+    ) -> std::ops::ControlFlow<End> {
+        if self.session.is_some() {
+            return self.queue_for_actor(id, request).await;
+        }
+        let reply = ask_actor(request, &self.cmd_tx).await;
+        self.answer_or_end(id, reply).await
+    }
+
+    /// Put an already-gated shutdown to the actor and write its reply,
+    /// echoing `id`, to the peer, reporting it written for the drain. The
+    /// drain then closes the connection. Breaks if the connection should end
+    /// at once: the answer was lost or the reply was not written.
+    async fn shutdown(&mut self, id: Option<RequestId>) -> std::ops::ControlFlow<End> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (written_tx, written_rx) = AwaitReplyWritten::pair();
+        let (asker, hold) = Hold::pair();
+        let shutdown = ServerCommand::Shutdown {
+            reply: reply_tx,
+            written: written_rx,
+            asker,
+        };
+        hand_to_actor(&self.cmd_tx, shutdown).await;
+        let Ok(reply) = reply_rx.await else {
+            return end_unanswered(&self.outbound, id).await;
+        };
+        if self.outbound.reply(id, reply).await {
+            // The first ask is the one the drain may hold: a repeat is
+            // refused, and does not close the connection early.
+            self.shutdown_hold.get_or_insert(hold);
+            written_tx.report();
+            Continue(())
+        } else {
+            Break(End::Broken)
+        }
+    }
+
+    /// Say `hello` for this connection, which has no session.
+    async fn hello(&mut self, id: Option<RequestId>, client: String) -> std::ops::ControlFlow<End> {
+        let (hold, ended) = Hold::pair();
+        let (reply, answer) = oneshot::channel();
+        let hello = ServerCommand::Hello {
+            client,
+            hold,
+            pushes: self.outbound.pushes(),
+            reply,
+        };
+        hand_to_actor(&self.cmd_tx, hello).await;
+        let reply = match answer.await {
+            Ok(Ok((id, welcome))) => {
+                self.session = Some(SessionHandle { id, ended });
+                welcome
+            }
+            Ok(Err(refusal)) => *refusal,
+            Err(_) => return end_unanswered(&self.outbound, id).await,
+        };
+        go_on_if(self.outbound.reply(id, reply).await)
+    }
+
+    /// Start an op on this connection's session. `close` is answered before
+    /// the next line is read; the others leave the wait to a task.
+    async fn session_op(
+        &mut self,
+        id: Option<RequestId>,
+        op: SessionOp,
+    ) -> std::ops::ControlFlow<End> {
+        let Some(session) = &self.session else {
+            return self.answer(id, needs_session(&op)).await;
+        };
+        let closes = matches!(op, SessionOp::Close);
+        let request = ActorRequest::Session {
+            session: session.id,
+            op,
+        };
+        if !closes {
+            return self.queue_for_actor(id, request).await;
+        }
+        let reply = ask_actor(request, &self.cmd_tx).await;
+        self.answer_or_end(id, reply).await
+    }
+
+    /// Hand `request` to the actor, and leave the wait for its answer to a
+    /// task.
+    async fn queue_for_actor(
+        &mut self,
+        id: Option<RequestId>,
+        request: ActorRequest,
+    ) -> std::ops::ControlFlow<End> {
+        let (reply, answer) = oneshot::channel();
+        let command = ServerCommand::Request { request, reply };
+        hand_to_actor(&self.cmd_tx, command).await;
+        let outbound = self.outbound.clone();
+        self.in_flight.spawn(async move {
+            let answer = async { answer.await.ok() };
+            queue_answer(&outbound, id, None, answer).await
+        });
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Run `op` on the admin worker, behind the ops it already has. Without a
+    /// session this returns once the reply is written.
+    async fn admin(&mut self, id: Option<RequestId>, op: AdminOp) -> std::ops::ControlFlow<End> {
+        if self.session.is_some() {
+            return self.queue_admin(id, op, None).await;
+        }
+        let (written, awaiting) = AwaitReplyWritten::pair();
+        self.queue_admin(id, op, Some(written)).await?;
+        go_on_if(awaiting.reported().await)
+    }
+
+    /// Hand `op` to the admin worker, starting the worker with the first one
+    /// and waiting for room in its queue. Breaks, with `op` not handed over,
+    /// once the writer has ended.
+    async fn queue_admin(
+        &mut self,
+        id: Option<RequestId>,
+        op: AdminOp,
+        written: Option<ReplyWritten>,
+    ) -> std::ops::ControlFlow<End> {
+        let admin = self.admin.get_or_insert_with(|| {
+            let (jobs_tx, jobs) = mpsc::channel(ADMIN_QUEUE);
+            self.in_flight.spawn(run_admin(
+                jobs,
+                self.backends.clone(),
+                self.outbound.clone(),
+            ));
+            jobs_tx
+        });
+        let queued = tokio::select! {
+            // The op running can hold the queue full for as long as it takes,
+            // and the session of a peer that is gone does not wait for it.
+            biased;
+            () = self.outbound.closed() => return std::ops::ControlFlow::Break(End::Broken),
+            queued = admin.send(AdminJob { id, op, written }) => queued,
+        };
+        if queued.is_err() {
+            // The worker has stopped, and refused what it was handed.
+            return end_unanswered(&self.outbound, id).await;
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// End the connection: have what it leaves open torn down, drop its
+    /// lookups, then wait for its other reply tasks, for the daemon to let go
+    /// of it (see [`closed_by_daemon`]) if the daemon is ending the
+    /// connection, and for its writer.
+    async fn finish(mut self, end: End, writer: JoinHandle<()>) {
+        tracing::debug!(?end, "control connection ended");
+        // A dropped connection, a crashed consumer's say, leaves no stream or
+        // query running unread. The actor gone, there is nothing to end.
+        if let Some(session) = &self.session
+            && end != End::Daemon
+        {
+            let _ = self
+                .cmd_tx
+                .send(ServerCommand::EndSession(session.id))
+                .await;
+        }
+        self.lookups.shutdown().await;
+        // The admin worker ends once it has run what it was handed.
+        self.admin = None;
+        while let Some(finished) = self.in_flight.join_next().await {
+            all_replied(finished);
+        }
+        // The writer writes what is queued during this wait, and shuts the
+        // connection only after it. The teardown bounds the wait for the
+        // session: each of its steps has a limit. The exit deadline bounds
+        // the shutdown drain.
+        if end == End::Broken && (self.session.is_some() || self.shutdown_hold.is_some()) {
+            tokio::select! {
+                // Nothing is promised to a peer the writer gave up on.
+                () = self.outbound.closed() => {}
+                () = closed_by_daemon(&mut self.session, &mut self.shutdown_hold) => {}
+            }
+        }
+        // The replies queued are written whichever way the connection ended.
+        // Each write is bounded by the stall limit.
+        drop(self.outbound);
+        let _ = writer.await;
+    }
+}
+
+/// Run one connection's admin ops one at a time, in the order handed over,
+/// queueing each reply before the next op starts. Ends when the connection
+/// hands over no more, or once an op gives no answer or its reply cannot be
+/// queued. The ops behind that one are not run, and each is refused
+/// `internal` while refusals can be queued. Yields whether every op was
+/// answered and its reply queued.
+async fn run_admin(
+    mut jobs: mpsc::Receiver<AdminJob>,
+    backends: Backends,
+    outbound: Outbound,
+) -> bool {
+    while let Some(AdminJob { id, op, written }) = jobs.recv().await {
+        let answer = async {
+            Some(match op {
+                AdminOp::GetConfig => backends.config_hub.get_config().await,
+                AdminOp::Settings(op) => dispatch_settings_op(op, &backends).await,
+            })
+        };
+        if !queue_answer(&outbound, id, written, answer).await {
+            jobs.close();
+            while let Some(AdminJob { id, written, .. }) = jobs.recv().await {
+                if !outbound.queue(id, unanswered(), written).await {
+                    break;
                 }
             }
-            Err(e) => refuse(Code::BadRequest, format!("invalid request: {e}")),
-        };
-        if write_reply(&mut write, &reply).await.is_err() {
-            break;
+            return false;
         }
     }
-
-    let opened_client = opened_client.map(|opened| opened.key);
-    emergency_teardown(&cmd_tx, opened_client, opened_queries).await;
+    true
 }
 
-/// Write `reply` to the peer as one line. An error means the whole line did
-/// not go out and the connection can take no more.
-async fn write_reply<W>(write: &mut W, reply: &Reply) -> std::io::Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let mut buf = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
-    buf.push(b'\n');
-    write.write_all(&buf).await
-}
-
-/// Put `request` to the actor and wait for its reply, folding the outcome
-/// into the connection's teardown state. `None` once the actor is gone.
-async fn ask_actor(
-    request: ActorRequest,
-    cmd_tx: &mpsc::Sender<ServerCommand>,
-    opened_client: &mut Option<OpenedClient>,
-    opened_queries: &mut Vec<QueryId>,
-) -> Option<Reply> {
-    let (teardown, ended) = TeardownArm::of(&request);
-    let (tx, rx) = oneshot::channel();
-    cmd_tx
-        .send(ServerCommand::Request {
-            request,
-            reply: tx,
-            ended,
-        })
-        .await
-        .ok()?;
-    let reply = rx.await.ok()?;
-    teardown.apply(&reply, opened_client, opened_queries);
-    Some(reply)
-}
-
-/// Wait until the client a connection opened is gone, forget it, and answer
-/// whether the daemon ended it itself (see [`ClientEntry::ended`]). Pends
-/// forever while the connection has no client open.
-async fn ended(opened_client: &mut Option<OpenedClient>) -> bool {
-    match opened_client {
-        Some(opened) => {
-            let by_the_daemon = (&mut opened.ended).await.is_err();
-            *opened_client = None;
-            by_the_daemon
-        }
-        None => std::future::pending().await,
+/// Put an authorized credential, config or mode op to what answers it.
+async fn dispatch_settings_op(
+    op: SettingsOp,
+    Backends {
+        dm,
+        hub,
+        config_hub,
+    }: &Backends,
+) -> Reply {
+    match op {
+        SettingsOp::Credential(op) => dispatch_credential_op(op, hub).await,
+        SettingsOp::Config(op) => dispatch_config_op(op, config_hub).await,
+        SettingsOp::SetMode { mode } => dispatch_set_mode(mode, config_hub).await,
+        SettingsOp::CheckCredentials {
+            brokerage,
+            mode,
+            credentials,
+        } => crate::key_check::check_credentials(brokerage, mode, credentials, hub).await,
+        SettingsOp::ProviderStatus => crate::key_check::provider_status(hub, config_hub, dm).await,
     }
 }
 
-/// EOF emergency teardown for one control connection, sent however it
-/// ended: abort whatever this connection leaves live — its client's stream
-/// and any query it opened — so a dropped connection (e.g. a crashed
-/// backtest) never keeps running unread, burning provider rate limit in the
-/// client case or the query cap in the query case, and let the actor forget
-/// a finished client this connection was the last to wait on.
-async fn emergency_teardown(
-    cmd_tx: &mpsc::Sender<ServerCommand>,
-    opened_client: Option<ClientKey>,
-    opened_queries: Vec<QueryId>,
+/// Put `request` to the actor and wait for its reply. `None` if the actor
+/// took it and its answer was lost.
+async fn ask_actor(request: ActorRequest, cmd_tx: &mpsc::Sender<ServerCommand>) -> Option<Reply> {
+    let (reply, answer) = oneshot::channel();
+    hand_to_actor(cmd_tx, ServerCommand::Request { request, reply }).await;
+    answer.await.ok()
+}
+
+/// Hand `command`, a peer's request, to the actor. The actor stops taking
+/// commands only when the daemon is stopping, and a command it did not take
+/// comes back from the channel. That one was certainly not carried out, so it
+/// is refused here as the drain refuses it (see [`answer_late`]).
+async fn hand_to_actor(cmd_tx: &mpsc::Sender<ServerCommand>, command: ServerCommand) {
+    if let Err(mpsc::error::SendError(untaken)) = cmd_tx.send(command).await {
+        answer_late(untaken);
+    }
+}
+
+/// The refusal of `op` on a connection that has not said `hello`.
+fn needs_session(op: &SessionOp) -> Reply {
+    refuse(
+        Code::BadRequest,
+        format!("{} needs a session: send hello first", op.name()),
+    )
+}
+
+/// Wait until the daemon has let go of a connection: its session, if it has
+/// had one, is gone (see [`SessionEntry::connection`]), and the shutdown, if it
+/// asked for one, is done with it (see [`Connection::shutdown_hold`]). Pends
+/// forever on a connection with neither.
+async fn closed_by_daemon(
+    session: &mut Option<SessionHandle>,
+    shutdown_hold: &mut Option<HoldEnd>,
 ) {
-    let _ = cmd_tx
-        .send(ServerCommand::Hangup {
-            client: opened_client,
-            queries: opened_queries,
-        })
-        .await;
+    if session.is_none() && shutdown_hold.is_none() {
+        return std::future::pending().await;
+    }
+    if let Some(session) = session {
+        session.ended.reached().await;
+    }
+    if let Some(hold) = shutdown_hold {
+        hold.reached().await;
+    }
 }
 
 /// Spawn the diagnostics ticker: assemble the snapshot on cadence and publish
@@ -3435,10 +3924,12 @@ fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
 /// spawned may still send a request. Reply `shutting_down` promptly so a
 /// producer never blocks forever on its reply channel (which would otherwise
 /// leave a wedged connection task and could stall a clean exit). Whatever is
-/// still queued when the drain ends is answered too, so a shutdown that lost
-/// a race with another is handed `shutting_down`; nothing waits for its
-/// connection to write that, so a process ending at once can still close the
-/// connection first. Returns `false` if `deadline` passed first.
+/// still queued when the drain ends, or is cut off, is answered too, so a
+/// shutdown that lost a race with another is handed `shutting_down`; nothing
+/// waits for its connection to write that, so a process ending at once can
+/// still close the connection first. `cmd_rx` is closed on return, with nothing
+/// left in it: a command sent later comes back to its sender (see
+/// [`hand_to_actor`]). Returns `false` if `deadline` passed first.
 async fn drain_servicing_late_requests(
     drain_fut: impl std::future::Future<Output = ()>,
     cmd_rx: &mut mpsc::Receiver<ServerCommand>,
@@ -3460,30 +3951,39 @@ async fn drain_servicing_late_requests(
                 },
             }
         }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            answer_late(cmd);
-        }
     })
     .await;
+    // Closed first, so no command can slip in behind the sweep and be dropped
+    // unanswered. A send under way at the close is waited for, up to the
+    // deadline. With the deadline already past the sweep gets one poll, and
+    // unconstrained that one takes everything queued.
+    cmd_rx.close();
+    let sweep = tokio::task::unconstrained(async {
+        while let Some(cmd) = cmd_rx.recv().await {
+            answer_late(cmd);
+        }
+    });
+    let _ = tokio::time::timeout_at(deadline, sweep).await;
     drained.is_ok()
 }
 
-/// Answer a command that reached the actor's channel after the actor loop
-/// ended: a request or shutdown hears `shutting_down`; the rest have nothing
-/// left to act on.
+/// Answer a command sent to the actor after the actor loop ended: a request,
+/// `hello` or shutdown hears `shutting_down`; the rest have nothing left to act
+/// on.
 fn answer_late(cmd: ServerCommand) {
+    let refusal = refuse(Code::ShuttingDown, "daemon is shutting down");
     match cmd {
         ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
-            let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
+            let _ = reply.send(refusal);
+        }
+        ServerCommand::Hello { reply, .. } => {
+            let _ = reply.send(Err(Box::new(refusal)));
         }
         #[cfg(not(windows))]
-        ServerCommand::Disconnect(_)
-        | ServerCommand::PumpFailed(_)
-        | ServerCommand::QueryFinished { .. } => {}
-        // Queries were already aborted up front in `run`'s drain setup; a late
-        // `Hangup` from a connection hitting EOF during drain has nothing
-        // left to cancel.
-        ServerCommand::Hangup { .. } => {}
+        ServerCommand::QueryFinished { .. } => {}
+        // The drain has every session, and `run` cancelled the queries before
+        // it, so there is nothing to end.
+        ServerCommand::EndSession(_) => {}
     }
 }
 
@@ -3512,6 +4012,8 @@ mod tests {
     }
 
     use super::*;
+    #[cfg(not(windows))]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -3634,13 +4136,13 @@ mod tests {
         pump.await.expect("the pump ends with its stream");
     }
 
-    /// A client opened with initial subscriptions has events before its
-    /// consumer can attach, which is only after the reply. A consumer that
+    /// A session can have events before its consumer attaches, which it does
+    /// some time after the `hello` reply names the service. A consumer that
     /// attaches then resolves the pair's symbol and receives its events.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
-    async fn a_consumer_attaching_after_the_open_reply_receives_the_pairs_events() {
+    async fn a_consumer_attaching_after_the_hello_reply_receives_the_pairs_events() {
         use datamancer::transport::{DataSubscriber, Polled};
         use datamancer::{Control, EventKind, Price, ProviderId, Quantity, Seq, Trade};
 
@@ -3664,9 +4166,9 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         tx.send(acknowledged).await.expect("queued");
         let (_closing, closed) = watch::channel(false);
-        let pump = spawn_pump_after_attach(
+        let pump = spawn_pump(
             tokio_stream::wrappers::ReceiverStream::new(rx),
-            Arc::clone(&sink),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
             no_tear_down(),
         );
@@ -3703,9 +4205,9 @@ mod tests {
         pump.await.expect("the pump ends with its stream");
     }
 
-    /// A client closed before its consumer attaches does not wait out the
-    /// attach grace: its pump stops waiting on the close and ends with its
-    /// stream, well inside the close's own bound.
+    /// A client closed before its consumer attaches does not wait for one:
+    /// its pump gives up the event the sink refuses and ends, well inside the
+    /// close's own bound.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
@@ -3716,25 +4218,24 @@ mod tests {
             Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
         let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
         let (closing, closed) = watch::channel(false);
-        let pump = spawn_pump_after_attach(
+        let pump = spawn_pump(
             tokio_stream::wrappers::ReceiverStream::new(rx),
-            Arc::clone(&sink),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
             no_tear_down(),
         );
+        tx.send(one_trade()).await.expect("queued");
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pump.is_finished(), "the pump holds the refused event");
         closing.send_replace(true);
-        drop(tx);
         tokio::time::timeout(Duration::from_millis(500), pump)
             .await
-            .expect("the pump ends without waiting out the attach grace")
+            .expect("the pump ends without waiting for a consumer")
             .expect("the pump did not panic");
     }
 
-    /// A client opened with initial subscriptions has no command in flight
-    /// once its consumer has attached: its pump stops watching the client's
-    /// close when the attach wait ends, so an idle client is not taken for
-    /// one with a command in flight while its pump runs on.
+    /// An idle client whose consumer has attached has no command in flight
+    /// while its pump runs on, though the pump watches the client's close.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
@@ -3747,9 +4248,9 @@ mod tests {
             Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
         let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
         let mut entry = closing_entry(Arc::clone(&sink) as Arc<dyn EventSink>);
-        entry.pump = spawn_pump_after_attach(
+        entry.pump = spawn_pump(
             tokio_stream::wrappers::ReceiverStream::new(rx),
-            Arc::clone(&sink),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
             entry.closing.subscribe(),
             no_tear_down(),
         );
@@ -3765,9 +4266,8 @@ mod tests {
         drop(tx);
     }
 
-    /// An opened client (every initial subscribe answered) whose consumer
-    /// has not attached yet has no command in flight: its pump's attach
-    /// wait is not counted as one.
+    /// A client whose consumer has not attached yet has no command in flight:
+    /// its pump holding an event for that consumer is not counted as one.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
@@ -3778,12 +4278,13 @@ mod tests {
             Arc::new(Iceoryx2DataSink::new(&node, DataServiceName::new(&prefix, 0)).expect("sink"));
         let (tx, rx) = tokio::sync::mpsc::channel::<datamancer::MarketEvent>(8);
         let mut entry = closing_entry(Arc::clone(&sink) as Arc<dyn EventSink>);
-        entry.pump = spawn_pump_after_attach(
+        entry.pump = spawn_pump(
             tokio_stream::wrappers::ReceiverStream::new(rx),
-            Arc::clone(&sink),
+            Arc::clone(&sink) as Arc<dyn EventSink>,
             entry.closing.subscribe(),
             no_tear_down(),
         );
+        tx.send(one_trade()).await.expect("queued");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
         assert!(
@@ -3893,10 +4394,7 @@ mod tests {
     #[cfg(not(windows))]
     fn no_tear_down() -> TearDown {
         TearDown {
-            key: ClientKey {
-                name: "c".to_string(),
-                service: "s".to_string(),
-            },
+            session: SessionId(0),
             cmd_tx: mpsc::channel(1).0,
         }
     }
@@ -3919,15 +4417,13 @@ mod tests {
     /// answer what it asked of the actor.
     #[cfg(not(windows))]
     async fn asked_by_a_failing_pump(
+        session: SessionId,
         events: impl futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
         closing: bool,
     ) -> Option<ServerCommand> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
         let (_closing, closed) = watch::channel(closing);
-        let tear_down = TearDown {
-            cmd_tx,
-            ..no_tear_down()
-        };
+        let tear_down = TearDown { session, cmd_tx };
         spawn_pump(
             events,
             Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
@@ -3945,24 +4441,46 @@ mod tests {
     async fn a_failed_pump_tears_its_client_down() {
         let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
 
-        let asked = asked_by_a_failing_pump(events, false).await;
+        let asked = asked_by_a_failing_pump(SessionId(7), events, false).await;
 
-        let Some(ServerCommand::PumpFailed(key)) = asked else {
+        let Some(ServerCommand::EndSession(session)) = asked else {
             panic!("the pump asked for no teardown");
         };
-        assert_eq!(key, no_tear_down().key);
+        assert_eq!(session, SessionId(7));
     }
 
-    /// A pump whose stream ends, or whose client is already closing, asks
-    /// for nothing.
+    /// A pump whose stream ends with its client not closing asks the actor to
+    /// tear its client down, once.
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn a_pump_that_ends_or_is_closing_asks_for_no_teardown() {
-        let ended = asked_by_a_failing_pump(futures::stream::empty(), false).await;
+    async fn a_pump_whose_stream_ends_tears_its_client_down() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (_closing, closed) = watch::channel(false);
+        let session = SessionId(7);
+
+        let pump = spawn_pump(
+            futures::stream::empty(),
+            Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
+            closed,
+            TearDown { session, cmd_tx },
+        );
+
+        assert_one_hangup(&mut cmd_rx, Some(session)).await;
+        pump.await.expect("the pump ends");
+    }
+
+    /// A pump whose client is already closing asks for nothing, whether its
+    /// sink fails or its stream ends.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_pump_of_a_closing_client_asks_for_no_teardown() {
+        let session = SessionId(0);
+        let ended = asked_by_a_failing_pump(session, futures::stream::empty(), true).await;
         assert!(ended.is_none(), "a stream that ends");
 
-        let closing = asked_by_a_failing_pump(futures::stream::iter([one_trade()]), true).await;
-        assert!(closing.is_none(), "a client that is closing");
+        let events = futures::stream::iter([one_trade()]);
+        let failed = asked_by_a_failing_pump(session, events, true).await;
+        assert!(failed.is_none(), "a sink that fails");
     }
 
     /// Put `request` to `server` and wait for its reply.
@@ -3971,14 +4489,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let (reply, answer) = oneshot::channel();
         let _ = server
-            .handle(
-                ServerCommand::Request {
-                    request,
-                    reply,
-                    ended: None,
-                },
-                &cmd_tx,
-            )
+            .handle(ServerCommand::Request { request, reply }, &cmd_tx)
             .await;
         tokio::time::timeout(Duration::from_secs(2), answer)
             .await
@@ -3986,130 +4497,294 @@ mod tests {
             .expect("answered")
     }
 
-    /// A client the daemon ended itself, its pump's sink having failed, is
-    /// finished, not unknown, while the connection that opened it stays
-    /// open: a request that names it hears `relink`, and its `close-client`
-    /// answers `ok` and lets that connection go on without it. Once that
-    /// connection is gone, the name is unknown again.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn a_client_the_daemon_ended_is_told_to_relink() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dm = Datamancer::builder().build().expect("build");
-        let mut server = test_server(dm, dir.path());
-        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
-        let key = no_tear_down().key;
-        let subscribe = || ActorRequest::Subscribe {
-            client: key.name.clone(),
-            spec: serde_json::from_str(r#"{"provider":"fake","symbol":"AAPL","kind":"trade"}"#)
-                .expect("spec"),
-        };
-        let fail_pump = || async {
-            let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
-            asked_by_a_failing_pump(events, false)
-                .await
-                .expect("the pump asks for a teardown")
-        };
-        let open = |server: &mut Server| open_ready_client(server, &key.name, &key.service);
-
-        let mut gone = open(&mut server);
-        let _ = server.handle(fail_pump().await, &cmd_tx).await;
-
-        let subscribed = answer_of(&mut server, subscribe()).await;
-        assert_eq!(
-            subscribed.code(),
-            Some(Code::SessionClosed),
-            "{subscribed:?}"
-        );
-        assert_eq!(
-            subscribed.verdict(),
-            Some(Verdict::Relink),
-            "{subscribed:?}"
-        );
-        assert!(
-            matches!(gone.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-            "the connection is neither closed nor told the client is gone"
-        );
-        let closed = answer_of(
-            &mut server,
-            ActorRequest::CloseClient {
-                client: key.name.clone(),
-            },
-        )
-        .await;
-        assert!(closed.is_ok(), "{closed:?}");
-        assert!(
-            gone.try_recv().is_ok(),
-            "the connection goes on without the client"
-        );
-        let again = answer_of(&mut server, subscribe()).await;
-        assert_eq!(again.code(), Some(Code::UnknownClient), "{again:?}");
-
-        let gone = open(&mut server);
-        let _ = server.handle(fail_pump().await, &cmd_tx).await;
-        drop(gone);
-        let after = answer_of(&mut server, subscribe()).await;
-        assert_eq!(after.code(), Some(Code::UnknownClient), "{after:?}");
-        assert_eq!(after.verdict(), Some(Verdict::Refused), "{after:?}");
+    /// The push queue of a connection whose writer is gone.
+    fn unread_pushes() -> PushQueue {
+        PushQueue(mpsc::channel(1).0.downgrade())
     }
 
-    /// A finished client is forgotten when the connection that waited on it
-    /// ends, whatever else that connection did: here each one opens a second
-    /// client after the daemon ended its first, closes it with
-    /// `close-client`, and hangs up with no client open. Its hang-up alone
-    /// prunes the entry, so there are never more entries than connections.
+    /// Say `hello` to `server` as `name`: its answer, and what the connection
+    /// waits on for the session's end.
+    async fn hello_as(server: &mut Server, name: &str) -> (Refused<Opened>, HoldEnd) {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (hold, gone) = Hold::pair();
+        let (reply, answer) = oneshot::channel();
+        let hello = ServerCommand::Hello {
+            client: name.to_string(),
+            hold,
+            pushes: unread_pushes(),
+            reply,
+        };
+        let _ = server.handle(hello, &cmd_tx).await;
+        (answer.await.expect("answered"), gone)
+    }
+
+    /// Say `hello` to `server` as `name`, which it must accept.
+    #[cfg(not(windows))]
+    async fn open_session_as(server: &mut Server, name: &str) -> (SessionId, HoldEnd) {
+        let (opened, gone) = hello_as(server, name).await;
+        let (session, _) = opened.expect("a session is opened");
+        (session, gone)
+    }
+
+    /// `hello` creates a session under its client's name and answers the
+    /// daemon's version, its two figures and the session's data service.
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn a_finished_client_is_forgotten_when_its_connection_ends() {
+    async fn hello_creates_a_session_and_answers_the_figures() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dm = Datamancer::builder().build().expect("build");
         let mut server = test_server(dm, dir.path());
+
+        let (opened, _gone) = hello_as(&mut server, "c").await;
+
+        let (session, reply) = opened.expect("a session is opened");
+        assert!(reply.is_ok(), "{reply:?}");
+        assert_eq!(reply.version(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(reply.heartbeat_ms(), Some(1_000));
+        assert_eq!(reply.answer_within_ms(), Some(35_000));
+        let service = reply.service().expect("a service name");
+        assert!(service.parse::<DataServiceName>().is_ok(), "{service}");
+        assert!(server.sessions.contains_key(&session));
+        assert_eq!(server.names.get("c"), Some(&session));
+        let listed = answer_of(&mut server, ActorRequest::ListClients).await;
+        assert_eq!(listed.clients(), Some(&["c".to_string()][..]));
+    }
+
+    /// A name a live session has is refused `later`, and makes no session.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_second_hello_under_a_live_name_is_refused_later() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        server.max_clients = 2;
+        let (session, _gone) = open_session_as(&mut server, "c").await;
+
+        let (opened, _second_gone) = hello_as(&mut server, "c").await;
+
+        let reply = opened.expect_err("a refused hello opens no session");
+        assert_eq!(reply.code(), Some(Code::DuplicateClient), "{reply:?}");
+        assert_eq!(reply.verdict(), Some(Verdict::Later), "{reply:?}");
+        assert_eq!(server.sessions.len(), 1);
+        assert_eq!(server.names.get("c"), Some(&session));
+    }
+
+    /// A hang-up acts on the session it names, not on a later one under the
+    /// same client name.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hangup_leaves_a_later_session_of_the_same_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        server.max_clients = 2;
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
-        // Three connections each open a client whose pump's sink fails.
-        let mut waiting = Vec::new();
-        for round in 0..3 {
-            let failed = format!("failed-{round}");
-            let gone_failed = open_ready_client(&mut server, &failed, &format!("s-{failed}"));
-            let _ = server
-                .handle(
-                    ServerCommand::PumpFailed(ClientKey {
-                        name: failed.clone(),
-                        service: format!("s-{failed}"),
-                    }),
-                    &cmd_tx,
-                )
-                .await;
-            waiting.push(gone_failed);
+
+        let (first, _first_gone) = open_session_as(&mut server, "c").await;
+        let close = ActorRequest::Session {
+            session: first,
+            op: SessionOp::Close,
+        };
+        assert!(answer_of(&mut server, close).await.is_ok());
+        assert!(server.names.is_empty(), "an ended session keeps its name");
+
+        let (second, _second_gone) = open_session_as(&mut server, "c").await;
+        assert_ne!(first, second);
+        let _ = server
+            .handle(ServerCommand::EndSession(first), &cmd_tx)
+            .await;
+        assert!(server.sessions.contains_key(&second));
+        assert_eq!(server.names.get("c"), Some(&second));
+
+        let _ = server
+            .handle(ServerCommand::EndSession(second), &cmd_tx)
+            .await;
+        assert!(server.sessions.is_empty());
+        assert!(server.names.is_empty(), "an ended session keeps its name");
+    }
+
+    /// A session whose flush panics still lets go of its sink, then of its
+    /// connection, and its name and its slot can be taken again.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_session_whose_flush_panics_still_lets_its_connection_go() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let sink: Arc<dyn EventSink> = Arc::new(PanickingSink);
+        let released = Arc::downgrade(&sink);
+        let (mut entry, mut gone) = connected_entry(Arc::clone(&sink));
+        entry.name = "c".to_string();
+        // A pump still running holds the sink too.
+        entry.pump = tokio::spawn(async move {
+            let _sink = sink;
+            std::future::pending::<()>().await;
+        });
+        let session = SessionId(server.next_session_id);
+        server.next_session_id += 1;
+        server.insert_session(session, entry);
+
+        server.teardown_session(session);
+
+        tokio::time::timeout(Duration::from_secs(5), gone.reached())
+            .await
+            .expect("the connection is let go");
+        assert!(released.upgrade().is_none(), "let go before the sink");
+        open_session_as(&mut server, "c").await;
+    }
+
+    /// Each session call read after its session has ended has one answer,
+    /// whether the session's own `close` or the daemon ended it: `close` is
+    /// `ok` and `cancel-query` "already so", since what each asks for is so,
+    /// and the others are told to connect again. None opens anything.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_session_call_after_the_sessions_end_answers_as_documented() {
+        let closed = Some((Code::SessionClosed, Verdict::Relink));
+        let gone = Some((Code::UnknownQuery, Verdict::AlreadySo));
+        for by_the_daemon in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let mut server = test_server(dm, dir.path());
+            let mut conn = spawn_connection(Peer::owner());
+            // Its flush is held, so the connection outlives the session.
+            let (mut entry, _gated, _) = gated_entry();
+            entry.connection = Some(conn.say_hello().await);
+            server.insert_session(SessionId(7), entry);
+            if by_the_daemon {
+                let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+                let end = ServerCommand::EndSession(SessionId(7));
+                let _ = server.handle(end, &cmd_tx).await;
+            } else {
+                let reply = conn.ask_server(&mut server, r#""op":"close""#).await;
+                assert!(reply.is_ok(), "{reply:?}");
+            }
+            assert!(server.sessions.is_empty(), "the session is still live");
+
+            for (call, refusal) in [
+                (SUBSCRIBE_AAPL, closed),
+                (
+                    r#""op":"unsubscribe","provider":"scripted","symbol":"AAPL","kind":"trade""#,
+                    closed,
+                ),
+                (
+                    r#""op":"open-query","provider":"scripted","symbol":"AAPL","kind":"trade","from":1,"to":2"#,
+                    closed,
+                ),
+                (r#""op":"cancel-query","query":1"#, gone),
+                (r#""op":"close""#, None),
+            ] {
+                let reply = conn.ask_server(&mut server, call).await;
+                let told = format!("{call}, ended by the daemon: {by_the_daemon}: {reply:?}");
+                assert_eq!(reply.is_ok(), refusal.is_none(), "{told}");
+                assert_eq!(reply.code().zip(reply.verdict()), refusal, "{told}");
+            }
+            assert!(server.queries.is_empty(), "a query was opened");
+            assert!(server.sessions.is_empty(), "a session was opened");
         }
-        for (round, gone_failed) in waiting.into_iter().enumerate() {
-            let other = format!("other-{round}");
-            // It opens `other`: `apply` replaces its `opened_client`,
-            // dropping the receiver of `failed`.
-            let mut gone_other = open_ready_client(&mut server, &other, &format!("s-{other}"));
-            drop(gone_failed);
-            // It closes `other`: its `ended` resolves `Ok`, `opened_client`
-            // becomes `None`.
-            let closed = answer_of(&mut server, ActorRequest::CloseClient { client: other }).await;
-            assert!(closed.is_ok(), "{closed:?}");
-            assert!(gone_other.try_recv().is_ok());
-            // It hangs up with no client open, as `emergency_teardown`
-            // tells it.
-            drop(gone_other);
-            let _ = server
-                .handle(
-                    ServerCommand::Hangup {
-                        client: None,
-                        queries: Vec::new(),
-                    },
-                    &cmd_tx,
-                )
-                .await;
+    }
+
+    /// A query is cancelled by its own session alone, and ends with it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_belongs_to_the_session_that_opened_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (owner, _gone) = open_ready_client(&mut server, "owner", "s-owner");
+        let (other, _other_gone) = open_ready_client(&mut server, "other", "s-other");
+        for query in [3, 4] {
+            server.queries.insert(
+                query,
+                QueryEntry {
+                    session: owner,
+                    sink: Arc::new(ReadySink),
+                    pump: tokio::spawn(std::future::pending()),
+                    service: "service".to_string(),
+                },
+            );
         }
-        assert!(
-            server.finished.is_empty(),
-            "{} finished entries held with no connection open",
-            server.finished.len()
-        );
+        let cancel = |session| ActorRequest::Session {
+            session,
+            op: SessionOp::CancelQuery { query: 3 },
+        };
+
+        let refused = answer_of(&mut server, cancel(other)).await;
+        assert_eq!(refused.code(), Some(Code::UnknownQuery), "{refused:?}");
+        assert!(server.queries.contains_key(&3), "another session's query");
+        assert!(answer_of(&mut server, cancel(owner)).await.is_ok());
+        assert!(!server.queries.contains_key(&3));
+
+        server.teardown_session(other);
+        assert!(server.queries.contains_key(&4), "another session's end");
+        server.teardown_session(owner);
+        assert!(server.queries.is_empty(), "a query outlived its session");
+    }
+
+    /// A session the daemon ends for a failed pump has its connection let go
+    /// only after its sink is flushed and dropped.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ended_for_a_failed_pump_has_its_connection_closed_after_the_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("datamancer");
+        let mut server = test_server(dm, dir.path());
+        let (entry, gated, mut watch) = gated_entry();
+        let session = SessionId(3);
+        server.insert_session(session, entry);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+
+        let _ = server
+            .handle(ServerCommand::EndSession(session), &cmd_tx)
+            .await;
+        assert!(server.sessions.is_empty(), "the session is still listed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(watch.is_held(), "let go before the flush ended");
+
+        gated.gate.notify_one();
+        drop(gated);
+        watch.assert_let_go_after_the_sink().await;
+    }
+
+    /// A `hello` whose connection is gone by the time it is answered leaves no
+    /// session and no name behind: nobody holds the session, so no hang-up
+    /// would end it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hello_whose_connection_is_gone_leaves_no_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let hello = ServerCommand::Hello {
+            client: "c".to_string(),
+            hold: Hold::pair().0,
+            pushes: unread_pushes(),
+            reply: oneshot::channel().0,
+        };
+        let _ = server.handle(hello, &cmd_tx).await;
+
+        assert_eq!(server.next_session_id, 1, "a session was opened");
+        assert!(server.sessions.is_empty(), "the session has no holder");
+        assert!(server.names.is_empty(), "its name stays taken");
+    }
+
+    /// The named-pipe control surface refuses `hello`: the daemon has no
+    /// same-host data plane on Windows, so no session is made.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win_control_hello_is_unsupported_and_makes_no_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+
+        let (opened, _gone) = hello_as(&mut server, "c").await;
+
+        let reply = opened.expect_err("a refused hello opens no session");
+        assert_eq!(reply.code(), Some(Code::UnsupportedOnWindows), "{reply:?}");
+        assert!(server.sessions.is_empty());
+        assert!(server.names.is_empty());
     }
 
     /// A sink whose publish never returns, as one does whose reader stopped.
@@ -4266,8 +4941,24 @@ mod tests {
         }
     }
 
-    fn closing_entry(sink: Arc<dyn EventSink>) -> ClientEntry {
-        ClientEntry {
+    /// A sink whose flush panics.
+    #[cfg(not(windows))]
+    struct PanickingSink;
+
+    #[cfg(not(windows))]
+    #[async_trait]
+    impl EventSink for PanickingSink {
+        async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            datamancer::traits::PublishOutcome::Delivered
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            panic!("the flush fails")
+        }
+    }
+
+    fn closing_entry(sink: Arc<dyn EventSink>) -> SessionEntry {
+        SessionEntry {
             name: "closing".to_string(),
             session: None,
             sink,
@@ -4275,34 +4966,37 @@ mod tests {
             service: "service".to_string(),
             closing: watch::channel(false).0,
             commands: CommandCount::default(),
-            opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
-            ended: None,
+            pushes: unread_pushes(),
+            connection: None,
         }
     }
 
     /// Insert a connected client named `name` on `service` whose sink is
-    /// ready, returning the receiver its connection waits on.
+    /// ready, returning its session and the receiver its connection waits on.
     #[cfg(not(windows))]
-    fn open_ready_client(server: &mut Server, name: &str, service: &str) -> oneshot::Receiver<()> {
+    fn open_ready_client(server: &mut Server, name: &str, service: &str) -> (SessionId, HoldEnd) {
         let (mut entry, gone) = connected_entry(Arc::new(ReadySink));
         entry.name = name.to_string();
         entry.service = service.to_string();
-        server.clients.insert(name.to_string(), entry);
-        gone
+        let session = SessionId(server.next_session_id);
+        server.next_session_id += 1;
+        server.insert_session(session, entry);
+        (session, gone)
     }
 
     /// [`closing_entry`] opened by a connection, and what that connection
     /// waits on to learn the client is gone.
-    fn connected_entry(sink: Arc<dyn EventSink>) -> (ClientEntry, oneshot::Receiver<()>) {
-        let (ended, gone) = oneshot::channel();
+    #[cfg(not(windows))]
+    fn connected_entry(sink: Arc<dyn EventSink>) -> (SessionEntry, HoldEnd) {
+        let (hold, gone) = Hold::pair();
         let mut entry = closing_entry(sink);
-        entry.ended = Some(ended);
+        entry.connection = Some(hold);
         (entry, gone)
     }
 
     /// Run the shutdown drain over `entry` alone, its closes under `close_limit`.
-    fn spawn_drain_of(entry: ClientEntry, close_limit: Duration) -> JoinHandle<()> {
+    fn spawn_drain_of(entry: SessionEntry, close_limit: Duration) -> JoinHandle<()> {
         tokio::spawn(async move {
             drain(
                 &DrainRecorder::default(),
@@ -4376,14 +5070,14 @@ mod tests {
             .build()
             .expect("datamancer");
 
-        // The client, as `open_client` builds it, with one subscribe in flight.
+        // The client, as `hello` builds it, with one subscribe in flight.
         let session = dm.client_session();
         let stream = session.take_events().await.expect("stream");
         // Its consumer never takes the pair's first state.
         let sink: Arc<dyn EventSink> = Arc::new(HungSink);
         let (closing, closed) = watch::channel(false);
         let pump = spawn_pump(stream, sink.clone(), closed, no_tear_down());
-        let mut entry = ClientEntry {
+        let mut entry = SessionEntry {
             name: "closing".to_string(),
             session: None,
             sink,
@@ -4391,9 +5085,9 @@ mod tests {
             service: "service".to_string(),
             closing,
             commands: CommandCount::default(),
-            opened: Arc::new(AtomicBool::new(true)),
             reclaimed: false,
-            ended: None,
+            pushes: unread_pushes(),
+            connection: None,
         };
         let spec: SubscriptionSpec =
             serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
@@ -4406,7 +5100,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(entry.closes_beside_flush(), "the subscribe is in flight");
 
-        // `close-client`, exactly as `teardown_client` does it.
+        // A `close`, exactly as `teardown_session` does it.
         entry.closing.send_replace(true);
         let closing = ClosingClient::start(entry);
         assert!(
@@ -4501,7 +5195,7 @@ mod tests {
     async fn the_drain_gets_only_what_is_left_of_the_exit_deadline() {
         let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let (_cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
         let started = tokio::time::Instant::now();
         assert!(
             !drain_servicing_late_requests(std::future::pending(), &mut cmd_rx, exit_deadline)
@@ -4510,44 +5204,211 @@ mod tests {
         );
         let took = started.elapsed();
         assert!(took < Duration::from_millis(1200), "the drain ran {took:?}");
+        assert!(cmd_tx.is_closed(), "a later command would go unanswered");
     }
 
-    /// Serve one in-memory connection.
-    fn spawn_connection(
-        peer: Peer,
-    ) -> (
-        tokio::io::DuplexStream,
-        JoinHandle<()>,
-        mpsc::Receiver<ServerCommand>,
-        tempfile::TempDir,
-    ) {
+    /// One control connection being served, in memory unless `S` says
+    /// otherwise, as its peer and the actor see it.
+    struct Served<S = tokio::io::DuplexStream> {
+        write: tokio::io::WriteHalf<S>,
+        replies: tokio::io::Lines<BufReader<tokio::io::ReadHalf<S>>>,
+        cmd_rx: mpsc::Receiver<ServerCommand>,
+        task: JoinHandle<()>,
+        /// Where the daemon keeps its files.
+        dir: tempfile::TempDir,
+    }
+
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite> Served<S> {
+        /// Send `line` and its newline.
+        async fn send(&mut self, line: &str) {
+            self.write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("write");
+        }
+
+        /// Say `hello` as `exec-1`, answering as the actor would, and hand
+        /// back the hold the session's entry would keep.
+        async fn say_hello(&mut self) -> Hold {
+            self.send(r#"{"op":"hello","client":"exec-1"}"#).await;
+            let (client, hold, reply) = next_hello(&mut self.cmd_rx).await;
+            assert_eq!(client, "exec-1");
+            let welcome = Reply::welcome("0.0.0", 1_000, 35_000, "svc-1");
+            reply
+                .send(Ok((SessionId(7), welcome)))
+                .expect("connection waits for the reply");
+            next_reply(&mut self.replies).await.expect("hello's reply");
+            hold
+        }
+
+        /// Ask with id 1 for the session's end, answering `ok` as the actor
+        /// would, and read that reply.
+        async fn close_session(&mut self) {
+            self.send(r#"{"op":"close","id":1}"#).await;
+            let (request, reply) = next_request(&mut self.cmd_rx).await;
+            assert!(matches!(
+                request,
+                ActorRequest::Session {
+                    session: SessionId(7),
+                    op: SessionOp::Close
+                }
+            ));
+            reply.send(Reply::ok()).expect("the connection waits");
+            let closed = next_reply(&mut self.replies)
+                .await
+                .expect("the close's reply");
+            assert_eq!(closed.id(), Some(RequestId::new(1)));
+            assert!(closed.is_ok(), "{closed:?}");
+        }
+
+        /// Send `call`, a request's keys but its id, have `server` answer it
+        /// as the actor, and read that reply.
+        #[cfg(not(windows))]
+        async fn ask_server(&mut self, server: &mut Server, call: &str) -> Reply {
+            self.send(&format!("{{{call},\"id\":3}}")).await;
+            let (request, reply) = next_request(&mut self.cmd_rx).await;
+            reply
+                .send(answer_of(server, request).await)
+                .expect("the connection waits");
+            let answer = next_reply(&mut self.replies).await.expect("a reply");
+            assert_eq!(answer.id(), Some(RequestId::new(3)));
+            answer
+        }
+
+        /// Ask for a shutdown with `line`, answering `ok` as the actor would,
+        /// and read that reply. Yields the hold the drain would drop last.
+        async fn ask_for_shutdown(&mut self, line: &str) -> Hold {
+            self.send(line).await;
+            let Some(ServerCommand::Shutdown { reply, asker, .. }) = self.cmd_rx.recv().await
+            else {
+                panic!("the shutdown reaches the actor");
+            };
+            reply.send(Reply::ok()).expect("the connection waits");
+            let answer = next_reply(&mut self.replies)
+                .await
+                .expect("the shutdown's reply");
+            assert!(answer.is_ok(), "{answer:?}");
+            asker
+        }
+
+        /// Send a full window of pings, their ids counting up from 0, and hand
+        /// back where the actor would answer each, in that order.
+        async fn fill_window(&mut self) -> Vec<oneshot::Sender<Reply>> {
+            let mut held = Vec::new();
+            for id in 0..CONNECTION_WINDOW {
+                self.send(&format!("{{\"op\":\"ping\",\"id\":{id}}}")).await;
+                held.push(next_request(&mut self.cmd_rx).await.1);
+            }
+            held
+        }
+    }
+
+    /// Requests read once the drain has ended and the actor is gone are refused
+    /// `shutting_down`, as during the drain, on a session and off one.
+    #[tokio::test]
+    async fn a_request_read_after_the_drain_is_answered_shutting_down() {
+        for (session, line) in [
+            (true, r#"{"op":"cancel-query","query":1,"id":5}"#),
+            (true, r#"{"op":"close","id":5}"#),
+            (true, r#"{"op":"shutdown","id":5}"#),
+            (false, r#"{"op":"ping","id":5}"#),
+            (false, r#"{"op":"hello","client":"exec-1","id":5}"#),
+            (false, r#"{"op":"shutdown","id":5}"#),
+        ] {
+            let mut conn = spawn_connection(Peer::owner());
+            let entry_holds = if session {
+                Some(conn.say_hello().await)
+            } else {
+                None
+            };
+            // The drain drops the session's entry as its last step; `run` then
+            // returns, and drops the actor's end of the channel.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let drain = async move { drop(entry_holds) };
+            assert!(drain_servicing_late_requests(drain, &mut conn.cmd_rx, deadline).await);
+            drop(std::mem::replace(&mut conn.cmd_rx, mpsc::channel(1).1));
+
+            conn.send(line).await;
+            let answer = next_reply(&mut conn.replies).await.expect("a reply");
+            assert_eq!(answer.id(), Some(RequestId::new(5)), "{line}");
+            assert_eq!(
+                answer.code(),
+                Some(Code::ShuttingDown),
+                "{line}: {answer:?}"
+            );
+            assert_eq!(
+                answer.verdict(),
+                Some(Verdict::Relink),
+                "{line}: {answer:?}"
+            );
+        }
+    }
+
+    /// Serve one in-memory connection of a daemon with no provider.
+    fn spawn_connection(peer: Peer) -> Served {
         let dm = Datamancer::builder()
             .build()
             .expect("build provider-less datamancer");
-        let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCommand>(4);
+        spawn_connection_of(dm, peer)
+    }
+
+    /// Serve one in-memory connection of a daemon running `dm`.
+    fn spawn_connection_of(dm: Datamancer, peer: Peer) -> Served {
+        spawn_connection_over(tokio::io::duplex(8192), dm, peer)
+    }
+
+    /// Serve the second of two joined streams as a connection of a daemon
+    /// running `dm`, its peer holding the first.
+    fn spawn_connection_over<S>(streams: (S, S), dm: Datamancer, peer: Peer) -> Served<S>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'static,
+    {
         let dir = tempfile::tempdir().expect("tempdir");
+        let backends = backends_in(dm, dir.path());
+        spawn_connection_with(streams, dir, backends, peer)
+    }
+
+    /// Serve the second of two joined streams as a connection of a daemon that
+    /// answers from `backends` and keeps its files in `dir`.
+    fn spawn_connection_with<S>(
+        (client, server): (S, S),
+        dir: tempfile::TempDir,
+        backends: Backends,
+        peer: Peer,
+    ) -> Served<S>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'static,
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ServerCommand>(4);
+        let (s_read, s_write) = tokio::io::split(server);
+        let task = tokio::spawn(serve_connection(s_read, s_write, peer, cmd_tx, backends));
+        let (read, write) = tokio::io::split(client);
+        Served {
+            write,
+            replies: BufReader::new(read).lines(),
+            cmd_rx,
+            task,
+            dir,
+        }
+    }
+
+    /// The backends of a daemon that runs `dm` and keeps its files in `dir`.
+    fn backends_in(dm: Datamancer, dir: &std::path::Path) -> Backends {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("creds.json")),
+            datamancer_credentials::FileBackend::new(dir.join("creds.json")),
         ));
         let (hub, _sources) =
             CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
         let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
             Config::parse("").expect("empty config parses to defaults"),
-            dir.path().join("config.toml"),
-            crate::mode_file::ModeFile::in_dir(dir.path()),
+            dir.join("config.toml"),
+            crate::mode_file::ModeFile::in_dir(dir),
         );
-        let (client, server) = tokio::io::duplex(8192);
-        let (s_read, s_write) = tokio::io::split(server);
-        let task = tokio::spawn(serve_connection(
-            s_read,
-            s_write,
-            peer,
-            cmd_tx,
+        Backends {
             dm,
-            Arc::new(hub),
+            hub: Arc::new(hub),
             config_hub,
-        ));
-        (client, task, cmd_rx, dir)
+        }
     }
 
     async fn runtime_for(config: &Config) -> (Datamancer, tempfile::TempDir) {
@@ -4566,10 +5427,13 @@ mod tests {
         (dm, dir)
     }
 
-    /// A cache whose catalog read waits until `release` is notified.
+    /// A cache whose catalog read waits until `release` is notified, or
+    /// `panics`.
+    #[derive(Default)]
     struct BlockingCatalogCache {
         release: Arc<tokio::sync::Notify>,
         reads: Arc<AtomicUsize>,
+        panics: bool,
     }
 
     #[async_trait]
@@ -4589,6 +5453,7 @@ mod tests {
         }
         async fn catalog(&self) -> datamancer::Result<Vec<datamancer::CacheCatalogEntry>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            assert!(!self.panics, "the catalog read fails");
             self.release.notified().await;
             Ok(Vec::new())
         }
@@ -4602,25 +5467,21 @@ mod tests {
 
     /// A server around `dm` with no anchors, clients or tap log.
     fn test_server(dm: Datamancer, dir: &std::path::Path) -> Server {
-        let config = Config::parse("").expect("empty config parses to defaults");
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.join("creds.json")),
-        ));
-        let (hub, _sources) =
-            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
-        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
-            config.clone(),
-            dir.join("config.toml"),
-            crate::mode_file::ModeFile::in_dir(dir),
-        );
+        let Backends {
+            dm,
+            hub,
+            config_hub,
+        } = backends_in(dm, dir);
         Server {
             dm,
             #[cfg(not(windows))]
             node: create_node().expect("node"),
             tap_log: None,
             anchors: Vec::new(),
-            clients: HashMap::new(),
-            finished: HashMap::new(),
+            sessions: HashMap::new(),
+            names: HashMap::new(),
+            #[cfg(not(windows))]
+            next_session_id: 0,
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -4644,7 +5505,7 @@ mod tests {
             web: None,
             #[cfg(feature = "ws")]
             ws: None,
-            hub: Arc::new(hub),
+            hub,
             stamp: Stamp::new("file", config_hub.switch()),
             config_hub,
             #[cfg(windows)]
@@ -4673,7 +5534,6 @@ mod tests {
                 ServerCommand::Request {
                     request: ActorRequest::Ping,
                     reply: ping_tx,
-                    ended: None,
                 },
                 &cmd_tx,
             )
@@ -4728,7 +5588,7 @@ mod tests {
         let dm = Datamancer::builder()
             .historical_cache(Box::new(BlockingCatalogCache {
                 release: release.clone(),
-                reads: Arc::default(),
+                ..Default::default()
             }))
             .build()
             .expect("build");
@@ -4743,7 +5603,6 @@ mod tests {
                 ServerCommand::Request {
                     request: ActorRequest::Snapshot,
                     reply: snapshot_tx,
-                    ended: None,
                 },
                 &cmd_tx,
             ),
@@ -4757,7 +5616,6 @@ mod tests {
                 ServerCommand::Request {
                     request: ActorRequest::Ping,
                     reply: ping_tx,
-                    ended: None,
                 },
                 &cmd_tx,
             )
@@ -4781,10 +5639,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            written_tx
-                .write(&mut tokio::io::sink(), &Reply::ok())
-                .await
-                .expect("write to a sink");
+            written_tx.report();
         });
         let deadlines =
             ExitDeadlines::after_shutdown_reply(Duration::from_secs(10), Some(written)).await;
@@ -4812,18 +5667,21 @@ mod tests {
             .send(ServerCommand::Shutdown {
                 reply: reply_tx,
                 written: written_rx,
+                asker: Hold::pair().0,
             })
             .await
             .expect("queue the shutdown");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         assert!(drain_servicing_late_requests(std::future::ready(()), &mut cmd_rx, deadline).await);
+        assert!(cmd_tx.is_closed(), "a later command would go unanswered");
         drop(cmd_rx);
         let answer = reply_rx.await.expect("the queued shutdown is answered");
         assert_eq!(answer.code(), Some(Code::ShuttingDown), "{answer:?}");
     }
 
     /// The actor answers a shutdown and stops, handing `run` the asker's
-    /// report that the reply is written, for `run` to wait on before the drain.
+    /// report that the reply is written, for `run` to wait on before the
+    /// drain, and the hold on the asker's connection, to drop after it.
     #[tokio::test]
     async fn the_actor_answers_a_shutdown_and_stops_with_the_askers_report() {
         let dm = Datamancer::builder().build().expect("build");
@@ -4832,53 +5690,317 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<ServerCommand>(4);
         let (reply_tx, reply_rx) = oneshot::channel();
         let (written_tx, written_rx) = AwaitReplyWritten::pair();
+        let (asker, mut asker_closes) = Hold::pair();
 
         let flow = server
             .handle(
                 ServerCommand::Shutdown {
                     reply: reply_tx,
                     written: written_rx,
+                    asker,
                 },
                 &cmd_tx,
             )
             .await;
 
-        let std::ops::ControlFlow::Break(written) = flow else {
+        let std::ops::ControlFlow::Break((written, asker)) = flow else {
             panic!("the actor went on after a shutdown");
         };
+        assert!(
+            is_held(&mut asker_closes),
+            "the asker's connection was let go"
+        );
+        drop(asker);
         let answer = reply_rx.await.expect("the shutdown is answered");
         assert!(answer.is_ok(), "{answer:?}");
-        written_tx
-            .write(&mut tokio::io::sink(), &answer)
-            .await
-            .expect("write to a sink");
+        written_tx.report();
         let far = tokio::time::Instant::now() + Duration::from_secs(5);
         assert_eq!(written.until(far).await, ReplyWrite::Written);
     }
 
-    /// The report is made only once the whole reply line is out: while the
-    /// peer has not read enough for the line to fit, `run` hears nothing.
-    #[tokio::test]
-    async fn a_shutdown_reply_is_reported_only_once_the_whole_line_is_out() {
-        use futures::FutureExt as _;
+    /// A push is queued only if there is room: the actor never waits on a
+    /// peer that is not reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_closing_push_never_waits_on_a_full_queue() {
+        let (peer, daemon_side) = tokio::io::duplex(1);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        let pushes = outbound.pushes();
+        let line = || OutLine {
+            bytes: b"xx".to_vec(),
+            written: None,
+        };
+        // The writer holds one line in its stalled write; the queue takes the
+        // rest.
+        while outbound.tx.try_send(line()).is_ok() {
+            tokio::task::yield_now().await;
+        }
 
-        let (written_tx, written) = AwaitReplyWritten::pair();
-        let (mut peer, mut ours) = tokio::io::duplex(4);
-        let reply = Reply::ok();
-        let mut write = Box::pin(written_tx.write(&mut ours, &reply));
-        assert!(
-            (&mut write).now_or_never().is_none(),
-            "the line overfills the pipe"
-        );
+        let started = tokio::time::Instant::now();
+        assert!(!pushes.push(&Push::closing()), "queued past the bound");
+        assert_eq!(started.elapsed(), Duration::ZERO, "the push waited");
+        drop(peer);
+    }
+
+    /// A session's entry can push to its connection and does not keep that
+    /// connection's writer running: with the connection gone, the writer
+    /// writes what is queued and ends, and nothing more can be pushed.
+    #[tokio::test]
+    async fn a_push_queue_does_not_keep_the_writer_running() {
+        let (peer, daemon_side) = tokio::io::duplex(1024);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        let pushes = outbound.pushes();
+        assert!(pushes.push(&Push::closing()), "there is room");
+
+        drop(outbound);
+        writer.await.expect("the writer ends");
+
+        assert!(!pushes.push(&Push::closing()), "queued for a peer gone");
+        let mut lines = BufReader::new(peer).lines();
         assert_eq!(
-            written.until(tokio::time::Instant::now()).await,
-            ReplyWrite::TimedOut,
-            "reported written with the line only partly out"
+            lines.next_line().await.expect("read").as_deref(),
+            Some(r#"{"push":"closing"}"#)
         );
-        let mut lines = BufReader::new(&mut peer).lines();
-        let (line, sent) = tokio::join!(lines.next_line(), write);
-        sent.expect("the line goes out once the peer reads");
-        line.expect("read").expect("the whole reply line");
+        assert_eq!(lines.next_line().await.expect("read"), None);
+    }
+
+    /// Check that the daemon leaves the connection open for as long as `hold`
+    /// is held, and closes it once that is dropped.
+    async fn assert_closed_by_dropping(
+        hold: Hold,
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) {
+        let still_open = tokio::time::timeout(Duration::from_secs(1), replies.next_line()).await;
+        assert!(still_open.is_err(), "closed too soon: {still_open:?}");
+        drop(hold);
+        let closed = tokio::time::timeout(Duration::from_secs(1), replies.next_line())
+            .await
+            .expect("the daemon closes the connection")
+            .expect("a clean close");
+        assert_eq!(closed, None);
+    }
+
+    /// The connection that asked for the shutdown hears its reply, then stays
+    /// open until it is let go after the drain, with the peer still connected. A
+    /// second ask on it, refused, does not close it sooner.
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_that_asked_for_shutdown_is_closed_too() {
+        let mut conn = spawn_connection(Peer::owner());
+        let line = r#"{"op":"shutdown"}"#;
+        let asker = conn.ask_for_shutdown(line).await;
+
+        conn.send(line).await;
+        answer_late(conn.cmd_rx.recv().await.expect("the second ask"));
+        let refused = next_reply(&mut conn.replies).await.expect("its reply");
+        assert_eq!(refused.code(), Some(Code::ShuttingDown), "{refused:?}");
+
+        assert_closed_by_dropping(asker, &mut conn.replies).await;
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// A session that asked for the shutdown is not closed ahead of its own
+    /// end by the end of its hold as the asker: one whose shutdown lost to
+    /// another still gets its stream to the end first.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_asked_for_shutdown_stays_open_until_its_session_ends() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        let line = r#"{"op":"shutdown","id":1}"#;
+        let asker = conn.ask_for_shutdown(line).await;
+
+        drop(asker);
+        assert_closed_by_dropping(entry_holds, &mut conn.replies).await;
+        conn.task.await.expect("serve_connection task joins");
+        assert!(
+            !reached_actor(&mut conn.cmd_rx),
+            "a hang-up of a session gone"
+        );
+    }
+
+    /// A connection that closed its session and then asked for the shutdown
+    /// stays open past its own session's end, until it is let go after the
+    /// drain.
+    #[tokio::test(start_paused = true)]
+    async fn an_asker_that_closed_its_session_stays_open_until_the_drain_ends() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.close_session().await;
+        let asker = conn.ask_for_shutdown(r#"{"op":"shutdown","id":2}"#).await;
+
+        // Its own teardown ends while the drain still has other sessions.
+        drop(entry_holds);
+        assert_closed_by_dropping(asker, &mut conn.replies).await;
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, None).await;
+    }
+
+    /// A connection that asked for the shutdown and then sends a line the
+    /// daemon cannot take is served no further, and stays open until it is let
+    /// go after the drain, whether or not it had a session.
+    #[tokio::test(start_paused = true)]
+    async fn an_asker_that_sends_a_line_the_daemon_cannot_take_stays_open_until_the_drain_ends() {
+        let over_long = vec![b'a'; MAX_REQUEST_LINE + 1];
+        for (line, refused) in [(over_long, true), (b"\xff\n".to_vec(), false)] {
+            for with_session in [false, true] {
+                let mut conn = spawn_connection(Peer::owner());
+                if with_session {
+                    let entry_holds = conn.say_hello().await;
+                    conn.close_session().await;
+                    // Its own teardown ends while the drain goes on.
+                    drop(entry_holds);
+                }
+                let asker = conn.ask_for_shutdown(r#"{"op":"shutdown","id":2}"#).await;
+
+                conn.write.write_all(&line).await.expect("write");
+                if refused {
+                    let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+                    assert_eq!(refusal.code(), Some(Code::BadRequest), "{refusal:?}");
+                }
+                // The connection may be gone already, which the next check
+                // reports.
+                let _ = conn.write.write_all(b"{\"op\":\"ping\",\"id\":3}\n").await;
+                assert_closed_by_dropping(asker, &mut conn.replies).await;
+                conn.task.await.expect("serve_connection task joins");
+            }
+        }
+    }
+
+    /// The writer reports a line written only once the whole line is out:
+    /// while the peer has not read enough for it to fit, `run` hears nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_reply_is_reported_only_once_the_whole_line_is_out() {
+        let (mut peer, daemon_side) = tokio::io::duplex(4);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        let (written, awaiting) = AwaitReplyWritten::pair();
+        assert!(outbound.queue(None, Reply::ok(), Some(written)).await);
+        let soon = tokio::time::Instant::now() + Duration::from_millis(50);
+        // Four bytes of `{"ok":true}` fit; the rest waits for the reader.
+        let mut report = Box::pin(awaiting.until(soon + Duration::from_secs(5)));
+        assert!(
+            tokio::time::timeout_at(soon, &mut report).await.is_err(),
+            "reported before the line was read"
+        );
+        let mut line = String::new();
+        BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .expect("read");
+        assert_eq!(line, "{\"ok\":true}\n");
+        assert_eq!(report.await, ReplyWrite::Written);
+        drop(outbound);
+        writer.await.expect("the writer ends");
+    }
+
+    /// A peer that reads nothing is given up on once a line has waited the
+    /// stall limit, and no sooner.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_nothing_for_the_stall_limit_ends_its_connection() {
+        // A one-byte pipe nobody reads: the first write never completes.
+        let (peer, daemon_side) = tokio::io::duplex(1);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        let (written, awaiting) = AwaitReplyWritten::pair();
+        assert!(outbound.queue(None, Reply::ok(), Some(written)).await);
+        let second = Duration::from_secs(1);
+        tokio::time::sleep(datamancer_core::STALL_LIMIT.saturating_sub(second)).await;
+        assert!(!writer.is_finished(), "ended before the limit");
+        tokio::time::sleep(2 * second).await;
+        assert!(writer.is_finished(), "still waiting past the limit");
+        writer.await.expect("the writer ends");
+        assert!(!awaiting.reported().await, "reported a line never taken");
+        assert!(
+            !outbound.reply(None, Reply::ok()).await,
+            "a line was queued for a peer given up on"
+        );
+        drop(peer);
+    }
+
+    /// A connection waiting for its next request ends once its writer gives
+    /// up on a peer that stopped reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_peer_stops_reading() {
+        let mut conn = spawn_connection(Peer::owner());
+        // The replies overfill the pipe, so one of them waits to be written
+        // and the reader waits on it.
+        conn.write
+            .write_all("x\n".repeat(200).as_bytes())
+            .await
+            .expect("send lines that do not parse");
+        let second = Duration::from_secs(1);
+        tokio::time::sleep(datamancer_core::STALL_LIMIT.saturating_sub(second)).await;
+        assert!(!conn.task.is_finished(), "ended before the limit");
+        tokio::time::timeout(2 * second, conn.task)
+            .await
+            .expect("the connection ends at the limit")
+            .expect("serve_connection task joins");
+        assert!(conn.cmd_rx.recv().await.is_none(), "a request was taken");
+        drop(conn.write);
+    }
+
+    /// A request sent behind a reply that does not fit the pipe is not taken
+    /// until the peer has read enough for that reply to be written.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_behind_an_unread_reply_does_not_reach_the_actor() {
+        let mut conn = spawn_connection(Peer::owner());
+        conn.write
+            .write_all(b"{\"op\":\"ping\"}\n{\"op\":\"list-clients\"}\n")
+            .await
+            .expect("write both");
+        let Some(ServerCommand::Request { reply, .. }) = conn.cmd_rx.recv().await else {
+            panic!("the ping reaches the actor");
+        };
+        reply.send(oversize_reply()).expect("the connection waits");
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                conn.cmd_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "the second request was taken before the first reply was written"
+        );
+
+        assert!(conn.replies.next_line().await.expect("read").is_some());
+        let Some(ServerCommand::Request { request, .. }) = conn.cmd_rx.recv().await else {
+            panic!("the second request follows the first reply");
+        };
+        assert!(matches!(request, ActorRequest::ListClients));
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// A shutdown's reply holds the next request too, and is given up on,
+    /// ending the connection, when the peer never reads it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_shutdown_reply_holds_the_next_request_and_is_given_up_on() {
+        let mut conn = spawn_connection(Peer::owner());
+        conn.write
+            .write_all(b"{\"op\":\"shutdown\"}\n{\"op\":\"ping\"}\n")
+            .await
+            .expect("write both");
+        let Some(ServerCommand::Shutdown {
+            reply,
+            written,
+            asker: _asker,
+        }) = conn.cmd_rx.recv().await
+        else {
+            panic!("the shutdown reaches the actor");
+        };
+        reply.send(oversize_reply()).expect("the connection waits");
+
+        let past_the_limit = tokio::time::Instant::now() + 2 * datamancer_core::STALL_LIMIT;
+        assert_eq!(written.until(past_the_limit).await, ReplyWrite::GivenUp);
+        assert!(
+            conn.cmd_rx.recv().await.is_none(),
+            "the ping was taken behind an unread reply"
+        );
+        conn.task.await.expect("serve_connection task joins");
+        drop(conn.write);
+    }
+
+    /// A reply longer than the pipe of [`spawn_connection`], so it is not
+    /// written until the peer reads.
+    fn oversize_reply() -> Reply {
+        Reply::from_query(0, "s".repeat(10_000))
     }
 
     /// Snapshots asked for while one reads the cache catalog share that read:
@@ -4892,6 +6014,7 @@ mod tests {
             .historical_cache(Box::new(BlockingCatalogCache {
                 release: release.clone(),
                 reads: reads.clone(),
+                ..Default::default()
             }))
             .build()
             .expect("build");
@@ -4907,7 +6030,6 @@ mod tests {
                     ServerCommand::Request {
                         request: ActorRequest::Snapshot,
                         reply: tx,
-                        ended: None,
                     },
                     &cmd_tx,
                 )
@@ -5014,15 +6136,13 @@ always_on = true
 
     #[tokio::test]
     async fn a_request_line_over_the_bound_is_refused_and_ends_the_connection() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
         let line = vec![b'a'; MAX_REQUEST_LINE + 1];
-        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&line))
+        tokio::time::timeout(Duration::from_secs(5), conn.write.write_all(&line))
             .await
             .expect("the line is read")
             .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("an over-long line is answered")
             .expect("read reply")
@@ -5033,29 +6153,27 @@ always_on = true
             reply.message().unwrap_or_default().contains("1048576"),
             "{reply:?}"
         );
-        let next = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let next = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("the connection ends");
         assert!(matches!(next, Ok(None)), "{next:?}");
-        task.await.expect("serve_connection task joins");
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
     async fn a_long_request_line_under_the_bound_is_read() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
         let mut sent = vec![b' '; MAX_REQUEST_LINE - 1];
         sent.push(b'\n');
         sent.extend_from_slice(
             br#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL "}]}"#,
         );
         sent.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&sent))
+        tokio::time::timeout(Duration::from_secs(5), conn.write.write_all(&sent))
             .await
             .expect("both lines are read")
             .expect("write requests");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("the line after a long blank one is answered")
             .expect("read reply")
@@ -5069,9 +6187,9 @@ always_on = true
                 .contains("invalid symbol `AAPL `"),
             "{reply:?}"
         );
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
@@ -5093,23 +6211,18 @@ always_on = true
         let line = read_request_line(&mut reader, &mut partial)
             .await
             .expect("read");
-        assert!(matches!(line, RequestLine::TooLong));
+        assert!(matches!(line, RequestLine::TooLong { .. }));
     }
 
     /// A `capabilities` symbol with outer whitespace fails the request's
     /// decode on the connection, answered `bad_request` naming the symbol.
     #[tokio::test]
     async fn a_capabilities_symbol_with_outer_whitespace_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
         let line =
             r#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL "}]}"#;
-        c_write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        conn.send(line).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("an untrimmed symbol is answered")
             .expect("read reply")
@@ -5122,44 +6235,34 @@ always_on = true
                 .unwrap_or_default()
                 .contains("invalid symbol `AAPL `")
         );
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
     async fn a_subscribe_with_an_untrimmed_symbol_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL ","kind":"trade"}"#;
-        c_write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let mut conn = spawn_connection(Peer::owner());
+        let line = r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL ","kind":"trade"}"#;
+        conn.send(line).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("an untrimmed symbol is answered")
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
         assert_eq!(reply.code(), Some(Code::BadRequest));
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
     async fn a_subscribe_carrying_asset_class_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#;
-        c_write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let mut conn = spawn_connection(Peer::owner());
+        let line = r#"{"op":"subscribe","provider":"alpaca","asset_class":"equity","symbol":"AAPL","kind":"trade"}"#;
+        conn.send(line).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("a subscribe with asset_class is answered")
             .expect("read reply")
@@ -5168,62 +6271,50 @@ always_on = true
         assert_eq!(reply.code(), Some(Code::BadRequest));
         let detail = reply.message().unwrap_or_default();
         assert!(detail.contains("asset_class"), "{detail}");
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
     async fn a_subscribe_naming_an_invalid_provider_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"Alpaca","symbol":"AAPL","kind":"trade"}"#;
-        c_write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let mut conn = spawn_connection(Peer::owner());
+        let line = r#"{"op":"subscribe","provider":"Alpaca","symbol":"AAPL","kind":"trade"}"#;
+        conn.send(line).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("an invalid provider is answered")
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
         assert_eq!(reply.code(), Some(Code::BadRequest));
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     /// The admin ops carry a typed provider id, so a malformed one fails the
     /// request's decode and is answered `bad_request`, not `unknown_provider`.
     #[tokio::test]
     async fn a_set_credentials_naming_a_malformed_provider_is_bad_request() {
-        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
         let line = r#"{"op":"set-credentials","provider":"Alpaca","credentials":{"type":"api_key_pair","key_id":"AKID","secret":"s"}}"#;
-        c_write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .expect("write request");
-        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        conn.send(line).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("a malformed provider is answered")
             .expect("read reply")
             .expect("reply line present");
         let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
         assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
     }
 
     #[tokio::test]
     async fn serve_connection_answers_a_disagreeing_scope_pair_bad_request() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
 
         for (fields, message) in [
             (
@@ -5240,13 +6331,10 @@ always_on = true
             ),
         ] {
             let line = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade",{fields}}}"#
+                r#"{{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade",{fields}}}"#
             );
-            c_write
-                .write_all(format!("{line}\n").as_bytes())
-                .await
-                .expect("write request");
-            let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            conn.send(&line).await;
+            let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
                 .await
                 .expect("a refused pair is answered")
                 .expect("read reply")
@@ -5257,112 +6345,1497 @@ always_on = true
             assert!(detail.contains(message), "{detail}");
         }
 
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
         assert!(
-            !reached_actor(&mut cmd_rx),
+            !reached_actor(&mut conn.cmd_rx),
             "a frame that does not parse never reaches the actor"
         );
     }
 
-    /// Whether anything but the connection's hang-up with nothing to tear
-    /// down reached the actor's command channel. Call once the connection's
-    /// task has joined.
+    /// Whether anything reached the actor's command channel. Call once the
+    /// connection's task has joined.
     fn reached_actor(cmd_rx: &mut mpsc::Receiver<ServerCommand>) -> bool {
-        std::iter::from_fn(|| cmd_rx.try_recv().ok()).any(|cmd| {
-            !matches!(
-                cmd,
-                ServerCommand::Hangup { client: None, ref queries } if queries.is_empty()
-            )
-        })
+        cmd_rx.try_recv().is_ok()
     }
 
-    /// A connection's EOF tears down the client it opened, naming the
-    /// service its `open-client` was answered with, so a later client opened
-    /// under that name is not torn down.
+    /// A connection's EOF names the session it opened, by the id the actor
+    /// told it, so a later session under the same name is not torn down.
     #[tokio::test]
-    async fn serve_connection_eof_names_the_opened_clients_service() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        // Held as the client's entry would hold it: the client stays open.
-        let _entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
+    async fn a_connection_eof_names_the_session_it_opened() {
+        let mut conn = spawn_connection(Peer::owner());
+        // Held as the session's entry would hold it: the session stays open.
+        let _entry_holds = conn.say_hello().await;
 
-        drop(c_write);
-        drop(replies);
-        task.await.expect("serve_connection task joins");
-        match cmd_rx.recv().await {
-            Some(ServerCommand::Hangup {
-                client:
-                    Some(ClientKey {
-                        name: client,
-                        service,
-                    }),
-                ..
-            }) => {
-                assert_eq!(client, "exec-1");
-                assert_eq!(service, "svc-1");
-            }
-            _ => panic!("EOF names no client to tear down"),
-        }
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
     }
 
-    /// Open client `exec-1` over `c_write`, answering as the actor would,
-    /// and hand back the sender its entry would hold.
-    async fn open_exec_1(
-        c_write: &mut (impl tokio::io::AsyncWrite + Unpin),
-        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
-    ) -> oneshot::Sender<()> {
-        c_write
-            .write_all(b"{\"op\":\"open-client\",\"client\":\"exec-1\"}\n")
-            .await
-            .expect("write request");
-        let Some(ServerCommand::Request {
-            request,
-            reply,
-            ended,
-        }) = cmd_rx.recv().await
-        else {
-            panic!("open-client reaches the actor");
-        };
-        assert!(matches!(request, ActorRequest::OpenClient { .. }));
-        reply
-            .send(Reply::from_service("svc-1".to_string()))
-            .expect("connection waits for the reply");
-        replies
-            .next_line()
-            .await
-            .expect("read reply")
-            .expect("reply line present");
-        ended.expect("an open-client carries the sender for its entry")
-    }
-
-    /// Once the entry of the client a connection opened is dropped, the
-    /// daemon closes that connection, with the peer still connected.
+    /// Once the entry of a connection's session is dropped, the daemon closes
+    /// that connection, with the peer still connected.
     #[tokio::test]
-    async fn serve_connection_closes_once_its_clients_entry_is_dropped() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
+    async fn serve_connection_closes_once_its_sessions_entry_is_dropped() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
 
-        let still_open = tokio::time::timeout(Duration::from_millis(50), replies.next_line()).await;
-        assert!(still_open.is_err(), "closed while the client was open");
+        let still_open =
+            tokio::time::timeout(Duration::from_millis(50), conn.replies.next_line()).await;
+        assert!(still_open.is_err(), "closed while the session was live");
 
         drop(entry_holds);
 
-        let closed = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let closed = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
             .await
             .expect("the daemon closes the connection")
             .expect("a clean close");
         assert_eq!(closed, None);
-        task.await.expect("serve_connection task joins");
+        conn.task.await.expect("serve_connection task joins");
         assert!(
-            !reached_actor(&mut cmd_rx),
-            "a teardown was asked for a client already gone"
+            !reached_actor(&mut conn.cmd_rx),
+            "a teardown was asked for a session already gone"
         );
+    }
+
+    /// A connection that never says `hello` answers one request before it
+    /// reads the next: a second line sent behind a request the actor has not
+    /// answered does not reach the actor.
+    #[tokio::test]
+    async fn a_connection_without_hello_is_served_one_call_at_a_time() {
+        let mut conn = spawn_connection(Peer::owner());
+        conn.write
+            .write_all(b"{\"op\":\"ping\"}\n{\"op\":\"list-clients\"}\n")
+            .await
+            .expect("write both");
+
+        let Some(ServerCommand::Request { request, reply, .. }) = conn.cmd_rx.recv().await else {
+            panic!("the ping reaches the actor");
+        };
+        assert!(matches!(request, ActorRequest::Ping));
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                conn.cmd_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "the second request was taken before the first was answered"
+        );
+        reply.send(Reply::ok()).expect("the connection waits");
+        assert!(conn.replies.next_line().await.expect("read").is_some());
+        let Some(ServerCommand::Request { request, .. }) = conn.cmd_rx.recv().await else {
+            panic!("the second request follows the first reply");
+        };
+        assert!(matches!(request, ActorRequest::ListClients));
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// A reply echoes the id its request carried, a refusal's included, and
+    /// carries none otherwise.
+    #[tokio::test]
+    async fn a_reply_echoes_the_request_id() {
+        let mut conn = spawn_connection(Peer::owner());
+        for (line, id) in [
+            (r#"{"op":"get-config","id":41}"#, Some(41)),
+            (r#"{"op":"get-config"}"#, None),
+            (r#"{"id":42,"op":"ping","bogus":1}"#, Some(42)),
+        ] {
+            conn.send(line).await;
+            let reply = conn
+                .replies
+                .next_line()
+                .await
+                .expect("read")
+                .expect("a reply");
+            let reply: Reply = serde_json::from_str(&reply).expect("reply parses");
+            assert_eq!(reply.id(), id.map(RequestId::new), "{line}: {reply:?}");
+        }
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// Read reply lines until one echoes `id`.
+    async fn reply_with_id(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        id: u64,
+    ) -> serde_json::Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no reply with id {id}"))
+                .expect("read")
+                .expect("the connection stays open");
+            let reply: serde_json::Value = serde_json::from_str(&line).expect("json");
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    }
+
+    /// The next request the connection hands the actor.
+    async fn next_request(
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) -> (ActorRequest, oneshot::Sender<Reply>) {
+        let next = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+            .await
+            .expect("a request reaches the actor");
+        let Some(ServerCommand::Request { request, reply }) = next else {
+            panic!("the actor is handed something other than a request");
+        };
+        (request, reply)
+    }
+
+    /// The next `hello` the connection hands the actor: its client, its hold
+    /// and where it is answered.
+    async fn next_hello(
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) -> (String, Hold, oneshot::Sender<Refused<Opened>>) {
+        let next = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+            .await
+            .expect("hello reaches the actor");
+        let Some(ServerCommand::Hello {
+            client,
+            hold,
+            reply,
+            ..
+        }) = next
+        else {
+            panic!("the actor is handed something other than a hello");
+        };
+        (client, hold, reply)
+    }
+
+    const SUBSCRIBE_AAPL: &str =
+        r#""op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade""#;
+
+    /// A request a session's connection refuses itself, without the actor.
+    const ANOTHER_HELLO: &str = r#""op":"hello","client":"exec-2""#;
+
+    /// A lookup sent behind a subscribe the actor has not answered is
+    /// answered first.
+    #[tokio::test]
+    async fn a_subscribe_waiting_for_its_answer_does_not_delay_a_lookup() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+
+        conn.send(&format!("{{{SUBSCRIBE_AAPL},\"id\":1}}")).await;
+        let (request, held) = next_request(&mut conn.cmd_rx).await;
+        assert!(matches!(
+            request,
+            ActorRequest::Session {
+                session: SessionId(7),
+                op: SessionOp::Subscribe { .. }
+            }
+        ));
+
+        conn.send(r#"{"op":"capabilities","instruments":[],"id":2}"#)
+            .await;
+        let lookup = reply_with_id(&mut conn.replies, 2).await;
+        assert_eq!(lookup["ok"], true, "{lookup}");
+
+        held.send(Reply::ok()).expect("the wait is still there");
+        assert_eq!(reply_with_id(&mut conn.replies, 1).await["ok"], true);
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// The actor is handed a connection's commands in the order their lines
+    /// were sent, with none of them answered.
+    #[tokio::test]
+    async fn session_commands_are_applied_in_line_order() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+
+        let unsubscribe = SUBSCRIBE_AAPL.replace("subscribe", "unsubscribe");
+        let lines = format!(
+            "{{{SUBSCRIBE_AAPL},\"id\":1}}\n{{{unsubscribe},\"id\":2}}\n{{{SUBSCRIBE_AAPL},\"id\":3}}\n"
+        );
+        conn.write.write_all(lines.as_bytes()).await.expect("write");
+        let mut held = Vec::new();
+        for want in ["subscribe", "unsubscribe", "subscribe"] {
+            let (request, reply) = next_request(&mut conn.cmd_rx).await;
+            let ActorRequest::Session { op, .. } = request else {
+                panic!("unexpected {request:?}");
+            };
+            assert_eq!(op.name(), want);
+            held.push(reply);
+        }
+        // Answered last to first, each reply still carries its own id.
+        for (reply, id) in held.into_iter().zip([1, 2, 3]).rev() {
+            reply.send(Reply::ok()).expect("the wait is still there");
+            assert_eq!(reply_with_id(&mut conn.replies, id).await["ok"], true);
+        }
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// Credential and config calls of one connection are answered in the
+    /// order sent: a read behind a write reads that write.
+    #[tokio::test]
+    async fn credential_calls_on_one_connection_run_one_at_a_time() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+
+        // Behind an actor request held open, so the calls are served beside it.
+        let lines = [
+            r#"{"op":"ping","id":9}"#,
+            r#"{"op":"set-credentials","provider":"alpaca","credentials":{"type":"api_key_pair","key_id":"K1","secret":"s"},"id":1}"#,
+            r#"{"op":"get-credentials","provider":"alpaca","id":2}"#,
+            r#"{"op":"clear-credentials","provider":"alpaca","id":3}"#,
+            r#"{"op":"get-credentials","provider":"alpaca","id":4}"#,
+            r#"{"op":"get-config","id":5}"#,
+        ];
+        conn.write
+            .write_all(format!("{}\n", lines.join("\n")).as_bytes())
+            .await
+            .expect("write");
+        let (_, held) = next_request(&mut conn.cmd_rx).await;
+        let mut answers = Vec::new();
+        for _ in 1..lines.len() {
+            let line = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
+                .await
+                .expect("answered beside the held request")
+                .expect("read")
+                .expect("line");
+            answers.push(serde_json::from_str::<serde_json::Value>(&line).expect("json"));
+        }
+        let order: Vec<_> = answers.iter().map(|reply| reply["id"].as_u64()).collect();
+        assert_eq!(
+            order,
+            [Some(1), Some(2), Some(3), Some(4), Some(5)],
+            "answered out of order"
+        );
+        assert_eq!(answers[1]["credentials"]["key_id"], "K1", "{}", answers[1]);
+        assert!(answers[3].get("credentials").is_none(), "{}", answers[3]);
+        drop(held);
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// At EOF with a subscribe unanswered the connection names its session
+    /// once, after the subscribe, and ends once the wait is answered.
+    #[tokio::test]
+    async fn an_eof_with_a_subscribe_in_flight_ends_its_session_once() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        conn.send(&format!("{{{SUBSCRIBE_AAPL},\"id\":1}}")).await;
+        let (_, held) = next_request(&mut conn.cmd_rx).await;
+        drop(conn.write);
+        drop(conn.replies);
+        let hangup = tokio::time::timeout(Duration::from_secs(5), conn.cmd_rx.recv())
+            .await
+            .expect("the EOF is seen with the subscribe unanswered");
+        assert!(
+            matches!(hangup, Some(ServerCommand::EndSession(SessionId(7)))),
+            "the hangup follows the subscribe and names the session"
+        );
+        assert!(
+            !conn.task.is_finished(),
+            "the connection ended with a request in flight"
+        );
+        // As the teardown answers it.
+        held.send(session_closing())
+            .expect("the wait is still there");
+        conn.task.await.expect("serve_connection task joins");
+        assert!(
+            !reached_actor(&mut conn.cmd_rx),
+            "a second teardown was asked"
+        );
+    }
+
+    /// A connection with no request in hand ends, and hangs up on the actor,
+    /// once its writer gives up on a peer that stopped reading; until then
+    /// the unread reply holds up no request behind it.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_ends_when_its_writer_gives_up() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        conn.send(r#"{"op":"ping","id":1}"#).await;
+        let (_, reply) = next_request(&mut conn.cmd_rx).await;
+        reply.send(oversize_reply()).expect("the wait is there");
+        let second = Duration::from_secs(1);
+        tokio::time::sleep(second).await;
+        conn.send(r#"{"op":"ping","id":2}"#).await;
+        let (_, reply) = next_request(&mut conn.cmd_rx).await;
+        reply.send(Reply::ok()).expect("the wait is there");
+
+        tokio::time::sleep(datamancer_core::STALL_LIMIT.saturating_sub(2 * second)).await;
+        assert!(!conn.task.is_finished(), "ended before the limit");
+        tokio::time::timeout(2 * second, conn.task)
+            .await
+            .expect("the connection ends at the limit")
+            .expect("serve_connection task joins");
+        assert!(matches!(
+            conn.cmd_rx.recv().await,
+            Some(ServerCommand::EndSession(SessionId(7)))
+        ));
+        drop((conn.write, conn.replies));
+    }
+
+    /// A peer that takes a line a second is never past the stall limit, so it
+    /// keeps its connection and gets every reply, though the last ones wait
+    /// longer than that for room in the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_that_takes_every_line_keeps_its_session() {
+        const REQUESTS: u64 = 320;
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        let actor = tokio::spawn(async move {
+            // Dropped at the hang-up, as the session's teardown would.
+            let mut entry_holds = Some(entry_holds);
+            while let Some(cmd) = conn.cmd_rx.recv().await {
+                match cmd {
+                    ServerCommand::Request { reply, .. } => {
+                        let _ = reply.send(oversize_reply());
+                    }
+                    ServerCommand::EndSession(_) => drop(entry_holds.take()),
+                    _ => {}
+                }
+            }
+        });
+        let requests = tokio::spawn(async move {
+            for id in 0..REQUESTS {
+                let line = format!("{{\"op\":\"ping\",\"id\":{id}}}\n");
+                if conn.write.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            conn.write
+        });
+        let started = tokio::time::Instant::now();
+        for taken in 0..REQUESTS {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let line = conn.replies.next_line().await.expect("read");
+            assert!(
+                line.is_some(),
+                "closed after {taken} of {REQUESTS} replies, {:?} in, though a line was taken every second",
+                started.elapsed()
+            );
+        }
+        drop(requests.await.expect("the requests are sent"));
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+        actor.await.expect("the actor ends");
+    }
+
+    /// A reply waiting for room in a full queue is let go once the writer
+    /// gives up on a peer that takes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_waiting_for_room_ends_when_the_writer_gives_up() {
+        let (peer, daemon_side) = tokio::io::duplex(1);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        // One line is being written, and the rest fill the queue.
+        for id in 0..=CONNECTION_WINDOW as u64 {
+            assert!(
+                outbound
+                    .queue(Some(RequestId::new(id)), Reply::ok(), None)
+                    .await
+            );
+            tokio::task::yield_now().await;
+        }
+        let second = Duration::from_secs(1);
+        let mut waiting = Box::pin(outbound.queue(Some(RequestId::new(1_000)), Reply::ok(), None));
+        assert!(
+            tokio::time::timeout(
+                datamancer_core::STALL_LIMIT.saturating_sub(second),
+                &mut waiting
+            )
+            .await
+            .is_err(),
+            "let go before the limit"
+        );
+        let queued = tokio::time::timeout(2 * second, waiting)
+            .await
+            .expect("let go at the limit");
+        assert!(!queued, "queued for a peer given up on");
+        writer.await.expect("the writer ends");
+        drop(peer);
+    }
+
+    /// With as many requests unanswered as a connection may have, the next
+    /// line waits until one of them is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_reads_no_further_with_its_window_full() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        let mut held = conn.fill_window().await;
+        conn.send(r#"{"op":"ping","id":999}"#).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                conn.cmd_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "a request past the window was taken"
+        );
+        let answered = held.swap_remove(9);
+        answered.send(Reply::ok()).expect("the wait is there");
+        let (_, last) = next_request(&mut conn.cmd_rx).await;
+        assert_eq!(reply_with_id(&mut conn.replies, 9).await["ok"], true);
+        drop((held, last, conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// Every op that needs a session is refused on a connection without one,
+    /// naming what it lacks, and does not reach the actor.
+    #[tokio::test]
+    async fn a_session_call_without_hello_is_refused() {
+        let pair = r#""provider":"alpaca","symbol":"AAPL","kind":"trade""#;
+        let requests = [
+            format!(r#"{{"op":"subscribe",{pair}}}"#),
+            format!(r#"{{"op":"unsubscribe",{pair}}}"#),
+            format!(r#"{{"op":"open-query",{pair},"from":1,"to":2}}"#),
+            r#"{"op":"cancel-query","query":1}"#.to_string(),
+            r#"{"op":"close"}"#.to_string(),
+        ]
+        .map(|line| serde_json::from_str::<Request>(&line).expect(&line));
+        let (replies, reached_actor) = exchange(Peer::owner(), &requests).await;
+        for (reply, op) in replies.iter().zip([
+            "subscribe",
+            "unsubscribe",
+            "open-query",
+            "cancel-query",
+            "close",
+        ]) {
+            assert_eq!(reply["code"], "bad_request", "{reply}");
+            let message = reply["message"].as_str().expect("a message");
+            assert!(
+                message.starts_with(op) && message.contains("hello"),
+                "{reply}"
+            );
+        }
+        assert!(!reached_actor, "a refused op reached the actor");
+    }
+
+    /// A request on a session is refused without an id, whatever it asks,
+    /// and the session goes on.
+    #[tokio::test]
+    async fn a_request_on_a_session_without_an_id_is_a_bad_request() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        for line in [
+            r#"{"op":"ping"}"#.to_string(),
+            r#"{"op":"get-config"}"#.to_string(),
+            r#"{"op":"shutdown"}"#.to_string(),
+            r#"{"op":"close"}"#.to_string(),
+            format!("{{{SUBSCRIBE_AAPL}}}"),
+        ] {
+            conn.send(&line).await;
+            let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+            assert_eq!(refusal.id(), None, "{line}");
+            assert_eq!(
+                refusal.code(),
+                Some(Code::BadRequest),
+                "{line}: {refusal:?}"
+            );
+            let message = refusal.message().expect("a message");
+            assert!(message.contains("carries an id"), "{line}: {message}");
+        }
+        drop((conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+    }
+
+    /// One connection is one session: a further `hello` is refused, with an
+    /// id or without, and the session goes on.
+    #[tokio::test]
+    async fn a_second_hello_on_a_session_connection_is_a_bad_request() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        for (line, id) in [
+            (r#"{"op":"hello","client":"exec-2"}"#, None),
+            (r#"{"op":"hello","client":"exec-2","id":4}"#, Some(4)),
+        ] {
+            conn.send(line).await;
+            let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+            assert_eq!(refusal.id(), id.map(RequestId::new), "{line}");
+            assert_eq!(
+                refusal.code(),
+                Some(Code::BadRequest),
+                "{line}: {refusal:?}"
+            );
+            let message = refusal.message().expect("a message");
+            assert!(message.contains("a session already"), "{line}: {message}");
+        }
+        drop((conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+    }
+
+    /// A refused `hello` leaves the connection without a session, and it may
+    /// say `hello` again.
+    #[tokio::test]
+    async fn a_refused_hello_makes_no_session() {
+        let mut conn = spawn_connection(Peer::owner());
+        conn.write
+            .write_all(b"{\"op\":\"hello\",\"client\":\"taken\"}\n{\"op\":\"close\"}\n")
+            .await
+            .expect("write");
+        let (_, hold, reply) = next_hello(&mut conn.cmd_rx).await;
+        assert!(
+            reply
+                .send(Err(Box::new(refuse(Code::DuplicateClient, "taken"))))
+                .is_ok(),
+            "the connection waits"
+        );
+        drop(hold);
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_eq!(refusal.code(), Some(Code::DuplicateClient), "{refusal:?}");
+        let refusal = next_reply(&mut conn.replies)
+            .await
+            .expect("the close's refusal");
+        assert_eq!(refusal.code(), Some(Code::BadRequest), "{refusal:?}");
+
+        let _entry_holds = conn.say_hello().await;
+        drop((conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+    }
+
+    /// A connection that asked for its session's end stays open until the
+    /// session is gone, then the daemon closes it and asks for no second
+    /// teardown.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_closed_once_the_session_it_closed_is_gone() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.close_session().await;
+
+        let still_open =
+            tokio::time::timeout(Duration::from_secs(1), conn.replies.next_line()).await;
+        assert!(still_open.is_err(), "closed before the session was gone");
+
+        drop(entry_holds);
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, None).await;
+        drop(conn.write);
+    }
+
+    /// Once a closed session is gone its connection is closed, though its peer
+    /// goes on sending: requests, or lines that ask for nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_sessions_connection_ends_though_its_peer_goes_on_sending() {
+        for line in [format!("{{{ANOTHER_HELLO},\"id\":2}}\n"), "\n".to_string()] {
+            let dm = Datamancer::builder().build().expect("build");
+            // A socket, as the daemon serves: its reader can find a line ready
+            // every time it looks.
+            let socket = UnixStream::pair().expect("pair");
+            let mut conn = spawn_connection_over(socket, dm, Peer::owner());
+            let entry_holds = conn.say_hello().await;
+            conn.close_session().await;
+
+            let lines = line.repeat(65536 / line.len());
+            let sender = tokio::spawn(async move {
+                while conn.write.write_all(lines.as_bytes()).await.is_ok() {}
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(entry_holds);
+            let closed = tokio::time::timeout(Duration::from_secs(30), async {
+                while let Ok(Some(_)) = conn.replies.next_line().await {}
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "still open 30 s after its session ended, sent {:?} over and over",
+                line.trim_end()
+            );
+            conn.task.await.expect("serve_connection task joins");
+            sender
+                .await
+                .expect("the sender finds the connection closed");
+        }
+    }
+
+    /// The lines a connection finds ready to read after its session's end are
+    /// answered before it closes, up to one the daemon cannot take. In memory
+    /// every line sent is found ready.
+    #[tokio::test]
+    async fn lines_ready_to_read_after_the_session_ended_are_answered() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.close_session().await;
+
+        let mut lines = Vec::new();
+        for id in 2..52 {
+            lines.extend(format!("{{{ANOTHER_HELLO},\"id\":{id}}}\n").bytes());
+        }
+        lines.extend(b"\xff\n");
+        // The connection runs next once both have happened.
+        conn.write.write_all(&lines).await.expect("write");
+        drop(entry_holds);
+
+        for id in 2..52 {
+            let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+            assert_eq!(refusal.id(), Some(RequestId::new(id)));
+            assert_eq!(refusal.code(), Some(Code::BadRequest), "{refusal:?}");
+        }
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// Of the lines sent to a socket as its session ends, those the daemon
+    /// takes are answered, each once, and it closes the connection without the
+    /// rest, which it does not carry out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_unanswered_at_the_close_was_not_carried_out() {
+        let sent = 2..42;
+        for round in 0..100 {
+            let dm = Datamancer::builder().build().expect("build");
+            let socket = UnixStream::pair().expect("pair");
+            let mut conn = spawn_connection_over(socket, dm, Peer::owner());
+            let entry_holds = conn.say_hello().await;
+            conn.close_session().await;
+            let actor = tokio::spawn(async move {
+                let mut carried_out = 0;
+                while let Some(command) = conn.cmd_rx.recv().await {
+                    let ServerCommand::Request { reply, .. } = command else {
+                        panic!("only requests were sent");
+                    };
+                    carried_out += 1;
+                    reply.send(Reply::ok()).expect("the connection waits");
+                }
+                carried_out
+            });
+
+            // Further hellos, which the connection refuses itself, and pings,
+            // which reach the actor.
+            let lines: String = sent
+                .clone()
+                .map(|id| match id % 2 {
+                    0 => format!("{{{ANOTHER_HELLO},\"id\":{id}}}\n"),
+                    _ => format!("{{\"op\":\"ping\",\"id\":{id}}}\n"),
+                })
+                .collect();
+            conn.write.write_all(lines.as_bytes()).await.expect("write");
+            drop(entry_holds);
+
+            let mut answered = std::collections::HashSet::new();
+            let mut pings_answered = 0;
+            while let Some(reply) = next_reply(&mut conn.replies).await {
+                let id = reply.id().expect("an id").get();
+                assert!(sent.contains(&id), "round {round}: {reply:?}");
+                assert!(answered.insert(id), "round {round}: {id} answered twice");
+                if id % 2 == 0 {
+                    assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+                } else {
+                    assert!(reply.is_ok(), "{reply:?}");
+                    pings_answered += 1;
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), conn.task)
+                .await
+                .expect("the connection ends")
+                .expect("serve_connection task joins");
+            let carried_out = actor.await.expect("the actor's task joins");
+            assert_eq!(carried_out, pings_answered, "round {round}");
+        }
+    }
+
+    /// With the window full as the session ends, the connection still waits
+    /// for the requests in it, and answers the line found ready behind them.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_ready_behind_a_full_window_is_answered_after_the_session_ended() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        let held = conn.fill_window().await;
+        conn.send(r#"{"op":"get-config","id":999}"#).await;
+        drop(entry_holds);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        for answer in held {
+            answer.send(Reply::ok()).expect("the wait is there");
+        }
+        let mut ids = Vec::new();
+        while let Some(reply) = next_reply(&mut conn.replies).await {
+            ids.push(reply.id().expect("an id").get());
+        }
+        ids.sort_unstable();
+        let sent: Vec<u64> = (0..CONNECTION_WINDOW as u64).chain([999]).collect();
+        assert_eq!(ids, sent, "one reply for each line sent");
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// Lookups that never come do not keep a connection open past its
+    /// session's end with the window full of them, and the line found ready
+    /// behind them is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_full_of_lookups_does_not_outlast_the_session() {
+        let mut conn = spawn_connection_of(unlisted(false), Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        for id in 0..CONNECTION_WINDOW {
+            conn.send(&format!("{{\"op\":\"instruments\",\"id\":{id}}}"))
+                .await;
+        }
+        conn.send(r#"{"op":"get-config","id":999}"#).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(entry_holds);
+
+        let reply = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(reply.id(), Some(RequestId::new(999)), "{reply:?}");
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, None).await;
+    }
+
+    /// The next line the daemon writes, read whole, or `None` at the end of
+    /// the connection.
+    async fn next_reply(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) -> Option<Reply> {
+        tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the daemon writes a line or closes")
+            .expect("read")
+            .map(|line| serde_json::from_str(&line).expect("a whole reply line"))
+    }
+
+    /// Check that `refusal` is that of a request that carried `id`, if any, and
+    /// whose answer was lost: its connection is ending, so it says to connect
+    /// again.
+    #[track_caller]
+    fn assert_unanswered(refusal: &Reply, id: Option<u64>) {
+        assert_eq!(refusal.id(), id.map(RequestId::new), "{refusal:?}");
+        assert_eq!(refusal.code(), Some(Code::Internal), "{refusal:?}");
+        assert_eq!(refusal.verdict(), Some(Verdict::Relink), "{refusal:?}");
+    }
+
+    /// What a connection that has ended leaves for the actor is one hang-up
+    /// naming `session`, or nothing without one.
+    async fn assert_one_hangup(
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+        session: Option<SessionId>,
+    ) {
+        if let Some(session) = session {
+            let Some(ServerCommand::EndSession(named)) = cmd_rx.recv().await else {
+                panic!("the connection hangs up");
+            };
+            assert_eq!(named, session);
+        }
+        assert!(
+            cmd_rx.recv().await.is_none(),
+            "the actor was handed something more"
+        );
+    }
+
+    /// A request whose answer is dropped is refused `internal` and ends its
+    /// connection. A reply the peer has yet to read still arrives whole.
+    #[tokio::test]
+    async fn a_request_nobody_answers_is_refused_and_ends_the_connection() {
+        let mut conn = spawn_connection(Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.write
+            .write_all(b"{\"op\":\"ping\",\"id\":1}\n{\"op\":\"ping\",\"id\":2}\n")
+            .await
+            .expect("write");
+        let (_, first) = next_request(&mut conn.cmd_rx).await;
+        let (_, second) = next_request(&mut conn.cmd_rx).await;
+        first.send(oversize_reply()).expect("the wait is there");
+        // The first reply fills the pipe before the second answer is lost.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let first = next_reply(&mut conn.replies)
+            .await
+            .expect("the first reply");
+        assert_eq!(first.id(), Some(RequestId::new(1)));
+        assert!(first.is_ok(), "{first:?}");
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_unanswered(&refusal, Some(2));
+        drop(entry_holds);
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+        drop(conn.write);
+    }
+
+    /// Check that a connection the daemon is ending outlives its session's
+    /// stream: once the hang-up starts the teardown, it stays open, and takes
+    /// no further line, until the sink is flushed and dropped. `ended` is what
+    /// [`Served::say_hello`] hands back.
+    async fn assert_closed_after_the_flush(ended: Hold, mut conn: Served) {
+        let hangup = tokio::time::timeout(Duration::from_secs(5), conn.cmd_rx.recv())
+            .await
+            .expect("the connection hangs up");
+        assert!(matches!(
+            hangup,
+            Some(ServerCommand::EndSession(SessionId(7)))
+        ));
+        let (mut entry, gated, _) = gated_entry();
+        entry.connection = Some(ended);
+        let teardown = ClosingClient::start(entry);
+        // The connection may be gone already, which the next check reports.
+        let _ = conn.write.write_all(b"{\"op\":\"ping\",\"id\":9}\n").await;
+        let still_open =
+            tokio::time::timeout(Duration::from_secs(1), conn.replies.next_line()).await;
+        assert!(
+            still_open.is_err(),
+            "closed before the flush: {still_open:?}"
+        );
+
+        gated.gate.notify_one();
+        let sink = Arc::downgrade(&gated);
+        drop(gated);
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        assert!(sink.upgrade().is_none(), "closed before the sink dropped");
+        conn.task.await.expect("serve_connection task joins");
+        teardown.task.await.expect("the teardown ends");
+        assert_one_hangup(&mut conn.cmd_rx, None).await;
+    }
+
+    /// A session's line over the bound is refused at once, and its connection
+    /// closes only after the session's sink is flushed and dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_over_long_line_closes_its_sessions_connection_only_after_the_flush() {
+        let mut conn = spawn_connection(Peer::owner());
+        let ended = conn.say_hello().await;
+        conn.write
+            .write_all(&vec![b'a'; MAX_REQUEST_LINE + 1])
+            .await
+            .expect("write request");
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_eq!(refusal.code(), Some(Code::BadRequest), "{refusal:?}");
+        assert_closed_after_the_flush(ended, conn).await;
+    }
+
+    /// A session's line that is not UTF-8 gets no answer, and its connection
+    /// closes only after the session's sink is flushed and dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_is_not_utf8_closes_its_sessions_connection_only_after_the_flush() {
+        let mut conn = spawn_connection(Peer::owner());
+        let ended = conn.say_hello().await;
+        conn.write
+            .write_all(b"\xff\n")
+            .await
+            .expect("write request");
+        assert_closed_after_the_flush(ended, conn).await;
+    }
+
+    /// A session's request whose answer is lost is refused at once, and its
+    /// connection closes only after the session's sink is flushed and dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_answer_closes_its_sessions_connection_only_after_the_flush() {
+        let mut conn = spawn_connection(Peer::owner());
+        let ended = conn.say_hello().await;
+        conn.send(r#"{"op":"ping","id":1}"#).await;
+        let (_, answer) = next_request(&mut conn.cmd_rx).await;
+        drop(answer);
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_unanswered(&refusal, Some(1));
+        assert_closed_after_the_flush(ended, conn).await;
+    }
+
+    /// A peer that takes no line for the stall limit has its connection closed
+    /// then, with its session's sink still to be flushed.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_is_closed_without_waiting_for_the_flush() {
+        let mut conn = spawn_connection(Peer::owner());
+        let ended = conn.say_hello().await;
+        conn.send(r#"{"op":"ping","id":1}"#).await;
+        let (_, reply) = next_request(&mut conn.cmd_rx).await;
+        reply.send(oversize_reply()).expect("the wait is there");
+
+        let second = Duration::from_secs(1);
+        let hangup =
+            tokio::time::timeout(datamancer_core::STALL_LIMIT + second, conn.cmd_rx.recv())
+                .await
+                .expect("the connection hangs up at the limit");
+        assert!(matches!(
+            hangup,
+            Some(ServerCommand::EndSession(SessionId(7)))
+        ));
+        let (mut entry, _gated, _) = gated_entry();
+        entry.connection = Some(ended);
+        let teardown = ClosingClient::start(entry);
+        tokio::time::timeout(second, conn.task)
+            .await
+            .expect("the connection does not wait for the flush")
+            .expect("serve_connection task joins");
+        assert!(!teardown.task.is_finished(), "the sink was flushed");
+        assert_one_hangup(&mut conn.cmd_rx, None).await;
+        drop((conn.write, conn.replies));
+    }
+
+    /// A credential store whose `set` waits for the test, as one behind a
+    /// keychain prompt does, and counts its calls.
+    struct HeldStore {
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        sets: Arc<AtomicUsize>,
+    }
+
+    impl datamancer_credentials::CredentialBackend for HeldStore {
+        fn name(&self) -> &'static str {
+            "held"
+        }
+
+        fn get(
+            &self,
+            _provider: &str,
+        ) -> std::result::Result<
+            Option<datamancer_provider::ProviderCredentials>,
+            datamancer_credentials::CredentialError,
+        > {
+            Ok(None)
+        }
+
+        fn set(
+            &self,
+            _provider: &str,
+            _creds: &datamancer_provider::ProviderCredentials,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            // Fails once the test has dropped its end, which releases it.
+            let _ = self.release.lock().expect("lock").recv();
+            Ok(())
+        }
+
+        fn clear(
+            &self,
+            _provider: &str,
+        ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
+            Ok(())
+        }
+    }
+
+    /// A peer that takes no line for the stall limit has its session ended
+    /// then, though a credential call is running, with the admin queue full
+    /// and a further call read as well as with room in it. The running call
+    /// finishes; those behind it are not run.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_ends_its_session_beside_queued_admin_ops() {
+        for behind in [ADMIN_QUEUE, ADMIN_QUEUE + 1] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let (release, held) = std::sync::mpsc::channel();
+            let sets = Arc::new(AtomicUsize::new(0));
+            let store =
+                datamancer_credentials::CredentialStore::with_backend(Box::new(HeldStore {
+                    release: std::sync::Mutex::new(held),
+                    sets: sets.clone(),
+                }));
+            let (hub, _sources) =
+                CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
+            let mut backends = backends_in(dm, dir.path());
+            backends.hub = Arc::new(hub);
+            let mut conn =
+                spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
+            let _entry_holds = conn.say_hello().await;
+            conn.send(&set_key(0)).await;
+            conn.send(r#"{"op":"ping","id":1000}"#).await;
+            let (_, reply) = next_request(&mut conn.cmd_rx).await;
+            reply.send(oversize_reply()).expect("the wait is there");
+            for n in 1..=behind {
+                conn.send(&set_key(n as u64)).await;
+            }
+
+            // The clock is moved by hand: it stands still while a store call
+            // is on its thread.
+            let settle = async || {
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            for _ in 0..=datamancer_core::STALL_LIMIT.as_secs() {
+                settle().await;
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            settle().await;
+            let hangup = conn.cmd_rx.try_recv();
+            assert!(
+                matches!(hangup, Ok(ServerCommand::EndSession(SessionId(7)))),
+                "{behind} calls behind the running one: the session outlives its connection"
+            );
+            assert!(!conn.task.is_finished(), "the running call is waited for");
+
+            drop(release);
+            conn.task.await.expect("serve_connection task joins");
+            assert_eq!(sets.load(Ordering::SeqCst), 1, "a queued call was run");
+            assert_one_hangup(&mut conn.cmd_rx, None).await;
+        }
+    }
+
+    /// A task of the connection that panics ends it.
+    #[tokio::test]
+    async fn a_panicking_reply_task_ends_the_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let backends = backends_in(dm, dir.path());
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(daemon_side);
+        let (outbound, writer) = spawn_writer(write);
+        let mut connection = Connection::new(read, outbound, Peer::owner(), cmd_tx, backends);
+        connection
+            .in_flight
+            .spawn(async { panic!("a reply task fails") });
+        let served = tokio::time::timeout(Duration::from_secs(5), async {
+            let end = connection.serve().await;
+            connection.finish(end, writer).await;
+            end
+        });
+        assert_eq!(served.await.expect("the connection ends"), End::Broken);
+        assert_one_hangup(&mut cmd_rx, None).await;
+        drop(peer);
+    }
+
+    /// A provider whose instrument listing never comes, or which `panics` when
+    /// asked for it, for its metrics, or for what it supports. A session asks
+    /// the last on its own task, and dies of it.
+    struct UnlistedProvider {
+        panics: bool,
+    }
+
+    #[async_trait]
+    impl datamancer::Provider for UnlistedProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::from_static("unlisted")
+        }
+
+        fn supports(
+            &self,
+            _: &Instrument,
+            _: datamancer::EventKind,
+            _: datamancer::Surface,
+        ) -> bool {
+            assert!(!self.panics, "the support check fails");
+            false
+        }
+
+        async fn start_live(
+            &self,
+            _: mpsc::Sender<datamancer::ProviderEvent>,
+        ) -> std::result::Result<Box<dyn datamancer::LiveHandle>, datamancer::StartError> {
+            Err(datamancer::StartError::ProviderDisabled)
+        }
+
+        async fn fetch_history(
+            &self,
+            _: datamancer::HistoryRequest,
+            _: mpsc::Sender<datamancer::ProviderData>,
+        ) -> datamancer::Result<()> {
+            Ok(())
+        }
+
+        fn metrics(&self) -> Option<Arc<dyn datamancer::ProviderMetrics>> {
+            assert!(!self.panics, "the metrics fail");
+            None
+        }
+
+        async fn list_instruments(
+            &self,
+        ) -> datamancer::Result<Vec<(String, datamancer::InstrumentMetadata)>> {
+            assert!(!self.panics, "the listing fails");
+            std::future::pending().await
+        }
+    }
+
+    fn unlisted(panics: bool) -> Datamancer {
+        Datamancer::builder()
+            .provider_arc(Arc::new(UnlistedProvider { panics }))
+            .build()
+            .expect("build")
+    }
+
+    /// A lookup that panics is refused `internal` with its id, and ends the
+    /// connection.
+    #[tokio::test]
+    async fn a_lookup_that_panics_is_refused_and_ends_the_connection() {
+        let mut conn = spawn_connection_of(unlisted(true), Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.send(r#"{"op":"instruments","id":1}"#).await;
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_unanswered(&refusal, Some(1));
+        drop(entry_holds);
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+        drop(conn.write);
+    }
+
+    /// Without a session too, a request whose answer is lost is refused
+    /// `internal`, whatever it asks and whether or not it carried an id, and
+    /// ends the connection.
+    #[tokio::test]
+    async fn a_lost_answer_without_a_session_is_refused_with_an_id_or_without() {
+        for (request, for_the_actor) in [
+            (r#""op":"hello","client":"exec-1""#, true),
+            (r#""op":"ping""#, true),
+            (r#""op":"health""#, true),
+            (r#""op":"shutdown""#, true),
+            (r#""op":"instruments""#, false),
+            (r#""op":"provider-status""#, false),
+        ] {
+            for id in [Some(1), None] {
+                let mut conn = spawn_connection_of(unlisted(true), Peer::owner());
+                let line = match id {
+                    Some(id) => format!("{{{request},\"id\":{id}}}"),
+                    None => format!("{{{request}}}"),
+                };
+                conn.send(&line).await;
+                if for_the_actor {
+                    let taken = conn.cmd_rx.recv().await;
+                    drop(taken.expect("the request reaches the actor"));
+                }
+                let refusal = next_reply(&mut conn.replies)
+                    .await
+                    .unwrap_or_else(|| panic!("closed with no refusal: {line}"));
+                assert_unanswered(&refusal, id);
+                let more = next_reply(&mut conn.replies).await;
+                assert!(more.is_none(), "{line}: {more:?}");
+                conn.task.await.expect("serve_connection task joins");
+                assert_one_hangup(&mut conn.cmd_rx, None).await;
+            }
+        }
+    }
+
+    /// An admin op that panics is refused `internal`, and so is each one queued
+    /// behind it.
+    #[tokio::test]
+    async fn admin_ops_queued_behind_one_that_panics_are_refused() {
+        let mut conn = spawn_connection_of(unlisted(true), Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        // One write, so all three are queued before the worker takes the first.
+        conn.write
+            .write_all(
+                b"{\"op\":\"provider-status\",\"id\":1}\n\
+                  {\"op\":\"get-config\",\"id\":2}\n\
+                  {\"op\":\"get-config\",\"id\":3}\n",
+            )
+            .await
+            .expect("write");
+        for id in 1..=3 {
+            let refusal = next_reply(&mut conn.replies).await.expect("a refusal");
+            assert_unanswered(&refusal, Some(id));
+        }
+        drop(entry_holds);
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+        drop(conn.write);
+    }
+
+    /// Run `server` as the actor `conn` hands its commands to, and answer how
+    /// to hand it more. The server's own tasks reach it too.
+    #[cfg(not(windows))]
+    fn act_for(
+        conn: &mut Served,
+        mut server: Server,
+    ) -> (mpsc::Sender<ServerCommand>, JoinHandle<()>) {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let mut from_conn = std::mem::replace(&mut conn.cmd_rx, mpsc::channel(1).1);
+        let own = cmd_tx.clone();
+        let actor = tokio::spawn(async move {
+            loop {
+                let cmd = tokio::select! {
+                    Some(cmd) = from_conn.recv() => cmd,
+                    Some(cmd) = cmd_rx.recv() => cmd,
+                    else => break,
+                };
+                let _ = server.handle(cmd, &own).await;
+            }
+        });
+        (cmd_tx, actor)
+    }
+
+    /// A session whose event stream ends without the session having been
+    /// closed is ended by the daemon: its name is free and its connection
+    /// closes.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_session_whose_event_stream_ends_on_its_own_is_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = unlisted(true);
+        let server = test_server(dm.clone(), dir.path());
+        let mut conn = spawn_connection_of(dm, Peer::owner());
+        let (cmd_tx, actor) = act_for(&mut conn, server);
+        conn.send(r#"{"op":"hello","client":"a"}"#).await;
+        let welcome = next_reply(&mut conn.replies).await.expect("a reply");
+        assert!(welcome.is_ok(), "{welcome:?}");
+
+        conn.send(
+            r#"{"op":"subscribe","provider":"unlisted","symbol":"AAPL","kind":"trade","id":1}"#,
+        )
+        .await;
+        let refusal = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(refusal.code(), Some(Code::SessionClosed), "{refusal:?}");
+
+        let end = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line()).await;
+        let clients = ask_actor(ActorRequest::ListClients, &cmd_tx).await;
+        let clients = clients.expect("the actor answers");
+        assert_eq!(clients.clients(), Some(&[][..]), "its name is still held");
+        let end = end.expect("its connection is still open").expect("read");
+        assert_eq!(end, None, "a line behind the refusal");
+        conn.task.await.expect("serve_connection task joins");
+        actor.abort();
+    }
+
+    /// Check that `refusal` is that of a read that ended without a result: it
+    /// changed nothing, so it says to ask again.
+    #[track_caller]
+    fn assert_read_cut_off(refusal: &Reply, id: u64) {
+        assert_eq!(refusal.id(), Some(RequestId::new(id)), "{refusal:?}");
+        assert_eq!(refusal.code(), Some(Code::Internal), "{refusal:?}");
+        assert_eq!(refusal.verdict(), Some(Verdict::Later), "{refusal:?}");
+    }
+
+    /// A `snapshot` whose read ends without a result is refused `internal`
+    /// with the verdict `later`, and its connection and session go on.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_snapshot_with_no_result_is_refused_later_and_the_connection_goes_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder()
+            .historical_cache(Box::new(BlockingCatalogCache {
+                panics: true,
+                ..Default::default()
+            }))
+            .build()
+            .expect("build");
+        let server = test_server(dm.clone(), dir.path());
+        let mut conn = spawn_connection_of(dm, Peer::owner());
+        let (_cmd_tx, actor) = act_for(&mut conn, server);
+        conn.send(r#"{"op":"hello","client":"a"}"#).await;
+        let welcome = next_reply(&mut conn.replies).await.expect("a reply");
+        assert!(welcome.is_ok(), "{welcome:?}");
+
+        conn.send(r#"{"op":"snapshot","id":1}"#).await;
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_read_cut_off(&refusal, 1);
+
+        conn.send(r#"{"op":"list-clients","id":2}"#).await;
+        let clients = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(clients.clients(), Some(&["a".to_string()][..]));
+        actor.abort();
+    }
+
+    /// An admin op read once the worker has stopped is refused `internal` and
+    /// ends the connection.
+    #[tokio::test]
+    async fn an_admin_op_for_a_stopped_worker_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let backends = backends_in(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(daemon_side);
+        let (outbound, _writer) = spawn_writer(write);
+        let mut connection = Connection::new(read, outbound, Peer::owner(), cmd_tx, backends);
+        let (stopped, jobs) = mpsc::channel(1);
+        drop(jobs);
+        connection.admin = Some(stopped);
+
+        let next = connection
+            .queue_admin(Some(RequestId::new(5)), AdminOp::GetConfig, None)
+            .await;
+
+        assert_eq!(next, std::ops::ControlFlow::Break(End::Broken));
+        let refusal = next_reply(&mut BufReader::new(peer).lines())
+            .await
+            .expect("the refusal");
+        assert_unanswered(&refusal, Some(5));
+    }
+
+    /// A lookup its provider never answers does not hold the connection open
+    /// once its session is gone, nor once the peer has left.
+    #[tokio::test]
+    async fn a_lookup_in_flight_does_not_delay_the_close() {
+        for by_the_daemon in [true, false] {
+            let mut conn = spawn_connection_of(unlisted(false), Peer::owner());
+            let entry_holds = conn.say_hello().await;
+            // The ping behind the lookup shows that the lookup was taken.
+            conn.write
+                .write_all(b"{\"op\":\"instruments\",\"id\":1}\n{\"op\":\"ping\",\"id\":2}\n")
+                .await
+                .expect("write");
+            let (_, ping) = next_request(&mut conn.cmd_rx).await;
+            ping.send(Reply::ok()).expect("the wait is there");
+            let answered = next_reply(&mut conn.replies)
+                .await
+                .expect("the ping's reply");
+            assert_eq!(answered.id(), Some(RequestId::new(2)));
+
+            let session = if by_the_daemon {
+                drop(entry_holds);
+                None
+            } else {
+                conn.write.shutdown().await.expect("half-close");
+                Some(SessionId(7))
+            };
+            assert!(next_reply(&mut conn.replies).await.is_none());
+            conn.task.await.expect("serve_connection task joins");
+            assert_one_hangup(&mut conn.cmd_rx, session).await;
+        }
+    }
+
+    /// A `set-credentials` line for key `n`, whose secret names the key.
+    fn set_key(n: u64) -> String {
+        format!(
+            r#"{{"op":"set-credentials","provider":"alpaca","credentials":{{"type":"api_key_pair","key_id":"K{n}","secret":"s{n}"}},"id":{n}}}"#
+        )
+    }
+
+    /// The key a daemon that kept its files in `dir` has stored.
+    fn stored_key(dir: &std::path::Path) -> Option<datamancer_provider::ProviderCredentials> {
+        datamancer_credentials::CredentialStore::with_backend(Box::new(
+            datamancer_credentials::FileBackend::new(dir.join("creds.json")),
+        ))
+        .get("alpaca")
+        .expect("the store reads whole")
+    }
+
+    /// Admin ops queued at a peer's EOF all run, in order, and are answered
+    /// to a peer still reading, before the connection ends.
+    #[tokio::test]
+    async fn admin_ops_queued_at_eof_run_to_completion() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        for n in 1..=4 {
+            conn.write
+                .write_all(format!("{}\n", set_key(n)).as_bytes())
+                .await
+                .expect("write");
+        }
+        conn.write.shutdown().await.expect("half-close");
+        for n in 1..=4 {
+            let reply = next_reply(&mut conn.replies)
+                .await
+                .expect("each op is answered");
+            assert_eq!(reply.id(), Some(RequestId::new(n)));
+            assert!(reply.is_ok(), "{reply:?}");
+        }
+        assert!(next_reply(&mut conn.replies).await.is_none());
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+        assert_eq!(stored_key(conn.dir.path()), Some(key_pair(4)));
+    }
+
+    /// With the peer gone altogether, each queued admin op has run whole or
+    /// was not started once the connection has ended.
+    #[tokio::test]
+    async fn admin_ops_queued_as_the_peer_leaves_are_not_cut_short() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        let lines: String = (1..=4).map(|n| set_key(n) + "\n").collect();
+        conn.write.write_all(lines.as_bytes()).await.expect("write");
+        drop((conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+        assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
+        let stored = stored_key(conn.dir.path()).expect("the first op ran");
+        assert!((1..=4).any(|n| stored == key_pair(n)), "{stored:?}");
+    }
+
+    /// The credentials [`set_key`] sets.
+    fn key_pair(n: u64) -> datamancer_provider::ProviderCredentials {
+        datamancer_provider::ProviderCredentials::ApiKeyPair {
+            key_id: format!("K{n}"),
+            secret: datamancer_provider::Secret::new(format!("s{n}")),
+        }
+    }
+
+    /// A shutdown's reply is written, with its id, before the drain hears of
+    /// it, and does not wait for a request still in flight.
+    #[tokio::test]
+    async fn a_shutdown_beside_a_request_in_flight_is_answered_before_the_drain() {
+        use futures::FutureExt as _;
+
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        conn.write
+            .write_all(b"{\"op\":\"ping\",\"id\":1}\n{\"op\":\"shutdown\",\"id\":2}\n")
+            .await
+            .expect("write");
+        let (_, held) = next_request(&mut conn.cmd_rx).await;
+        let Some(ServerCommand::Shutdown {
+            reply,
+            written,
+            asker: _asker,
+        }) = conn.cmd_rx.recv().await
+        else {
+            panic!("the shutdown reaches the actor");
+        };
+        reply.send(Reply::ok()).expect("the connection waits");
+        let far = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(written.until(far).await, ReplyWrite::Written);
+        let answer = next_reply(&mut conn.replies)
+            .now_or_never()
+            .expect("the reply is out when the drain hears of it")
+            .expect("a reply");
+        assert_eq!(answer.id(), Some(RequestId::new(2)));
+        assert!(answer.is_ok(), "{answer:?}");
+
+        held.send(Reply::ok()).expect("the wait is still there");
+        let ping = next_reply(&mut conn.replies)
+            .await
+            .expect("the ping's reply");
+        assert_eq!(ping.id(), Some(RequestId::new(1)));
+        drop((conn.write, conn.replies));
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// The refusal of a line that does not decode echoes the id the line
+    /// carries, and none when no one id can be read from it.
+    #[tokio::test]
+    async fn a_refused_line_echoes_the_id_it_carries() {
+        let mut conn = spawn_connection(Peer::owner());
+        for (line, id) in [
+            (r#"{"op":"no-such-op","id":7}"#, Some(7)),
+            (r#"{"id":8,"op":"subscribe","client":3}"#, Some(8)),
+            (r#"{"id":9,"op":"ping""#, Some(9)),
+            ("not json", None),
+            ("[1]", None),
+            (r#"{"op":"no-such-op"}"#, None),
+            (r#"{"op":"no-such-op","id":"7"}"#, None),
+            (r#"{"op":"no-such-op","id":7,"id":8}"#, None),
+            (r#"{"op":"no-such-op","nested":{"id":7}}"#, None),
+        ] {
+            conn.send(line).await;
+            let reply = conn
+                .replies
+                .next_line()
+                .await
+                .expect("read")
+                .expect("a reply");
+            let reply: Reply = serde_json::from_str(&reply).expect("reply parses");
+            assert_eq!(reply.code(), Some(Code::BadRequest), "{line}: {reply:?}");
+            assert_eq!(reply.id(), id.map(RequestId::new), "{line}: {reply:?}");
+        }
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
+    /// The refusal of an over-long line echoes an id within the part read,
+    /// and none for an id that part may have cut short.
+    #[tokio::test]
+    async fn an_over_long_lines_refusal_echoes_an_id_read_whole() {
+        let early = format!(r#"{{"id":7,"op":"{}"#, "a".repeat(MAX_REQUEST_LINE));
+        let (opening, ending) = (r#"{"op":""#, r#"","id":12"#);
+        let pad = MAX_REQUEST_LINE + 1 - opening.len() - ending.len();
+        let cut = format!("{opening}{}{ending}345}}", "a".repeat(pad));
+        for (line, id) in [(early, Some(7)), (cut, None)] {
+            let mut reader = BufReader::new(line.as_bytes());
+            let read = read_request_line(&mut reader, &mut Vec::new()).await;
+            let (daemon_side, peer) = tokio::io::duplex(8192);
+            let (outbound, writer) = spawn_writer(daemon_side);
+            assert!(line_to_answer(read, &outbound).await.is_err());
+            drop(outbound);
+            writer.await.expect("the writer ends");
+            let mut lines = BufReader::new(peer).lines();
+            let reply = lines.next_line().await.expect("read").expect("a reply");
+            let reply: Reply = serde_json::from_str(&reply).expect("reply parses");
+            assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+            assert_eq!(reply.id(), id.map(RequestId::new));
+        }
     }
 
     /// A connection answers a shutdown and only then tells the actor the
@@ -5372,14 +7845,14 @@ always_on = true
     async fn a_connection_reports_its_shutdown_reply_written() {
         use futures::FutureExt as _;
 
-        let (client, _task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        c_write
-            .write_all(b"{\"op\":\"shutdown\"}\n")
-            .await
-            .expect("send shutdown");
-        let Some(ServerCommand::Shutdown { reply, written }) = cmd_rx.recv().await else {
+        let mut conn = spawn_connection(Peer::owner());
+        conn.send(r#"{"op":"shutdown"}"#).await;
+        let Some(ServerCommand::Shutdown {
+            reply,
+            written,
+            asker: _asker,
+        }) = conn.cmd_rx.recv().await
+        else {
             panic!("the shutdown reaches the actor as a shutdown");
         };
         reply
@@ -5387,7 +7860,8 @@ always_on = true
             .expect("the connection waits for the reply");
         let far = tokio::time::Instant::now() + Duration::from_secs(5);
         assert_eq!(written.until(far).await, ReplyWrite::Written);
-        let line = replies
+        let line = conn
+            .replies
             .next_line()
             .now_or_never()
             .expect("the reply is already written when the report arrives")
@@ -5397,87 +7871,13 @@ always_on = true
         assert!(answer.is_ok(), "{answer:?}");
     }
 
-    /// A connection whose client was closed because someone asked stays
-    /// open: it may hold queries, or open another client.
-    #[tokio::test]
-    async fn a_connection_stays_open_when_its_client_was_closed_by_request() {
-        let (client, _task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let entry_holds = open_exec_1(&mut c_write, &mut replies, &mut cmd_rx).await;
-
-        // As `teardown_client` does it.
-        entry_holds.send(()).expect("the connection waits to hear");
-        // Let the connection hear it while no request waits.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        c_write
-            .write_all(b"{\"op\":\"ping\"}\n")
-            .await
-            .expect("the connection still takes requests");
-        let Some(ServerCommand::Request { request, .. }) = cmd_rx.recv().await else {
-            panic!("the ping reaches the actor");
-        };
-        assert!(matches!(request, ActorRequest::Ping));
+    /// A sink whose flush waits to be let through, and which reports, as it is
+    /// dropped, whether its session's connection is still held open.
+    struct GatedSink {
+        gate: tokio::sync::Notify,
+        hold: Arc<std::sync::Mutex<HoldEnd>>,
+        held_at_drop: Option<oneshot::Sender<bool>>,
     }
-
-    /// Opens client `name` over `c_write`, the actor answering with
-    /// `service`; hands back the sender the client's entry would hold.
-    async fn open_client_named(
-        name: &str,
-        service: &str,
-        c_write: &mut (impl tokio::io::AsyncWrite + Unpin),
-        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
-    ) -> oneshot::Sender<()> {
-        c_write
-            .write_all(format!("{{\"op\":\"open-client\",\"client\":\"{name}\"}}\n").as_bytes())
-            .await
-            .expect("write request");
-        let Some(ServerCommand::Request { reply, ended, .. }) = cmd_rx.recv().await else {
-            panic!("open-client reaches the actor");
-        };
-        reply
-            .send(Reply::from_service(service.to_string()))
-            .expect("connection waits for the reply");
-        replies
-            .next_line()
-            .await
-            .expect("read reply")
-            .expect("reply line present");
-        ended.expect("an open-client carries the sender for its entry")
-    }
-
-    /// A connection that opened two clients stays open when the daemon ends
-    /// the earlier one, closes for the later one, and asks for no teardown.
-    #[tokio::test]
-    async fn a_connection_with_two_clients_closes_for_the_last_one_only() {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut replies = BufReader::new(c_read).lines();
-        let first = open_client_named("a", "svc-a", &mut c_write, &mut replies, &mut cmd_rx).await;
-        let second = open_client_named("b", "svc-b", &mut c_write, &mut replies, &mut cmd_rx).await;
-
-        drop(first);
-        let still_open =
-            tokio::time::timeout(Duration::from_millis(100), replies.next_line()).await;
-        assert!(still_open.is_err(), "closed for the earlier client");
-
-        drop(second);
-        let closed = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
-            .await
-            .expect("the daemon closes the connection for its last client")
-            .expect("a clean close");
-        assert_eq!(closed, None);
-        task.await.expect("serve_connection task joins");
-        assert!(
-            !reached_actor(&mut cmd_rx),
-            "a teardown was asked for a client already gone"
-        );
-    }
-
-    /// A sink whose flush waits to be let through.
-    struct GatedSink(tokio::sync::Notify);
 
     #[async_trait]
     impl EventSink for GatedSink {
@@ -5486,39 +7886,86 @@ always_on = true
         }
 
         async fn flush(&self) -> datamancer::Result<()> {
-            self.0.notified().await;
+            self.gate.notified().await;
             Ok(())
         }
     }
 
+    impl Drop for GatedSink {
+        fn drop(&mut self) {
+            if let Some(report) = self.held_at_drop.take() {
+                let _ = report.send(is_held(&mut self.hold.lock().expect("lock")));
+            }
+        }
+    }
+
+    /// Whether the [`Hold`] that `end` waits on is still there.
+    fn is_held(end: &mut HoldEnd) -> bool {
+        matches!(end.0.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    }
+
+    /// What a test sees of a [`gated_entry`]: its connection's hold, and what
+    /// its sink found of that hold as it was dropped.
+    struct HoldWatch {
+        hold: Arc<std::sync::Mutex<HoldEnd>>,
+        held_at_drop: oneshot::Receiver<bool>,
+    }
+
+    impl HoldWatch {
+        fn is_held(&self) -> bool {
+            is_held(&mut self.hold.lock().expect("lock"))
+        }
+
+        /// The sink is dropped with the connection still held, which is then
+        /// let go.
+        async fn assert_let_go_after_the_sink(&mut self) {
+            let limit = Duration::from_secs(5);
+            let held = tokio::time::timeout(limit, &mut self.held_at_drop)
+                .await
+                .expect("the sink is dropped")
+                .expect("the sink reports");
+            assert!(
+                held,
+                "the connection was let go before the sink was dropped"
+            );
+            tokio::time::timeout(limit, async {
+                while self.is_held() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the connection is let go");
+        }
+    }
+
+    /// A session's entry on a [`GatedSink`], that sink, and what to watch.
+    fn gated_entry() -> (SessionEntry, Arc<GatedSink>, HoldWatch) {
+        let (connection, gone) = Hold::pair();
+        let (report, held_at_drop) = oneshot::channel();
+        let hold = Arc::new(std::sync::Mutex::new(gone));
+        let gated = Arc::new(GatedSink {
+            gate: tokio::sync::Notify::new(),
+            hold: Arc::clone(&hold),
+            held_at_drop: Some(report),
+        });
+        let mut entry = closing_entry(gated.clone());
+        entry.connection = Some(connection);
+        (entry, gated, HoldWatch { hold, held_at_drop })
+    }
+
     /// The shutdown drain lets a client's connection close only after the
-    /// client's sink is flushed. That the sink is dropped first as well is
-    /// `shutdown_drain_order`'s to show: here the two drops have nothing
-    /// between them for this test to see.
+    /// client's sink is flushed and dropped.
     #[tokio::test]
     async fn the_drain_closes_a_clients_connection_only_after_its_sink_is_flushed() {
-        let gated = Arc::new(GatedSink(tokio::sync::Notify::new()));
-        let sink: Arc<dyn EventSink> = gated.clone();
-        let released = Arc::downgrade(&sink);
-        let (entry, mut gone) = connected_entry(sink);
+        let (entry, gated, mut watch) = gated_entry();
 
         let draining = spawn_drain_of(entry, Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            matches!(gone.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-            "the connection was let go before the flush ended"
-        );
+        assert!(watch.is_held(), "let go before the flush ended");
 
-        gated.0.notify_one();
+        gated.gate.notify_one();
         drop(gated);
-        assert!(
-            (&mut gone).await.is_err(),
-            "the drain ends a client itself, so its connection closes"
-        );
-        assert!(
-            released.upgrade().is_none(),
-            "the connection was let go while the sink was still held"
-        );
+        watch.assert_let_go_after_the_sink().await;
         draining.await.expect("the drain ends");
     }
 
@@ -5556,7 +8003,7 @@ always_on = true
             published: Arc::clone(&published),
         });
         let released = Arc::downgrade(&sink);
-        let (mut entry, gone) = connected_entry(Arc::clone(&sink));
+        let (mut entry, mut gone) = connected_entry(Arc::clone(&sink));
         // One event, then the stream stays open: the pump is mid-publish
         // when the drain's limit cuts the close off.
         let events = futures::stream::iter([datamancer::MarketEvent::Trade(Trade {
@@ -5573,7 +8020,7 @@ always_on = true
 
         let draining = spawn_drain_of(entry, Duration::from_millis(100));
 
-        assert!(gone.await.is_err(), "the drain ends the client itself");
+        gone.reached().await;
         let sink_held = released.upgrade().is_some();
         let published_at_close = published.load(Ordering::SeqCst);
         draining.await.expect("the drain ends");
@@ -5632,7 +8079,7 @@ always_on = true
 
         let closing_published = Arc::new(AtomicBool::new(false));
         let sink: Arc<dyn EventSink> = Arc::new(ClosingSeen(Arc::clone(&closing_published)));
-        let (mut entry, gone) = connected_entry(Arc::clone(&sink));
+        let (mut entry, mut gone) = connected_entry(Arc::clone(&sink));
         // What a session close emits: the terminal event, then the stream ends.
         entry.pump = spawn_pump(
             futures::stream::iter([datamancer::MarketEvent::Control(Control {
@@ -5665,29 +8112,12 @@ always_on = true
             Some("tap-log-flush"),
             "the cut-off lands in the stalled tap-log flush"
         );
-        assert!(
-            gone.await.is_err(),
-            "the cut-off drain lets go of the connection"
-        );
+        // The cut-off drain lets go of the connection.
+        gone.reached().await;
         assert!(
             closing_published.load(Ordering::SeqCst),
             "the closes had published SessionClosing before the cut-off"
         );
-    }
-
-    /// A `close-client` tells the opening connection to stay open.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn a_close_client_leaves_the_opening_connection_open() {
-        let dm = Datamancer::builder().build().expect("build");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut server = test_server(dm, dir.path());
-        let (entry, gone) = connected_entry(Arc::new(ReadySink));
-        server.clients.insert("closing".to_string(), entry);
-
-        server.teardown_client("closing");
-
-        assert_eq!(gone.await, Ok(()));
     }
 
     /// The non-owner denial **wiring** (not just the predicate).
@@ -5790,41 +8220,64 @@ always_on = true
     }
 
     /// Send each request on one connection and return its replies, in order,
-    /// and whether anything but its hang-up reached the actor's command
-    /// channel. A request
-    /// the actor would answer gets no reply here, since no actor runs, so each
+    /// and whether anything reached the actor's command channel. A request the
+    /// actor would answer gets no reply here, since no actor runs, so each
     /// read is bounded: a mis-route fails rather than hangs.
     async fn exchange(peer: Peer, requests: &[Request]) -> (Vec<serde_json::Value>, bool) {
-        let (client, task, mut cmd_rx, _dir) = spawn_connection(peer);
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut lines = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(peer);
         let mut replies = Vec::new();
         for request in requests {
             let mut line = serde_json::to_string(request).expect("serialize request");
             line.push('\n');
-            c_write
+            conn.write
                 .write_all(line.as_bytes())
                 .await
                 .expect("write request");
-            let reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            let reply = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
                 .await
                 .unwrap_or_else(|_| panic!("no reply to {request:?}: did it reach the actor?"))
                 .expect("read reply")
                 .expect("reply line present");
             replies.push(serde_json::from_str(&reply).expect("parse reply"));
         }
-        drop(c_write);
-        drop(lines);
-        task.await.expect("serve_connection task joins");
-        (replies, reached_actor(&mut cmd_rx))
+        drop(conn.write);
+        drop(conn.replies);
+        conn.task.await.expect("serve_connection task joins");
+        (replies, reached_actor(&mut conn.cmd_rx))
     }
 
     /// Read a control line as the connection loop does: decode, then refuse
     /// an unknown top-level key.
-    fn read_request(line: &str) -> std::result::Result<Request, String> {
-        let request: Request = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        reject_unknown_keys(line, &request)?;
-        Ok(request)
+    fn read_request(line: &str) -> std::result::Result<RequestFrame, String> {
+        let frame: RequestFrame = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        reject_unknown_keys(line, &frame)?;
+        Ok(frame)
+    }
+
+    /// A null id is refused whether or not the op flattens a spec, rather
+    /// than read as no id.
+    #[test]
+    fn a_null_id_is_refused_for_every_op() {
+        for line in [
+            r#"{"op":"ping","id":null}"#,
+            r#"{"op":"subscribe","id":null,"provider":"alpaca","symbol":"AAPL","kind":"trade"}"#,
+        ] {
+            let (id, route) = read_route(line);
+            assert_eq!(id, None, "{line}");
+            let refused = route.expect_err(line);
+            assert!(
+                refused.contains("`id` must be an unsigned integer"),
+                "{line}: {refused}"
+            );
+        }
+    }
+
+    /// An unknown key beside an id is refused.
+    #[test]
+    fn an_unknown_key_beside_an_id_is_refused() {
+        assert!(read_request(r#"{"op":"ping","id":3}"#).is_ok());
+        let err = read_request(r#"{"op":"ping","id":3,"bogus":1}"#).expect_err("refused");
+        assert!(err.contains("unknown field `bogus`"), "{err}");
     }
 
     /// The owner's credential and config ops pass the gate, each reaches its
@@ -5946,9 +8399,9 @@ always_on = true
     #[test]
     fn reject_unknown_keys_accepts_omitted_settings_on_configure_provider() {
         let line = r#"{"op":"configure-provider","provider":"alpaca"}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
         assert!(
-            reject_unknown_keys(line, &request).is_ok(),
+            reject_unknown_keys(line, &frame).is_ok(),
             "omitted `settings` must round-trip to the canonical `\"settings\":null` form"
         );
     }
@@ -5962,36 +8415,22 @@ always_on = true
         assert!(refused.contains("account_type"), "{refused}");
     }
 
-    #[cfg(not(windows))]
-    #[test]
-    fn an_initial_subscription_that_is_not_live_is_refused() {
-        let live: SubscriptionSpec =
-            serde_json::from_str(r#"{"provider":"alpaca","symbol":"AAPL","kind":"trade"}"#)
-                .expect("parse");
-        let unseeded = live.clone().without_seed();
-        assert!(validate_initial_subscriptions(&[live.clone(), unseeded]).is_none());
-
-        let backfill = live.clone().with_backfill_from(Timestamp(7));
-        let reply = validate_initial_subscriptions(&[live, backfill]).expect("refused");
-        assert_eq!(reply.code(), Some(Code::BadRequest));
-    }
-
     #[test]
     fn reject_unknown_keys_accepts_a_live_backfill_frame() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":7}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
-        assert!(reject_unknown_keys(line, &request).is_ok());
+        let line = r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":7}"#;
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
+        assert!(reject_unknown_keys(line, &frame).is_ok());
     }
 
     #[test]
     fn reject_unknown_keys_reads_a_null_backfill_from_as_absent() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","backfill_from":null}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
+        let line = r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","backfill_from":null}"#;
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
         assert!(
-            reject_unknown_keys(line, &request).is_ok(),
+            reject_unknown_keys(line, &frame).is_ok(),
             "`backfill_from: null` is the absent form, not an unknown field"
         );
-        let bogus = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","backfill_from":null,"bogus":1}"#;
+        let bogus = r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","backfill_from":null,"bogus":1}"#;
         assert!(read_request(bogus).is_err());
     }
 
@@ -6001,7 +8440,7 @@ always_on = true
             r#"{"op":"ping","bogus":null}"#,
             r#"{"op":"ping","backfill_from":null}"#,
             r#"{"op":"configure-provider","provider":"alpaca","acount_type":null}"#,
-            r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","backfil_from":null}"#,
+            r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","backfil_from":null}"#,
         ] {
             assert!(read_request(line).is_err(), "{line}");
         }
@@ -6011,36 +8450,18 @@ always_on = true
     fn reject_unknown_keys_accepts_seed_under_live_in_every_spelling() {
         for seed in ["true", "false", "null"] {
             let line = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":{seed}}}"#
+                r#"{{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":{seed}}}"#
             );
-            let request: Request = serde_json::from_str(&line).expect("parse");
-            assert!(reject_unknown_keys(&line, &request).is_ok(), "{line}");
-        }
-    }
-
-    #[test]
-    fn an_unknown_key_in_a_subscriptions_element_is_refused() {
-        let element = r#"{"provider":"alpaca","symbol":"AAPL","kind":"trade""#;
-        for (extra, ok) in [
-            ("", true),
-            (r#","seed":true"#, true),
-            (r#","seed":false"#, true),
-            (r#","backfill_from":null"#, true),
-            (r#","sed":false"#, false),
-        ] {
-            let line = format!(
-                r#"{{"op":"open-client","client":"exec-1","subscriptions":[{element}}},{element}{extra}}}]}}"#
-            );
-            let result = read_request(&line);
-            assert_eq!(result.is_ok(), ok, "{line}: {result:?}");
+            let frame: RequestFrame = serde_json::from_str(&line).expect("parse");
+            assert!(reject_unknown_keys(&line, &frame).is_ok(), "{line}");
         }
     }
 
     #[test]
     fn reject_unknown_keys_refuses_a_seed_off_a_subscribe() {
         let line = r#"{"op":"ping","seed":true}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
-        assert!(reject_unknown_keys(line, &request).is_err());
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
+        assert!(reject_unknown_keys(line, &frame).is_err());
     }
 
     /// A `check-credentials` line whose credentials do not decode is
@@ -6048,9 +8469,7 @@ always_on = true
     /// value.
     #[tokio::test]
     async fn a_malformed_credential_is_refused_without_its_value() {
-        let (client, _task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
-        let (c_read, mut c_write) = tokio::io::split(client);
-        let mut lines = BufReader::new(c_read).lines();
+        let mut conn = spawn_connection(Peer::owner());
         for (line, names) in [
             (
                 r#"{"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK1","secret":12345}}"#,
@@ -6061,11 +8480,13 @@ always_on = true
                 "type",
             ),
         ] {
-            c_write
-                .write_all(format!("{line}\n").as_bytes())
+            conn.send(line).await;
+            let reply = conn
+                .replies
+                .next_line()
                 .await
-                .expect("write");
-            let reply = lines.next_line().await.expect("read").expect("a reply");
+                .expect("read")
+                .expect("a reply");
             let reply: serde_json::Value = serde_json::from_str(&reply).expect("json");
             assert_eq!(
                 reply["code"],
@@ -6098,8 +8519,8 @@ always_on = true
     #[test]
     fn reject_unknown_keys_still_rejects_bogus_top_level_key_on_configure_provider() {
         let line = r#"{"op":"configure-provider","provider":"alpaca","bogus":1}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
-        assert!(reject_unknown_keys(line, &request).is_err());
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
+        assert!(reject_unknown_keys(line, &frame).is_err());
     }
 
     #[test]
@@ -6108,12 +8529,12 @@ always_on = true
             r#"{"op":"cancel-query","query":3}"#,
             r#"{"op":"list-queries"}"#,
         ] {
-            let request: Request = serde_json::from_str(line).expect("parse");
-            assert!(reject_unknown_keys(line, &request).is_ok(), "{line}");
+            let frame: RequestFrame = serde_json::from_str(line).expect("parse");
+            assert!(reject_unknown_keys(line, &frame).is_ok(), "{line}");
         }
         let bogus = r#"{"op":"cancel-query","query":3,"client":"x"}"#;
-        let request: Request = serde_json::from_str(bogus).expect("parse");
-        assert!(reject_unknown_keys(bogus, &request).is_err());
+        let frame: RequestFrame = serde_json::from_str(bogus).expect("parse");
+        assert!(reject_unknown_keys(bogus, &frame).is_err());
     }
 
     /// `AppHandle::ensure`'s version gate (`datamancer-client`'s
@@ -6137,8 +8558,8 @@ always_on = true
     #[test]
     fn open_query_frame_round_trips_through_unknown_key_rejection() {
         let line = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#;
-        let request: Request = serde_json::from_str(line).expect("parse");
-        assert!(reject_unknown_keys(line, &request).is_ok());
+        let frame: RequestFrame = serde_json::from_str(line).expect("parse");
+        assert!(reject_unknown_keys(line, &frame).is_ok());
     }
 
     #[test]
@@ -6285,5 +8706,47 @@ always_on = true
     #[test]
     fn validate_query_open_allows_a_valid_range_under_cap() {
         assert!(validate_query_open(Timestamp(1), Timestamp(2), 1, 2).is_none());
+    }
+
+    /// An `op` is one of the ops' names; a number is none of them, the
+    /// position of one among them included.
+    #[test]
+    fn a_request_whose_op_is_a_number_is_refused() {
+        let mut taken = Vec::new();
+        for n in 0..25 {
+            for rest in [
+                "",
+                ",\"client\":\"x\"",
+                ",\"query\":1",
+                ",\"mode\":\"live\"",
+            ] {
+                let line = format!("{{\"id\":1,\"op\":{n}{rest}}}");
+                if let (_, Ok(route)) = read_route(&line) {
+                    taken.push(format!("{line} -> {route:?}"));
+                }
+            }
+        }
+        assert!(taken.is_empty(), "taken as requests:\n{}", taken.join("\n"));
+    }
+
+    /// A served connection answers such a request `bad_request`, and nothing
+    /// reaches the actor.
+    #[tokio::test]
+    async fn a_request_whose_op_is_a_number_is_not_carried_out() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _hold = conn.say_hello().await;
+        // The position of `close` among the ops.
+        conn.send(r#"{"id":1,"op":1}"#).await;
+        tokio::select! {
+            cmd = conn.cmd_rx.recv() => {
+                let Some(ServerCommand::Request { request, .. }) = cmd else { panic!("no request") };
+                panic!("carried out as {request:?}");
+            }
+            reply = next_reply(&mut conn.replies) => {
+                let reply = reply.expect("a reply");
+                assert_eq!(reply.code(), Some(Code::BadRequest));
+                assert_eq!(reply.id(), Some(RequestId::new(1)));
+            }
+        }
     }
 }

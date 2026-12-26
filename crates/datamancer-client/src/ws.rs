@@ -115,6 +115,9 @@ const HEALTH_CHANNEL_DEPTH: usize = 8;
 
 /// A connected WebSocket client. See [`Client`] for the transport-agnostic
 /// contract.
+///
+/// Dropping the client does not end its session: the connection stays open
+/// and the event stream goes on. Call [`close`](Client::close) to end it.
 pub struct WsClient {
     write: SharedWrite,
     pending: Pending,
@@ -449,6 +452,16 @@ impl Client for WsClient {
         })
     }
 
+    /// Ask the daemon to end the session, and return once it has answered. The
+    /// event stream goes on after that: it yields what the daemon still sends,
+    /// its terminal `SessionClosing` last, and ends when the daemon closes the
+    /// connection. A stream that ends without `SessionClosing` was cut short.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] when the daemon refuses the close, and
+    /// [`ClientError::Transport`] when the request cannot be sent or its answer
+    /// does not arrive or cannot be read.
     async fn close(mut self) -> Result<(), ClientError<Self::Error>> {
         let req = WsRequest::CloseClient { id: self.next_id() };
         self.request(&req).await.map(|_| ())
@@ -1052,6 +1065,52 @@ mod tests {
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         client.close().await.expect("close acked");
+    }
+
+    /// The event stream outlives the client, closed or dropped: it yields what
+    /// the daemon sends after that, `SessionClosing` included.
+    #[tokio::test]
+    async fn the_event_stream_goes_on_after_a_close_and_after_a_drop() {
+        use datamancer_core::{Control, ControlKind};
+
+        let closing = MarketEvent::Control(Control {
+            at: Timestamp(1),
+            kind: ControlKind::SessionClosing,
+        });
+        for close in [true, false] {
+            let (gone_tx, gone_rx) = tokio::sync::oneshot::channel::<()>();
+            let last = closing.clone();
+            let url = fake_server(move |mut ws| async move {
+                if close {
+                    let Some(Ok(Message::Text(text))) = ws.next().await else {
+                        panic!("expected frame")
+                    };
+                    let req: WsRequest = serde_json::from_str(&text).unwrap();
+                    let ack = serde_json::to_string(&WsReply::ok(req.id())).unwrap();
+                    ws.send(Message::Text(ack.into())).await.unwrap();
+                }
+                gone_rx.await.unwrap();
+                for event in [trade(), last] {
+                    let frame = serde_json::to_string(&to_wire(&event).unwrap()).unwrap();
+                    ws.send(Message::Text(frame.into())).await.unwrap();
+                }
+                ws.close(None).await.unwrap();
+            })
+            .await;
+
+            let (client, events) = WsClient::connect(cfg(url)).await.expect("connect");
+            if close {
+                client.close().await.expect("close acked");
+            } else {
+                drop(client);
+            }
+            gone_tx.send(()).unwrap();
+
+            let yielded = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
+                .await
+                .expect("the stream ends with the connection");
+            assert_eq!(yielded, [trade(), closing.clone()], "closed: {close}");
+        }
     }
 
     #[tokio::test]

@@ -20,17 +20,18 @@
 //!    flushed,
 //! 7. per client: flush the sink (deliver buffered events, incl. `SessionClosing`),
 //! 8. drop the clients/sinks (service drop),
-//! 9. let go of each client's control connection, last, so a client that sees
-//!    its connection close has been sent everything it will get. A drain the
-//!    caller's timeout cuts off keeps no such order: the connections close as
-//!    the process exits, with no promise that `SessionClosing` was sent, nor
-//!    that it was not. Step 3 publishes it and the cut-off usually lands
-//!    later (a stalled flush in step 5, say), so a client may already hold
-//!    it: one that received it reads a graceful close, one that did not
+//! 9. let go of each session's control connection, last, so nothing is
+//!    published for a session once its connection has closed. The caller lets
+//!    go of the connection that asked for the shutdown after the drain. A
+//!    drain the caller's timeout cuts off keeps no such order: the connections
+//!    close as the process exits, with no promise that `SessionClosing` was
+//!    sent, nor that it was not. Step 3 publishes it and the cut-off usually
+//!    lands later (a stalled flush in step 5, say), so a client may already
+//!    hold it: one that received it reads a graceful close, one that did not
 //!    reads a lost connection.
 //!
 //! Steps 4 and 5 do not wait for a client with a command in flight, or for
-//! one `close-client` was still tearing down, which is taken back from its
+//! one `close` was still tearing down, which is taken back from its
 //! teardown first: these close alongside them, under the same time limit.
 //! The whole drain is wrapped in a timeout by the caller so a disk-stalled
 //! tap-log flush cannot hang shutdown forever.
@@ -68,7 +69,7 @@ impl DrainRecorder {
 }
 
 /// A per-client handle the drain can close then flush. Implemented by the real
-/// `ClientEntry` (closes its client session + drains its pump, flushes its
+/// `SessionEntry` (closes its client session + drains its pump, flushes its
 /// iceoryx2 sink) and by the test fake.
 #[async_trait]
 pub trait DrainClient: Send {
@@ -93,7 +94,7 @@ pub trait DrainClient: Send {
     fn take_connection(&mut self) -> Option<ConnectionHold>;
 }
 
-/// What keeps a client's control connection open. Dropping it lets the
+/// What keeps a control connection open. Dropping it lets the
 /// connection close.
 pub type ConnectionHold = Box<dyn Send>;
 
@@ -102,7 +103,7 @@ pub type ConnectionHold = Box<dyn Send>;
 /// closed, all under `close_limit`; the anchors are dropped and the tap log
 /// flushed once every client that does not close beside that flush
 /// ([`DrainClient::closes_beside_flush`]) has closed; then each sink is
-/// flushed.
+/// flushed, and last each client's service and then its connection dropped.
 ///
 /// `anchors` is an opaque list whose `Drop` releases the last authoritative
 /// refcounts — the daemon passes its held `Session` anchors here.
@@ -394,7 +395,7 @@ mod tests {
                 "tap-log-flush",
                 "taplog-flushed",
                 // Best-effort per-client sink flushes, then service drop,
-                // and only then the clients' connections.
+                // and only then the connections.
                 "client-flush:a",
                 "sink-flushed:a",
                 "client-flush:b",

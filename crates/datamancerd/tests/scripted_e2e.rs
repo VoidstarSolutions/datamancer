@@ -29,9 +29,10 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Conn, Daemon};
+use common::{Conn, Daemon, session_as};
 use datamancer::transport::{DataServiceName, DataSubscriber, Polled};
 use datamancer::{ControlKind, MarketEvent};
+use datamancer_client::protocol::uds::{Push, RequestId};
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
 
 /// Spawn a hermetic daemon whose only provider is the scripted one, with the
@@ -197,11 +198,11 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
         .expect("iceoryx2 node");
 
     let mut first = Conn::connect(daemon.socket());
-    let mut subscriber = first.open_client("backfill-1", &node);
+    let mut subscriber = first.open_session("backfill-1", &node);
     let from = now_nanos() - 60_000_000_000;
     let subscribed_at = now_nanos();
     let reply = first.request(&format!(
-        r#"{{"op":"subscribe","client":"backfill-1","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+        r#"{{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
     ));
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
     assert_eq!(reply["scope"], "live_backfill", "{reply}");
@@ -217,10 +218,9 @@ fn subscribe_live_backfill_serves_history_then_buffered_prints_then_live() {
 
     // A second client, pure-live on the same pair, is told the actual scope.
     let mut second = Conn::connect(daemon.socket());
-    let _second_subscriber = second.open_client("live-2", &node);
-    let reply = second.request(
-        r#"{"op":"subscribe","client":"live-2","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
-    );
+    let _second_subscriber = second.open_session("live-2", &node);
+    let reply = second
+        .request(r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade"}"#);
     assert_eq!(reply["ok"], true, "second subscribe rejected: {reply}");
     assert_eq!(reply["scope"], "live_backfill", "{reply}");
     assert_eq!(reply["backfill_from"], from, "{reply}");
@@ -318,11 +318,11 @@ fn subscribe_live_backfill_fixes_its_edge_after_a_cold_socket_connects() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("cold", &node);
+    let mut subscriber = conn.open_session("cold", &node);
     let from = now_nanos() - 60_000_000_000;
     let subscribed_at = now_nanos();
     let reply = conn.request(&format!(
-        r#"{{"op":"subscribe","client":"cold","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+        r#"{{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
     ));
     let replied_at = now_nanos();
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
@@ -401,10 +401,9 @@ fn subscribe_live_seeds_from_the_latest_knob() {
             .create::<ipc_threadsafe::Service>()
             .expect("iceoryx2 node");
         let mut conn = Conn::connect(daemon.socket());
-        let mut subscriber = conn.open_client("seeded", &node);
-        let reply = conn.request(
-            r#"{"op":"subscribe","client":"seeded","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
-        );
+        let mut subscriber = conn.open_session("seeded", &node);
+        let reply = conn
+            .request(r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade"}"#);
         assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
         assert_eq!(reply["scope"], "live", "{reply}");
 
@@ -429,18 +428,18 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
         .expect("iceoryx2 node");
 
     let mut unseeded = Conn::connect(daemon.socket());
-    let mut unseeded_sub = unseeded.open_client("unseeded", &node);
+    let mut unseeded_sub = unseeded.open_session("unseeded", &node);
     let reply = unseeded.request(
-        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live","seed":false}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live","seed":false}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["scope"], "live", "{reply}");
     assert_eq!(reply["seed"], false, "{reply}");
 
     let mut joiner = Conn::connect(daemon.socket());
-    let _joiner_sub = joiner.open_client("joiner", &node);
+    let _joiner_sub = joiner.open_session("joiner", &node);
     let reply = joiner.request(
-        r#"{"op":"subscribe","client":"joiner","provider":"scripted","symbol":"AAPL","kind":"trade","seed":true}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","seed":true}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["joined"], true, "{reply}");
@@ -453,9 +452,9 @@ fn subscribe_seed_false_delivers_the_first_live_print_first() {
     );
 
     let mut seeded = Conn::connect(daemon.socket());
-    let mut seeded_sub = seeded.open_client("seeded", &node);
+    let mut seeded_sub = seeded.open_session("seeded", &node);
     let reply = seeded.request(
-        r#"{"op":"subscribe","client":"seeded","provider":"scripted","symbol":"MSFT","kind":"trade","seed":true}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"MSFT","kind":"trade","seed":true}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
@@ -493,9 +492,9 @@ fn a_seed_false_joiner_of_a_seeding_anchor_starts_at_a_live_print() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("unseeded", &node);
+    let mut subscriber = conn.open_session("unseeded", &node);
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"unseeded","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["joined"], true, "{reply}");
@@ -506,50 +505,6 @@ fn a_seed_false_joiner_of_a_seeding_anchor_starts_at_a_live_print() {
         matches!(seen.first(), Some(Seen::Trade(price, ..)) if *price >= 100.0 && (price - 999.0).abs() > 1e-9),
         "the first event must be a live print, not the seed: {seen:?}"
     );
-}
-
-/// `seed:false` inside `open-client` reaches the session it creates: the
-/// opener's first event is a live print, and a joiner is told the session does
-/// not seed.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn open_client_subscriptions_carry_seed_false_to_the_session() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(
-        dir.path(),
-        "latest = true\nlatest_delay_ms = 1000\nlive_interval_ms = 3000\n",
-        "",
-    );
-    let node = NodeBuilder::new()
-        .create::<ipc_threadsafe::Service>()
-        .expect("iceoryx2 node");
-
-    let mut opener = Conn::connect(daemon.socket());
-    let reply = opener.request(
-        r#"{"op":"open-client","client":"opener","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}]}"#,
-    );
-    assert_eq!(reply["ok"], true, "{reply}");
-    let service: datamancer::transport::DataServiceName = reply["service"]
-        .as_str()
-        .expect("service name")
-        .parse()
-        .expect("a data-service name");
-    let mut opener_sub =
-        datamancer::transport::DataSubscriber::open(&node, &service).expect("subscriber");
-    let seen = collect(&mut opener_sub, 1, Duration::from_secs(10));
-    assert!(
-        matches!(seen.first(), Some(Seen::Trade(price, ..)) if *price >= 100.0 && (price - 999.0).abs() > 1e-9),
-        "the opener's first event must be a live print, not the seed: {seen:?}"
-    );
-
-    let mut joiner = Conn::connect(daemon.socket());
-    let _joiner_sub = joiner.open_client("joiner", &node);
-    let reply = joiner.request(
-        r#"{"op":"subscribe","client":"joiner","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
-    );
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["joined"], true, "{reply}");
-    assert_eq!(reply["seed"], false, "{reply}");
 }
 
 /// `subscribe` to an id no provider owns answers `unknown_provider`, and to a
@@ -563,14 +518,14 @@ fn subscribe_refuses_an_unowned_id_and_a_disabled_provider() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("refused", &node);
+    let _subscriber = conn.open_session("refused", &node);
 
     for (provider, code) in [
         ("nobody", "unknown_provider"),
         ("alpaca", "provider_disabled"),
     ] {
         let reply = conn.request(&format!(
-            r#"{{"op":"subscribe","client":"refused","provider":"{provider}","symbol":"AAPL","kind":"trade"}}"#
+            r#"{{"op":"subscribe","provider":"{provider}","symbol":"AAPL","kind":"trade"}}"#
         ));
         assert_eq!(reply["ok"], false, "{reply}");
         assert_eq!(reply["code"], code, "{reply}");
@@ -591,12 +546,12 @@ fn a_repeated_subscribe_is_answered_by_whether_it_asks_for_what_is_held() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("again", &node);
+    let _subscriber = conn.open_session("again", &node);
 
-    let first = conn.request(&subscribe_line("again", "AAPL"));
+    let first = conn.request(&subscribe_line("AAPL"));
     assert_eq!(first["ok"], true, "{first}");
 
-    let same = conn.request(&subscribe_line("again", "AAPL"));
+    let same = conn.request(&subscribe_line("AAPL"));
     assert_eq!(same["ok"], false, "{same}");
     assert_eq!(same["code"], "duplicate_subscription", "{same}");
     assert_eq!(same["verdict"], "already_so", "{same}");
@@ -604,21 +559,21 @@ fn a_repeated_subscribe_is_answered_by_whether_it_asks_for_what_is_held() {
     assert_eq!(same["scope"], first["scope"], "{same} against {first}");
 
     let other = conn.request(
-        r#"{"op":"subscribe","client":"again","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","seed":false}"#,
     );
     assert_eq!(other["ok"], false, "{other}");
     assert_eq!(other["code"], "subscription_differs", "{other}");
     assert_eq!(other["verdict"], "refused", "{other}");
 
-    let unheld = conn.request(
-        r#"{"op":"unsubscribe","client":"again","provider":"scripted","symbol":"MSFT","kind":"trade"}"#,
-    );
+    let unheld = conn
+        .request(r#"{"op":"unsubscribe","provider":"scripted","symbol":"MSFT","kind":"trade"}"#);
     assert_eq!(unheld["ok"], false, "{unheld}");
     assert_eq!(unheld["code"], "not_subscribed", "{unheld}");
     assert_eq!(unheld["verdict"], "already_so", "{unheld}");
 
     // A held unseeded pair says so when asked again.
-    let unseeded = r#"{"op":"subscribe","client":"again","provider":"scripted","symbol":"MSFT","kind":"trade","seed":false}"#;
+    let unseeded =
+        r#"{"op":"subscribe","provider":"scripted","symbol":"MSFT","kind":"trade","seed":false}"#;
     let first = conn.request(unseeded);
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["seed"], false, "{first}");
@@ -627,56 +582,6 @@ fn a_repeated_subscribe_is_answered_by_whether_it_asks_for_what_is_held() {
     for field in ["scope", "seed"] {
         assert_eq!(same[field], first[field], "{field}: {same} against {first}");
     }
-}
-
-/// An `open-client` that names a pair twice opens no client, so it is not
-/// answered "already so": it is a `bad_request`, refused.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn open_client_naming_a_pair_twice_is_a_bad_request() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(dir.path(), "", "");
-    let mut conn = Conn::connect(daemon.socket());
-
-    let reply = conn.request(
-        r#"{"op":"open-client","client":"twice","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"},{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#,
-    );
-    assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["code"], "bad_request", "{reply}");
-    assert_eq!(reply["verdict"], "refused", "{reply}");
-    assert!(reply.get("scope").is_none(), "{reply}");
-    let listed = conn.request(r#"{"op":"list-clients"}"#);
-    assert_eq!(listed["clients"], serde_json::json!([]), "{listed}");
-}
-
-/// A command for a client whose `open-client` is still making its
-/// subscriptions is refused for now: the same command is taken once the open
-/// has finished, so its verdict is `later`.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn a_command_for_a_client_still_opening_is_refused_for_now() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_cold_daemon(dir.path());
-    // The opener's connection is kept, so its end does not close the client.
-    let mut opener = Conn::connect(daemon.socket());
-    let open = std::thread::spawn(move || {
-        let reply = opener.request(
-            r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#,
-        );
-        (opener, reply)
-    });
-    wait_for_subscribes(daemon.socket(), 1);
-
-    let line = subscribe_line("cold", "MSFT");
-    let early =
-        request_within(daemon.socket(), &line, Duration::from_secs(1)).expect("answered at once");
-    assert_eq!(early["code"], "unknown_client", "{early}");
-    assert_eq!(early["verdict"], "later", "{early}");
-
-    let (_opener, reply) = open.join().expect("open-client thread");
-    assert_eq!(reply["ok"], true, "{reply}");
-    let late = request_within(daemon.socket(), &line, Duration::from_secs(10)).expect("answered");
-    assert_eq!(late["ok"], true, "{late}");
 }
 
 /// A `live_backfill` start older than `[session] max_backfill_days` is refused
@@ -690,10 +595,10 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("aged", &node);
+    let _subscriber = conn.open_session("aged", &node);
 
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"aged","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
     );
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "backfill_too_old", "{reply}");
@@ -761,7 +666,7 @@ fn a_failed_query_ends_without_session_closing() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
 
     let (id, service) = open_trade_query(&mut conn, "FAIL");
     let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
@@ -818,7 +723,7 @@ fn assert_a_cached_query_survives_a_late_attach(prints: u32) {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
     let expected: Vec<f64> = (1..=prints).map(f64::from).collect();
 
     let (warm, service) = open_trade_query(&mut conn, "AAPL");
@@ -864,7 +769,7 @@ fn a_query_nobody_attaches_to_releases_its_slot() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
 
     let (abandoned, service) = open_trade_query(&mut conn, "AAPL");
     let refused = conn.request(&trade_query("MSFT"));
@@ -890,7 +795,7 @@ fn a_query_nobody_attaches_to_releases_its_slot() {
 fn shutdown_does_not_wait_for_a_query_to_be_attached() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut daemon = spawn_query_daemon(dir.path(), 3);
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
     let (id, _) = open_trade_query(&mut conn, "AAPL");
     std::thread::sleep(Duration::from_millis(300));
     assert!(
@@ -953,7 +858,7 @@ fn is_listed(daemon: &Daemon, id: u64) -> bool {
 fn publisher_count(
     node: &iceoryx2::node::Node<ipc_threadsafe::Service>,
     service: &DataServiceName,
-) -> impl Fn() -> usize {
+) -> impl Fn() -> usize + use<> {
     let name: iceoryx2::prelude::ServiceName = service
         .to_string()
         .as_str()
@@ -995,7 +900,7 @@ fn a_cancelled_stalled_query_frees_its_slot_at_once() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
 
     let (id, service) = open_trade_query(&mut conn, "AAPL");
     let _stalled = DataSubscriber::open(&node, &service).expect("subscriber");
@@ -1008,9 +913,14 @@ fn a_cancelled_stalled_query_frees_its_slot_at_once() {
     assert_eq!(publishers(), 1, "the pump publishes");
 
     let cancel = format!(r#"{{"op":"cancel-query","query":{id}}}"#);
-    let cancelled = request_within(daemon.socket(), &cancel, Duration::from_secs(2))
-        .expect("cancel-query did not answer");
+    let started = Instant::now();
+    let cancelled = conn.request(&cancel);
+    let took = started.elapsed();
     assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert!(
+        took < Duration::from_secs(2),
+        "cancel-query answered after {took:?}"
+    );
     assert!(!is_listed(&daemon, id), "a cancelled query is still listed");
     let again = conn.request(&cancel);
     assert_eq!(again["code"], "unknown_query", "{again}");
@@ -1036,7 +946,7 @@ fn a_stalled_query_frees_its_slot_when_its_connection_ends() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut opener = Conn::connect(daemon.socket());
+    let mut opener = session_as(&daemon, "asker");
     let (id, service) = open_trade_query(&mut opener, "AAPL");
     let _stalled = DataSubscriber::open(&node, &service).expect("subscriber");
     let publishers = publisher_count(&node, &service);
@@ -1059,7 +969,7 @@ fn a_stalled_query_frees_its_slot_when_its_connection_ends() {
     }
     assert_no_publisher_soon(publishers);
 
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "later");
     open_trade_query(&mut conn, "MSFT");
 }
 
@@ -1077,7 +987,7 @@ fn ping_answers_with_every_query_stalled() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
 
     let mut stalled = Vec::new();
     for i in 0..stalled_queries {
@@ -1102,7 +1012,7 @@ fn shutdown_exits_with_a_stalled_query_consumer() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("node");
-    let mut conn = Conn::connect(daemon.socket());
+    let mut conn = session_as(&daemon, "asker");
     let (id, service) = open_trade_query(&mut conn, "AAPL");
     let _stalled = DataSubscriber::open(&node, &service).expect("subscriber");
     std::thread::sleep(Duration::from_millis(500));
@@ -1207,11 +1117,9 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
     next_trade(&mut joiner_events).await;
 }
 
-/// Subscribe `client` pure-live to scripted `AAPL` trades on `conn`.
-fn subscribe_aapl(conn: &mut Conn, client: &str) {
-    let reply = conn.request(&format!(
-        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","symbol":"AAPL","kind":"trade"}}"#
-    ));
+/// Subscribe `conn`'s session pure-live to scripted `AAPL` trades.
+fn subscribe_aapl(conn: &mut Conn) {
+    let reply = conn.request(&subscribe_line("AAPL"));
     assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
 }
 
@@ -1261,8 +1169,8 @@ fn health_reads_connected_while_scripted_trades_flow() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("health", &node);
-    subscribe_aapl(&mut conn, "health");
+    let mut subscriber = conn.open_session("health", &node);
+    subscribe_aapl(&mut conn);
 
     let seen = collect(&mut subscriber, 3, Duration::from_secs(10));
     assert!(seen.len() >= 3, "trades never flowed: {seen:?}");
@@ -1284,8 +1192,8 @@ fn remove_provider_takes_open_sessions_down_as_disabled() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("removed", &node);
-    subscribe_aapl(&mut conn, "removed");
+    let mut subscriber = conn.open_session("removed", &node);
+    subscribe_aapl(&mut conn);
     let seen = collect(&mut subscriber, 3, Duration::from_secs(10));
     assert!(seen.len() >= 3, "trades never flowed: {seen:?}");
 
@@ -1312,8 +1220,8 @@ fn configure_after_remove_resumes_open_sessions() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("resumed", &node);
-    subscribe_aapl(&mut conn, "resumed");
+    let mut subscriber = conn.open_session("resumed", &node);
+    subscribe_aapl(&mut conn);
     let seen = collect(&mut subscriber, 3, Duration::from_secs(10));
     assert!(seen.len() >= 3, "trades never flowed: {seen:?}");
 
@@ -1349,8 +1257,8 @@ fn configure_provider_reaches_an_open_sessions_live_interval() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("reconfigured", &node);
-    subscribe_aapl(&mut conn, "reconfigured");
+    let mut subscriber = conn.open_session("reconfigured", &node);
+    subscribe_aapl(&mut conn);
     // Let the subscribe land before the change.
     std::thread::sleep(Duration::from_millis(300));
 
@@ -1384,8 +1292,8 @@ fn shutdown_exits_with_a_stalled_client_consumer() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _stalled = conn.open_client("stalled", &node);
-    subscribe_aapl(&mut conn, "stalled");
+    let _stalled = conn.open_session("stalled", &node);
+    subscribe_aapl(&mut conn);
     // Never poll: let every buffer between the provider and the port fill.
     std::thread::sleep(Duration::from_secs(3));
 
@@ -1395,8 +1303,9 @@ fn shutdown_exits_with_a_stalled_client_consumer() {
 }
 
 /// A client whose subscriber holds its port and stops reading leaves no pump
-/// behind once it is closed: `close-client` answers at once, and nothing
-/// publishes on its data service within 5 s of the reply, round after round.
+/// behind once it is closed: `close` answers at once, nothing publishes on
+/// its data service within 5 s of the reply, and the daemon then closes the
+/// connection, round after round.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_closed_client_with_a_stalled_consumer_leaves_no_pump() {
@@ -1407,17 +1316,16 @@ fn a_closed_client_with_a_stalled_consumer_leaves_no_pump() {
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
-    let mut conn = Conn::connect(daemon.socket());
     for round in 0..3 {
-        let client = format!("stalled-{round}");
-        let reply = conn.request(&format!(r#"{{"op":"open-client","client":"{client}"}}"#));
-        assert_eq!(reply["ok"], true, "open-client rejected: {reply}");
+        let mut conn = Conn::connect(daemon.socket());
+        let reply = conn.hello(&format!("stalled-{round}"));
+        assert_eq!(reply["ok"], true, "hello rejected: {reply}");
         let service = reply["service"].as_str().expect("service name").to_string();
         let name: datamancer::transport::DataServiceName =
             service.parse().expect("a data-service name");
         let _stalled =
             datamancer::transport::DataSubscriber::open(&node, &name).expect("subscriber");
-        subscribe_aapl(&mut conn, &client);
+        subscribe_aapl(&mut conn);
         // Never poll: let the queue fill so the pump waits on it.
         std::thread::sleep(Duration::from_secs(1));
 
@@ -1431,14 +1339,7 @@ fn a_closed_client_with_a_stalled_consumer_leaves_no_pump() {
         let publishers = || data.dynamic_config().number_of_publishers();
         assert_eq!(publishers(), 1, "round {round}: the pump publishes");
 
-        let started = Instant::now();
-        let reply = conn.request(&format!(r#"{{"op":"close-client","client":"{client}"}}"#));
-        let took = started.elapsed();
-        assert_eq!(reply["ok"], true, "close-client rejected: {reply}");
-        assert!(
-            took < Duration::from_secs(2),
-            "round {round}: close-client answered after {took:?}"
-        );
+        close_session(&mut conn);
         // The close gives the stalled reader its 2 s, then aborts the pump.
         let deadline = Instant::now() + Duration::from_secs(5);
         while publishers() > 0 {
@@ -1448,6 +1349,10 @@ fn a_closed_client_with_a_stalled_consumer_leaves_no_pump() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            conn.is_closed_by_the_daemon(),
+            "round {round}: the connection outlived its session"
+        );
     }
 }
 
@@ -1461,18 +1366,26 @@ fn spawn_cold_daemon(dir: &Path) -> Daemon {
     spawn_scripted_daemon(dir, "connect_delay_ms = 3000\n", "")
 }
 
-/// A `subscribe` of `client` to scripted `symbol` trades.
-fn subscribe_line(client: &str, symbol: &str) -> String {
-    format!(
-        r#"{{"op":"subscribe","client":"{client}","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
-    )
+/// A `subscribe` to scripted `symbol` trades.
+fn subscribe_line(symbol: &str) -> String {
+    format!(r#"{{"op":"subscribe","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#)
 }
 
-/// An `unsubscribe` of `client` from scripted `symbol` trades.
-fn unsubscribe_line(client: &str, symbol: &str) -> String {
-    format!(
-        r#"{{"op":"unsubscribe","client":"{client}","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
-    )
+/// An `unsubscribe` from scripted `symbol` trades.
+fn unsubscribe_line(symbol: &str) -> String {
+    format!(r#"{{"op":"unsubscribe","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#)
+}
+
+/// `close` `conn`'s session, which must answer `ok` within a second.
+fn close_session(conn: &mut Conn) {
+    let started = Instant::now();
+    let reply = conn.request(r#"{"op":"close"}"#);
+    let took = started.elapsed();
+    assert_eq!(reply["ok"], true, "close rejected: {reply}");
+    assert!(
+        took < Duration::from_secs(1),
+        "close answered after {took:?}"
+    );
 }
 
 /// Send `request` on `conn` from a thread of its own; the thread returns the
@@ -1576,11 +1489,11 @@ fn wait_for_subscribes(socket: &Path, count: u64) {
     }
 }
 
-/// Poll `subscriber` until a `SessionClosing` arrives, or the service closes
-/// or `budget` elapses first. Returns whether it arrived.
+/// Poll `subscriber`, at least once, until a `SessionClosing` arrives, or the
+/// service closes or `budget` elapses first. Returns whether it arrived.
 fn saw_session_closing(subscriber: &mut DataSubscriber, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
+    loop {
         match subscriber.poll().expect("poll") {
             Polled::Events(events) => {
                 if events.iter().any(|event| {
@@ -1591,9 +1504,11 @@ fn saw_session_closing(subscriber: &mut DataSubscriber, budget: Duration) -> boo
             }
             Polled::Closed { .. } => return false,
         }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    false
 }
 
 /// `ping` answers while another client's first subscribe waits for a cold
@@ -1608,8 +1523,8 @@ fn ping_answers_during_a_cold_subscribe() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("cold", &node);
-    let subscribe = request_in_background(conn, subscribe_line("cold", "AAPL"));
+    let _subscriber = conn.open_session("cold", &node);
+    let subscribe = request_in_background(conn, subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
 
     let ping = request_within(daemon.socket(), r#"{"op":"ping"}"#, Duration::from_secs(1))
@@ -1637,14 +1552,14 @@ fn another_clients_subscribe_is_not_held_by_a_cold_subscribe() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut first = Conn::connect(daemon.socket());
-    let _first_subscriber = first.open_client("first", &node);
+    let _first_subscriber = first.open_session("first", &node);
     let mut second = Conn::connect(daemon.socket());
-    let _second_subscriber = second.open_client("second", &node);
+    let _second_subscriber = second.open_session("second", &node);
 
-    let held = request_in_background(first, subscribe_line("first", "AAPL"));
+    let held = request_in_background(first, subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
     let started = Instant::now();
-    let reply = second.request(&subscribe_line("second", "MSFT"));
+    let reply = second.request(&subscribe_line("MSFT"));
     let took = started.elapsed();
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
@@ -1654,93 +1569,6 @@ fn another_clients_subscribe_is_not_held_by_a_cold_subscribe() {
 
     let (reply, _) = held.join().expect("subscribe thread");
     assert_eq!(reply.expect("first reply")["ok"], true);
-}
-
-/// `open-client` with an initial subscription to a cold provider answers once
-/// the provider has the pair, and `ping` answers meanwhile.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn open_client_with_a_cold_subscription_leaves_the_actor_answering() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_cold_daemon(dir.path());
-    let conn = Conn::connect(daemon.socket());
-    let open = request_in_background(
-        conn,
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
-            .to_string(),
-    );
-    wait_for_subscribes(daemon.socket(), 1);
-
-    let ping = request_within(daemon.socket(), r#"{"op":"ping"}"#, Duration::from_secs(1))
-        .expect("ping did not answer during a cold open-client");
-    assert_eq!(ping["ok"], true, "{ping}");
-
-    let (reply, took) = open.join().expect("open-client thread");
-    let reply = reply.expect("open-client reply");
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert!(reply["service"].is_string(), "{reply}");
-    assert!(
-        took >= COLD_CONNECT,
-        "the reply must wait for the provider: {took:?}"
-    );
-}
-
-/// A client takes no other command until its `open-client` has answered: a
-/// `subscribe` from another connection while the initial subscription waits
-/// on a cold provider is refused at once, and cannot get between the open and
-/// its subscriptions.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn a_client_still_opening_takes_no_other_command() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_cold_daemon(dir.path());
-    let open = request_in_background(
-        Conn::connect(daemon.socket()),
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
-            .to_string(),
-    );
-    wait_for_subscribes(daemon.socket(), 1);
-
-    let early = request_within(
-        daemon.socket(),
-        &subscribe_line("cold", "AAPL"),
-        Duration::from_secs(1),
-    )
-    .expect("a subscribe to an opening client must be answered at once");
-    assert_eq!(early["code"], "unknown_client", "{early}");
-    assert!(
-        early["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("still opening")),
-        "{early}"
-    );
-
-    let (reply, _) = open.join().expect("open-client thread");
-    assert_eq!(reply.expect("open-client reply")["ok"], true);
-}
-
-/// An `open-client` whose second initial subscription is refused answers
-/// that refusal and leaves no client: `list-clients` does not name it and the
-/// name opens again.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn a_refused_initial_subscription_leaves_no_client() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_cold_daemon(dir.path());
-    let node = NodeBuilder::new()
-        .create::<ipc_threadsafe::Service>()
-        .expect("iceoryx2 node");
-    let mut conn = Conn::connect(daemon.socket());
-
-    let reply = conn.request(
-        r#"{"op":"open-client","client":"refused","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"},{"provider":"nobody","symbol":"AAPL","kind":"trade"}]}"#,
-    );
-    assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["code"], "unknown_provider", "{reply}");
-
-    let listed = conn.request(r#"{"op":"list-clients"}"#);
-    assert_eq!(listed["clients"], serde_json::json!([]), "{listed}");
-    let _subscriber = conn.open_client("refused", &node);
 }
 
 /// `shutdown` while a subscribe waits for a cold provider: the daemon exits
@@ -1755,8 +1583,8 @@ fn shutdown_exits_with_a_subscribe_in_flight() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("cold", &node);
-    let subscribe = request_in_background(conn, subscribe_line("cold", "AAPL"));
+    let _subscriber = conn.open_session("cold", &node);
+    let subscribe = request_in_background(conn, subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
 
     daemon
@@ -1773,8 +1601,9 @@ fn shutdown_exits_with_a_subscribe_in_flight() {
     }
 }
 
-/// `close-client` while that client's subscribe waits for a cold provider
-/// answers at once, and the subscribe answers `session_closed`.
+/// `close` while the session's subscribe waits for a cold provider answers at
+/// once, the subscribe answers `session_closed`, and the daemon then closes
+/// the connection.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_client_closed_during_its_subscribe_reports_session_closed() {
@@ -1784,22 +1613,18 @@ fn a_client_closed_during_its_subscribe_reports_session_closed() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("closed", &node);
-    let subscribe = request_in_background(conn, subscribe_line("closed", "AAPL"));
+    let _subscriber = conn.open_session("closed", &node);
+    let subscribe = conn.send(&subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
 
-    let closed = request_within(
-        daemon.socket(),
-        r#"{"op":"close-client","client":"closed"}"#,
-        Duration::from_secs(1),
-    )
-    .expect("close-client did not answer during the subscribe");
-    assert_eq!(closed["ok"], true, "{closed}");
-
-    let (reply, _) = subscribe.join().expect("subscribe thread");
-    let reply = reply.expect("subscribe reply");
+    close_session(&mut conn);
+    let reply = conn.wait(subscribe).expect("subscribe reply");
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "session_closed", "{reply}");
+    assert!(
+        conn.is_closed_by_the_daemon(),
+        "the connection outlived its session"
+    );
 }
 
 /// An `unsubscribe` waiting behind its pair's cold subscribe is answered
@@ -1814,26 +1639,17 @@ fn a_client_closed_behind_a_queued_unsubscribe_reports_session_closed() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("x", &node);
-    let _subscribe = request_in_background(conn, subscribe_line("x", "AAPL"));
+    let _subscriber = conn.open_session("x", &node);
+    let subscribe = conn.send(&subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
-    let unsubscribe = request_in_background(
-        Conn::connect(daemon.socket()),
-        unsubscribe_line("x", "AAPL"),
-    );
-    // Nothing reports an unsubscribe queued behind the subscribe.
-    std::thread::sleep(Duration::from_millis(300));
+    let unsubscribe = conn.send(&unsubscribe_line("AAPL"));
 
-    let closed = request_within(
-        daemon.socket(),
-        r#"{"op":"close-client","client":"x"}"#,
-        Duration::from_secs(1),
-    )
-    .expect("close-client did not answer during the unsubscribe");
-    assert_eq!(closed["ok"], true, "{closed}");
-
-    let (reply, took) = unsubscribe.join().expect("unsubscribe thread");
-    let reply = reply.expect("unsubscribe reply");
+    let started = Instant::now();
+    close_session(&mut conn);
+    let reply = conn.wait(unsubscribe).expect("unsubscribe reply");
+    let took = started.elapsed();
+    let first = conn.wait(subscribe).expect("subscribe reply");
+    assert_eq!(first["code"], "session_closed", "{first}");
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["code"], "session_closed", "{reply}");
     assert!(
@@ -1842,9 +1658,9 @@ fn a_client_closed_behind_a_queued_unsubscribe_reports_session_closed() {
     );
 }
 
-/// While a client's subscribe waits for a cold provider, an `unsubscribe` of
-/// that pair from another connection waits for it and then takes the pair
-/// down; an `unsubscribe` of another pair, and `ping`, answer at once.
+/// While a session's subscribe waits for a cold provider, an `unsubscribe` of
+/// that pair sent behind it waits for it and then takes the pair down; an
+/// `unsubscribe` of another pair, and `ping`, answer at once.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn an_unsubscribe_waits_behind_its_own_pairs_cold_subscribe_only() {
@@ -1854,31 +1670,29 @@ fn an_unsubscribe_waits_behind_its_own_pairs_cold_subscribe_only() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("x", &node);
-    let subscribe = request_in_background(conn, subscribe_line("x", "AAPL"));
+    let _subscriber = conn.open_session("x", &node);
+    let subscribe = conn.send(&subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
-    let unsubscribe = request_in_background(
-        Conn::connect(daemon.socket()),
-        unsubscribe_line("x", "AAPL"),
-    );
-    std::thread::sleep(Duration::from_millis(300));
+    let queued = Instant::now();
+    let unsubscribe = conn.send(&unsubscribe_line("AAPL"));
 
-    let other = request_within(
-        daemon.socket(),
-        &unsubscribe_line("x", "MSFT"),
-        Duration::from_secs(1),
-    )
-    .expect("an unsubscribe of another pair waited behind the subscribe");
+    let started = Instant::now();
+    let other = conn.request(&unsubscribe_line("MSFT"));
+    let took = started.elapsed();
     assert_eq!(other["code"], "not_subscribed", "{other}");
+    assert!(
+        took < Duration::from_secs(1),
+        "an unsubscribe of another pair waited behind the subscribe: {took:?}"
+    );
 
     let ping = request_within(daemon.socket(), r#"{"op":"ping"}"#, Duration::from_secs(1))
         .expect("ping did not answer behind a waiting unsubscribe");
     assert_eq!(ping["ok"], true, "{ping}");
 
-    let (reply, _) = subscribe.join().expect("subscribe thread");
-    assert_eq!(reply.expect("subscribe reply")["ok"], true);
-    let (reply, took) = unsubscribe.join().expect("unsubscribe thread");
-    let reply = reply.expect("unsubscribe reply");
+    let reply = conn.wait(subscribe).expect("subscribe reply");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let reply = conn.wait(unsubscribe).expect("unsubscribe reply");
+    let took = queued.elapsed();
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
         took >= Duration::from_secs(1),
@@ -1930,9 +1744,9 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut tapped = conn.open_client("tapped", &node);
+    let mut tapped = conn.open_session("tapped", &node);
     let reply = conn.request(
-        r#"{"op":"subscribe","client":"tapped","provider":"scripted","symbol":"AAPL","kind":"trade","persistence":"tap_only"}"#,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","persistence":"tap_only"}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(
@@ -1943,19 +1757,14 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
         r#"{"op":"configure-provider","provider":"scripted","settings":{"latest":false,"live_interval_ms":20,"connect_delay_ms":60000}}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
-    let _subscriber = conn.open_client("slow", &node);
-    let _subscribe = request_in_background(conn, subscribe_line("slow", "MSFT"));
+    let mut slow = Conn::connect(daemon.socket());
+    let _slow_subscriber = slow.open_session("slow", &node);
+    slow.send(&subscribe_line("MSFT"));
     let mut closing_conn = Conn::connect(daemon.socket());
-    let _closing = closing_conn.open_client("closing", &node);
-    let _closing_subscribe = request_in_background(closing_conn, subscribe_line("closing", "GOOG"));
+    let _closing = closing_conn.open_session("closing", &node);
+    closing_conn.send(&subscribe_line("GOOG"));
     wait_for_subscribes(daemon.socket(), 3);
-    let reply = request_within(
-        daemon.socket(),
-        r#"{"op":"close-client","client":"closing"}"#,
-        Duration::from_secs(2),
-    )
-    .expect("close-client did not answer during the subscribe");
-    assert_eq!(reply["ok"], true, "{reply}");
+    close_session(&mut closing_conn);
 
     daemon
         .shutdown_within(Duration::from_secs(9))
@@ -2011,7 +1820,7 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
 /// A client closed while its subscribe waits on a slow provider frees its
 /// `max_clients` slot once its close ends, before the provider's connect
 /// returns, and the subscription that connect returns is released: with a cap
-/// of 1, the next `open-client` is admitted while the connect still runs.
+/// of 1, the next `hello` is admitted while the connect still runs.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_client_closed_mid_subscribe_frees_its_slot_and_leaves_no_provider_subscription() {
@@ -2025,21 +1834,17 @@ fn a_client_closed_mid_subscribe_frees_its_slot_and_leaves_no_provider_subscript
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("closed", &node);
-    let subscribe = request_in_background(conn, subscribe_line("closed", "AAPL"));
+    let _subscriber = conn.open_session("closed", &node);
+    let subscribe = conn.send(&subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
-    let closed = round_trip_within(
-        daemon.socket(),
-        r#"{"op":"close-client","client":"closed"}"#,
-    );
-    assert_eq!(closed["ok"], true, "{closed}");
-    let (reply, _) = subscribe.join().expect("subscribe thread");
-    assert_eq!(reply.expect("subscribe reply")["code"], "session_closed");
+    close_session(&mut conn);
+    let reply = conn.wait(subscribe).expect("subscribe reply");
+    assert_eq!(reply["code"], "session_closed", "{reply}");
 
     let mut conn = Conn::connect(daemon.socket());
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let reply = conn.request(r#"{"op":"open-client","client":"next"}"#);
+        let reply = conn.hello("next");
         if reply["ok"] == true {
             break;
         }
@@ -2055,7 +1860,7 @@ fn a_client_closed_mid_subscribe_frees_its_slot_and_leaves_no_provider_subscript
     assert_eq!(made, 1, "the closed client's subscribe is the only one");
 }
 
-/// `close-client` on an idle client ends its stream with `SessionClosing`.
+/// `close` on an idle session ends its stream with `SessionClosing`.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_closed_idle_client_ends_with_session_closing() {
@@ -2065,54 +1870,32 @@ fn a_closed_idle_client_ends_with_session_closing() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("idle", &node);
-    let closed = conn.request(r#"{"op":"close-client","client":"idle"}"#);
-    assert_eq!(closed["ok"], true, "{closed}");
+    let mut subscriber = conn.open_session("idle", &node);
+    close_session(&mut conn);
     assert!(
         saw_session_closing(&mut subscriber, Duration::from_secs(5)),
-        "no SessionClosing after close-client"
+        "no SessionClosing after close"
     );
 }
 
-/// The data service of the second client a fresh `daemon` opens, found by
-/// opening the first. An opener learns its service only from the reply, which
-/// waits on a cold connect; client ids are sequential, so the next one's name
-/// is known.
-fn second_client_service(daemon: &Daemon) -> DataServiceName {
-    let reply = Conn::connect(daemon.socket()).request(r#"{"op":"open-client","client":"namer"}"#);
-    let namer = reply["service"].as_str().expect("service name");
-    namer
-        .rsplit_once('/')
-        .map(|(prefix, _)| format!("{prefix}/1"))
-        .expect("an id after the last slash")
-        .parse()
-        .expect("data-service name")
-}
-
-/// `close-client` during an `open-client` whose initial subscription waits
-/// for a cold provider answers at once, the open answers `session_closed`,
-/// and the stream ends with `SessionClosing` before the connect returns.
+/// `close` during the session's first subscribe, which waits for a cold
+/// provider, answers at once, the subscribe answers `session_closed`, and the
+/// stream ends with `SessionClosing` before the connect returns.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn a_client_closed_during_its_cold_open_ends_with_session_closing() {
+fn a_session_closed_during_a_cold_subscribe_ends_with_session_closing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_cold_daemon(dir.path());
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
-    let service = second_client_service(&daemon);
-    let open = request_in_background(
-        Conn::connect(daemon.socket()),
-        r#"{"op":"open-client","client":"cold","subscriptions":[{"provider":"scripted","symbol":"AAPL","kind":"trade"}]}"#
-            .to_string(),
-    );
+    let mut conn = Conn::connect(daemon.socket());
+    let mut subscriber = conn.open_session("cold", &node);
+    let subscribe = conn.send(&subscribe_line("AAPL"));
     wait_for_subscribes(daemon.socket(), 1);
-    let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
 
-    let closed = round_trip_within(daemon.socket(), r#"{"op":"close-client","client":"cold"}"#);
-    assert_eq!(closed["ok"], true, "{closed}");
-    let (reply, _) = open.join().expect("open-client thread");
-    let reply = reply.expect("open-client reply");
+    close_session(&mut conn);
+    let reply = conn.wait(subscribe).expect("subscribe reply");
     assert_eq!(reply["code"], "session_closed", "{reply}");
     assert!(
         saw_session_closing(&mut subscriber, Duration::from_secs(2)),
@@ -2120,49 +1903,141 @@ fn a_client_closed_during_its_cold_open_ends_with_session_closing() {
     );
 }
 
-/// A connection's EOF tears down the client it opened, not one since reopened
-/// under that name on another connection: the reopened client stays listed
-/// and keeps streaming.
+/// The client names `list-clients` lists.
+fn listed_clients(daemon: &Daemon) -> serde_json::Value {
+    common::round_trip(daemon.socket(), r#"{"op":"list-clients"}"#)["clients"].take()
+}
+
+/// Wait up to 5 s until `list-clients` lists no client.
+fn wait_until_no_client(daemon: &Daemon) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while listed_clients(daemon) != serde_json::json!([]) {
+        assert!(Instant::now() < deadline, "a client is still listed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A connection's EOF ends its own session, not a later one under the same
+/// client name on another connection: with the first still being torn down
+/// when its connection ends, the second stays listed and keeps streaming.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_connection_eof_leaves_a_client_reopened_under_its_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("iceoryx2 node");
+
+    // Its consumer never reads, so its teardown is still running, and its
+    // connection still open, when the connection ends below.
+    let mut opener = Conn::connect(daemon.socket());
+    let _stalled = opener.open_session("x", &node);
+    subscribe_aapl(&mut opener);
+    std::thread::sleep(Duration::from_secs(1));
+    close_session(&mut opener);
+    wait_until_no_client(&daemon);
+
+    let mut reopened = Conn::connect(daemon.socket());
+    let mut subscriber = reopened.open_session("x", &node);
+    subscribe_aapl(&mut reopened);
+    drop(opener);
+
+    // Read past what was buffered before the EOF was handled.
+    trades_within(&mut subscriber, Duration::from_millis(500));
+    assert_eq!(listed_clients(&daemon), serde_json::json!(["x"]));
+    assert!(
+        trades_within(&mut subscriber, Duration::from_secs(2)) > 0,
+        "the reopened client stopped streaming"
+    );
+}
+
+/// A name a live session has is refused `later` to another connection, and is
+/// free once that session has ended.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_second_hello_under_a_live_name_is_refused_later() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\n", "");
+    let first = session_as(&daemon, "twin");
+
+    let mut second = Conn::connect(daemon.socket());
+    let refused = second.hello("twin");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "duplicate_client", "{refused}");
+    assert_eq!(refused["verdict"], "later", "{refused}");
+    assert_eq!(listed_clients(&daemon), serde_json::json!(["twin"]));
+
+    drop(first);
+    wait_until_no_client(&daemon);
+    let accepted = second.hello("twin");
+    assert_eq!(accepted["ok"], true, "{accepted}");
+}
+
+/// A session's connection ending ends the session and every query opened on
+/// it, stalled ones included.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn eof_ends_the_session_and_its_queries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_stall_daemon(dir.path(), 2);
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
-
-    // The opener stays armed for `x` after closing it, and for this query,
-    // whose cancel is queued behind the client's teardown.
-    let mut opener = Conn::connect(daemon.socket());
-    let _first = opener.open_client("x", &node);
-    let (query, service) = open_trade_query(&mut opener, "AAPL");
-    let _stalled = DataSubscriber::open(&node, &service).expect("subscriber");
-    let closed = opener.request(r#"{"op":"close-client","client":"x"}"#);
-    assert_eq!(closed["ok"], true, "{closed}");
-
-    let mut reopened = Conn::connect(daemon.socket());
-    let mut subscriber = reopened.open_client("x", &node);
-    subscribe_aapl(&mut reopened, "x");
-
-    drop(opener);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while is_listed(&daemon, query) {
-        assert!(
-            Instant::now() < deadline,
-            "the connection's EOF was never handled"
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    let mut conn = Conn::connect(daemon.socket());
+    let _subscriber = conn.open_session("x", &node);
+    subscribe_aapl(&mut conn);
+    let mut stalled = Vec::new();
+    for symbol in ["MSFT", "NVDA"] {
+        let (id, service) = open_trade_query(&mut conn, symbol);
+        let subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
+        stalled.push((id, publisher_count(&node, &service), subscriber));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for (id, publishers, _) in &stalled {
+        assert!(is_listed(&daemon, *id), "query {id} must be in flight");
+        assert_eq!(publishers(), 1, "query {id}'s pump publishes");
     }
 
-    let listed = reopened.request(r#"{"op":"list-clients"}"#);
-    assert_eq!(listed["clients"], serde_json::json!(["x"]), "{listed}");
-    // Drop what was buffered before the EOF was handled.
-    trades_within(&mut subscriber, Duration::from_millis(500));
-    assert!(
-        trades_within(&mut subscriber, Duration::from_secs(2)) > 0,
-        "the reopened client stopped streaming"
-    );
+    drop(conn);
+    wait_until_no_client(&daemon);
+    for (id, publishers, _subscriber) in stalled {
+        assert!(!is_listed(&daemon, id), "query {id} outlived its session");
+        assert_no_publisher_soon(publishers);
+    }
+}
+
+/// On a connection that has not said `hello`, every op that acts on a session
+/// is refused and every other op is answered.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_session_call_without_hello_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\n", "");
+    for line in [
+        subscribe_line("AAPL"),
+        unsubscribe_line("AAPL"),
+        trade_query("AAPL"),
+        r#"{"op":"cancel-query","query":0}"#.to_string(),
+        r#"{"op":"close"}"#.to_string(),
+    ] {
+        let refused = common::round_trip(daemon.socket(), &line);
+        assert_eq!(refused["ok"], false, "{line}: {refused}");
+        assert_eq!(refused["code"], "bad_request", "{line}: {refused}");
+    }
+    for line in [
+        r#"{"op":"ping"}"#,
+        r#"{"op":"health"}"#,
+        r#"{"op":"list-clients"}"#,
+        r#"{"op":"list-queries"}"#,
+        r#"{"op":"snapshot"}"#,
+        r#"{"op":"get-config"}"#,
+        r#"{"op":"instruments"}"#,
+        r#"{"op":"capabilities","instruments":[]}"#,
+    ] {
+        let reply = common::round_trip(daemon.socket(), line);
+        assert_eq!(reply["ok"], true, "{line}: {reply}");
+    }
 }
 
 /// With feature `ws`, a connection still waiting on a provider past the WS
@@ -2239,7 +2114,7 @@ async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let _subscriber = conn.open_client("idle", &node);
+    let _subscriber = conn.open_session("idle", &node);
 
     let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
     let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
@@ -2270,11 +2145,6 @@ async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
     assert!(phases.contains("client-flush:idle"), "{phases}");
 }
 
-/// One request on a connection of its own, answered within a second.
-fn round_trip_within(socket: &Path, request: &str) -> serde_json::Value {
-    request_within(socket, request, Duration::from_secs(1)).expect("no reply within 1 s")
-}
-
 /// With `[server] max_concurrent_backfills = 2`, a third client backfill is not
 /// refused: it waits for one of the first two histories to end, then fetches
 /// its own.
@@ -2294,12 +2164,12 @@ fn a_third_backfill_waits_for_one_of_two_to_finish() {
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
-    let mut subscriber = conn.open_client("capped", &node);
+    let mut subscriber = conn.open_session("capped", &node);
     let from = now_nanos() - 60_000_000_000;
     let started = Instant::now();
     for symbol in ["AAPL", "MSFT", "NVDA"] {
         let reply = conn.request(&format!(
-            r#"{{"op":"subscribe","client":"capped","provider":"scripted","symbol":"{symbol}","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
+            r#"{{"op":"subscribe","provider":"scripted","symbol":"{symbol}","kind":"trade","scope":"live_backfill","backfill_from":{from}}}"#
         ));
         assert_eq!(reply["ok"], true, "{symbol} refused: {reply}");
     }
@@ -2329,62 +2199,6 @@ fn a_third_backfill_waits_for_one_of_two_to_finish() {
     drop((subscriber, conn, node));
 }
 
-/// The most initial subscriptions one `open-client` takes.
-const MAX_INITIAL_SUBSCRIPTIONS: usize = 1024;
-
-/// An `open-client` with one initial subscription over the limit is refused
-/// at once, without waiting for the provider, and `ping` answers.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_over_the_subscription_limit_is_refused_at_once() {
-    let (ping, open) = ping_during_a_wide_cold_open(MAX_INITIAL_SUBSCRIPTIONS + 1);
-    assert!(ping, "ping went unanswered behind a refused open-client");
-    let open = open.expect("the refusal answers at once");
-    assert_eq!(open["code"], "bad_request", "{open}");
-}
-
-/// An `open-client` with as many initial subscriptions as the limit allows
-/// leaves `ping` answering while it waits for its provider.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_at_the_subscription_limit_leaves_the_actor_answering() {
-    let (ping, open) = ping_during_a_wide_cold_open(MAX_INITIAL_SUBSCRIPTIONS);
-    assert!(ping, "ping went unanswered during a wide cold open-client");
-    assert!(open.is_none(), "the open is still waiting on its provider");
-}
-
-/// Send an `open-client` with `count` initial subscriptions to a cold
-/// provider. Returns whether a `ping` answered within 2 s meanwhile, and the
-/// open's reply if it had one by then.
-fn ping_during_a_wide_cold_open(count: usize) -> (bool, Option<serde_json::Value>) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_cold_daemon(dir.path());
-    let open = request_in_background(
-        Conn::connect(daemon.socket()),
-        format!(
-            r#"{{"op":"open-client","client":"wide","subscriptions":[{}]}}"#,
-            trade_subscriptions(count)
-        ),
-    );
-    std::thread::sleep(Duration::from_millis(500));
-
-    let ping = request_within(daemon.socket(), r#"{"op":"ping"}"#, Duration::from_secs(2));
-    let reply = open
-        .is_finished()
-        .then(|| open.join().expect("open-client thread").0)
-        .flatten();
-    (ping.is_some(), reply)
-}
-
-/// `count` initial trade subscriptions to scripted symbols `S0`, `S1`, …, as
-/// the comma-separated body of an `open-client`'s `subscriptions` array.
-fn trade_subscriptions(count: usize) -> String {
-    (0..count)
-        .map(|i| format!(r#"{{"provider":"scripted","symbol":"S{i}","kind":"trade"}}"#))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 /// How many subscribes the scripted provider has been asked for.
 fn scripted_subscribes(socket: &Path) -> u64 {
     scripted_calls(socket, Duration::from_secs(5))
@@ -2392,96 +2206,46 @@ fn scripted_subscribes(socket: &Path) -> u64 {
         .subscribes
 }
 
-/// An `open-client` with as many initial subscriptions as the limit allows
-/// opens them all.
+/// A subscribe its provider refuses is answered `provider_refused` and leaves
+/// the session's other subscription held; the session's `close` then releases
+/// that one, and the refused one leaves nothing at the provider.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_at_the_subscription_limit_opens_them_all() {
+fn a_refused_subscribe_leaves_the_sessions_other_subscription_held() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon =
-        spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 60000\n", "");
-    let mut conn = Conn::connect(daemon.socket());
-    let reply = conn.request(&format!(
-        r#"{{"op":"open-client","client":"wide","subscriptions":[{}]}}"#,
-        trade_subscriptions(MAX_INITIAL_SUBSCRIPTIONS)
-    ));
-    assert_eq!(reply["ok"], true, "{reply}");
-    let calls = scripted_calls(daemon.socket(), Duration::from_secs(5)).expect("snapshot");
-    assert_eq!(calls.active, MAX_INITIAL_SUBSCRIPTIONS as u64, "{calls:?}");
-}
+    let daemon = spawn_scripted_daemon(dir.path(), "failing_live_symbol = \"S1\"\n", "");
+    let mut conn = session_as(&daemon, "partly");
+    let held = conn.request(&subscribe_line("S0"));
+    assert_eq!(held["ok"], true, "{held}");
+    let refused = conn.request(&subscribe_line("S1"));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "provider_refused", "{refused}");
 
-/// An `open-client` refused for one initial subscription over the limit
-/// makes none of them at the provider and takes no `max_clients` slot.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_over_the_subscription_limit_makes_no_provider_subscriptions() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(
-        dir.path(),
-        "connect_delay_ms = 20\n",
-        "[iceoryx2]\nmax_clients = 1\n",
-    );
-    let mut conn = Conn::connect(daemon.socket());
-    let reply = conn.request(&format!(
-        r#"{{"op":"open-client","client":"wide","subscriptions":[{}]}}"#,
-        trade_subscriptions(MAX_INITIAL_SUBSCRIPTIONS + 1)
-    ));
-    assert_eq!(reply["code"], "bad_request", "{reply}");
-    let listed = conn.request(r#"{"op":"list-clients"}"#);
-    assert_eq!(listed["clients"], serde_json::json!([]), "{listed}");
+    let calls = || scripted_calls(daemon.socket(), Duration::from_secs(5)).expect("snapshot");
+    let after_the_refusal = ScriptedCalls {
+        subscribes: 2,
+        unsubscribes: 0,
+        active: 1,
+    };
+    assert_eq!(calls(), after_the_refusal);
 
-    assert_eq!(
-        wait_until_none_held(daemon.socket(), Duration::from_secs(10)),
-        0,
-        "the refused open-client made subscribes at the provider"
-    );
-    let reopen = conn.request(r#"{"op":"open-client","client":"next"}"#);
-    assert_eq!(reopen["ok"], true, "{reopen}");
-}
-
-/// An `open-client` its provider refuses one initial subscription of, once
-/// all of them have reached it, leaves the provider holding none of the
-/// others.
-#[test]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-fn an_open_client_refused_by_its_provider_leaves_no_provider_subscriptions() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(
-        dir.path(),
-        "connect_delay_ms = 1000\nfailing_live_symbol = \"S1\"\n",
-        "",
-    );
-    let open = request_in_background(
-        Conn::connect(daemon.socket()),
-        format!(
-            r#"{{"op":"open-client","client":"partly","subscriptions":[{}]}}"#,
-            trade_subscriptions(4)
-        ),
-    );
-    wait_for_subscribes(daemon.socket(), 4);
-    let (reply, _) = open.join().expect("open-client thread");
-    let reply = reply.expect("open-client reply");
-    assert_eq!(reply["code"], "provider_refused", "{reply}");
-
+    close_session(&mut conn);
     // The refused subscribe left nothing to release.
+    let released = ScriptedCalls {
+        subscribes: 2,
+        unsubscribes: 1,
+        active: 0,
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let calls = scripted_calls(daemon.socket(), Duration::from_secs(5)).expect("snapshot");
-        assert_eq!(calls.subscribes, 4, "{calls:?}");
-        if calls.unsubscribes == 3 && calls.active == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the refused open-client left subscriptions at the provider: {calls:?}"
-        );
+    while calls() != released {
+        assert!(Instant::now() < deadline, "still held: {:?}", calls());
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// A client closed while several of its initial subscriptions are being
-/// opened, all at once, ends its stream before the provider's connects
-/// return, and the subscriptions those connects return are released.
+/// A client closed while several of its subscriptions are being opened, all at
+/// once, ends its stream before the provider's connects return, and the
+/// subscriptions those connects return are released.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_client_closed_during_several_cold_subscribes_ends_at_once_and_leaves_none() {
@@ -2490,21 +2254,16 @@ fn a_client_closed_during_several_cold_subscribes_ends_at_once_and_leaves_none()
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
-    let service = second_client_service(&daemon);
-    let open = request_in_background(
-        Conn::connect(daemon.socket()),
-        format!(
-            r#"{{"op":"open-client","client":"cold","subscriptions":[{}]}}"#,
-            trade_subscriptions(4)
-        ),
-    );
+    let mut conn = Conn::connect(daemon.socket());
+    let mut subscriber = conn.open_session("cold", &node);
+    let sent = ["S0", "S1", "S2", "S3"].map(|symbol| conn.send(&subscribe_line(symbol)));
     wait_for_subscribes(daemon.socket(), 4);
-    let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
 
-    let closed = round_trip_within(daemon.socket(), r#"{"op":"close-client","client":"cold"}"#);
-    assert_eq!(closed["ok"], true, "{closed}");
-    let (reply, _) = open.join().expect("open-client thread");
-    assert_eq!(reply.expect("open-client reply")["code"], "session_closed");
+    close_session(&mut conn);
+    for id in sent {
+        let reply = conn.wait(id).expect("subscribe reply");
+        assert_eq!(reply["code"], "session_closed", "{reply}");
+    }
     assert!(
         saw_session_closing(&mut subscriber, Duration::from_secs(2)),
         "no SessionClosing while the provider's connects still run"
@@ -2524,48 +2283,27 @@ fn closing_a_client_mid_subscribe_does_not_fail_other_clients_subscribes() {
     let mut failures = Vec::new();
     for round in 0..8 {
         let symbol = format!("R{round}");
-        let names = ["x", "y", "z"].map(|n| format!("{n}{round}"));
-        // Each opener stays connected, so no EOF tears its client down.
-        let mut openers = Vec::new();
-        for name in &names {
-            let mut opener = Conn::connect(daemon.socket());
-            let reply = opener.request(&format!(r#"{{"op":"open-client","client":"{name}"}}"#));
-            assert_eq!(reply["ok"], true, "{reply}");
-            openers.push(opener);
-        }
+        let [mut closed, joiners @ ..] =
+            ["x", "y", "z"].map(|name| session_as(&daemon, &format!("{name}{round}")));
         let before = scripted_subscribes(daemon.socket());
-        let creating = request_in_background(
-            Conn::connect(daemon.socket()),
-            subscribe_line(&names[0], &symbol),
-        );
+        let creating = closed.send(&subscribe_line(&symbol));
         wait_for_subscribes(daemon.socket(), before + 1);
-        let joining = [&names[1], &names[2]].map(|name| {
-            request_in_background(
-                Conn::connect(daemon.socket()),
-                subscribe_line(name, &symbol),
-            )
+        let joining = joiners.map(|mut joiner| {
+            let id = joiner.send(&subscribe_line(&symbol));
+            (joiner, id)
         });
+        // Nothing reports a subscribe waiting behind another's connect.
         std::thread::sleep(Duration::from_millis(300));
 
-        let closed = round_trip_within(
-            daemon.socket(),
-            &format!(r#"{{"op":"close-client","client":"{}"}}"#, names[0]),
-        );
-        assert_eq!(closed["ok"], true, "{closed}");
-        let (reply, _) = creating.join().expect("thread");
-        assert_eq!(reply.expect("reply")["code"], "session_closed");
-        for (i, join) in joining.into_iter().enumerate() {
-            let (reply, took) = join.join().expect("thread");
-            let reply = reply.expect("a joiner's reply");
+        close_session(&mut closed);
+        let reply = closed.wait(creating).expect("reply");
+        assert_eq!(reply["code"], "session_closed", "{reply}");
+        for (i, (mut joiner, id)) in joining.into_iter().enumerate() {
+            let reply = joiner.wait(id).expect("a joiner's reply");
             if reply["ok"] != true {
-                failures.push(format!("round {round} joiner {i} after {took:?}: {reply}"));
+                failures.push(format!("round {round} joiner {i}: {reply}"));
             }
-        }
-        for name in &names[1..] {
-            common::round_trip(
-                daemon.socket(),
-                &format!(r#"{{"op":"close-client","client":"{name}"}}"#),
-            );
+            close_session(&mut joiner);
         }
     }
     assert!(
@@ -2659,6 +2397,118 @@ async fn shutdown_ends_a_clients_stream_after_its_session_closing() {
     assert!(saw_closing, "the stream ended without its SessionClosing");
 }
 
+/// Two sessions of `daemon`, each subscribed to scripted trades, with the
+/// subscriber to its data service.
+fn two_streaming_sessions(
+    daemon: &Daemon,
+    node: &iceoryx2::node::Node<ipc_threadsafe::Service>,
+) -> Vec<(Conn, DataSubscriber)> {
+    ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let mut conn = Conn::connect(daemon.socket());
+            let subscriber = conn.open_session(name, node);
+            subscribe_aapl(&mut conn);
+            (conn, subscriber)
+        })
+        .collect()
+}
+
+/// Check that the connection `ask` hands back, having asked for the shutdown
+/// and read its reply, is closed by the daemon, and only once the stream of
+/// every other session has delivered `SessionClosing`.
+fn assert_asker_closes_after_every_stream(ask: impl FnOnce(&Daemon) -> Conn) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("iceoryx2 node");
+    let mut sessions = two_streaming_sessions(&daemon, &node);
+
+    let mut asker = ask(&daemon);
+    assert!(asker.is_closed_by_the_daemon(), "a line, or a failed read");
+
+    // Read before anything else can wait for the daemon: what each session
+    // will get is already published.
+    for (_conn, subscriber) in &mut sessions {
+        assert!(
+            saw_session_closing(subscriber, Duration::ZERO),
+            "the asker's connection closed before a stream's SessionClosing was published"
+        );
+    }
+    daemon
+        .exits_cleanly_within(common::GRACEFUL_STOP)
+        .expect("clean exit");
+}
+
+/// A connection that has no session and asks for the shutdown is closed by the
+/// daemon too, once every session's stream has delivered `SessionClosing`.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_shutdown_askers_connection_closes_after_every_sessions_stream_ends() {
+    assert_asker_closes_after_every_stream(|daemon| {
+        let mut asker = Conn::connect(daemon.socket());
+        let reply = asker.request(r#"{"op":"shutdown"}"#);
+        assert_eq!(reply["ok"], true, "{reply}");
+        asker
+    });
+}
+
+/// So is a connection that closed a session of its own before it asked: the
+/// end of that session does not close it ahead of the others' streams.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn an_asker_that_closed_its_session_closes_after_every_sessions_stream_ends() {
+    // The session's end races the drain, so one round may show nothing.
+    for _ in 0..5 {
+        assert_asker_closes_after_every_stream(|daemon| {
+            let mut asker = common::session_as(daemon, "asker");
+            // One write, so the shutdown is read before the session has ended.
+            asker.send_raw("{\"op\":\"close\",\"id\":1}\n{\"op\":\"shutdown\",\"id\":2}");
+            let closed = asker.wait(Some(RequestId::new(1))).expect("close's reply");
+            assert_eq!(closed["ok"], true, "{closed}");
+            let reply = asker
+                .wait(Some(RequestId::new(2)))
+                .expect("shutdown's reply");
+            assert_eq!(reply["ok"], true, "{reply}");
+            asker
+        });
+    }
+}
+
+/// `shutdown` writes `closing` to every session, the one that asked for it
+/// included, and closes each session's connection only after its data stream
+/// has delivered `SessionClosing`.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn shutdown_tells_every_session_closing_then_closes_after_the_drain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = spawn_scripted_daemon(dir.path(), "", "");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("iceoryx2 node");
+    let mut sessions = two_streaming_sessions(&daemon, &node);
+
+    let asked = sessions[0].0.request(r#"{"op":"shutdown"}"#);
+    assert_eq!(asked["ok"], true, "{asked}");
+
+    for (conn, subscriber) in &mut sessions {
+        // No request is in flight, so this reads to the connection's end.
+        assert!(conn.wait(None).is_none(), "a line that is no push");
+        assert!(conn.is_closed_by_the_daemon(), "the read failed instead");
+        assert_eq!(conn.pushes, [Push::closing()]);
+        // The connection closed, so everything the session will get is
+        // already published: no waiting is allowed here.
+        assert!(
+            saw_session_closing(subscriber, Duration::ZERO),
+            "the connection closed before the stream's SessionClosing was published"
+        );
+    }
+    daemon
+        .exits_cleanly_within(common::GRACEFUL_STOP)
+        .expect("clean exit");
+}
+
 /// The longest symbol `Instrument::new` accepts, all of it outside ASCII:
 /// `MAX_SYMBOL_LEN` bytes of two-byte characters.
 fn longest_non_ascii_symbol() -> String {
@@ -2682,16 +2532,15 @@ fn a_non_ascii_or_longest_symbol_is_delivered_beside_other_subscriptions() {
             .create::<ipc_threadsafe::Service>()
             .expect("iceoryx2 node");
         let mut conn = Conn::connect(daemon.socket());
-        let mut subscriber = conn.open_client("probe", &node);
-        let reply = conn.request(
-            r#"{"op":"subscribe","client":"probe","provider":"scripted","symbol":"AAPL","kind":"trade"}"#,
-        );
+        let mut subscriber = conn.open_session("probe", &node);
+        let reply = conn
+            .request(r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade"}"#);
         assert_eq!(reply["ok"], true, "subscribe rejected: {reply}");
         let before = collect(&mut subscriber, 3, Duration::from_secs(10));
         assert!(before.len() >= 3, "AAPL never flowed: {before:?}");
 
         let reply = conn.request(&format!(
-            r#"{{"op":"subscribe","client":"probe","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
+            r#"{{"op":"subscribe","provider":"scripted","symbol":"{symbol}","kind":"trade"}}"#
         ));
         assert_eq!(reply["ok"], true, "{symbol:?}: subscribe rejected: {reply}");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2734,7 +2583,7 @@ fn a_query_for_a_non_ascii_or_longest_symbol_delivers_every_trade() {
         let node = NodeBuilder::new()
             .create::<ipc_threadsafe::Service>()
             .expect("node");
-        let mut conn = Conn::connect(daemon.socket());
+        let mut conn = session_as(&daemon, "asker");
         let (_, service) = open_trade_query(&mut conn, symbol);
         let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
         assert_eq!(
@@ -3075,4 +2924,99 @@ fn an_unreadable_mode_file_boots_paper() {
         serde_json::json!({"state": "standalone", "mode": "paper", "from": "unreadable"}),
         "{ping}"
     );
+}
+
+/// Send requests on `stream` without waiting for their replies until the
+/// daemon closes it; every reply. With a `session` name they are a `hello` and
+/// that session's calls, without one they are pings.
+fn flood_until_closed(
+    stream: std::os::unix::net::UnixStream,
+    session: Option<String>,
+) -> Vec<serde_json::Value> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let mut write = stream.try_clone().expect("clone");
+    let writer = std::thread::spawn(move || {
+        let call = if let Some(name) = session {
+            writeln!(write, r#"{{"op":"hello","client":"{name}"}}"#).expect("hello");
+            r#""op":"cancel-query","query":9999"#
+        } else {
+            r#""op":"ping""#
+        };
+        for id in 0u64.. {
+            if writeln!(write, "{{{call},\"id\":{id}}}").is_err() {
+                return;
+            }
+        }
+    });
+    let mut read = BufReader::new(stream);
+    let mut replies = Vec::new();
+    let mut line = String::new();
+    // A daemon that exits with lines unread can reset the connection, and can
+    // cut its last line short.
+    while read.read_line(&mut line).is_ok() && line.ends_with('\n') {
+        let reply: serde_json::Value = serde_json::from_str(&line).expect("a json line");
+        if reply.get("push").is_none() {
+            replies.push(reply);
+        }
+        line.clear();
+    }
+    writer.join().expect("writer");
+    replies
+}
+
+/// Whatever a connection asks while the daemon shuts down, from before the
+/// drain until the process ends, is answered as usual or `shutting_down`: a
+/// request the daemon did not carry out is never answered `internal`.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn no_request_across_a_shutdown_is_answered_internal() {
+    use std::os::unix::net::UnixStream;
+
+    let mut refused = 0;
+    for round in 0..5 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut daemon = spawn_scripted_daemon(dir.path(), "", "");
+        let mut askers = Vec::new();
+        for n in 0..12 {
+            let stream = UnixStream::connect(daemon.socket()).expect("connect");
+            // Every third connection has no session.
+            let session = (n % 3 != 0).then(|| format!("c{n}"));
+            askers.push(std::thread::spawn(move || {
+                let replies = flood_until_closed(stream, session.clone());
+                let first = replies.first().expect("a reply before the shutdown");
+                assert_eq!(first["service"].is_string(), session.is_some(), "{first}");
+                replies
+            }));
+        }
+        let mut repeats: Vec<Conn> = (0..4).map(|_| Conn::connect(daemon.socket())).collect();
+        for conn in &mut repeats {
+            assert_eq!(conn.request(r#"{"op":"ping"}"#)["ok"], true);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let stopped = Conn::connect(daemon.socket()).request(r#"{"op":"shutdown"}"#);
+        assert_eq!(stopped["ok"], true, "{stopped}");
+        for mut conn in repeats {
+            askers.push(std::thread::spawn(move || {
+                std::iter::from_fn(|| conn.try_request(r#"{"op":"shutdown"}"#)).collect()
+            }));
+        }
+        for asker in askers {
+            for reply in asker.join().expect("asker") {
+                match reply["code"].as_str() {
+                    None => assert_eq!(reply["ok"], true, "{reply}"),
+                    Some("unknown_query") => {}
+                    Some("shutting_down") => {
+                        assert_eq!(reply["verdict"], "relink", "{reply}");
+                        refused += 1;
+                    }
+                    Some(_) => panic!("round {round}: {reply}"),
+                }
+            }
+        }
+        daemon
+            .exits_cleanly_within(common::GRACEFUL_STOP)
+            .expect("the daemon shuts down cleanly");
+    }
+    assert!(refused > 0, "no request met the shutdown");
 }

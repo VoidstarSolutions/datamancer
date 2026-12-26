@@ -94,7 +94,7 @@ fn control_endpoint(_dir: &std::path::Path) -> PathBuf {
 /// surfaces are reachable, then store the paper key pair in it.
 ///
 /// `service_prefix` is unique per daemon (`<pid>-<n>`); no particular value
-/// is required here, the client takes what the `open-client` reply advertises.
+/// is required here, the client takes what the `hello` reply advertises.
 /// The prefix scopes the real iceoryx2 service names
 /// (`{prefix}/v{WIRE_VERSION}/data/{id}`, #95), so daemons never share a service.
 async fn spawn_daemon(dir: &std::path::Path, ws_port: u16) -> DaemonHandle {
@@ -188,7 +188,7 @@ port = {ws_port}
 ///
 /// `tolerate_missed_closing`: iceoryx2-only escape hatch for the documented
 /// race in `iceoryx2.rs`'s `Client::close` (the stop flag is set before
-/// `close-client`, so the poll loop can stop before the final `SessionClosing`
+/// `close`, so the poll loop can stop before the final `SessionClosing`
 /// sample); the WS transport has no such race and always passes `false`.
 async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
     let (mut client, mut events) = C::connect(cfg).await.expect("connect");

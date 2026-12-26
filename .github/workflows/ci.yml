@@ -127,7 +127,7 @@ jobs:
             config_service_boots_disabled_and_shuts_down_cleanly
           run_ignored daemon_e2e \
             control_round_trip_list_and_snapshot \
-            open_client_creates_a_service_then_closes \
+            hello_creates_a_service_and_eof_ends_the_session \
             subscribe_refuses_persistence_the_daemon_has_no_backend_for \
             subscribe_refuses_a_backfill_older_than_the_limit \
             a_restarted_daemon_serves_its_first_client_after_a_crash \

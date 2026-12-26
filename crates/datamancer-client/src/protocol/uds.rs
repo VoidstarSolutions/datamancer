@@ -1,8 +1,10 @@
 //! The control-surface protocol: newline-delimited JSON over a Unix-domain
 //! socket.
 //!
-//! One long-lived connection per client. Each line is one [`Request`]; the
-//! daemon replies with one [`Reply`] line. Library errors map to **stable JSON
+//! One long-lived connection per client, which [`hello`](Request::Hello) makes
+//! its session. Each line sent is one [`RequestFrame`], answered with one
+//! [`Reply`] line; on a session replies are matched by id, and the daemon also
+//! sends [`Push`] lines unasked. Library errors map to **stable JSON
 //! error codes** (the [`codes`](crate::codes) table) — an operator-facing
 //! contract guarded by regression tests.
 //!
@@ -23,45 +25,485 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// this rather than a number of its own.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Tells one control request's reply from the others its sender waits on.
+///
+/// The sender of a [`RequestFrame`] chooses it and the [`Reply`] echoes it; on
+/// the wire it is a bare number. It is not a query's id: that is a [`QueryId`],
+/// which the daemon mints and [`Reply::query`] carries, and the two never stand
+/// in for each other.
+///
+/// # Examples
+///
+/// ```
+/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let frame = RequestFrame::new(RequestId::new(7), Request::Ping);
+/// assert_eq!(serde_json::to_string(&frame)?, r#"{"id":7,"op":"ping"}"#);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A reply's own id does not cancel the query it opened:
+///
+/// ```compile_fail,E0308
+/// use datamancer_client::protocol::uds::{Reply, Request};
+///
+/// fn cancel(opened: &Reply) -> Option<Request> {
+///     Some(Request::CancelQuery { query: opened.id()? })
+/// }
+/// ```
+///
+/// [`Reply::query`] does:
+///
+/// ```
+/// use datamancer_client::protocol::uds::{Reply, Request};
+///
+/// fn cancel(opened: &Reply) -> Option<Request> {
+///     Some(Request::CancelQuery { query: opened.query()? })
+/// }
+/// # assert!(cancel(&Reply::from_query(2, "service")).is_some());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(u64);
+
+impl RequestId {
+    /// The id `number` stands for.
+    ///
+    /// # Arguments
+    ///
+    /// - `number`: any number the sender has no other request waiting under.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::protocol::uds::RequestId;
+    ///
+    /// assert_eq!(RequestId::new(7).to_string(), "7");
+    /// ```
+    #[must_use]
+    pub const fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// The number the wire carries.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::protocol::uds::RequestId;
+    ///
+    /// assert_eq!(RequestId::new(7).get(), 7);
+    /// ```
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Writes the number. Format flags apply as they do to a `u64`.
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// One request line: the request and, when its sender wants the reply
+/// matched, the id that reply echoes.
+///
+/// On a session (a connection that has said [`hello`](Request::Hello)) every
+/// request carries an id. `id` may sit anywhere among the line's keys.
+///
+/// `op` is read only as text naming an op, and every other key as [`Request`]
+/// itself reads it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RequestFrame {
+    /// Chosen by the sender and echoed on the reply. Absent from the line
+    /// when `None`; a line that gives `null` is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<RequestId>,
+    /// The request, flattened into the line.
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+// Written by hand because a derived flatten buffers the line's values, and an
+// enum's name read from serde's buffer may be a number: the position of a
+// variant. `{"op":1}` would then be carried out as whichever op is second.
+impl<'de> Deserialize<'de> for RequestFrame {
+    fn deserialize<D: serde::Deserializer<'de>>(line: D) -> Result<Self, D::Error> {
+        use serde::de::value::MapAccessDeserializer;
+        use serde::de::{MapAccess, Visitor};
+
+        struct ReadFrame;
+
+        impl<'de> Visitor<'de> for ReadFrame {
+            type Value = RequestFrame;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a request as a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, line: A) -> Result<RequestFrame, A::Error> {
+                let mut id = None;
+                let rest = RequestKeys {
+                    line,
+                    id: &mut id,
+                    at_op: false,
+                };
+                let request = Request::deserialize(MapAccessDeserializer::new(rest))?;
+                Ok(RequestFrame { id, request })
+            }
+        }
+
+        line.deserialize_map(ReadFrame)
+    }
+}
+
+/// The keys of a [`RequestFrame`]'s line that are its [`Request`]'s: all but
+/// `id`, which is kept aside as it is met.
+struct RequestKeys<'a, A> {
+    line: A,
+    id: &'a mut Option<RequestId>,
+    /// Whether the value to read next is the `op`'s.
+    at_op: bool,
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for RequestKeys<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        use serde::de::{Error as _, IntoDeserializer as _};
+
+        while let Some(key) = self.line.next_key::<String>()? {
+            if key != "id" {
+                self.at_op = key == "op";
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            if self.id.is_some() {
+                return Err(A::Error::duplicate_field("id"));
+            }
+            let id = self.line.next_value::<RequestId>().map_err(|e| {
+                A::Error::custom(format_args!("`id` must be an unsigned integer: {e}"))
+            })?;
+            *self.id = Some(id);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        use serde::de::IntoDeserializer as _;
+
+        if self.at_op {
+            // Whatever format the line is in, only text names an op.
+            return seed.deserialize(self.line.next_value::<String>()?.into_deserializer());
+        }
+        self.line.next_value_seed(seed)
+    }
+}
+
+impl RequestFrame {
+    /// `request` with `id` for its reply to echo.
+    ///
+    /// # Arguments
+    ///
+    /// - `id`: the id, chosen by the sender to tell this request's reply from
+    ///   the others it waits on.
+    /// - `request`: the request to send.
+    #[must_use]
+    pub fn new(id: RequestId, request: Request) -> Self {
+        Self {
+            id: Some(id),
+            request,
+        }
+    }
+}
+
+/// A line the daemon sends unasked on a session. A reply has `ok`; a push
+/// has `push` and no `id`.
+///
+/// A `push` text this build does not know reads [`Unknown`](Self::Unknown),
+/// to be skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "push", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Push {
+    /// The daemon is shutting down. The data plane still delivers its tail,
+    /// and the daemon closes the connection after it.
+    #[non_exhaustive]
+    Closing {},
+    /// A push this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Push {
+    /// The push that says the daemon is shutting down.
+    #[must_use]
+    pub fn closing() -> Self {
+        Self::Closing {}
+    }
+}
+
+/// One line read from the daemon.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ServerLine {
+    /// The answer to a request; [`Reply::id`] says which, on a session.
+    Reply(Box<Reply>),
+    /// A line the daemon sent unasked.
+    Push(Push),
+}
+
+impl ServerLine {
+    /// Read `line` as a push when it has a `push` key and as a reply otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `line`: one whole line from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// A line that is not a JSON object, a reply that does not decode, a push
+    /// this build knows whose fields do not decode, or a `push` that is given
+    /// twice or is not text, `null` included. The error carries the line's id
+    /// where there is one to read, since a request may be waiting on it; an
+    /// `id` given twice is none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::protocol::uds::{Push, RequestId, ServerLine};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut answered = Vec::new();
+    /// let mut closing = false;
+    /// for line in [r#"{"push":"closing"}"#, r#"{"ok":true,"id":7}"#] {
+    ///     match ServerLine::parse(line)? {
+    ///         ServerLine::Reply(reply) => answered.push(reply.id()),
+    ///         ServerLine::Push(Push::Closing { .. }) => closing = true,
+    ///         // A push this build does not know is skipped.
+    ///         _ => {}
+    ///     }
+    /// }
+    /// assert_eq!(answered, [Some(RequestId::new(7))]);
+    /// assert!(closing);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn parse(line: &str) -> Result<Self, UnreadableLine> {
+        let keys: LineKeys =
+            serde_json::from_str(line).map_err(|source| UnreadableLine { id: None, source })?;
+        let read = if keys.push {
+            serde_json::from_str(line).map(Self::Push)
+        } else {
+            serde_json::from_str(line).map(|reply| Self::Reply(Box::new(reply)))
+        };
+        read.map_err(|source| UnreadableLine {
+            id: keys.id,
+            source,
+        })
+    }
+}
+
+/// What [`ServerLine::parse`] looks at before it reads a line whole. Only a
+/// JSON object reads as one.
+struct LineKeys {
+    /// Whether the line has a `push` key, whatever its value, `null` included,
+    /// and however often it is given.
+    push: bool,
+    /// The line's `id`, if it is an unsigned integer.
+    id: Option<RequestId>,
+}
+
+impl<'de> Deserialize<'de> for LineKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(line: D) -> Result<Self, D::Error> {
+        use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+        struct ReadKeys;
+
+        impl<'de> Visitor<'de> for ReadKeys {
+            type Value = LineKeys;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LineKeys, A::Error> {
+                let mut push = false;
+                let mut id: Option<serde_json::Value> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "id" if id.is_some() => return Err(A::Error::duplicate_field("id")),
+                        // Of any type: one of the wrong type does not hide
+                        // the line's `push`.
+                        "id" => id = Some(map.next_value()?),
+                        other => {
+                            push |= other == "push";
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LineKeys {
+                    push,
+                    id: id
+                        .as_ref()
+                        .and_then(serde_json::Value::as_u64)
+                        .map(RequestId::new),
+                })
+            }
+        }
+
+        line.deserialize_map(ReadKeys)
+    }
+}
+
+/// A line from the daemon that [`ServerLine::parse`] could not read.
+#[derive(Debug, thiserror::Error)]
+#[error("a line from the daemon could not be read")]
+#[non_exhaustive]
+pub struct UnreadableLine {
+    /// The id the line carries: the request it answers, which gets no other
+    /// reply. `None` when the line has no id that can be read.
+    pub id: Option<RequestId>,
+    /// Why the line did not decode.
+    pub source: serde_json::Error,
+}
+
 /// A control request (one per line).
+///
+/// Any request may be refused [`Code::Internal`] with [`Verdict::Relink`]: the
+/// daemon lost its answer, so it may or may not have been carried out, and the
+/// connection ends. A [`Snapshot`](Self::Snapshot) or a
+/// [`GetCredentials`](Self::GetCredentials) whose own read ended without a
+/// result is refused [`Code::Internal`] with [`Verdict::Later`] instead: it
+/// changed nothing, and the connection goes on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
-    /// Register a client and create its per-client data-plane service.
-    OpenClient {
+    /// Make this connection a session and create its data-plane service. The
+    /// reply carries the daemon's version, `heartbeat_ms`, `answer_within_ms`
+    /// and the service name.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection is a session already, or the
+    ///   request does not decode;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down;
+    /// - [`Code::DuplicateClient`]: a live session has the name;
+    /// - [`Code::ServiceCapExceeded`]: `max_clients` sessions are live or still
+    ///   closing;
+    /// - [`Code::Internal`]: the session's data service could not be created;
+    /// - [`Code::UnsupportedOnWindows`]: the daemon runs on Windows, where no
+    ///   connection becomes a session.
+    Hello {
+        /// The name the session goes by, unique among live sessions: one a
+        /// live session holds is refused [`Code::DuplicateClient`].
         client: String,
-        /// Live-only subscriptions, made before the reply.
-        #[serde(default)]
-        subscriptions: Vec<SubscriptionSpec>,
     },
-    /// Add a subscription to an open client.
+    /// End this connection's session. Acknowledged at once; the daemon then
+    /// closes the connection, after the session's stream is flushed. The
+    /// session counts toward `max_clients` until then. Needs
+    /// [`hello`](Self::Hello) first. A session that has ended already is
+    /// answered `ok`.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection has no session, or the request
+    ///   has no `id`;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down.
+    Close,
+    /// Add a subscription to this connection's session. Needs
+    /// [`hello`](Self::Hello) first.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection has no session, the request has
+    ///   no `id`, or it does not decode, as with a malformed provider id;
+    /// - [`Code::SessionClosed`]: the session has ended;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down;
+    /// - [`Code::DuplicateSubscription`]: the session holds the pair as asked,
+    ///   told with [`Verdict::AlreadySo`];
+    /// - [`Code::SubscriptionDiffers`]: the session holds the pair with another
+    ///   scope or persistence;
+    /// - [`Code::UnknownProvider`], [`Code::ProviderDisabled`],
+    ///   [`Code::UnsupportedEventKind`] or [`Code::PersistenceRequired`]: the
+    ///   provider or the daemon's storage cannot serve what was asked;
+    /// - [`Code::BackfillNotInPast`] or [`Code::BackfillTooOld`]: the
+    ///   backfill's start is out of range;
+    /// - [`Code::Unauthenticated`], [`Code::Provider`] or
+    ///   [`Code::ProviderRefused`]: the provider did not open the pair;
+    /// - [`Code::TeardownPending`] or [`Code::PairClosed`]: the pair's shared
+    ///   session was tearing down.
     Subscribe {
-        client: String,
+        /// What to subscribe to and how, its keys flattened into the request.
         #[serde(flatten)]
         spec: SubscriptionSpec,
     },
-    /// Remove a subscription from an open client.
+    /// Remove a subscription from this connection's session. Needs
+    /// [`hello`](Self::Hello) first.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection has no session, the request has
+    ///   no `id`, or it does not decode;
+    /// - [`Code::SessionClosed`]: the session has ended;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down;
+    /// - [`Code::NotSubscribed`]: the session does not hold the pair, told with
+    ///   [`Verdict::AlreadySo`].
     Unsubscribe {
-        client: String,
+        /// The subscription to remove, its keys flattened into the request.
         #[serde(flatten)]
         spec: UnsubscribeSpec,
     },
-    /// Tear down a client (graceful). The reply comes when the teardown starts;
-    /// the client counts toward `max_clients` until it ends.
-    CloseClient { client: String },
-    /// Open a bounded historical query. Ungated (a read, like `snapshot`).
-    /// Not a subscription: it needs no prior `open-client`, opens its own
+    /// Open a bounded historical query on this connection's session. Needs
+    /// [`hello`](Self::Hello) first, and is cancelled when the session ends.
+    /// Ungated (a read, like `snapshot`). Not a subscription: it opens its own
     /// short-lived data service, and ends with a terminal `SessionClosing`
     /// once its whole range is delivered. One that fails is sent none.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection has no session, the request has
+    ///   no `id`, it does not decode, or `from` is after `to`;
+    /// - [`Code::SessionClosed`]: the session has ended;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down;
+    /// - [`Code::ServiceCapExceeded`]: `max_queries` queries are in flight;
+    /// - [`Code::UnknownProvider`], [`Code::ProviderDisabled`],
+    ///   [`Code::UnsupportedEventKind`] or [`Code::PersistenceRequired`]: the
+    ///   provider or the daemon's storage cannot serve what was asked;
+    /// - [`Code::Internal`]: the query's data service could not be created.
     OpenQuery {
+        /// What to read and over which range, its keys flattened into the
+        /// request.
         #[serde(flatten)]
         spec: QuerySpec,
     },
-    /// Cancel an in-flight query: its fetch stops, its data stream ends, and
-    /// the daemon releases its data service and `max_queries` slot at once.
-    /// Answering `unknown_query` means the query already finished or was
-    /// already cancelled.
-    CancelQuery { query: QueryId },
+    /// Cancel an in-flight query of this connection's session: its fetch
+    /// stops, its data stream ends, and the daemon releases its data service
+    /// and `max_queries` slot at once. Needs [`hello`](Self::Hello) first.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::UnknownQuery`], told with [`Verdict::AlreadySo`]: the session
+    ///   has no such query. It finished, was already cancelled, is another
+    ///   session's, or ended with its session;
+    /// - [`Code::BadRequest`]: the connection has no session, or the request
+    ///   has no `id` or does not decode;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down.
+    CancelQuery {
+        /// The query to cancel, by the id [`Reply::query`] gave in the answer
+        /// to its [`open-query`](Self::OpenQuery).
+        query: QueryId,
+    },
     /// All in-flight query ids, daemon-wide (the `list-clients` analogue).
     ListQueries,
     /// List currently-connected client names.
@@ -91,7 +533,7 @@ pub enum Request {
         #[serde(default)]
         instruments: Vec<datamancer_core::Instrument>,
     },
-    /// Liveness/version probe. Answerable before `open-client`; used by the
+    /// Liveness/version probe. Answerable without `hello`; used by the
     /// app facade for spawn-readiness and version-skew detection.
     Ping,
     /// Store (create or rotate) credentials for a configured provider.
@@ -787,7 +1229,10 @@ pub enum Applied {
 #[non_exhaustive]
 pub struct Reply {
     pub(crate) ok: bool,
-    /// The per-client data-plane service name (on `open-client`).
+    /// The id of the request this answers, when it carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<RequestId>,
+    /// The data-plane service name (on `hello` and `open-query`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) service: Option<String>,
     /// Connected client names (on `list-clients`).
@@ -812,9 +1257,17 @@ pub struct Reply {
     /// The per-instrument capabilities (on `capabilities`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capabilities: Option<Vec<datamancer_core::InstrumentEntry>>,
-    /// The daemon's crate version (on `ping`).
+    /// The daemon's crate version (on `ping` and `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) version: Option<String>,
+    /// The beat interval the daemon states, in milliseconds (on `hello`). The
+    /// daemon sends no beat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat_ms: Option<u64>,
+    /// The answer bound the daemon states, in milliseconds (on `hello`). The
+    /// daemon does not cut a request off at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_within_ms: Option<u64>,
     /// Stored credentials (on `get-credentials`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credentials: Option<datamancer_provider::ProviderCredentials>,
@@ -865,6 +1318,7 @@ impl Reply {
     pub fn ok() -> Self {
         Self {
             ok: true,
+            id: None,
             service: None,
             clients: None,
             query: None,
@@ -874,6 +1328,8 @@ impl Reply {
             notes: None,
             capabilities: None,
             version: None,
+            heartbeat_ms: None,
+            answer_within_ms: None,
             credentials: None,
             credential_backend: None,
             switch: None,
@@ -890,13 +1346,59 @@ impl Reply {
         }
     }
 
-    /// Success carrying a created service name.
+    /// The answer to `hello`.
+    ///
+    /// # Arguments
+    ///
+    /// - `version`: the daemon's crate version.
+    /// - `heartbeat_ms`: the beat interval to state, in milliseconds.
+    /// - `answer_within_ms`: the answer bound to state, in milliseconds.
+    /// - `service`: the session's data-plane service name.
     #[must_use]
-    pub fn from_service(name: impl Into<String>) -> Self {
+    pub fn welcome(
+        version: impl Into<String>,
+        heartbeat_ms: u64,
+        answer_within_ms: u64,
+        service: impl Into<String>,
+    ) -> Self {
         Self {
-            service: Some(name.into()),
+            version: Some(version.into()),
+            heartbeat_ms: Some(heartbeat_ms),
+            answer_within_ms: Some(answer_within_ms),
+            service: Some(service.into()),
             ..Self::ok()
         }
+    }
+
+    /// This reply, echoing `id`.
+    ///
+    /// # Arguments
+    ///
+    /// - `id`: the id of the request this answers; `None` when it carried none.
+    #[must_use]
+    pub fn with_id(mut self, id: Option<RequestId>) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// The id of the request this answers, when it carried one.
+    #[must_use]
+    pub fn id(&self) -> Option<RequestId> {
+        self.id
+    }
+
+    /// The beat interval the daemon states, in milliseconds, on `hello`. The
+    /// daemon sends no beat.
+    #[must_use]
+    pub fn heartbeat_ms(&self) -> Option<u64> {
+        self.heartbeat_ms
+    }
+
+    /// The answer bound the daemon states, in milliseconds, on `hello`. The
+    /// daemon does not cut a request off at it.
+    #[must_use]
+    pub fn answer_within_ms(&self) -> Option<u64> {
+        self.answer_within_ms
     }
 
     /// Success carrying the client list.
@@ -1062,8 +1564,8 @@ impl Reply {
         self.ok
     }
 
-    /// The per-client data-plane service name (on `open-client`), or the
-    /// query's result service (on `open-query`).
+    /// The session's data-plane service name (on `hello`), or the query's
+    /// result service (on `open-query`).
     #[must_use]
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
@@ -1112,7 +1614,7 @@ impl Reply {
         self.capabilities.as_deref()
     }
 
-    /// The daemon's crate version (on `ping`).
+    /// The daemon's crate version (on `ping` and `hello`).
     #[must_use]
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
@@ -1281,19 +1783,12 @@ mod tests {
     use datamancer_core::{LiveScope, Timestamp};
 
     #[test]
-    fn control_protocol_roundtrip_open_client() {
-        let req = Request::OpenClient {
+    fn control_protocol_round_trips_hello() {
+        let req = Request::Hello {
             client: "exec-1".to_string(),
-            subscriptions: vec![{
-                let mut spec = SubscriptionSpec::new(
-                    Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD"),
-                    EventKind::Trade,
-                );
-                spec.persistence = PersistenceCfg::CachedWithTap;
-                spec
-            }],
         };
         let line = serde_json::to_string(&req).expect("ser");
+        assert_eq!(line, r#"{"op":"hello","client":"exec-1"}"#);
         let back: Request = serde_json::from_str(&line).expect("de");
         assert_eq!(req, back);
     }
@@ -1302,9 +1797,9 @@ mod tests {
     /// reply that answers it round-trips the actual scope.
     #[test]
     fn control_protocol_parses_backfill_subscribe_and_reply_carries_scope() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":1704067200000000000,"persistence":"cached"}"#;
+        let line = r#"{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"bar1m","scope":"live_backfill","backfill_from":1704067200000000000,"persistence":"cached"}"#;
         let req: Request = serde_json::from_str(line).expect("de");
-        let Request::Subscribe { spec, .. } = req else {
+        let Request::Subscribe { spec } = req else {
             panic!("wrong variant");
         };
         let from = Timestamp(1_704_067_200_000_000_000);
@@ -1341,11 +1836,7 @@ mod tests {
     fn aapl_subscribe(spec: impl FnOnce(SubscriptionSpec) -> SubscriptionSpec) -> String {
         let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
         let spec = spec(SubscriptionSpec::new(aapl, EventKind::Trade));
-        serde_json::to_string(&Request::Subscribe {
-            client: "exec-1".to_string(),
-            spec,
-        })
-        .unwrap()
+        serde_json::to_string(&Request::Subscribe { spec }).unwrap()
     }
 
     fn reply_for(scope: LiveScope) -> String {
@@ -1372,16 +1863,16 @@ mod tests {
     fn a_seed_with_no_scope_reads_as_live_both_ways() {
         let unseeded = {
             let line = aapl_subscribe(SubscriptionSpec::without_seed);
-            let Request::Subscribe { spec, .. } = serde_json::from_str(&line).unwrap() else {
+            let Request::Subscribe { spec } = serde_json::from_str(&line).unwrap() else {
                 panic!("wrong variant");
             };
             spec.scope
         };
         for (seed, scope) in [("false", unseeded), ("true", LiveScope::default())] {
             let request = format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","seed":{seed}}}"#
+                r#"{{"op":"subscribe","provider":"alpaca","symbol":"AAPL","kind":"trade","seed":{seed}}}"#
             );
-            let Request::Subscribe { spec, .. } = serde_json::from_str(&request).unwrap() else {
+            let Request::Subscribe { spec } = serde_json::from_str(&request).unwrap() else {
                 panic!("wrong variant");
             };
             assert_eq!(spec.scope, scope, "{request}");
@@ -1459,11 +1950,10 @@ mod tests {
 
     #[test]
     fn control_protocol_parses_documented_subscribe() {
-        let line = r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}"#;
+        let line = r#"{"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}"#;
         let req: Request = serde_json::from_str(line).expect("de");
         match req {
-            Request::Subscribe { client, spec } => {
-                assert_eq!(client, "exec-1");
+            Request::Subscribe { spec } => {
                 assert_eq!(spec.instrument.symbol(), "BTC/USD");
                 assert_eq!(spec.kind, EventKind::Trade);
                 assert_eq!(spec.persistence, PersistenceCfg::CachedWithTap);
@@ -1475,14 +1965,13 @@ mod tests {
     #[test]
     fn control_protocol_parses_documented_unsubscribe_and_lifecycle() {
         let u: Request = serde_json::from_str(
-            r#"{"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
+            r#"{"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
         .expect("de");
         assert!(matches!(u, Request::Unsubscribe { .. }));
 
-        let c: Request =
-            serde_json::from_str(r#"{"op":"close-client","client":"exec-1"}"#).expect("de");
-        assert!(matches!(c, Request::CloseClient { .. }));
+        let c: Request = serde_json::from_str(r#"{"op":"close"}"#).expect("de");
+        assert_eq!(c, Request::Close);
 
         let l: Request = serde_json::from_str(r#"{"op":"list-clients"}"#).expect("de");
         assert!(matches!(l, Request::ListClients));
@@ -1499,7 +1988,7 @@ mod tests {
 
     #[test]
     fn reply_serialization_omits_empty_fields() {
-        let ok = serde_json::to_value(Reply::from_service("datamancerd/v4/data/3")).expect("ser");
+        let ok = serde_json::to_value(Reply::from_query(3, "datamancerd/v4/data/3")).expect("ser");
         assert_eq!(ok["ok"], serde_json::Value::Bool(true));
         assert_eq!(ok["service"], "datamancerd/v4/data/3");
         assert!(ok.get("code").is_none());
@@ -1838,35 +2327,19 @@ mod tests {
     }
 
     /// A request that flattens a spec refuses, while decoding, any key
-    /// neither the request nor its spec declares; so does an `open-client`
-    /// subscriptions element.
+    /// neither the request nor its spec declares.
     #[test]
     fn a_spec_bearing_request_refuses_an_unknown_key_while_decoding() {
         let pair = r#""provider":"alpaca","symbol":"AAPL","kind":"trade""#;
         for (line, ok) in [
-            (format!(r#"{{"op":"subscribe","client":"c",{pair}}}"#), true),
+            (format!(r#"{{"op":"subscribe",{pair}}}"#), true),
             (
-                format!(r#"{{"op":"subscribe","client":"c",{pair},"asset_class":"equity"}}"#),
+                format!(r#"{{"op":"subscribe",{pair},"asset_class":"equity"}}"#),
                 false,
             ),
-            (
-                format!(r#"{{"op":"unsubscribe","client":"c",{pair},"bogus":1}}"#),
-                false,
-            ),
+            (format!(r#"{{"op":"unsubscribe",{pair},"bogus":1}}"#), false),
             (
                 format!(r#"{{"op":"open-query",{pair},"from":1,"to":2,"persistence":"cached"}}"#),
-                false,
-            ),
-            (
-                format!(
-                    r#"{{"op":"open-client","client":"c","subscriptions":[{{{pair},"seed":false}}]}}"#
-                ),
-                true,
-            ),
-            (
-                format!(
-                    r#"{{"op":"open-client","client":"c","subscriptions":[{{{pair},"asset_class":"equity"}}]}}"#
-                ),
                 false,
             ),
         ] {
@@ -2306,6 +2779,286 @@ mod tests {
             let held = row.entries()[0].held().unwrap();
             assert_eq!((held.key_id(), held.environment()), (None, None));
             assert_eq!(serde_json::to_string(held).unwrap(), "{}");
+        }
+    }
+
+    /// The session ops carry no client name: the connection is the session.
+    #[test]
+    fn a_session_op_names_no_client() {
+        let pair = r#""provider":"alpaca","symbol":"AAPL","kind":"trade""#;
+        for op in ["subscribe", "unsubscribe"] {
+            let line = format!(r#"{{"op":"{op}","id":1,{pair}}}"#);
+            serde_json::from_str::<RequestFrame>(&line).expect(&line);
+            let named = format!(r#"{{"op":"{op}","id":1,"client":"c",{pair}}}"#);
+            let err = serde_json::from_str::<RequestFrame>(&named).expect_err(&named);
+            assert!(err.to_string().contains("unknown field `client`"), "{err}");
+        }
+        for unknown in [
+            r#"{"op":"open-client","client":"c"}"#,
+            r#"{"op":"close-client","client":"c"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RequestFrame>(unknown).is_err(),
+                "{unknown}"
+            );
+        }
+    }
+
+    /// A declared `id` is read wherever it sits beside a flattened spec, and
+    /// the spec still refuses every key it does not declare.
+    #[test]
+    fn a_request_id_is_read_beside_a_flattened_spec() {
+        let pair = r#""provider":"alpaca","symbol":"AAPL","kind":"trade""#;
+        for line in [
+            format!(r#"{{"op":"subscribe","id":7,{pair}}}"#),
+            format!(r#"{{"id":7,"op":"subscribe",{pair}}}"#),
+            format!(r#"{{"op":"subscribe",{pair},"id":7}}"#),
+        ] {
+            let frame: RequestFrame = serde_json::from_str(&line).expect(&line);
+            assert_eq!(frame.id, Some(RequestId::new(7)), "{line}");
+            assert!(matches!(frame.request, Request::Subscribe { .. }), "{line}");
+        }
+        let bare: RequestFrame =
+            serde_json::from_str(&format!(r#"{{"op":"subscribe",{pair}}}"#)).expect("no id");
+        assert_eq!(bare.id, None);
+        let largest: RequestFrame = serde_json::from_str(&format!(
+            r#"{{"op":"subscribe","id":18446744073709551615,{pair}}}"#
+        ))
+        .expect("largest id");
+        assert_eq!(largest.id, Some(RequestId::new(u64::MAX)));
+
+        let query = r#""provider":"alpaca","symbol":"AAPL","kind":"trade","from":1,"to":2"#;
+        for (line, want) in [
+            (
+                format!(r#"{{"op":"subscribe","id":7,{pair},"bogus":1}}"#),
+                "unknown field `bogus`",
+            ),
+            (
+                format!(r#"{{"op":"open-query","id":7,{query},"persistence":"cached"}}"#),
+                "unknown field `persistence`",
+            ),
+            (
+                format!(r#"{{"op":"subscribe","id":"7",{pair}}}"#),
+                "expected u64",
+            ),
+            (
+                format!(r#"{{"op":"subscribe","id":-1,{pair}}}"#),
+                "expected u64",
+            ),
+        ] {
+            let err = serde_json::from_str::<RequestFrame>(&line)
+                .expect_err(&line)
+                .to_string();
+            assert!(err.contains(want), "{line}: {err}");
+        }
+    }
+
+    /// An id is written first, and only when there is one.
+    #[test]
+    fn a_request_frame_writes_its_id_only_when_it_has_one() {
+        let framed = serde_json::to_string(&RequestFrame::new(RequestId::new(3), Request::Close))
+            .expect("ser");
+        assert_eq!(framed, r#"{"id":3,"op":"close"}"#);
+        let bare = RequestFrame {
+            id: None,
+            request: Request::Ping,
+        };
+        let bare = serde_json::to_string(&bare).expect("ser");
+        assert_eq!(bare, r#"{"op":"ping"}"#);
+        let hello: RequestFrame =
+            serde_json::from_str(r#"{"op":"hello","client":"exec-1"}"#).expect("de");
+        assert_eq!(
+            hello.request,
+            Request::Hello {
+                client: "exec-1".to_string()
+            }
+        );
+    }
+
+    /// A line with `push` is a push, whatever else it carries; any other
+    /// line is a reply, and a reply's id is read back.
+    #[test]
+    fn a_push_line_is_told_from_a_reply() {
+        assert_eq!(
+            serde_json::to_string(&Push::closing()).expect("ser"),
+            r#"{"push":"closing"}"#
+        );
+        assert_eq!(
+            ServerLine::parse(r#"{"push":"closing"}"#).expect("push"),
+            ServerLine::Push(Push::closing())
+        );
+        assert_eq!(
+            ServerLine::parse(r#"{"push":"closing","later":"key"}"#).expect("a key added later"),
+            ServerLine::Push(Push::closing())
+        );
+        assert_eq!(
+            ServerLine::parse(r#"{"push":"later-kind","view":{"ok":true}}"#).expect("unknown"),
+            ServerLine::Push(Push::Unknown)
+        );
+        let ServerLine::Reply(reply) = ServerLine::parse(r#"{"ok":true,"id":9}"#).expect("reply")
+        else {
+            panic!("a line with no push key is a reply");
+        };
+        assert_eq!(reply.id(), Some(RequestId::new(9)));
+        assert!(reply.is_ok());
+    }
+
+    /// A line that does not decode says whose request it answers, where it
+    /// carries an id that can be read.
+    #[test]
+    fn an_unreadable_line_carries_the_id_it_answers() {
+        for (line, id) in [
+            // A reply needs `ok`.
+            (r#"{"id":9}"#, Some(9)),
+            (r#"{"ok":true,"id":9,"scope":"live_backfill"}"#, Some(9)),
+            // A `push` key makes a line a push, even one that is not text.
+            (r#"{"push":3,"id":9}"#, Some(9)),
+            (r#"{"push":null,"ok":true,"id":9}"#, Some(9)),
+            // Only an object has keys, so nothing else is a push.
+            (r#"["closing"]"#, None),
+            (r#"["later-kind"]"#, None),
+            (r#""closing""#, None),
+            ("[]", None),
+            // A key given twice does not hide the id.
+            (r#"{"id":9,"ok":true,"ok":true}"#, Some(9)),
+            (r#"{"id":9,"push":"closing","push":"closing"}"#, Some(9)),
+            (r#"{"push":"closing","push":"closing","id":9}"#, Some(9)),
+            // Except the id itself: neither can be trusted.
+            (r#"{"id":9,"id":9,"ok":true}"#, None),
+            (r#"{"id":9,"id":9,"push":"closing"}"#, None),
+            (r#"{"ok":true,"id":"9"}"#, None),
+            (r#"{"hidden":true}"#, None),
+            ("not json", None),
+        ] {
+            let err = ServerLine::parse(line).expect_err(line);
+            assert_eq!(err.id, id.map(RequestId::new), "{line}");
+        }
+    }
+
+    /// The `hello` reply carries the version, the two liveness figures and
+    /// the service, and an echoed id leads the line.
+    #[test]
+    fn hello_answers_the_version_the_beat_and_the_answer_bound() {
+        let reply = Reply::welcome("0.11.0", 1_000, 35_000, "dm/1-2/v6/data/0")
+            .with_id(Some(RequestId::new(4)));
+        assert_eq!(
+            serde_json::to_string(&reply).expect("ser"),
+            r#"{"ok":true,"id":4,"service":"dm/1-2/v6/data/0","version":"0.11.0","heartbeat_ms":1000,"answer_within_ms":35000}"#
+        );
+        let back: Reply =
+            serde_json::from_str(&serde_json::to_string(&reply).expect("ser")).expect("de");
+        assert_eq!(back.version(), Some("0.11.0"));
+        assert_eq!(back.heartbeat_ms(), Some(1_000));
+        assert_eq!(back.answer_within_ms(), Some(35_000));
+        assert_eq!(back.service(), Some("dm/1-2/v6/data/0"));
+        assert_eq!(
+            serde_json::to_string(&Reply::ok()).expect("ser"),
+            r#"{"ok":true}"#
+        );
+    }
+
+    /// An `op` is one of the ops' names, so a number, the position of one
+    /// among them included, is refused, as is any other value that is not
+    /// text. The refusal holds from whatever the frame is read.
+    #[test]
+    fn an_op_that_is_not_text_is_refused() {
+        // Every key an op needs, so that only the `op` can be what is wrong.
+        let keys = r#""client":"c","query":1,"mode":"live","brokerage":"alpaca","provider":"alpaca","credentials":{"type":"api_key_pair","key_id":"k","secret":"s"}"#;
+        let ops = (0..30).map(|n| n.to_string()).chain(
+            [
+                "null",
+                "true",
+                "-1",
+                "1.0",
+                "[1]",
+                r#"["close"]"#,
+                r#"{"close":null}"#,
+            ]
+            .map(String::from),
+        );
+        for op in ops {
+            for line in [
+                format!(r#"{{"id":1,"op":{op}}}"#),
+                format!(r#"{{"op":{op},"id":1}}"#),
+                format!(r#"{{"id":1,{keys},"op":{op}}}"#),
+            ] {
+                let text = serde_json::from_str::<RequestFrame>(&line).expect_err(&line);
+                assert!(
+                    text.to_string().contains("expected a string"),
+                    "{line}: {text}"
+                );
+                let value: serde_json::Value = serde_json::from_str(&line).expect(&line);
+                serde_json::from_value::<RequestFrame>(value).expect_err(&line);
+                serde_json::from_str::<Buffered>(&line).expect_err(&line);
+            }
+        }
+        // The same buffer takes a named op, so it is the number it refuses.
+        let Buffered::Frame(named) =
+            serde_json::from_str(r#"{"id":1,"op":"close"}"#).expect("a named op");
+        assert_eq!(named, RequestFrame::new(RequestId::new(1), Request::Close));
+    }
+
+    /// A frame read out of serde's own buffer, where a number can stand for a
+    /// variant.
+    #[derive(Debug, Deserialize)]
+    #[serde(untagged)]
+    enum Buffered {
+        Frame(RequestFrame),
+    }
+
+    /// Every other name in a request or in a daemon's line is text too: its
+    /// number is refused, and so is `0` or `1` for a boolean.
+    #[test]
+    fn a_name_or_a_boolean_given_as_a_number_is_refused() {
+        let pair = r#""provider":"alpaca","symbol":"AAPL""#;
+        for n in 0..3 {
+            for keys in [
+                format!(r#""op":"subscribe",{pair},"kind":{n}"#),
+                format!(r#""op":"subscribe",{pair},"kind":"trade","scope":{n}"#),
+                format!(r#""op":"subscribe",{pair},"kind":"trade","scope":{n},"backfill_from":1"#),
+                format!(r#""op":"subscribe",{pair},"kind":"trade","seed":{n}"#),
+                format!(r#""op":"subscribe",{pair},"kind":"trade","persistence":{n}"#),
+                format!(r#""op":"subscribe","provider":{n},"symbol":"AAPL","kind":"trade""#),
+                format!(r#""op":"unsubscribe",{pair},"kind":{n}"#),
+                format!(r#""op":"open-query",{pair},"kind":{n},"from":1,"to":2"#),
+                format!(r#""op":"instruments","provider":{n}"#),
+                format!(r#""op":"capabilities","instruments":[{{"provider":{n},"symbol":"A"}}]"#),
+                format!(r#""op":"set-mode","mode":{n}"#),
+                format!(r#""op":"check-credentials","brokerage":{n},"mode":"live""#),
+                format!(r#""op":"check-credentials","brokerage":"alpaca","mode":{n}"#),
+                format!(
+                    r#""op":"set-credentials","provider":"alpaca","credentials":{{"type":{n},"key_id":"k","secret":"s"}}"#
+                ),
+            ] {
+                let line = format!(r#"{{"id":1,{keys}}}"#);
+                serde_json::from_str::<RequestFrame>(&line).expect_err(&line);
+            }
+            for keys in [
+                format!(r#""push":{n}"#),
+                format!(r#""ok":{n}"#),
+                format!(r#""ok":true,"scope":{n}"#),
+                format!(r#""ok":true,"scope":{n},"backfill_from":1"#),
+                format!(r#""ok":true,"scope":"live","seed":{n}"#),
+                format!(r#""ok":true,"scope":"live","joined":{n}"#),
+                format!(r#""ok":true,"scope":"live","backfill_in_flight":{n}"#),
+                format!(r#""ok":true,"scope":"live","seed_pending":{n}"#),
+                format!(r#""ok":true,"applied":{n}"#),
+                format!(r#""ok":true,"switch":{{"state":{n},"mode":"live","from":"chosen"}}"#),
+                format!(r#""ok":true,"switch":{{"state":"standalone","mode":"live","from":{n}}}"#),
+                format!(r#""ok":true,"check":{{"outcome":{n}}}"#),
+                format!(r#""ok":true,"check":{{"outcome":"rejected","code":{n}}}"#),
+                format!(
+                    r#""ok":true,"brokerages":[{{"brokerage":"alpaca","keys":{n},"entries":[]}}]"#
+                ),
+                format!(
+                    r#""ok":true,"brokerages":[{{"brokerage":"alpaca","keys":"none","entries":[{{"entry":"alpaca","state":{n}}}]}}]"#
+                ),
+                format!(r#""ok":false,"code":{n}"#),
+                format!(r#""ok":false,"verdict":{n}"#),
+            ] {
+                let line = format!(r#"{{"id":1,{keys}}}"#);
+                ServerLine::parse(&line).expect_err(&line);
+            }
         }
     }
 }
