@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use datamancer::{
-    CloseOutcome, Datamancer, EventKind, Instrument, LiveHandle, LiveSubscription, MarketEvent,
-    PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
-    ReplaySource, Result, Scope, StartError, SubscribeError, Surface, TapLog, Timestamp,
+    CloseOutcome, Datamancer, EventKind, Instrument, LiveHandle, LiveScope, LiveSubscription,
+    MarketEvent, PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId,
+    ProviderTrade, ReplaySource, Result, StartError, SubscribeError, Surface, TapLog, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -154,7 +154,7 @@ async fn a_session_tears_down_while_its_hub_is_blocked_on_its_full_channel() {
         .session(
             inst(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -289,7 +289,7 @@ async fn a_cancelled_open_is_released_before_its_pair_subscribes_again() {
         dm.session(
             inst(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none(),
         )
         .await
@@ -433,7 +433,7 @@ async fn a_backfill_its_last_referrer_leaves_flushes_the_tap_log_before_the_clos
             .session(
                 inst(),
                 EventKind::Trade,
-                Scope::live_backfill(Timestamp(0)),
+                LiveScope::backfill(Timestamp(0)),
                 PersistenceOptions::none().with_tap_log(true),
             )
             .await

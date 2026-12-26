@@ -1,15 +1,16 @@
 //! Sessions and the top-level [`Datamancer`] orchestrator.
 //!
-//! A [`Session`] is scoped to exactly one `(instrument, kind)` pair and one
-//! [`Scope`] — pure live, or live with a historical backfill. Construction is
-//! eager: the provider subscription starts immediately so the session begins
-//! capturing events even if the consumer hasn't taken the [`EventStream`] yet.
+//! A [`Session`] is a live subscription to exactly one `(instrument, kind)`
+//! pair, with one [`LiveScope`] — pure live, or live with a historical
+//! backfill. Construction is eager: the provider subscription starts
+//! immediately so the session begins capturing events even if the consumer
+//! hasn't taken the [`EventStream`] yet.
 //!
 //! A bounded range of history is a [`Query`] ([`Datamancer::query`]), whose
 //! stream yields results and ends; its lifecycle is on that type.
 //!
 //! The multiplexing handle is [`ClientSession`] (a mutable subscription set
-//! behind one interleaved stream; see `client.rs`). Both it and the live
+//! behind one interleaved stream; see `client.rs`). Both it and
 //! [`Session`] are refcounted **referrers** onto a shared per-`(instrument,
 //! kind)` authoritative session, which owns the provider connection and stamps
 //! that pair's `seq` once at the source before any sink. `seq` is therefore
@@ -28,7 +29,7 @@
 //! it (or calling [`Session::close`]) tears the session down even while a
 //! stream is held.
 //!
-//! [`Scope::live_backfill`] runs a real backfill over `[from, B)` through the
+//! [`LiveScope::backfill`] runs a real backfill over `[from, B)` through the
 //! historical read-through machinery, buffering live arrivals and splicing
 //! them in after the backfill output. `B` is the local wall clock sampled once
 //! the provider confirmed the live subscription. A healthy seam emits no
@@ -79,34 +80,6 @@ use tokio::time::Instant;
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
-
-/// What data a session covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Scope {
-    /// Unbounded live subscription.
-    Live(LiveScope),
-}
-
-impl Scope {
-    /// [`Scope::Live`] with [`LiveScope::DEFAULT`].
-    #[must_use]
-    pub const fn live() -> Self {
-        Self::Live(LiveScope::DEFAULT)
-    }
-
-    /// [`Scope::Live`] with [`LiveScope::unseeded`].
-    #[must_use]
-    pub const fn live_unseeded() -> Self {
-        Self::Live(LiveScope::unseeded())
-    }
-
-    /// [`Scope::Live`] with [`LiveScope::LiveBackfill`] from `from`.
-    #[must_use]
-    pub const fn live_backfill(from: Timestamp) -> Self {
-        Self::Live(LiveScope::backfill(from))
-    }
-}
 
 /// What an open asks for, as admission sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +143,7 @@ pub(crate) enum Caller {
 /// | `true`       | `false`       | read-only | serve cache + fetch gaps, don't persist     |
 /// | `false`      | `true`        | refresh   | ignore coverage, re-fetch range, overwrite  |
 ///
-/// `write_tap_log` is independent of scope mode above: when set on a live
+/// `write_tap_log` is independent of the cache mode above: when set on a live
 /// session, the data events it receives live, and its seed, are teed to the
 /// configured [`crate::TapLog`]. History a backfill replays is not. During a
 /// backfill, live arrivals reach the tap log at the seam; an arrival the seam
@@ -182,8 +155,8 @@ pub(crate) enum Caller {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct PersistenceOptions {
-    /// Bounded history: serve covered subranges from the cache and fetch only
-    /// the gaps. When false, always fetch the full range from the provider.
+    /// A query or a backfill: serve covered subranges from the cache and fetch
+    /// only the gaps. When false, always fetch the full range from the provider.
     pub read_cache: bool,
     /// A query or a backfill: write fetched gap data back to the cache. A
     /// failed write is logged and does not end the query or the backfill.
@@ -476,10 +449,9 @@ impl Datamancer {
         &self,
         instrument: Instrument,
         kind: EventKind,
-        scope: Scope,
+        scope: LiveScope,
         options: PersistenceOptions,
     ) -> Result<Session> {
-        let Scope::Live(scope) = scope;
         // Live sessions are refcounted referrers onto the shared authoritative
         // session: a second opener for the same pair shares it. The single-pair
         // `Session` is implemented as a one-subscription client referrer.
@@ -1547,8 +1519,8 @@ impl DatamancerBuilder {
 // Session handle
 // ---------------------------------------------------------------------------
 
-/// A handle to a running session for one `(instrument, kind)` pair. Single-owner;
-/// not `Clone`.
+/// A handle to a live subscription for one `(instrument, kind)` pair.
+/// Single-owner; not `Clone`.
 ///
 /// It is a one-subscription **referrer** onto the pair's shared authoritative
 /// session: dropping the handle releases the referrer, and the authoritative
@@ -1651,8 +1623,8 @@ impl Session {
     /// joined one already open, that is its creator's scope, not the scope
     /// this open asked for.
     #[must_use]
-    pub fn scope(&self) -> Scope {
-        Scope::Live(self.authoritative.scope)
+    pub fn scope(&self) -> LiveScope {
+        self.authoritative.scope
     }
 
     /// What opening this session reported: whether it created the pair's
@@ -1660,11 +1632,10 @@ impl Session {
     /// open: [`Subscribed::Joined`]'s `seed_pending` and `backfill_in_flight`
     /// say how things stood when the session opened, not now.
     ///
-    /// Always `Some`; the scope it carries is the one [`scope`](Self::scope)
-    /// returns.
+    /// The scope it carries is the one [`scope`](Self::scope) returns.
     #[must_use]
-    pub fn subscribed(&self) -> Option<Subscribed> {
-        Some(self.outcome)
+    pub fn subscribed(&self) -> Subscribed {
+        self.outcome
     }
 }
 
@@ -1734,7 +1705,7 @@ pub(crate) fn default_buffer() -> usize {
 /// the provider's latest value to seed a new one. It bounds two waits behind
 /// an open that creates a pair's live session
 /// ([`ClientSession::subscribe`](crate::ClientSession::subscribe), or
-/// [`Datamancer::session`] with a [`Scope::Live`]):
+/// [`Datamancer::session`]):
 ///
 /// - the open's wait for the pair's previous session to finish tearing down
 ///   (its provider unsubscribe, then its tap-log flush), after which the open
@@ -5133,7 +5104,7 @@ mod panicking_open_tests {
             .session(
                 Instrument::from_static(ProviderId::from_static("p"), "AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;
@@ -5298,7 +5269,7 @@ mod admit_live_tests {
             .session(
                 aapl(),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await

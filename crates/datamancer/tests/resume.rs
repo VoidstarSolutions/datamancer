@@ -13,10 +13,10 @@ use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
     Adjustment, CacheCoverage, CacheKey, CloseOutcome, ControlKind, Datamancer, EventKind, GapSpan,
-    HistoricalCache, Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade, Query, QueryRequest,
-    ReplayRequest, ReplaySource, Result, Scope, Seq, StartError, SubscribeError, TapLog, Timestamp,
-    Trade,
+    HistoricalCache, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
+    Query, QueryRequest, ReplayRequest, ReplaySource, Result, Seq, StartError, SubscribeError,
+    TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
 use futures::{Stream, StreamExt};
@@ -341,7 +341,7 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -471,7 +471,7 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -539,7 +539,7 @@ async fn backfill_edge_follows_the_providers_subscription_ack() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -590,7 +590,7 @@ async fn failed_backfill_gaps_to_the_live_edge_and_live_continues() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -680,7 +680,7 @@ async fn a_backfills_unreadable_cached_span_is_a_gap() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(1_000)),
+            LiveScope::backfill(Timestamp(1_000)),
             PersistenceOptions::cached(),
         )
         .await
@@ -753,7 +753,7 @@ async fn a_backfills_cached_span_that_fails_part_way_gaps_the_rest_of_it() {
             .session(
                 inst("AAPL"),
                 EventKind::Trade,
-                Scope::live_backfill(Timestamp(1_000)),
+                LiveScope::backfill(Timestamp(1_000)),
                 PersistenceOptions::cached(),
             )
             .await
@@ -798,7 +798,7 @@ async fn a_failed_read_past_its_cached_span_gaps_from_its_last_instant_inside_th
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(1_000)),
+            LiveScope::backfill(Timestamp(1_000)),
             PersistenceOptions::cached(),
         )
         .await
@@ -829,7 +829,7 @@ async fn a_live_sessions_spanned_gap_is_raised_at_the_clock_not_its_span_start()
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -879,7 +879,7 @@ async fn tap_log_captures_only_the_live_tail_of_a_stitched_session() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached().with_tap_log(true),
         )
         .await
@@ -923,7 +923,7 @@ async fn tap_log_replay_reproduces_the_source_seq() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -1032,7 +1032,7 @@ async fn an_edge_claim_does_not_mask_the_rest_of_its_last_instant() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -1088,7 +1088,7 @@ async fn a_backfill_delivers_the_first_cached_instant_once() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -1120,7 +1120,7 @@ async fn a_backfill_excludes_what_its_provider_sends_before_the_start() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(500)),
+            LiveScope::backfill(Timestamp(500)),
             PersistenceOptions::cached(),
         )
         .await
@@ -1157,7 +1157,7 @@ async fn an_event_at_the_live_edge_is_delivered_once() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -1206,7 +1206,7 @@ async fn a_failed_backfill_that_reached_the_edge_gaps_from_its_last_instant_insi
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await

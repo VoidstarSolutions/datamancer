@@ -2185,7 +2185,7 @@ pub(super) mod tests {
         use crate::providers::hub::tests::{
             FakeConnector, FakeUpstream, Refused, test_credentials,
         };
-        use crate::{Datamancer, PersistenceOptions, Scope};
+        use crate::{Datamancer, LiveScope, PersistenceOptions};
         use std::sync::atomic::Ordering;
 
         let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
@@ -2231,7 +2231,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;
@@ -2261,7 +2261,7 @@ pub(super) mod tests {
         use crate::providers::credentials::{KeyIdentity, Refusals};
         use crate::providers::hub::HubSources;
         use crate::providers::hub::tests::{FakeConnector, Refused, test_credentials};
-        use crate::{CredentialStanding, Datamancer, PersistenceOptions, Scope};
+        use crate::{CredentialStanding, Datamancer, LiveScope, PersistenceOptions};
         use std::sync::atomic::Ordering;
 
         let refusals = Refusals::new();
@@ -2308,7 +2308,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;
@@ -2355,7 +2355,7 @@ pub(super) mod tests {
         use crate::providers::hub::tests::{
             FakeConnector, FakeUpstream, Refused, test_credentials,
         };
-        use crate::{Datamancer, PersistenceOptions, Scope};
+        use crate::{Datamancer, LiveScope, PersistenceOptions};
 
         let (_creds_tx, keys) = tokio::sync::watch::channel(Some(test_credentials()));
         let p = AlpacaProvider::new(AlpacaProviderConfig {
@@ -2386,7 +2386,7 @@ pub(super) mod tests {
             .session(
                 provider_instrument("AAPL"),
                 EventKind::Trade,
-                Scope::live(),
+                LiveScope::live(),
                 PersistenceOptions::none(),
             )
             .await;

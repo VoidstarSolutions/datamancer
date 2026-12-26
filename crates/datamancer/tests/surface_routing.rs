@@ -15,7 +15,7 @@ use common::joined_as;
 use datamancer::{
     CloseOutcome, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId,
-    QueryRequest, Result, Scope, StartError, SubscribeError, Subscribed, Surface, Timestamp,
+    QueryRequest, Result, StartError, SubscribeError, Subscribed, Surface, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -134,7 +134,7 @@ fn assert_disabled(err: &Error, want: &str) {
     );
 }
 
-const LIVE: Scope = Scope::live();
+const LIVE: LiveScope = LiveScope::live();
 
 /// An instrument whose id no test provider owns.
 fn unowned() -> Instrument {
@@ -161,7 +161,7 @@ async fn live_only_provider_serves_a_plain_live_session() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await;
@@ -183,7 +183,7 @@ async fn history_only_provider_is_rejected_for_live() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -200,7 +200,7 @@ async fn backfill_requires_both_surfaces() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -246,7 +246,7 @@ async fn backfill_refuses_to_split_surfaces_across_providers() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -268,7 +268,7 @@ async fn provider_serving_both_surfaces_satisfies_backfill() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await;
@@ -336,7 +336,7 @@ async fn instrument_provider_id_picks_among_overlapping_providers() {
         .session(
             Instrument::from_static(ProviderId::from_static("second"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -411,7 +411,7 @@ async fn named_provider_that_cannot_serve_is_an_error_not_a_fallthrough() {
         .session(
             Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -435,7 +435,7 @@ async fn disabled_named_provider_is_an_error_not_a_fallthrough() {
         .session(
             Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -515,7 +515,7 @@ async fn backfill_request_joins_a_pair_held_pure_live_by_a_live_only_provider() 
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -582,7 +582,7 @@ async fn a_future_start_on_a_disabled_provider_answers_the_start_refusal() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(future),
+            LiveScope::backfill(future),
             PersistenceOptions::default(),
         )
         .await

@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datamancer::{
-    ControlKind, Datamancer, EventKind, Instrument, MarketEvent, PersistenceOptions, Price,
-    ProviderId, Scope, Session, Timestamp,
+    ControlKind, Datamancer, EventKind, Instrument, LiveScope, MarketEvent, PersistenceOptions,
+    Price, ProviderId, Session, Timestamp,
     providers::{
         AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings, AlpacaCryptoVenue,
         SettingsSource,
@@ -75,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .session(
                     Instrument::from_static(ProviderId::from_static("alpaca-crypto"), sym),
                     kind,
-                    Scope::live(),
+                    LiveScope::live(),
                     PersistenceOptions::none(),
                 )
                 .await?;

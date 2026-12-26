@@ -79,7 +79,7 @@ pub use providers::{
 pub use query::{Query, QueryRequest};
 pub use session::{
     Datamancer, DatamancerBuilder, EventStream, LIVE_TURN_LIMIT, PersistenceOptions,
-    ReconnectPolicy, Scope, Session,
+    ReconnectPolicy, Session,
 };
 
 /// iceoryx2 zero-copy transport (data + diagnostics planes), gated behind the

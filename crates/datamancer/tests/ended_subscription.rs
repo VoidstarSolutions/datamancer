@@ -17,7 +17,7 @@ use datamancer::Surface;
 use datamancer::{
     ControlKind, Datamancer, Error, EventKind, Instrument, LIVE_TURN_LIMIT, LiveHandle, LiveScope,
     MarketEvent, PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId, Result,
-    Scope, StartError, Subscribed, Timestamp,
+    StartError, Subscribed, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use futures::{Stream, StreamExt};
@@ -1358,7 +1358,7 @@ async fn a_provider_task_that_exits_ends_the_subscription() {
         .session(
             aapl(),
             EventKind::Trade,
-            Scope::Live(LiveScope::unseeded()),
+            LiveScope::unseeded(),
             PersistenceOptions::default(),
         )
         .await

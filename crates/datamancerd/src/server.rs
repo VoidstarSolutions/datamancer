@@ -30,7 +30,7 @@ use datamancer::transport::{
     Iceoryx2HealthPublisher, ServicePrefix,
 };
 use datamancer::{
-    ClientSession, Datamancer, HealthView, Instrument, ProviderId, Scope, Session, TapLog,
+    ClientSession, Datamancer, HealthView, Instrument, ProviderId, Session, TapLog,
     traits::EventSink,
 };
 // Named only by the unix `open-client` arm.
@@ -1025,7 +1025,7 @@ async fn open_anchor(
         .session(
             startup.instrument.clone(),
             startup.kind,
-            Scope::Live(startup.resolve_scope()?),
+            startup.resolve_scope()?,
             crate::config::persistence_options(startup.persistence),
         )
         .await;
