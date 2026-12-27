@@ -3101,11 +3101,6 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn resubscribe_refusal_is_judged_before_the_routes_hear() {
         use tracing_subscriber::layer::SubscriberExt;
-        // With one dispatcher alive, tracing judges a callsite by the
-        // dispatcher of the thread that first reaches it, so a hub test on
-        // another thread could silence the hub's log line for this one;
-        // a second, process-long dispatcher makes every callsite ask each.
-        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         type AtLog = Arc<std::sync::Mutex<Option<(CredentialStanding, usize)>>>;
         struct Probe {
             at_log: AtLog,
@@ -3150,13 +3145,11 @@ pub(super) mod tests {
         let connector = FakeConnector::scripted(vec![Ok(FakeUpstream::idle()), Ok(held_open)]);
         let (sink, mut rx) = mpsc::channel(8);
         let at_log = AtLog::default();
-        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-        let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(Probe {
-                at_log: at_log.clone(),
-                standing: standing.clone(),
-                sink: sink.clone(),
-            }));
+        let _default = crate::test_support::capture(tracing_subscriber::registry().with(Probe {
+            at_log: at_log.clone(),
+            standing: standing.clone(),
+            sink: sink.clone(),
+        }));
         let (_hub, cmd_tx) = spawn_hub(connector, sources);
         let handle = fake_handle(cmd_tx, sink);
         let _subscription = handle

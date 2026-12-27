@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use datamancer_provider::ProviderCredentials;
 
-use crate::{CredentialBackend, CredentialError};
+use crate::{CredentialBackend, CredentialError, parse_error};
 
 /// See module docs. The mutex serializes read-modify-write cycles within
 /// this process; cross-process writers are out of scope (the daemon is the
@@ -31,7 +31,7 @@ impl FileBackend {
 
     fn load(&self) -> Result<BTreeMap<String, ProviderCredentials>, CredentialError> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(parse_error)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(e.into()),
         }
@@ -60,7 +60,7 @@ impl FileBackend {
                 use std::os::unix::fs::PermissionsExt as _;
                 f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
-            f.write_all(&serde_json::to_vec_pretty(map)?)?;
+            f.write_all(&crate::encode_pretty(map))?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.path)?;
@@ -92,5 +92,78 @@ impl CredentialBackend for FileBackend {
             self.save(&map)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+    use crate::ParseKind;
+
+    /// The error of reading a credentials file that holds `content`.
+    fn read_error(content: &str) -> CredentialError {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(&path, content).unwrap();
+        FileBackend::new(path).get("alpaca").unwrap_err()
+    }
+
+    /// A file that is not a map of credentials may hold anything, a key
+    /// among it: none of the error's texts quotes it.
+    #[test]
+    fn a_parse_error_never_quotes_the_file() {
+        for content in [r#""sekrit-value""#, r#"["sekrit-value"]"#] {
+            let error = read_error(content);
+            let mut told = format!("{error}\n{error:?}\n");
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                writeln!(told, "{cause}\n{cause:?}").unwrap();
+                source = cause.source();
+            }
+            assert!(!told.contains("sekrit-value"), "{content}: {told}");
+            assert!(told.contains("data error at line 1"), "{content}: {told}");
+            let CredentialError::Parse { kind, position } = error else {
+                panic!("{content}: expected a parse failure, got {told}");
+            };
+            assert_eq!(kind, ParseKind::Data, "{content}");
+            assert_eq!(position.map(|p| p.line), Some(1), "{content}");
+        }
+    }
+
+    /// `Position::column` is 1-based, for a payload that ends at the start of
+    /// a line too: an empty file, or one cut off after a newline.
+    #[test]
+    fn an_empty_file_reports_a_one_based_column() {
+        for content in ["", "{\n"] {
+            let error = read_error(content);
+            let CredentialError::Parse { kind, position } = &error else {
+                panic!("{content:?}: expected a parse failure, got {error:?}");
+            };
+            assert_eq!(*kind, ParseKind::Eof, "{content:?}");
+            if let Some(position) = position {
+                assert!(
+                    position.column >= 1,
+                    "{content:?}: column is documented 1-based: {error}"
+                );
+            }
+        }
+    }
+
+    /// `serde_json` names no place for a failure outside a text: the error
+    /// holds no position and its message claims none.
+    #[test]
+    fn a_failure_with_no_place_has_no_position() {
+        let cause = serde_json::from_value::<u8>(serde_json::Value::Null).unwrap_err();
+        let error = parse_error(cause);
+        assert_eq!(error.to_string(), "credential encoding: data error");
+        assert!(matches!(
+            error,
+            CredentialError::Parse {
+                kind: ParseKind::Data,
+                position: None
+            }
+        ));
     }
 }

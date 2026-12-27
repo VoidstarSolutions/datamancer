@@ -29,8 +29,13 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   stable code and the daemon's verdict (identical across transports); only transport failures are the
   per-impl `Error` type.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
-  `ControlKind::Gap`. WS: stream end. Graceful close is marked by a terminal
-  `SessionClosing`. The client never synthesizes events (`rx_ts` included).
+  `ControlKind::Gap`, with two losses no `Gap` reports (the
+  `Iceoryx2Client` rustdoc is the contract): samples still held back when a
+  stream ends, however it ends, are logged at `warn` with their count (no
+  `Gap` could name their subscription, whose state was never sent); and a
+  reader the daemon gives up on after the stall limit sees its stream end.
+  WS: stream end. Graceful close is marked by a terminal `SessionClosing`.
+  The client never synthesizes events (`rx_ts` included).
 - **Pinned versions in lockstep:** tokio-tungstenite 0.29.0 and iceoryx2
   0.10.0 must match the transport crates and `datamancerd`. Separately, the
   `datamancer-client` and `datamancerd` **crate versions** must also bump in
@@ -52,7 +57,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   aliases `AdminError`/`DataError` (both `Iceoryx2ClientError` on unix; the
   pipe/WS errors on Windows) — unix public signatures are type-identical.
 - **The facade adds no protocol semantics.** Every `AppHandle` method maps to
-  an existing control-surface op (`ping`, `open-client`/`connect`,
+  an existing control-surface op (`ping`, `open-client`/`connect` (a Windows
+  client sends no `open-client`: its WS connect opens it),
   `subscribe`, `unsubscribe`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
   `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,

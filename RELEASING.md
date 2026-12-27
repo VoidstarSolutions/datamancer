@@ -199,6 +199,11 @@ verifies each signature against the `RELEASE_PUBLIC_KEY` variable, and
 attaches both files to the release. Quartermaster trusts the key through its
 root-signed trust list.
 
+The archive holds `datamancerd` built with its default features, for
+`aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` only. The WebSocket client
+surface (`ws`) is a build-from-source feature
+(`cargo build --release -p datamancerd --features ws`).
+
 ### Signing key
 
 The `sign` job has no TTY and supplies no passphrase, so the key **must be

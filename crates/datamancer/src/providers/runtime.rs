@@ -14,9 +14,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The wall clock as a [`Timestamp`]: nanoseconds since the Unix epoch,
-/// 0 for a clock set before it. The clock a [`Refusals`](super::Refusals)
-/// record is stamped with, so an owner comparing a refusal with an event of
-/// its own stamps that event here too.
+/// 0 for a clock set before it. The clock a `Refusals` record is stamped with,
+/// so an owner comparing a refusal with an event of its own stamps that event
+/// here too.
 #[must_use]
 pub fn wall_clock_ts() -> Timestamp {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {

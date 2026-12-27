@@ -16,6 +16,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+/// The variables a daemon's environment could carry Alpaca keys in.
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it"
+)]
+pub const ALPACA_ENV: [&str; 4] = [
+    "ALPACA_PAPER_API_KEY_ID",
+    "ALPACA_PAPER_API_SECRET_KEY",
+    "ALPACA_LIVE_API_KEY_ID",
+    "ALPACA_LIVE_API_SECRET_KEY",
+];
+
 /// The command that starts the daemon under test from `config_path`.
 ///
 /// iceoryx2's own log (dead-node detection, cleanup, service open/create
@@ -23,8 +35,8 @@ use std::time::{Duration, Instant};
 /// open is diagnosable from the `--nocapture` output (#96). Set here once so
 /// every suite's daemon logs the same way.
 ///
-/// The credential store is pinned to a `credentials.json` beside the config;
-/// the `ALPACA_*` env fallback still applies.
+/// The credential store is pinned to a `credentials.json` beside the config,
+/// and no `ALPACA_*` variable of the test's environment reaches the daemon.
 pub fn daemon_command(config_path: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_datamancerd"));
     command
@@ -39,33 +51,60 @@ pub fn daemon_command(config_path: &Path) -> Command {
             "DATAMANCER_MODE_FILE",
             config_path.with_file_name("mode.toml"),
         );
-    command
-}
-
-/// The `ALPACA_*` variables the daemon reads as a credential fallback.
-#[allow(
-    dead_code,
-    reason = "not every suite that includes this module uses it"
-)]
-pub const ALPACA_ENV: [&str; 4] = [
-    "ALPACA_PAPER_API_KEY_ID",
-    "ALPACA_PAPER_API_SECRET_KEY",
-    "ALPACA_LIVE_API_KEY_ID",
-    "ALPACA_LIVE_API_SECRET_KEY",
-];
-
-/// [`daemon_command`] for a daemon that must touch nothing outside its test:
-/// no `ALPACA_*` variable reaches it.
-#[allow(
-    dead_code,
-    reason = "not every suite that includes this module uses it"
-)]
-pub fn hermetic_command(config_path: &Path) -> Command {
-    let mut command = daemon_command(config_path);
     for name in ALPACA_ENV {
         command.env_remove(name);
     }
     command
+}
+
+/// Store the paper key pair of the test's own environment for `provider`,
+/// with `set-credentials` over the control socket at `socket`.
+///
+/// Panics, naming the variable, when one of the pair is missing.
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it"
+)]
+pub async fn provision_paper(socket: &Path, provider: &str) {
+    use datamancer_client::protocol::uds::{Reply, Request};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let var = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set in the test's own environment"))
+    };
+    let request = Request::SetCredentials {
+        provider: provider.parse().expect("provider id"),
+        credentials: datamancer_provider::ProviderCredentials::ApiKeyPair {
+            key_id: var("ALPACA_PAPER_API_KEY_ID"),
+            secret: datamancer_provider::Secret::new(var("ALPACA_PAPER_API_SECRET_KEY")),
+        },
+    };
+    let mut frame = serde_json::to_vec(&request).expect("encode set-credentials");
+    frame.push(b'\n');
+
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("connect socket");
+    #[cfg(windows)]
+    let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(socket)
+        .expect("connect pipe");
+    let mut stream = tokio::io::BufReader::new(stream);
+    stream.write_all(&frame).await.expect("write");
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream.read_line(&mut line),
+    )
+    .await
+    .expect("set-credentials reply in time")
+    .expect("read reply");
+    serde_json::from_str::<Reply>(&line)
+        .expect("parse reply")
+        .into_result()
+        .unwrap_or_else(|refusal| panic!("set-credentials for {provider} refused: {refusal}"));
 }
 
 /// Makes every daemon's `service_prefix` unique (`<pid>-<n>`), so a reply's
@@ -213,8 +252,8 @@ pub enum ExitFailed {
 
 /// Write a config with the `[provider.*]` sections in `providers`, this
 /// daemon's `[server]` and `[diagnostics]`, and any further `sections`, start
-/// the daemon from it with `command` ([`daemon_command`] or
-/// [`hermetic_command`]), and wait for its control socket to appear.
+/// the daemon from it with `command` ([`daemon_command`], or a suite's own
+/// built on it), and wait for its control socket to appear.
 #[cfg(unix)]
 #[allow(
     dead_code,

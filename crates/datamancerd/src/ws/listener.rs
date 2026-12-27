@@ -122,15 +122,20 @@ pub async fn serve(
         }
     }
 
-    // New accepts have stopped (the accept loop broke). Signal every live
-    // connection to tear down, then drain their tasks under a 3 s bound. On a
-    // short `shutdown_timeout_secs` the supervisor's `ws_task` await can fire
-    // first and abort this task. The drain's second tap-log flush covers what
-    // an aborted connection's session releases late.
+    // New accepts have stopped (the accept loop broke).
+    drain(&conn_shutdown_tx, conns).await;
+    Ok(())
+}
+
+/// Signal every live connection to tear down, then drain their tasks under
+/// a 3 s bound; a connection still running then is aborted as `conns`
+/// drops. On a short `shutdown_timeout_secs` the supervisor's `ws_task`
+/// await can fire first and abort the listener. The drain's second tap-log
+/// flush covers what an aborted connection's session releases late.
+pub(super) async fn drain(conn_shutdown_tx: &broadcast::Sender<()>, mut conns: JoinSet<()>) {
     let _ = conn_shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         while conns.join_next().await.is_some() {}
     })
     .await;
-    Ok(())
 }

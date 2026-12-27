@@ -10,7 +10,7 @@ Embedders who want zero hops should keep using the library in-process. Reach for
 sessions (and their recording) and read a single multiplexed stream each.
 
 > **Security:** the control surface is same-host only, guarded by OS access
-> control — a Unix-domain socket with a same-uid peer-cred gate on Unix, or an
+> control — an owner-only (`0600`) Unix-domain socket on Unix, or an
 > **owner-only-DACL named pipe** on Windows (only the daemon's own user can
 > open it). There is no network transport. This is **not** a network-safe
 > surface; run it same-host, single-operator. See
@@ -48,10 +48,7 @@ live/paper choice apart from the real one (see
 Provider credentials are **not** in the config. They live in the daemon-owned
 credential store, provisioned over the control socket with `set-credentials`
 (see [Credentials](#credentials)). The `account_type` selects the paper vs.
-live **trading** endpoints — and, for the deprecated env-var fallback only,
-which environment pair is read at startup
-(`paper` → `ALPACA_PAPER_API_KEY_ID`/`ALPACA_PAPER_API_SECRET_KEY`,
-`live` → `ALPACA_LIVE_API_KEY_ID`/`ALPACA_LIVE_API_SECRET_KEY`). The
+live **trading** endpoints. The
 market-data stream is account-type independent: paper and live keys both
 authenticate on Alpaca's production data host, which the daemon always uses
 (the Broker-API *sandbox* stream host rejects ordinary paper keys).
@@ -78,6 +75,7 @@ lockfile:
 
 - macOS: `~/Library/Application Support/datamancer/datamancerd.lock`
 - Linux: `~/.local/share/datamancer/datamancerd.lock` (`$XDG_DATA_HOME` respected)
+- Windows: `%APPDATA%\datamancer\data\datamancerd.lock`
 
 A second launch while one is running fails fast and exits non-zero with, e.g.:
 
@@ -100,11 +98,14 @@ specific file). When omitted, the daemon resolves the platform-native default:
 
 - macOS: `~/Library/Application Support/datamancer/config.toml`
 - Linux: `~/.config/datamancer/config.toml` (`$XDG_CONFIG_HOME` respected)
+- Windows: `%APPDATA%\datamancer\config\config.toml`
 
 On first run at the **default path only**, if no file exists there, the daemon
 creates the parent directory and atomically writes a commented starter config
-(paper Alpaca provider, web UI enabled on `127.0.0.1:8080`, the control socket
-left at its published default). Subsequent runs load the existing file
+(no provider enabled: `[provider.alpaca]` and `[provider.alpaca_crypto]` are
+left commented out; web UI enabled on `127.0.0.1:8080`; the control socket
+left at its published default; on Windows, a `[ws]` block enabled on
+`127.0.0.1:9001`, the only data transport there). Subsequent runs load the existing file
 unchanged. Config-file writes (scaffolding and UI saves) are atomic: the new
 contents land in a sibling `<path>.tmp` file that is fsynced then renamed over
 the target, so a reader never observes a torn file. The config is read
@@ -283,25 +284,40 @@ name: a consumer opens it verbatim and derives the announcement name from it.
 `[server].service_prefix` scopes every per-client service, so two daemons
 with different prefixes never share a service name; the prefix must form a
 valid iceoryx2 service name or the daemon refuses to boot. `{boot_id}` is
-`{unix_secs}-{pid}` of the daemon process, so a daemon never re-creates a
+`{unix_nanos}-{pid}` of the daemon process, so a daemon never re-creates a
 crashed predecessor's names either, even with the same config (see
 "Recovering from a crashed predecessor" below). There is strictly **one sink
 per client** (never shared), so per-client resume/gap accounting stays
 isolated.
 
-A client data service takes one subscriber; a second is refused at open while
-the first is attached, or after it crashed until iceoryx2 cleans up the dead
-node. A full subscriber makes the client's stream wait for it. With no
-subscriber attached the service refuses an event and keeps no history: the
-daemon holds the refused event and publishes it again until a subscriber
-takes it or the client closes, while the client's session holds what follows
-and reports any loss there as a `Gap` per subscription. A subscriber that
-attaches later starts at the held event, with no `seq` hole that has no
-`Gap`.
+A client data service takes one subscriber; a second is refused at open
+while the first is attached, or after it crashed until iceoryx2 cleans up
+the dead node. A full subscriber makes the client's stream wait for it, for
+up to 30 s (`STALL_LIMIT`, the bound `EventSink::publish` states for every
+transport sink): a same-host app that stays attached but takes
+nothing for that long, a killed process included (it stays attached until
+iceoryx2 cleans up its dead node), is disconnected: its pump stops with a
+warn and its client is torn down, as the WebSocket surface does for a
+remote consumer that stops reading.
+With no subscriber attached the service refuses an event and keeps no
+history: the daemon holds the refused event and publishes it again until a
+subscriber takes it or the client closes, while the client's session holds
+what follows and reports any loss there as a `Gap` per subscription. A
+subscriber that attaches later starts at the held event and misses nothing
+before it. Samples a subscriber leaves unread when it detaches are lost with
+no `Gap`, and a later subscriber of the same service is told nothing of them.
 
 A graceful `close-client` or a connection **EOF** tears the client down,
-flushing its sink and releasing its authoritative refcounts. `close-client`
-answers at once and the client leaves `list-clients`; the flush and close
+flushing its sink and releasing its authoritative refcounts. A publish to a
+client's data service that fails, rather than finds nobody to take it, tears
+the client down too; the daemon ends it itself, but the control connection
+that opened it stays open (it may hold queries), so the consumer learns of
+the end on the data plane only, as `Polled::Closed { .. }`. While that
+connection stays open and opens no other client, a request that names the
+ended client answers `session_closed` (verdict `relink`), and its
+`close-client` answers `ok`; once the name is opened again, or that
+connection closes or opens another client, the name is `unknown_client`.
+`close-client` answers at once and the client leaves `list-clients`; the flush and close
 run on, and until they finish the client still counts toward `max_clients`.
 An `open-client` refused at the cap meanwhile says so: its
 `service_cap_exceeded` message counts the closed clients still holding slots.
@@ -482,10 +498,20 @@ platform-native, same-host endpoint. The transport differs; the protocol does
 not.
 
 - **Unix — Unix-domain socket.** Bound at `admin_socket` (default
-  `$XDG_RUNTIME_DIR/datamancer/control.sock`). The socket is world-openable, so
-  the privileged ops (credential ops, `configure-provider`/`remove-provider`,
-  `set-mode`, `check-credentials`, `provider-status`, `shutdown`) are gated per-request on the connection's kernel-reported peer uid
-  (`SO_PEERCRED`) matching the daemon's own effective uid.
+  `$XDG_RUNTIME_DIR/datamancer/control.sock`). **Who can use it:** the socket is
+  owner-only (`0600`) from bind. The directory it sits in is the operator's to
+  keep: the daemon creates it if it is missing and leaves its permissions as
+  they are. It binds inside a private `.<name>.bind` directory there and links
+  the socket into place, so `admin_socket` must be at least 8 bytes under the
+  platform's socket path limit; validation refuses one that is not. As a second check, the privileged ops (credential ops,
+  `configure-provider`/`remove-provider`, `set-mode`, `check-credentials`,
+  `provider-status`, `shutdown`) are also gated per-request on the connection's
+  kernel-reported peer uid (`SO_PEERCRED`) matching the daemon's own effective
+  uid.
+
+  `close-client`, `cancel-query` and `list-queries` are not gated: every peer
+  that can connect is the owner, and a uid gate cannot tell one of the owner's
+  connections from another.
 
 - **Windows — owner-only-DACL named pipe.** Bound at `admin_socket` (default
   `\\.\pipe\datamancer\<user>\control`). Access control is the **pipe object's
@@ -530,11 +556,13 @@ not.
 
 ## Control protocol (newline-JSON)
 
-One JSON object per line; one reply line per request.
+One JSON object per line; one reply line per request. A request line longer
+than 1048576 bytes (its newline aside; a `\r` before it counts) is answered
+`bad_request` and ends the connection.
 
 ```jsonc
 {"op":"open-client","client":"exec-1","subscriptions":[ /* SubscriptionSpec… */ ]}
-  -> {"ok":true,"service":"datamancerd/1729600000-4321/v6/data/0"}
+  -> {"ok":true,"service":"datamancerd/1729600000123456789-4321/v6/data/0"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"scope":"live"}
 {"op":"subscribe","client":"exec-1","provider":"alpaca","symbol":"AAPL","kind":"trade","scope":"live","seed":false}
@@ -546,7 +574,7 @@ One JSON object per line; one reply line per request.
 {"op":"unsubscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
 {"op":"close-client","client":"exec-1"}
 {"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
-  -> {"ok":true,"query":0,"service":"datamancerd/1729600000-4321/v6/data/0"}
+  -> {"ok":true,"query":0,"service":"datamancerd/1729600000123456789-4321/v6/data/0"}
 {"op":"cancel-query","query":0}
   -> {"ok":true}
 {"op":"list-queries"}  -> {"ok":true,"queries":[0,1]}
@@ -717,11 +745,12 @@ while its subscriber has stopped reading; a stale/finished/unknown id answers
 `unknown_query`. Two things implicitly cancel every query a connection opened:
 **dropping the `datamancer-client` `QueryStream`** (its `Drop` sends
 `cancel-query` — a client-library courtesy, not something the daemon detects:
-the daemon checks for a subscriber only while it waits for the first one, so
-a raw consumer that just drops its subscriber later leaves the query running
-to completion, and one whose process is killed stays registered until
-iceoryx2's dead-node cleanup, so its query can hold its `max_queries` slot
-until `cancel-query` or EOF on the connection that opened it) and
+every publish needs a subscriber to take it, so a raw consumer that just
+drops its subscriber ends the query at the next event, which nobody takes.
+A query whose subscriber stops reading, a killed process included, ends once
+one event has waited 30 s (`STALL_LIMIT`) to be taken, freeing its service and `max_queries`
+slot; its stream then ends with no `SessionClosing`, so a reader that comes
+back reads it as cut short) and
 **dropping the control connection itself** (EOF on the socket — the daemon
 tracks which in-flight queries each control connection opened and aborts them
 on that connection's teardown, the same way `close-client`/EOF tears down an
@@ -982,8 +1011,8 @@ predates it.
 another uid). The daemon first writes the choice to `mode.toml` in its data
 directory (`~/Library/Application Support/datamancer/mode.toml` on macOS,
 `$XDG_DATA_HOME/datamancer/mode.toml` on Linux), atomically, then applies it,
-and answers the switch as it now stands. A write that fails answers
-`internal` and changes nothing. `DATAMANCER_MODE_FILE`, when set and not
+and answers the switch as it now stands. A mode file that cannot be written
+answers `config` and changes nothing. `DATAMANCER_MODE_FILE`, when set and not
 empty, names the file instead. The daemon reads the file once at start: no
 file means paper (`from: default`); a file it cannot read, or anything at the
 path that is not a regular file of at most 4 KiB (a link whose target has
@@ -1041,7 +1070,7 @@ since Alpaca takes one market-data socket per key.
 | `outcome` | `code` | When |
 |---|---|---|
 | `accepted` | — | The provider accepted the key for `mode`. |
-| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, with any of its characters written as a JSON escape, or split by a control or default-ignorable character. |
+| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, in the reply read with its JSON escapes decoded, or split by a control or default-ignorable character. |
 | `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
 | `unreachable` | `provider_unreachable` | A network or TLS failure, a 429, a 5xx or another status. |
 | `unreachable` | `deadline` | No answer within 10 seconds. |
@@ -1062,8 +1091,7 @@ so no entry's state is merged into another's.
 
 - `held` is the key the entry was last given, which is the key it uses, or
   `null` when it holds none. It is read from the running daemon, never from
-  the credential store, so a key taken from the deprecated `ALPACA_*`
-  variables shows too, and a key appears here once `set-credentials`
+  the credential store, and a key appears here once `set-credentials`
   answers. `key_id` is the key's public name; `environment` is its entry's
   `account_type`, absent for an entry with no config section. It is the
   key's, named apart from the daemon's own switch `mode`.
@@ -1115,7 +1143,25 @@ judged it) until it is checked again.
 
 The daemon is the **one holder** of provider credentials: a single
 daemon-owned credential store, provisioned and read over the control socket.
-Nothing credential-shaped lives in the config file.
+Nothing credential-shaped lives in the config file, and the daemon reads no
+keys from its environment.
+
+To provision a running daemon by hand, the
+[`provision_credentials`](../datamancer-client/examples/provision_credentials.rs)
+example reads the key id and then the secret as two lines of standard input,
+checks them for the given mode with `check-credentials` (one read-only
+provider request), stores an accepted pair with `set-credentials`, and prints
+`stored <provider> (<mode>)`, or the daemon's error code or why the pair was
+not stored (`bash` or `zsh`; `read -s` keeps the secret off the screen):
+
+```bash
+read -r KEY_ID && read -rs SECRET && printf '%s\n%s\n' "$KEY_ID" "$SECRET" |
+  cargo run -p datamancer-client --features app --example provision_credentials -- alpaca paper
+```
+
+It connects to the default control socket, or the one given by
+`--socket <path>`, and starts no daemon. The store holds one pair per
+provider, and the provider's `account_type` selects the endpoints.
 
 - **Store + backend selection.** The store opens at bootstrap: the OS
   keychain where it initializes, else a permissions-locked (`0600`) file at
@@ -1144,12 +1190,9 @@ Nothing credential-shaped lives in the config file.
   key that `check-credentials` would answer `key_unsendable` for (the rule is
   in that op's outcome table, under Key checks and provider status). The message says which part of the rule
   it breaks, and names no part of the key. A key that breaks the rule and
-  reaches the daemon at start anyway, from the store (saved before this
-  refusal existed) or from the deprecated `ALPACA_*` pair, is left out with
-  a warning naming where it came from and why: that provider starts
-  unprovisioned, as with no credentials at start, and a stored key left out
-  is still the store's entry, so the deprecated pair does not stand in
-  for it.
+  is in the store at start anyway (saved before this refusal existed) is left
+  out with a warning naming why: that provider starts unprovisioned, as with
+  no credentials at start.
 - **A rejected key parks the provider.** Each provider holds one upstream
   stream connection that all its live sessions share. When the provider
   rejects the stored keys as the stream connects, without saying whether
@@ -1181,20 +1224,15 @@ Nothing credential-shaped lives in the config file.
   or a request already under way can still finish on the old key. The
   provider stays enabled; disabling it is `remove-provider`. If
   the store cannot be cleared, the reply is an error and the running provider
-  keeps its credentials. If the deprecated `ALPACA_*` environment pair for
-  the provider's account type is set, a provider that is still configured
-  takes it at the next start, because the store is then empty: unset those
-  too.
+  keeps its credentials.
 - **Why `get-credentials` exists.** Consuming apps (e.g. a trading process)
   reuse the same keys for their own provider connections; the daemon's store
   is the single copy they read instead of keeping a second one. It returns
   the stored value, so it is exactly what `set-credentials` persisted.
-- **Env vars are deprecated.** When the store has no entry for a configured
-  provider at startup, the daemon falls back to the provider's
-  `ALPACA_{PAPER,LIVE}_API_*` pair and logs a deprecation warning (naming the
-  provider, never values). Provision via `set-credentials`; the fallback will
-  be removed once the broker is proven.
-- **No credentials at start.** With an empty store and no env pair, the
+- **An unreadable entry.** When the store fails to read a provider's entry at
+  startup, the daemon logs a warning with the store's error and the provider
+  starts unprovisioned.
+- **No credentials at start.** With no usable entry in the store, the
   provider starts **parked**: it emits no connectivity control, REST-backed
   ops (`instruments`, historical fetch) fail provider-unavailable, and live
   subscribes fail until `set-credentials` arrives — at which point it
@@ -1204,9 +1242,8 @@ Nothing credential-shaped lives in the config file.
   reachable keychain/secret-service **and** no derivable home directory
   (e.g. a minimal service unit without `HOME`), `open_default` has nowhere
   to put the file fallback and bootstrap fails fast with a
-  `credential store: …` error — even if `ALPACA_*` env vars are set. Give
-  the service a `HOME` (or a secret-service) to restore the pre-0.3 env-only
-  behavior.
+  `credential store: …` error. Give the service a `HOME` (or a
+  secret-service).
 
 ## Config service
 
@@ -1238,7 +1275,7 @@ UI's `PUT` checks). Only a restart picks up a hand edit safely.
   -> {"ok":true}
 ```
 
-- **Gating.** `get-config` is ungated — any local connection can read it,
+- **Gating.** `get-config` is ungated — any connection can read it,
   same posture as `snapshot`/`list-clients`. Credentials never live in the
   config; the one secret-shaped field, `[ws].auth_token`, is redacted
   (replaced with a fixed placeholder) in every `get-config` reply, so
@@ -1305,6 +1342,8 @@ opens it). It reuses the UDS control vocabulary and `codes` table but is a
 genuinely separate, network-reachable, mutating surface from the loopback
 read-only web UI — treat its security posture independently. Gate it behind
 the `ws` cargo feature (off by default) and `[ws] enabled = true` in config.
+The surface needs a build with `--features ws`, which the release archive is
+not (see [Binary artifacts](../../RELEASING.md#binary-artifacts)).
 It is one of two worked client-transport examples alongside the iceoryx2 data
 plane; see `crates/datamancer-transport-ws/README.md` for the wire format.
 
@@ -1325,6 +1364,12 @@ channel_depth = 1024               # bounded per-connection outbound channel; mu
 max_connections = 64               # hard cap on concurrent clients (must be > 0); accepts past this close immediately
 keepalive_secs = 30                # reserved; see caveat below
 ```
+
+A peer has 5 s to complete the WS handshake, and is dropped after that. A
+connection counts against `max_connections` until its socket is done with: one
+whose peer has stopped reading keeps its place until the queued frames are
+sent, TCP fails the socket, or a frame waits 30 s (the library's stall limit,
+`STALL_LIMIT`) to be taken, which ends the connection with a warn.
 
 > **Security:** this surface is mutating (subscribe/unsubscribe/close-client)
 > and, unlike the web UI, may be bound off-loopback. `auth_token`, when set,
@@ -1380,10 +1425,10 @@ counterpart to `datamancer`'s in-process `crypto_ticker`.
    port = 9001
    ```
 
-2. Credentials — provision via the broker (`set-credentials`, the supported
-   path). As a bootstrap shortcut the daemon also reads the **deprecated**
-   `ALPACA_PAPER_API_KEY_ID` / `ALPACA_PAPER_API_SECRET_KEY` env vars for a
-   configured provider when its store entry is empty (it logs a warning).
+2. Credentials: once the daemon of step 3 is up, store a paper key pair for
+   `alpaca-crypto` with `set-credentials`, for instance through the
+   `provision_credentials` example (see [Credentials](#credentials)). The
+   store keeps it for later starts.
 
 3. Boot the daemon (built with `ws`), then run the consumer against it:
 
@@ -1469,7 +1514,8 @@ subscription, a joiner's included, and is sent again whenever the state
 changes, and only then; hold the last one per subscription.
 `datamancer-client` reads a `data` string it does not know as `"unknown"`.
 
-A full outbound channel (`channel_depth`) holds the stream for up to 30 s. A
+A full outbound channel (`channel_depth`) holds the stream for up to 30 s
+(`STALL_LIMIT`). A
 remote consumer that has still not read is disconnected. One that keeps reading
 but falls behind the live feed stays connected, and what it misses arrives as a
 `gap`.

@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::wire::code_in;
 use crate::{EventKind, Surface};
 
 /// Stable identifier for a market-data provider.
@@ -164,15 +165,56 @@ pub enum AssetClass {
     Future,
 }
 
+impl AssetClass {
+    const ALL: [AssetClass; 4] = [
+        AssetClass::Equity,
+        AssetClass::Etf,
+        AssetClass::Crypto,
+        AssetClass::Future,
+    ];
+
+    /// Every asset class this build knows.
+    pub fn enumerate() -> impl Iterator<Item = AssetClass> {
+        Self::ALL.into_iter()
+    }
+
+    /// The class's text, as the type's doc gives it. Each arm also looks its
+    /// class up in [`ALL`](Self::ALL) at build time, so a class the table
+    /// lacks stops the build.
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Equity => {
+                const {
+                    let _ = code_in!(Self::ALL, Self::Equity);
+                    "equity"
+                }
+            }
+            Self::Etf => {
+                const {
+                    let _ = code_in!(Self::ALL, Self::Etf);
+                    "etf"
+                }
+            }
+            Self::Crypto => {
+                const {
+                    let _ = code_in!(Self::ALL, Self::Crypto);
+                    "crypto"
+                }
+            }
+            Self::Future => {
+                const {
+                    let _ = code_in!(Self::ALL, Self::Future);
+                    "future"
+                }
+            }
+        }
+    }
+}
+
 /// Writes the class's text. Format flags apply as they do to a `str`.
 impl fmt::Display for AssetClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(match self {
-            Self::Equity => "equity",
-            Self::Etf => "etf",
-            Self::Crypto => "crypto",
-            Self::Future => "future",
-        })
+        f.pad(self.text())
     }
 }
 
@@ -196,13 +238,9 @@ impl FromStr for AssetClass {
     type Err = UnknownAssetClass;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "equity" => Ok(Self::Equity),
-            "etf" => Ok(Self::Etf),
-            "crypto" => Ok(Self::Crypto),
-            "future" => Ok(Self::Future),
-            _ => Err(UnknownAssetClass),
-        }
+        Self::enumerate()
+            .find(|class| class.text() == s)
+            .ok_or(UnknownAssetClass)
     }
 }
 
@@ -741,6 +779,13 @@ mod tests {
         };
 
         use super::row;
+
+        #[test]
+        fn an_asset_class_parses_from_its_display_text() {
+            for class in AssetClass::enumerate() {
+                assert_eq!(class.to_string().parse(), Ok(class));
+            }
+        }
 
         #[test]
         fn a_key_round_trips() {

@@ -333,8 +333,9 @@ impl AppHandle {
     /// # Errors
     ///
     /// [`ClientError::Refused`] for a refusal, among them
-    /// [`Code::PermissionDenied`] or [`Code::Internal`] (the choice could not
-    /// be persisted); or a transport failure.
+    /// [`Code::PermissionDenied`], [`Code::Config`] (here it means only that
+    /// the daemon could not write the mode file) or [`Code::Internal`] (the
+    /// daemon's write task failed); or a transport failure.
     pub async fn set_mode(
         &mut self,
         mode: datamancer_provider::Mode,

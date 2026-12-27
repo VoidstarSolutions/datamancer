@@ -2,8 +2,8 @@
 //! cycle 2). This is the hot-apply seam: the daemon (or an embedder) hands a
 //! provider a `Watch` source and rotates credentials by sending on the
 //! channel — the provider reconnects with the new value. `Env` preserves the
-//! legacy env-var path (`ALPACA_{PAPER,LIVE}_API_*`), which is deprecated
-//! for daemon use but remains the embedder default.
+//! legacy env-var path (`ALPACA_{PAPER,LIVE}_API_*`), which the daemon does
+//! not use but which remains the embedder default.
 
 use datamancer_core::CredentialStanding;
 use datamancer_provider::{ProviderCredentials, Secret};
@@ -92,8 +92,8 @@ impl AlpacaCredentials {
 #[derive(Clone, Debug, Default)]
 pub enum CredentialsSource {
     /// Legacy: `oxidized_alpaca` loads from the `ALPACA_*` env vars selected
-    /// by `account_type`. The embedder default; deprecated in `datamancerd`
-    /// (the daemon warns and prefers the credential store).
+    /// by `account_type`. The embedder default; not used by `datamancerd`,
+    /// which reads keys only from its credential store.
     #[default]
     Env,
     /// Fixed explicit credentials.

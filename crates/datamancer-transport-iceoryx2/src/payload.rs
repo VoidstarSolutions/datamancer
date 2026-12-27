@@ -22,7 +22,7 @@
 //! carries its span in `a` and `b`, and `active` says whether it has one.
 
 use datamancer_core::{
-    Bar, BarInterval, Control, ControlKind, ControlTag, EventKind, GapSpan, Instrument,
+    Bar, BarInterval, Control, ControlKind, ControlTag, EventKind, GapSpan, Instrument, KindCode,
     MarketEvent, Price, Quantity, Quote, Seq, StateCode, SubscriptionRef, SubscriptionState,
     Timestamp, Trade,
 };
@@ -40,50 +40,6 @@ pub enum PayloadKind {
     Control = 3,
 }
 
-const BAR_TAG_TRADE: u8 = 0;
-const BAR_TAG_QUOTE: u8 = 1;
-const BAR_TAG_BAR: u8 = 2;
-
-fn interval_to_tag(interval: BarInterval) -> u8 {
-    match interval {
-        BarInterval::OneSecond => 0,
-        BarInterval::OneMinute => 1,
-        BarInterval::FiveMinute => 2,
-        BarInterval::FifteenMinute => 3,
-        BarInterval::OneHour => 4,
-        BarInterval::OneDay => 5,
-    }
-}
-
-fn tag_to_interval(tag: u8) -> Option<BarInterval> {
-    Some(match tag {
-        0 => BarInterval::OneSecond,
-        1 => BarInterval::OneMinute,
-        2 => BarInterval::FiveMinute,
-        3 => BarInterval::FifteenMinute,
-        4 => BarInterval::OneHour,
-        5 => BarInterval::OneDay,
-        _ => return None,
-    })
-}
-
-fn event_kind_to_tags(kind: EventKind) -> (u8, u8) {
-    match kind {
-        EventKind::Trade => (BAR_TAG_TRADE, 0),
-        EventKind::Quote => (BAR_TAG_QUOTE, 0),
-        EventKind::Bar(interval) => (BAR_TAG_BAR, interval_to_tag(interval)),
-    }
-}
-
-fn tags_to_event_kind(kind_tag: u8, interval_tag: u8) -> Option<EventKind> {
-    Some(match kind_tag {
-        BAR_TAG_TRADE => EventKind::Trade,
-        BAR_TAG_QUOTE => EventKind::Quote,
-        BAR_TAG_BAR => EventKind::Bar(tag_to_interval(interval_tag)?),
-        _ => return None,
-    })
-}
-
 /// The flat, fixed-size, `Copy` wire record. All variants share one layout;
 /// only the fields meaningful for `kind` (and `control_tag` when `kind` is
 /// `Control`) are populated. A data event's timestamp/order fields
@@ -99,11 +55,12 @@ pub struct DataPayload {
     pub kind: u8,
     /// Core's [`ControlTag`] code (only when `kind == Control`).
     pub control_tag: u8,
-    /// Bar interval tag (Bar variant), or the bar interval of a
-    /// [`ControlKind::Stream`]'s or [`ControlKind::Gap`]'s subscription.
+    /// A bar's [`BarInterval::to_wire`] code, or the
+    /// [`interval`](KindCode::interval) of a [`ControlKind::Stream`]'s or
+    /// [`ControlKind::Gap`]'s subscription.
     pub interval: u8,
-    /// A [`ControlKind::Stream`]'s or [`ControlKind::Gap`]'s subscription's
-    /// [`EventKind`] tag.
+    /// The [`tag`](KindCode::tag) of the [`EventKind::to_wire`] code of a
+    /// [`ControlKind::Stream`]'s or [`ControlKind::Gap`]'s subscription.
     pub sub_kind: u8,
     /// A `Stream`'s state tag, or whether a `Gap` carries its span (0/1).
     pub active: u8,
@@ -196,7 +153,7 @@ pub fn to_pod(ev: &MarketEvent, table: &mut SymbolTable) -> Option<DataPayload> 
             let symbol = table.intern(&b.instrument);
             let mut p =
                 DataPayload::blank(PayloadKind::Bar, symbol, b.source_ts.0, b.rx_ts.0, b.seq.0);
-            p.interval = interval_to_tag(b.interval);
+            p.interval = b.interval.to_wire();
             p.a = b.open.0;
             p.b = b.high.0;
             p.c = b.low.0;
@@ -224,7 +181,9 @@ fn control_to_pod(c: &Control, table: &mut SymbolTable) -> DataPayload {
     p.control_tag = c.kind.tag().to_wire();
     if let Some(subscription) = c.kind.subscription() {
         p.symbol = table.intern(&subscription.instrument);
-        (p.sub_kind, p.interval) = event_kind_to_tags(subscription.kind);
+        let KindCode { tag, interval } = subscription.kind.to_wire();
+        p.sub_kind = tag;
+        p.interval = interval;
     }
     match &c.kind {
         ControlKind::Gap {
@@ -310,7 +269,8 @@ pub fn from_pod(p: &DataPayload, resolver: &SymbolResolver) -> Result<MarketEven
         }
         x if x == PayloadKind::Bar as u8 => {
             let instrument = resolve(resolver, p.symbol)?.clone();
-            let interval = tag_to_interval(p.interval).ok_or(FromPodError::BadDiscriminant)?;
+            let interval =
+                BarInterval::from_wire(p.interval).ok_or(FromPodError::BadDiscriminant)?;
             Ok(MarketEvent::Bar(Bar {
                 instrument,
                 interval,
@@ -335,7 +295,11 @@ fn subscription_of(
     resolver: &SymbolResolver,
 ) -> Result<SubscriptionRef, FromPodError> {
     let instrument = resolve(resolver, p.symbol)?.clone();
-    let kind = tags_to_event_kind(p.sub_kind, p.interval).ok_or(FromPodError::BadDiscriminant)?;
+    let kind = EventKind::from_wire(KindCode {
+        tag: p.sub_kind,
+        interval: p.interval,
+    })
+    .ok_or(FromPodError::BadDiscriminant)?;
     Ok(SubscriptionRef { instrument, kind })
 }
 
@@ -536,7 +500,7 @@ mod tests {
             let pod = to_pod(&ev, &mut table).unwrap();
             assert_eq!(
                 (pod.sub_kind, pod.interval),
-                super::event_kind_to_tags(kind),
+                (kind.to_wire().tag, kind.to_wire().interval),
                 "{kind:?}"
             );
             assert_eq!(round_trip(&ev), ev, "{kind:?}");

@@ -54,13 +54,18 @@ impl ClientSessionId {
 /// scheduled or in flight.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
+    #[serde(alias = "Unknown")]
     Unknown,
+    #[serde(alias = "Connected")]
     Connected,
+    #[serde(alias = "Disconnected")]
     Disconnected,
     /// Credentials rejected or an auth session lapsed; reconnect without new
     /// credentials cannot help. Derived from in-band
     /// [`crate::DisconnectCause::Unauthenticated`].
+    #[serde(alias = "Unauthenticated")]
     Unauthenticated,
 }
 
@@ -345,15 +350,15 @@ pub struct AuthoritativeSessionSnapshot {
     /// Whether a historical→live backfill is currently in progress.
     #[serde(default)]
     pub backfilling: bool,
-    /// This substream's own upstream connection phase, from the in-band
-    /// connect/disconnect controls it received. `Pending` on frames that
-    /// predate the field. It feeds the provider's [`ConnectionState`]; a
-    /// stream's health reads [`state`](Self::state) instead, since a provider
-    /// can refuse a subscription on a connection that stays up.
+    /// This substream's link phase, from the in-band connect/disconnect
+    /// controls it received. `Pending` on frames that predate the field. It
+    /// feeds only the provider's [`ConnectionState`].
     #[serde(default)]
     pub connection: StreamConnection,
-    /// The subscription's state as the session holds it, folded from what
-    /// its provider sent, at receipt.
+    /// The subscription's own state as the session holds it, folded from what
+    /// its provider sent, at receipt. Health and
+    /// [`Liveness`](crate::Liveness) read this one: it can be `Down`
+    /// (refused) while [`connection`](Self::connection) reads `Up`.
     pub state: SubscriptionState,
     /// Since when the subscription has been in its current state: the
     /// wall clock when the session opened, while it is still in its first
@@ -586,16 +591,6 @@ impl AuthoritativeSessionSnapshot {
         }
     }
 
-    /// Move the subscription's state and the time it has held it later: one
-    /// pair, set together (see [`state_since`](Self::state_since) for what the
-    /// time means). [`new`](Self::new) takes the first pair.
-    #[must_use]
-    pub fn with_state(mut self, state: SubscriptionState, since: Timestamp) -> Self {
-        self.state = state;
-        self.state_since = since;
-        self
-    }
-
     /// Set this substream's connection phase.
     #[must_use]
     pub fn with_connection(mut self, connection: StreamConnection) -> Self {
@@ -689,6 +684,18 @@ impl ClientSessionSnapshot {
     }
 }
 
+/// `s` moved into `state` since `since`.
+#[cfg(test)]
+pub(crate) fn in_state(
+    mut s: AuthoritativeSessionSnapshot,
+    state: SubscriptionState,
+    since: Timestamp,
+) -> AuthoritativeSessionSnapshot {
+    s.state = state;
+    s.state_since = since;
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -735,9 +742,6 @@ mod tests {
         assert_eq!(s.recent_gaps, vec![span]);
         assert_eq!(s.last_gap_rx_ts, Some(Timestamp(3)));
         assert!(s.backfilling);
-        let s = s.with_state(SubscriptionState::Ended, Timestamp(5));
-        assert_eq!(s.state, SubscriptionState::Ended);
-        assert_eq!(s.state_since, Timestamp(5));
 
         let p = ProviderSnapshot::new(
             ProviderId::from_static("p"),
@@ -782,6 +786,34 @@ mod tests {
                 error: "HTTP 500".to_string()
             }
         );
+    }
+
+    #[test]
+    fn connection_state_is_snake_case_and_reads_the_old_names() {
+        for (state, text, old) in [
+            (ConnectionState::Unknown, "unknown", "Unknown"),
+            (ConnectionState::Connected, "connected", "Connected"),
+            (
+                ConnectionState::Disconnected,
+                "disconnected",
+                "Disconnected",
+            ),
+            (
+                ConnectionState::Unauthenticated,
+                "unauthenticated",
+                "Unauthenticated",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::json!(text)
+            );
+            for name in [old, text] {
+                let read: ConnectionState =
+                    serde_json::from_value(serde_json::json!(name)).expect(name);
+                assert_eq!(read, state);
+            }
+        }
     }
 
     #[test]

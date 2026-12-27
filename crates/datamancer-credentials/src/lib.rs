@@ -26,16 +26,99 @@ pub use keychain::KeychainBackend;
 
 /// A credential-store failure. Messages never carry secret material.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CredentialError {
-    /// The platform backend failed (keychain locked, service unavailable…).
+    /// The store itself failed (keychain locked, service unavailable…).
     #[error("credential backend: {0}")]
     Backend(String),
-    /// Stored payload did not (de)serialize.
-    #[error("credential encoding: {0}")]
-    Serde(#[from] serde_json::Error),
-    /// File-backend I/O.
+    /// A stored payload did not read as credentials: how and where, and none
+    /// of its text, which the parser's own message can quote. It is raised
+    /// only when a stored payload is read. Writing credentials cannot fail to
+    /// encode.
+    #[error(
+        "credential encoding: {kind} error{}",
+        position.map_or_else(String::new, |p| format!(" at {p}"))
+    )]
+    Parse {
+        /// The kind of failure.
+        kind: ParseKind,
+        /// Where it failed, when the failure has a place in a text.
+        position: Option<Position>,
+    },
+    /// I/O on storage a backend reads or writes itself, such as the file
+    /// backend's file.
     #[error("credential file i/o: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// The [`CredentialError::Parse`] a failure to decode a payload in memory is,
+/// keeping none of the parser's message, which can quote the payload.
+#[allow(clippy::needless_pass_by_value, reason = "the shape `map_err` takes")]
+fn parse_error(error: serde_json::Error) -> CredentialError {
+    let kind = match error.classify() {
+        // `Io` is a reader's failure, and every payload is decoded from memory.
+        serde_json::error::Category::Syntax | serde_json::error::Category::Io => ParseKind::Syntax,
+        serde_json::error::Category::Data => ParseKind::Data,
+        serde_json::error::Category::Eof => ParseKind::Eof,
+    };
+    // `serde_json` numbers lines from 1 and says line 0 for "no place". It
+    // says column 0 before the first byte of a line, which is column 1 here.
+    let position = (error.line() != 0).then(|| Position {
+        line: error.line(),
+        column: error.column().max(1),
+    });
+    CredentialError::Parse { kind, position }
+}
+
+/// `creds` as compact JSON, for the keychain. It cannot fail:
+/// [`ProviderCredentials`] serializes only strings and integers, raising no
+/// error of its own, and the output is memory, so no write fails.
+fn encode(creds: &ProviderCredentials) -> String {
+    serde_json::to_string(creds).expect("credentials always encode as JSON")
+}
+
+/// `map` as indented JSON, for the file backend. It cannot fail, as with
+/// [`encode`]: its keys are strings too.
+fn encode_pretty(map: &std::collections::BTreeMap<String, ProviderCredentials>) -> Vec<u8> {
+    serde_json::to_vec_pretty(map).expect("credentials always encode as JSON")
+}
+
+/// What kind of failure stopped a stored payload's reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseKind {
+    /// The payload is not JSON.
+    Syntax,
+    /// The payload is JSON, but not credentials.
+    Data,
+    /// The payload ended early.
+    Eof,
+}
+
+impl std::fmt::Display for ParseKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Syntax => "syntax",
+            Self::Data => "data",
+            Self::Eof => "end-of-file",
+        })
+    }
+}
+
+/// A place in a stored payload's text.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    /// The 1-based line.
+    pub line: usize,
+    /// The 1-based column on that line, counted in bytes.
+    pub column: usize,
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {} column {}", self.line, self.column)
+    }
 }
 
 /// One credential storage mechanism. Keyed by provider id; values are the
@@ -49,20 +132,31 @@ pub trait CredentialBackend: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError`] on backend failure or if the stored
-    /// payload fails to decode.
+    /// - [`CredentialError::Backend`]: the store itself failed.
+    /// - [`CredentialError::Parse`]: what is stored does not read as
+    ///   credentials.
+    /// - [`CredentialError::Io`]: reading the storage failed with an I/O
+    ///   error.
     fn get(&self, provider: &str) -> Result<Option<ProviderCredentials>, CredentialError>;
     /// Store (create or replace) credentials for `provider`.
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError`] on backend failure.
+    /// - [`CredentialError::Backend`]: the store itself failed.
+    /// - [`CredentialError::Parse`]: what is already stored, where it is read
+    ///   before it is written, does not read as credentials.
+    /// - [`CredentialError::Io`]: reading or writing the storage failed with an
+    ///   I/O error.
     fn set(&self, provider: &str, creds: &ProviderCredentials) -> Result<(), CredentialError>;
     /// Remove credentials for `provider`. Removing an absent entry is Ok.
     ///
     /// # Errors
     ///
-    /// Returns [`CredentialError`] on backend failure.
+    /// - [`CredentialError::Backend`]: the store itself failed.
+    /// - [`CredentialError::Parse`]: what is already stored, where it is read
+    ///   before it is written, does not read as credentials.
+    /// - [`CredentialError::Io`]: reading or writing the storage failed with an
+    ///   I/O error.
     fn clear(&self, provider: &str) -> Result<(), CredentialError>;
 }
 
@@ -88,7 +182,8 @@ impl CredentialStore {
     ///
     /// # Errors
     ///
-    /// Propagates the backend failure.
+    /// The backend's error, as it returns it: see
+    /// [`CredentialBackend::get`].
     pub fn get(&self, provider: &str) -> Result<Option<ProviderCredentials>, CredentialError> {
         self.backend.get(provider)
     }
@@ -97,7 +192,8 @@ impl CredentialStore {
     ///
     /// # Errors
     ///
-    /// Propagates the backend failure.
+    /// The backend's error, as it returns it: see
+    /// [`CredentialBackend::set`].
     pub fn set(&self, provider: &str, creds: &ProviderCredentials) -> Result<(), CredentialError> {
         self.backend.set(provider, creds)
     }
@@ -106,7 +202,8 @@ impl CredentialStore {
     ///
     /// # Errors
     ///
-    /// Propagates the backend failure.
+    /// The backend's error, as it returns it: see
+    /// [`CredentialBackend::clear`].
     pub fn clear(&self, provider: &str) -> Result<(), CredentialError> {
         self.backend.clear(provider)
     }
@@ -220,6 +317,33 @@ pub fn contract_tests(backend: &dyn CredentialBackend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The write side's encoding has no error to report: each credential
+    /// shape, with awkward text and the widest numbers, encodes both ways
+    /// and reads back as itself.
+    #[test]
+    fn every_credential_shape_encodes_and_reads_back() {
+        let shapes = [
+            ProviderCredentials::ApiKeyPair {
+                key_id: String::new(),
+                secret: Secret::new("\"quoted\" \\ \u{0} \u{1F512} \n".to_string()),
+            },
+            ProviderCredentials::Gateway {
+                host: "\u{FEFF}host\t".to_string(),
+                port: u16::MAX,
+                client_id: u32::MAX,
+            },
+        ];
+        for creds in shapes {
+            let compact: ProviderCredentials =
+                serde_json::from_str(&encode(&creds)).expect("compact reads back");
+            assert_eq!(compact, creds);
+            let map = std::collections::BTreeMap::from([("p\"".to_string(), creds.clone())]);
+            let pretty: std::collections::BTreeMap<String, ProviderCredentials> =
+                serde_json::from_slice(&encode_pretty(&map)).expect("pretty reads back");
+            assert_eq!(pretty, map);
+        }
+    }
 
     #[test]
     fn a_store_file_written_today_reads_through_the_one_type() {

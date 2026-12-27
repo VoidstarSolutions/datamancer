@@ -49,7 +49,7 @@ use datamancer::ControlKind;
 // one), so it's imported unconditionally. `QueryId` is a plain `u64` alias
 // (not itself cfg-gated) and now also names the platform-agnostic EOF
 // teardown state (`opened_queries` in `serve_connection`,
-// `ServerCommand::CancelQueries`), so it too is imported unconditionally.
+// `ServerCommand::Hangup`), so it too is imported unconditionally.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
 // pump (`spawn_pump`), which is unix-only (WS has its own pump in `ws/conn.rs`).
@@ -59,7 +59,9 @@ use datamancer::traits::PublishOutcome;
 use futures::{FutureExt as _, StreamExt as _};
 #[cfg(not(windows))]
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -183,8 +185,12 @@ struct ClientEntry {
     /// How the connection that opened this client learns that it is gone.
     /// Dropped unsent, the daemon ended the client itself and the
     /// connection closes: the shutdown drain takes it and drops it after
-    /// the entry. Sent, a `close-client` or the connection's own EOF ended
-    /// the client and the connection stays as it is.
+    /// the entry. Sent, the connection stays as it is: a `close-client` or the
+    /// connection's own EOF ended the client. A failed pump's teardown, which
+    /// the daemon ends itself but tells the consumer on the data plane only
+    /// (`Polled::Closed { .. }`), keeps it unsent in [`Server::finished`], so
+    /// the connection and its queries stay and the client's later requests
+    /// hear `session_closed`.
     ended: Option<oneshot::Sender<()>>,
 }
 
@@ -469,6 +475,8 @@ enum QueryOutcome {
     Failed,
     /// The pump panicked.
     Panicked,
+    /// A publish was not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT).
+    Stalled,
 }
 
 /// One opening of a client: its name and the data service it was opened
@@ -478,6 +486,26 @@ enum QueryOutcome {
 struct ClientKey {
     name: String,
     service: String,
+}
+
+/// What a client's pump needs to have its client torn down.
+#[cfg(not(windows))]
+struct TearDown {
+    key: ClientKey,
+    cmd_tx: mpsc::Sender<ServerCommand>,
+}
+
+#[cfg(not(windows))]
+impl TearDown {
+    fn new(client: &str, service: &str, cmd_tx: &mpsc::Sender<ServerCommand>) -> Self {
+        Self {
+            key: ClientKey {
+                name: client.to_string(),
+                service: service.to_string(),
+            },
+            cmd_tx: cmd_tx.clone(),
+        }
+    }
 }
 
 /// A command handed to the server actor by a control connection.
@@ -498,21 +526,32 @@ enum ServerCommand {
         written: AwaitReplyWritten,
     },
     /// Tear down the client this key names, if that opening of it is still
-    /// the one open: its control connection hit EOF (emergency teardown) or
-    /// one of its initial subscriptions was refused.
+    /// the one open: one of its initial subscriptions was refused.
+    #[cfg(not(windows))]
     Disconnect(ClientKey),
+    /// The pump of the client this key names failed to publish: tear the
+    /// client down, if that opening of it is still the one open, and
+    /// remember it as finished (see [`Server::finished`]).
+    #[cfg(not(windows))]
+    PumpFailed(ClientKey),
     /// A query's pump ended on its own; reap the entry.
     #[cfg(not(windows))]
     QueryFinished {
         query: QueryId,
         outcome: QueryOutcome,
     },
-    /// A control connection hit EOF; cancel every query it opened. Unconditional
+    /// A control connection ended, sent once for every connection whatever
+    /// it did: tear down the client it still had open (if that opening of
+    /// it is still the one open), cancel every query it opened, and forget
+    /// the finished clients no connection waits on any more. Unconditional
     /// (not `#[cfg(not(windows))]`) because `serve_connection` — the shared,
     /// platform-agnostic connection loop — is what sends it; on Windows
     /// `open-query` always fails, so `queries` is always empty there in
     /// practice, but the variant itself must compile on both platforms.
-    CancelQueries { queries: Vec<QueryId> },
+    Hangup {
+        client: Option<ClientKey>,
+        queries: Vec<QueryId>,
+    },
 }
 
 use reply_written::{AwaitReplyWritten, ReplyWrite};
@@ -811,6 +850,15 @@ pub struct Server {
     /// Startup-session anchors, held for the process lifetime.
     anchors: Vec<Session>,
     clients: HashMap<String, ClientEntry>,
+    /// The clients the daemon ended itself (a failed pump), each with its
+    /// [`ClientEntry::ended`], held unsent while the connection that opened
+    /// the client waits on it. A request that names one hears
+    /// `session_closed`, and its `close-client` answers `ok` and sends the
+    /// signal. One is forgotten when the connection that waits on it ends
+    /// ([`ServerCommand::Hangup`], sent however the connection ended), or
+    /// once its name is opened again, so there are never more than
+    /// connections.
+    finished: HashMap<String, oneshot::Sender<()>>,
     /// Clients torn down whose close is still running.
     closing: Vec<ClosingClient>,
     /// The sessions of the WS surface's connections.
@@ -877,15 +925,12 @@ pub struct Server {
 
 /// The prefix every per-client iceoryx2 service name of this daemon process
 /// starts with: the configured `[server].service_prefix` plus a boot id
-/// (`{service_prefix}/{unix_secs}-{pid}`), so names read
+/// (`{service_prefix}/{unix_nanos}-{pid}`), so names read
 /// `{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}`. Why the boot id
 /// exists, and what it buys after a crash, is on [`BootScopedPrefix`].
 #[cfg(not(windows))]
 fn effective_service_prefix(configured: &str) -> Result<BootScopedPrefix> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    boot_scoped(configured, secs, std::process::id())
+    scoped_at(configured, std::time::SystemTime::now(), std::process::id())
 }
 
 /// Check that `configured` is a prefix every boot of the daemon can scope:
@@ -898,10 +943,12 @@ fn effective_service_prefix(configured: &str) -> Result<BootScopedPrefix> {
 /// when it is not a valid prefix or does not fit.
 #[cfg(not(windows))]
 pub(crate) fn check_service_prefix(configured: &str) -> Result<()> {
-    boot_scoped(configured, u64::MAX, u32::MAX).map(drop)
+    let latest = std::time::UNIX_EPOCH + Duration::from_nanos(u64::MAX);
+    scoped_at(configured, latest, u32::MAX).map(drop)
 }
 
-/// Check that `path` is not empty and fits a Unix socket address, so boot
+/// Check that `path` is not empty and that both it and the private path
+/// [`bind_owner_only`] binds at first fit a Unix socket address, so boot
 /// binds a socket a client can find by its path.
 ///
 /// # Errors
@@ -914,17 +961,33 @@ pub(crate) fn check_admin_socket(path: &Path) -> Result<()> {
             "[server].admin_socket is empty".to_owned(),
         ));
     }
-    std::os::unix::net::SocketAddr::from_pathname(path)
+    let invalid = |e: std::io::Error| {
+        DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
+    };
+    std::os::unix::net::SocketAddr::from_pathname(path).map_err(invalid)?;
+    let BindPaths { staged, .. } = BindPaths::beside(path).map_err(invalid)?;
+    std::os::unix::net::SocketAddr::from_pathname(&staged)
         .map(drop)
         .map_err(|e| {
-            DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
+            invalid(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "the private bind path {} does not fit: {e}",
+                    staged.display()
+                ),
+            ))
         })
 }
 
+/// The prefix of a daemon process `pid` that booted at `booted_at`.
 #[cfg(not(windows))]
-fn boot_scoped(configured: &str, unix_secs: u64, pid: u32) -> Result<BootScopedPrefix> {
+fn scoped_at(
+    configured: &str,
+    booted_at: std::time::SystemTime,
+    pid: u32,
+) -> Result<BootScopedPrefix> {
     ServicePrefix::new(configured)
-        .and_then(|prefix| prefix.boot_scoped(unix_secs, pid))
+        .and_then(|prefix| prefix.boot_scoped(booted_at, pid))
         .map_err(|e| DaemonError::ConfigInvalid(format!("[server].service_prefix: {e}")))
 }
 
@@ -1025,10 +1088,10 @@ impl Server {
 
         // Open the credential store and seed watch channels for every
         // compiled-in provider (so set-credentials works before a provider is
-        // enabled). The deprecated env fallback applies only to configured providers.
-        let env_fallback = config.configured_providers();
+        // enabled).
+        let configured = config.keyed_providers();
         let all_ids = crate::config::compiled_provider_ids();
-        let (hub, sources) = CredentialHub::bootstrap(&all_ids, &env_fallback)?;
+        let (hub, sources) = CredentialHub::bootstrap(&all_ids, &configured)?;
         let hub_backend = hub.backend_name();
 
         let (config_hub, seeds) =
@@ -1068,6 +1131,7 @@ impl Server {
             tap_log,
             anchors,
             clients: HashMap::new(),
+            finished: HashMap::new(),
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -1388,10 +1452,8 @@ impl Server {
 
     /// Spawn the control-surface accept task. Unix: bind the UDS control socket
     /// and accept connections (the peer-cred gate admits exactly the daemon's
-    /// own uid). Windows: the named-pipe control transport and its token-SID
-    /// gate are not yet implemented (#29), so this is a no-op placeholder task
-    /// and the daemon runs without a control surface. Returns a uniform
-    /// `JoinHandle<()>` either way so the drain's `accept.abort()` is shared.
+    /// own uid). Returns a `JoinHandle<()>`, as the Windows named-pipe twin
+    /// does, so the drain's `accept.abort()` is shared.
     ///
     /// # Errors
     ///
@@ -1480,7 +1542,7 @@ impl Server {
             std::fs::create_dir_all(parent)?;
         }
         self.clear_stale_socket()?;
-        UnixListener::bind(&self.admin_socket).map_err(|e| {
+        bind_owner_only(&self.admin_socket).map_err(|e| {
             DaemonError::from(std::io::Error::new(
                 e.kind(),
                 format!(
@@ -1555,13 +1617,22 @@ impl Server {
                 let _ = reply.send(Reply::ok());
                 return std::ops::ControlFlow::Break(written);
             }
+            #[cfg(not(windows))]
             ServerCommand::Disconnect(key) => {
-                if self
-                    .clients
-                    .get(&key.name)
-                    .is_some_and(|entry| entry.service == key.service)
-                {
+                self.teardown_if_open(&key);
+            }
+            #[cfg(not(windows))]
+            ServerCommand::PumpFailed(key) => {
+                if self.is_open(&key) {
+                    let ended = self
+                        .clients
+                        .get_mut(&key.name)
+                        .and_then(|entry| entry.ended.take());
                     self.teardown_client(&key.name);
+                    if let Some(ended) = ended {
+                        self.finished.insert(key.name, ended);
+                    }
+                    self.finished.retain(|_, ended| !ended.is_closed());
                 }
             }
             #[cfg(not(windows))]
@@ -1570,10 +1641,16 @@ impl Server {
                     tracing::debug!(query, service = %entry.service, ?outcome, "query finished");
                 }
             }
-            ServerCommand::CancelQueries { queries } => {
+            ServerCommand::Hangup { client, queries } => {
+                if let Some(key) = client {
+                    self.teardown_if_open(&key);
+                }
                 for query in queries {
                     let _ = self.cancel_query(query);
                 }
+                // The connection has dropped every signal it held, so a
+                // finished client it waited on is closed now.
+                self.finished.retain(|_, ended| !ended.is_closed());
             }
         }
         std::ops::ControlFlow::Continue(())
@@ -1615,6 +1692,8 @@ impl Server {
             ActorRequest::CloseClient { client } => {
                 if self.clients.contains_key(&client) {
                     self.teardown_client(&client);
+                    Reply::ok()
+                } else if self.forget_finished(&client) {
                     Reply::ok()
                 } else {
                     unknown_client(&client)
@@ -1713,10 +1792,11 @@ impl Server {
             }
         };
         let (closing, _) = watch::channel(false);
+        let tear_down = TearDown::new(&client, &service, cmd_tx);
         let pump = if subscriptions.is_empty() {
-            spawn_pump(stream, sink.clone(), closing.subscribe())
+            spawn_pump(stream, sink.clone(), closing.subscribe(), tear_down)
         } else {
-            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe())
+            spawn_pump_after_attach(stream, Arc::clone(&sink), closing.subscribe(), tear_down)
         };
         let sink = sink as Arc<dyn EventSink>;
         let opened = Arc::new(AtomicBool::new(subscriptions.is_empty()));
@@ -1742,7 +1822,7 @@ impl Server {
         entry.session = Some(session);
 
         self.next_client_id += 1;
-        self.clients.insert(client.clone(), entry);
+        self.insert_client(client.clone(), entry);
         if initial.is_empty() {
             let _ = reply.send(Reply::from_service(service));
             return;
@@ -1983,8 +2063,56 @@ impl Server {
         let entry = self
             .clients
             .get(client)
-            .ok_or_else(|| Box::new(unknown_client(client)))?;
+            .ok_or_else(|| Box::new(self.not_open(client)))?;
         Ok((entry, entry.open_session()?))
+    }
+
+    /// Whether `key` names the opening of its client that is open.
+    fn is_open(&self, key: &ClientKey) -> bool {
+        self.clients
+            .get(&key.name)
+            .is_some_and(|entry| entry.service == key.service)
+    }
+
+    /// Tear down the client `key` names, if that opening of it is still the
+    /// one open.
+    fn teardown_if_open(&mut self, key: &ClientKey) {
+        if self.is_open(key) {
+            self.teardown_client(&key.name);
+        }
+    }
+
+    /// The refusal for a request naming `client`, which is not open:
+    /// `session_closed` if the daemon ended it and its connection still waits
+    /// on it, `unknown_client` otherwise.
+    fn not_open(&self, client: &str) -> Reply {
+        if self
+            .finished
+            .get(client)
+            .is_some_and(|ended| !ended.is_closed())
+        {
+            refuse(
+                Code::SessionClosed,
+                format!("client {client:?} was ended by the daemon"),
+            )
+        } else {
+            unknown_client(client)
+        }
+    }
+
+    /// Put `entry` in as the open `client`, which is no longer finished.
+    #[cfg(not(windows))]
+    fn insert_client(&mut self, client: String, entry: ClientEntry) {
+        self.forget_finished(&client);
+        self.clients.insert(client, entry);
+    }
+
+    /// Forget `client` as finished and tell its connection it is gone, which
+    /// keeps that connection open. Whether a connection still waited on it.
+    fn forget_finished(&mut self, client: &str) -> bool {
+        self.finished
+            .remove(client)
+            .is_some_and(|ended| ended.send(()).is_ok())
     }
 
     /// Remove `client` and flush and close it on a task of its own, which
@@ -1995,8 +2123,9 @@ impl Server {
         if let Some(mut entry) = self.clients.remove(client) {
             tracing::info!(client, service = %entry.service, "tearing down client");
             entry.closing.send_replace(true);
-            // Asked for, so the opening connection stays open: it may hold
-            // queries, or open another client.
+            // Asked for: the opening connection stays open, as it may hold
+            // queries or open another client. A failed pump's signal was
+            // taken first, for `finished`.
             if let Some(ended) = entry.ended.take() {
                 let _ = ended.send(());
             }
@@ -2254,60 +2383,102 @@ pub(crate) fn reject_keys_not_round_tripped(
 /// the sink takes it or the client is `closing`. Meanwhile the pump reads
 /// nothing more, so the client session holds what follows and tells its own
 /// loss there, as a `Gap` per subscription. A publish that fails, rather than
-/// is refused, is a broken transport: the pump logs it and stops.
+/// is refused, is a broken transport: the pump logs it, asks the actor through
+/// `tear_down` to tear its client down, and stops.
 #[cfg(not(windows))]
 fn spawn_pump<S>(
     stream: S,
     sink: Arc<dyn EventSink>,
     closing: watch::Receiver<bool>,
+    tear_down: TearDown,
 ) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    tokio::spawn(pump(stream, sink, closing))
+    tokio::spawn(pump(stream, sink, closing, tear_down))
 }
 
 /// First wait before a client's pump publishes a refused event again.
-#[cfg(not(windows))]
-const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
 
 /// Longest wait between two publishes of a refused event.
-#[cfg(not(windows))]
-const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
+
+/// How [`publish_held`] left one event.
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) enum Held {
+    /// The sink took it.
+    Delivered,
+    /// The client was closing while the sink refused it.
+    Closing,
+    /// The publish failed: the transport is broken.
+    Failed(datamancer::traits::SinkFailure),
+}
+
+/// Publish `ev`, holding a refused event and publishing it again after a wait
+/// that starts at [`REPUBLISH_FIRST_WAIT`] and doubles up to
+/// [`REPUBLISH_MAX_WAIT`], until the sink takes it, the publish fails or the
+/// client is `closing`.
+#[cfg(any(not(windows), feature = "ws"))]
+pub(crate) async fn publish_held(
+    sink: &dyn EventSink,
+    mut ev: datamancer::MarketEvent,
+    closing: &mut watch::Receiver<bool>,
+) -> Held {
+    let mut wait = REPUBLISH_FIRST_WAIT;
+    loop {
+        match sink.publish(ev).await {
+            datamancer::traits::PublishOutcome::Delivered => return Held::Delivered,
+            datamancer::traits::PublishOutcome::Rejected(refused) => {
+                if wait == REPUBLISH_FIRST_WAIT {
+                    tracing::debug!("sink refused an event; holding it until it is taken");
+                }
+                ev = refused;
+            }
+            datamancer::traits::PublishOutcome::Failed { cause, .. } => return Held::Failed(cause),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            // A sender gone counts as closing: its client is gone.
+            _ = closing.wait_for(|closing| *closing) => {
+                tracing::debug!("client closing with an event refused; stopping pump");
+                return Held::Closing;
+            }
+        }
+        wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
+    }
+}
 
 /// The body of [`spawn_pump`]: publish until the stream ends or a publish
-/// fails, holding a refused event until the sink takes it, then flush. A client `closing`
-/// while an event is refused ends the pump: nobody is left to take it.
+/// fails, holding a refused event until the sink takes it, then flush. A
+/// client `closing` while an event is refused ends the pump: nobody is left to
+/// take it.
 #[cfg(not(windows))]
-async fn pump<S>(mut stream: S, sink: Arc<dyn EventSink>, mut closing: watch::Receiver<bool>)
-where
+async fn pump<S>(
+    mut stream: S,
+    sink: Arc<dyn EventSink>,
+    mut closing: watch::Receiver<bool>,
+    tear_down: TearDown,
+) where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
 {
-    'events: while let Some(mut ev) = stream.next().await {
-        let mut wait = REPUBLISH_FIRST_WAIT;
-        loop {
-            match sink.publish(ev).await {
-                PublishOutcome::Delivered => break,
-                PublishOutcome::Rejected(refused) => {
-                    if wait == REPUBLISH_FIRST_WAIT {
-                        tracing::debug!("sink refused an event; holding it until it is taken");
-                    }
-                    ev = refused;
+    while let Some(ev) = stream.next().await {
+        match publish_held(sink.as_ref(), ev, &mut closing).await {
+            Held::Delivered => {}
+            Held::Closing => break,
+            Held::Failed(cause) => {
+                tracing::warn!(%cause, "sink failed; stopping pump");
+                if !*closing.borrow() {
+                    // The actor gone, there is no client left to tear down.
+                    let _ = tear_down
+                        .cmd_tx
+                        .send(ServerCommand::PumpFailed(tear_down.key))
+                        .await;
                 }
-                PublishOutcome::Failed { cause, .. } => {
-                    tracing::warn!(%cause, "sink failed; stopping pump");
-                    break 'events;
-                }
+                break;
             }
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                // A sender gone counts as closing: its client is gone.
-                _ = closing.wait_for(|closing| *closing) => {
-                    tracing::debug!("client closing with an event refused; stopping pump");
-                    break 'events;
-                }
-            }
-            wait = (wait * 2).min(REPUBLISH_MAX_WAIT);
         }
     }
     if let Err(e) = sink.flush().await {
@@ -2329,6 +2500,7 @@ fn spawn_pump_after_attach<S>(
     stream: S,
     sink: Arc<Iceoryx2DataSink>,
     mut closing: watch::Receiver<bool>,
+    tear_down: TearDown,
 ) -> JoinHandle<()>
 where
     S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
@@ -2346,7 +2518,7 @@ where
             // A sender gone counts as closing: its client is gone.
             _ = closing.wait_for(|closing| *closing) => {}
         }
-        pump(stream, sink, closing).await;
+        pump(stream, sink, closing, tear_down).await;
     })
 }
 
@@ -2410,6 +2582,21 @@ fn spawn_reporting(
 }
 
 /// Publish a query's stream into `sink` once a subscriber has attached.
+#[cfg(not(windows))]
+async fn pump_query(
+    stream: datamancer::EventStream,
+    sink: Arc<Iceoryx2DataSink>,
+    query: QueryId,
+) -> QueryOutcome {
+    if !sink.wait_for_subscriber(QUERY_ATTACH_GRACE).await {
+        return QueryOutcome::Expired;
+    }
+    publish_query(stream, sink.as_ref(), query).await
+}
+
+/// The body of [`pump_query`], once a subscriber has attached: publish until
+/// the terminal `SessionClosing`, a publish the sink does not take, or one it
+/// has not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT), then flush.
 ///
 /// # Why this stops at `SessionClosing` rather than reading to `None`
 ///
@@ -2422,27 +2609,32 @@ fn spawn_reporting(
 /// `max_queries` slot. So the pump publishes the terminal control and returns,
 /// dropping the stream, which lets the controller finish.
 #[cfg(not(windows))]
-async fn pump_query(
-    mut stream: datamancer::EventStream,
-    sink: Arc<Iceoryx2DataSink>,
-    query: QueryId,
-) -> QueryOutcome {
-    if !sink.wait_for_subscriber(QUERY_ATTACH_GRACE).await {
-        return QueryOutcome::Expired;
-    }
+async fn publish_query<S>(mut stream: S, sink: &dyn EventSink, query: QueryId) -> QueryOutcome
+where
+    S: futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin,
+{
     let mut outcome = QueryOutcome::Completed;
     while let Some(ev) = stream.next().await {
         let terminal = matches!(
             &ev,
             datamancer::MarketEvent::Control(c) if c.kind == ControlKind::SessionClosing
         );
-        match sink.publish(ev).await {
-            PublishOutcome::Delivered => {}
-            PublishOutcome::Rejected(_) => {
+        // Bounds a sink that does not keep the publish stall limit.
+        match tokio::time::timeout(datamancer_core::STALL_LIMIT, sink.publish(ev)).await {
+            Ok(PublishOutcome::Delivered) => {}
+            Err(_)
+            | Ok(PublishOutcome::Failed {
+                cause: datamancer::traits::SinkFailure::Stalled,
+                ..
+            }) => {
+                outcome = QueryOutcome::Stalled;
+                break;
+            }
+            Ok(PublishOutcome::Rejected(_)) => {
                 outcome = QueryOutcome::Rejected;
                 break;
             }
-            PublishOutcome::Failed { cause, .. } => {
+            Ok(PublishOutcome::Failed { cause, .. }) => {
                 tracing::warn!(query, %cause, "query sink failed; stopping pump");
                 outcome = QueryOutcome::Failed;
                 break;
@@ -2457,6 +2649,97 @@ async fn pump_query(
         tracing::warn!(query, error = %e, "final query sink flush failed");
     }
     outcome
+}
+
+/// Where [`bind_owner_only`] binds the control socket before linking it to
+/// its path: a private directory beside it, `.<name>.bind`, and the socket
+/// in it, `s`. Boot and [`check_admin_socket`] both take it from here.
+#[cfg(unix)]
+struct BindPaths {
+    /// The private directory.
+    private: std::path::PathBuf,
+    /// The socket's first path, inside `private`.
+    staged: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl BindPaths {
+    /// The private paths for a control socket at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::InvalidInput`] when `path` has no file name.
+    fn beside(path: &Path) -> std::io::Result<Self> {
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path names no file")
+        })?;
+        let mut private_name = std::ffi::OsString::from(".");
+        private_name.push(name);
+        private_name.push(".bind");
+        let private = path.with_file_name(private_name);
+        let staged = private.join("s");
+        Ok(Self { private, staged })
+    }
+}
+
+/// Bind the control socket at `path`, owner-only (`0600`) from the first
+/// instant: it is bound and given its mode inside a private directory beside
+/// `path` (its [`BindPaths`]), then linked into place, which fails if `path`
+/// is taken. The directory `path` sits in is left as it is.
+///
+/// # Errors
+///
+/// Any step failing, with nothing left at `path` or beside it: among them a
+/// taken `path`, and a private path too long for a socket address, which
+/// [`check_admin_socket`] refuses before boot.
+#[cfg(unix)]
+fn bind_owner_only(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let BindPaths { private, staged } = BindPaths::beside(path)?;
+
+    clear_stale_bind_dir(&private, &staged)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+    // The umask masks `mode`, so set it again: one that took the owner's
+    // search bit away would leave the directory unenterable.
+    let bound = std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+        .and_then(|()| bind_and_link(&staged, path));
+    // The listener is reached through `path`, so neither is needed again.
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
+    bound
+}
+
+/// Bind at `staged`, make the socket `0600`, and link it to `path`.
+#[cfg(unix)]
+fn bind_and_link(staged: &Path, path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let listener = UnixListener::bind(staged)?;
+    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o600))?;
+    // A link, not a rename: a rename would replace what is at `path`.
+    std::fs::hard_link(staged, path)?;
+    Ok(listener)
+}
+
+/// Remove what an unclean exit left of [`bind_owner_only`]'s private
+/// directory: the socket in it, then the directory, only if that emptied it.
+///
+/// Like [`clear_stale_socket`](Server::clear_stale_socket), this relies
+/// on the global single-instance lock (acquired before `run`): no other
+/// `datamancerd` can be binding there, so what is left is stale.
+#[cfg(unix)]
+fn clear_stale_bind_dir(private: &Path, staged: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+    match std::fs::symlink_metadata(private) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        // Nothing there, or something else, which creating the directory
+        // then refuses.
+        _ => return Ok(()),
+    }
+    if std::fs::symlink_metadata(staged).is_ok_and(|meta| meta.file_type().is_socket()) {
+        std::fs::remove_file(staged)?;
+    }
+    std::fs::remove_dir(private)
 }
 
 /// Accept control connections and spawn a reader per connection.
@@ -2774,6 +3057,72 @@ impl TeardownArm {
     }
 }
 
+/// The longest request line a control connection takes, in bytes, its newline
+/// aside; a `\r` before the newline counts.
+const MAX_REQUEST_LINE: usize = 1024 * 1024;
+
+/// What [`read_request_line`] found.
+enum RequestLine {
+    /// One line, without its line ending.
+    Text(String),
+    /// The line runs past [`MAX_REQUEST_LINE`]; the rest of it is unread.
+    TooLong,
+    /// The peer has sent all it will.
+    End,
+}
+
+/// Read one request line of at most [`MAX_REQUEST_LINE`] bytes. `buf` holds
+/// the part of the line read so far: a caller that drops this future keeps it
+/// and passes it to the next call, so the line is still counted whole. It is
+/// left empty by a complete line.
+///
+/// # Errors
+///
+/// A failed read, or `InvalidData` for a line that is not UTF-8.
+async fn read_request_line<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<RequestLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    // One byte past the bound holds the newline of a line exactly at it.
+    let limit = (MAX_REQUEST_LINE + 1).saturating_sub(buf.len());
+    reader.take(limit as u64).read_until(b'\n', buf).await?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    } else if buf.len() > MAX_REQUEST_LINE {
+        return Ok(RequestLine::TooLong);
+    } else if buf.is_empty() {
+        return Ok(RequestLine::End);
+    }
+    String::from_utf8(std::mem::take(buf))
+        .map(RequestLine::Text)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The request line a connection is to answer, or `None` when it takes no
+/// more: the peer has sent all it will, the read failed, or the line is past
+/// [`MAX_REQUEST_LINE`], which is refused on `write` first.
+async fn line_to_answer<W>(read: std::io::Result<RequestLine>, write: &mut W) -> Option<String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match read {
+        Ok(RequestLine::Text(line)) => Some(line),
+        Ok(RequestLine::TooLong) => {
+            let refusal = refuse(
+                Code::BadRequest,
+                format!("request line longer than {MAX_REQUEST_LINE} bytes"),
+            );
+            // The connection ends whether or not the peer takes this.
+            let _ = write_reply(write, &refusal).await;
+            None
+        }
+        Ok(RequestLine::End) | Err(_) => None,
+    }
+}
+
 /// Serve one control connection over any byte transport: read newline-JSON
 /// requests, dispatch each, write the reply line. Transport-agnostic — Unix
 /// drives it with the two halves of a `UnixStream`, Windows with the two
@@ -2784,8 +3133,10 @@ impl TeardownArm {
 /// is the daemon's owner). It is computed once by the transport arm — Unix from
 /// `SO_PEERCRED`, Windows from the connect-time owner-DACL — because it cannot
 /// change over a connection's life. [`Route`] says which ops it gates and
-/// which are answered here rather than by the actor. On EOF, if this
-/// connection had opened a client, an emergency teardown is signalled.
+/// which are answered here rather than by the actor. A line past
+/// [`MAX_REQUEST_LINE`] is refused and ends the connection. When the
+/// connection ends, if it had opened a client, an emergency teardown is
+/// signalled.
 async fn serve_connection<R, W>(
     read: R,
     mut write: W,
@@ -2798,7 +3149,8 @@ async fn serve_connection<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(read).lines();
+    let mut reader = BufReader::new(read);
+    let mut partial_line = Vec::new();
     let mut opened_client: Option<OpenedClient> = None;
     let mut opened_queries: Vec<QueryId> = Vec::new();
 
@@ -2806,7 +3158,7 @@ async fn serve_connection<R, W>(
         let line = tokio::select! {
             // A request line already received is read before the end signal.
             biased;
-            line = lines.next_line() => line,
+            line = read_request_line(&mut reader, &mut partial_line) => line,
             by_the_daemon = ended(&mut opened_client) => {
                 if by_the_daemon {
                     // In a drain that ran to its end its sink is flushed and
@@ -2819,7 +3171,7 @@ async fn serve_connection<R, W>(
                 continue;
             }
         };
-        let Ok(Some(line)) = line else {
+        let Some(line) = line_to_answer(line, &mut write).await else {
             break;
         };
         if line.trim().is_empty() {
@@ -2951,26 +3303,23 @@ async fn ended(opened_client: &mut Option<OpenedClient>) -> bool {
     }
 }
 
-/// EOF emergency teardown for one control connection: abort whatever this
-/// connection leaves live — its client's stream and any query it opened — so
-/// a dropped connection (e.g. a crashed backtest) never keeps running unread,
-/// burning provider rate limit in the client case or the query cap in the
-/// query case.
+/// EOF emergency teardown for one control connection, sent however it
+/// ended: abort whatever this connection leaves live — its client's stream
+/// and any query it opened — so a dropped connection (e.g. a crashed
+/// backtest) never keeps running unread, burning provider rate limit in the
+/// client case or the query cap in the query case, and let the actor forget
+/// a finished client this connection was the last to wait on.
 async fn emergency_teardown(
     cmd_tx: &mpsc::Sender<ServerCommand>,
     opened_client: Option<ClientKey>,
     opened_queries: Vec<QueryId>,
 ) {
-    if let Some(key) = opened_client {
-        let _ = cmd_tx.send(ServerCommand::Disconnect(key)).await;
-    }
-    if !opened_queries.is_empty() {
-        let _ = cmd_tx
-            .send(ServerCommand::CancelQueries {
-                queries: opened_queries,
-            })
-            .await;
-    }
+    let _ = cmd_tx
+        .send(ServerCommand::Hangup {
+            client: opened_client,
+            queries: opened_queries,
+        })
+        .await;
 }
 
 /// Spawn the diagnostics ticker: assemble the snapshot on cadence and publish
@@ -3119,13 +3468,14 @@ fn answer_late(cmd: ServerCommand) {
         ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
             let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
         }
-        ServerCommand::Disconnect(_) => {}
         #[cfg(not(windows))]
-        ServerCommand::QueryFinished { .. } => {}
+        ServerCommand::Disconnect(_)
+        | ServerCommand::PumpFailed(_)
+        | ServerCommand::QueryFinished { .. } => {}
         // Queries were already aborted up front in `run`'s drain setup; a late
-        // `CancelQueries` from a connection hitting EOF during drain has
-        // nothing left to cancel.
-        ServerCommand::CancelQueries { .. } => {}
+        // `Hangup` from a connection hitting EOF during drain has nothing
+        // left to cancel.
+        ServerCommand::Hangup { .. } => {}
     }
 }
 
@@ -3191,6 +3541,16 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn two_boots_in_one_second_get_different_prefixes() {
+        let boot = |nanos| {
+            let now = std::time::UNIX_EPOCH + Duration::new(1_729_600_000, nanos);
+            scoped_at("datamancerd", now, 4321).expect("valid prefix")
+        };
+        assert_ne!(boot(1_000), boot(2_000));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn host_global_open_error_names_the_stale_service_and_the_recovery() {
         use datamancer::transport::TransportError;
         let stale = host_global_open_error(
@@ -3245,6 +3605,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
+            no_tear_down(),
         );
         tx.send(print(0)).await.expect("queued");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3256,7 +3617,7 @@ mod tests {
         while seqs.len() < 2 && tokio::time::Instant::now() < deadline {
             match sub.poll().expect("poll") {
                 Polled::Events(events) => seqs.extend(events.into_iter().filter_map(|ev| ev.seq())),
-                Polled::Closed => break,
+                Polled::Closed { .. } => break,
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3299,6 +3660,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             closed,
+            no_tear_down(),
         );
         // The acknowledgement is ready well before the consumer attaches.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3319,7 +3681,7 @@ mod tests {
         while seen.len() < 2 && tokio::time::Instant::now() < deadline {
             match sub.poll().expect("poll") {
                 Polled::Events(events) => seen.extend(events),
-                Polled::Closed => break,
+                Polled::Closed { .. } => break,
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3350,6 +3712,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             closed,
+            no_tear_down(),
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         closing.send_replace(true);
@@ -3380,6 +3743,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             entry.closing.subscribe(),
+            no_tear_down(),
         );
         let _consumer = DataSubscriber::open(&node, sink.data_service_name()).expect("subscriber");
 
@@ -3410,6 +3774,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink),
             entry.closing.subscribe(),
+            no_tear_down(),
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
@@ -3446,7 +3811,7 @@ mod tests {
                 })
             }));
             let (_closing, closed) = watch::channel(false);
-            let pump = spawn_pump(events, sink as Arc<dyn EventSink>, closed);
+            let pump = spawn_pump(events, sink as Arc<dyn EventSink>, closed, no_tear_down());
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(
                 !pump.is_finished(),
@@ -3479,12 +3844,22 @@ mod tests {
         }
     }
 
-    /// A sink whose transport has failed: every publish fails, and none is a
-    /// refusal for want of a consumer.
+    /// A sink that fails every publish for `cause`, and none as a refusal
+    /// for want of a consumer.
     #[cfg(not(windows))]
-    #[derive(Default)]
     struct FailingSink {
+        cause: datamancer::traits::SinkFailure,
         publishes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(not(windows))]
+    impl FailingSink {
+        fn new(cause: datamancer::traits::SinkFailure) -> Self {
+            Self {
+                cause,
+                publishes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -3494,13 +3869,278 @@ mod tests {
             self.publishes.fetch_add(1, Ordering::SeqCst);
             datamancer::traits::PublishOutcome::Failed {
                 event: ev,
-                cause: datamancer::traits::SinkFailure::Closed,
+                cause: self.cause.clone(),
             }
         }
 
         async fn flush(&self) -> datamancer::Result<()> {
             Ok(())
         }
+    }
+
+    /// A pump's way to have its client torn down, with nothing listening.
+    #[cfg(not(windows))]
+    fn no_tear_down() -> TearDown {
+        TearDown {
+            key: ClientKey {
+                name: "c".to_string(),
+                service: "s".to_string(),
+            },
+            cmd_tx: mpsc::channel(1).0,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn one_trade() -> datamancer::MarketEvent {
+        use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
+
+        datamancer::MarketEvent::Trade(Trade {
+            instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
+            source_ts: Timestamp(1),
+            rx_ts: Timestamp(1),
+            seq: Seq(1),
+            price: Price::from_f64_round(1.0),
+            size: Quantity::from_units(1),
+        })
+    }
+
+    /// Run a pump over one event into a [`FailingSink`] to its end, and
+    /// answer what it asked of the actor.
+    #[cfg(not(windows))]
+    async fn asked_by_a_failing_pump(
+        events: impl futures::Stream<Item = datamancer::MarketEvent> + Send + Unpin + 'static,
+        closing: bool,
+    ) -> Option<ServerCommand> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (_closing, closed) = watch::channel(closing);
+        let tear_down = TearDown {
+            cmd_tx,
+            ..no_tear_down()
+        };
+        spawn_pump(
+            events,
+            Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
+            closed,
+            tear_down,
+        );
+        tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("the pump ends")
+    }
+
+    /// A pump whose sink fails asks the actor to tear its client down.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_failed_pump_tears_its_client_down() {
+        let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
+
+        let asked = asked_by_a_failing_pump(events, false).await;
+
+        let Some(ServerCommand::PumpFailed(key)) = asked else {
+            panic!("the pump asked for no teardown");
+        };
+        assert_eq!(key, no_tear_down().key);
+    }
+
+    /// A pump whose stream ends, or whose client is already closing, asks
+    /// for nothing.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_pump_that_ends_or_is_closing_asks_for_no_teardown() {
+        let ended = asked_by_a_failing_pump(futures::stream::empty(), false).await;
+        assert!(ended.is_none(), "a stream that ends");
+
+        let closing = asked_by_a_failing_pump(futures::stream::iter([one_trade()]), true).await;
+        assert!(closing.is_none(), "a client that is closing");
+    }
+
+    /// Put `request` to `server` and wait for its reply.
+    #[cfg(not(windows))]
+    async fn answer_of(server: &mut Server, request: ActorRequest) -> Reply {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (reply, answer) = oneshot::channel();
+        let _ = server
+            .handle(
+                ServerCommand::Request {
+                    request,
+                    reply,
+                    ended: None,
+                },
+                &cmd_tx,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("answered in time")
+            .expect("answered")
+    }
+
+    /// A client the daemon ended itself, its pump's sink having failed, is
+    /// finished, not unknown, while the connection that opened it stays
+    /// open: a request that names it hears `relink`, and its `close-client`
+    /// answers `ok` and lets that connection go on without it. Once that
+    /// connection is gone, the name is unknown again.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_client_the_daemon_ended_is_told_to_relink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let key = no_tear_down().key;
+        let subscribe = || ActorRequest::Subscribe {
+            client: key.name.clone(),
+            spec: serde_json::from_str(r#"{"provider":"fake","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec"),
+        };
+        let fail_pump = || async {
+            let events = futures::stream::iter([one_trade()]).chain(futures::stream::pending());
+            asked_by_a_failing_pump(events, false)
+                .await
+                .expect("the pump asks for a teardown")
+        };
+        let open = |server: &mut Server| open_ready_client(server, &key.name, &key.service);
+
+        let mut gone = open(&mut server);
+        let _ = server.handle(fail_pump().await, &cmd_tx).await;
+
+        let subscribed = answer_of(&mut server, subscribe()).await;
+        assert_eq!(
+            subscribed.code(),
+            Some(Code::SessionClosed),
+            "{subscribed:?}"
+        );
+        assert_eq!(
+            subscribed.verdict(),
+            Some(Verdict::Relink),
+            "{subscribed:?}"
+        );
+        assert!(
+            matches!(gone.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the connection is neither closed nor told the client is gone"
+        );
+        let closed = answer_of(
+            &mut server,
+            ActorRequest::CloseClient {
+                client: key.name.clone(),
+            },
+        )
+        .await;
+        assert!(closed.is_ok(), "{closed:?}");
+        assert!(
+            gone.try_recv().is_ok(),
+            "the connection goes on without the client"
+        );
+        let again = answer_of(&mut server, subscribe()).await;
+        assert_eq!(again.code(), Some(Code::UnknownClient), "{again:?}");
+
+        let gone = open(&mut server);
+        let _ = server.handle(fail_pump().await, &cmd_tx).await;
+        drop(gone);
+        let after = answer_of(&mut server, subscribe()).await;
+        assert_eq!(after.code(), Some(Code::UnknownClient), "{after:?}");
+        assert_eq!(after.verdict(), Some(Verdict::Refused), "{after:?}");
+    }
+
+    /// A finished client is forgotten when the connection that waited on it
+    /// ends, whatever else that connection did: here each one opens a second
+    /// client after the daemon ended its first, closes it with
+    /// `close-client`, and hangs up with no client open. Its hang-up alone
+    /// prunes the entry, so there are never more entries than connections.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_finished_client_is_forgotten_when_its_connection_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        // Three connections each open a client whose pump's sink fails.
+        let mut waiting = Vec::new();
+        for round in 0..3 {
+            let failed = format!("failed-{round}");
+            let gone_failed = open_ready_client(&mut server, &failed, &format!("s-{failed}"));
+            let _ = server
+                .handle(
+                    ServerCommand::PumpFailed(ClientKey {
+                        name: failed.clone(),
+                        service: format!("s-{failed}"),
+                    }),
+                    &cmd_tx,
+                )
+                .await;
+            waiting.push(gone_failed);
+        }
+        for (round, gone_failed) in waiting.into_iter().enumerate() {
+            let other = format!("other-{round}");
+            // It opens `other`: `apply` replaces its `opened_client`,
+            // dropping the receiver of `failed`.
+            let mut gone_other = open_ready_client(&mut server, &other, &format!("s-{other}"));
+            drop(gone_failed);
+            // It closes `other`: its `ended` resolves `Ok`, `opened_client`
+            // becomes `None`.
+            let closed = answer_of(&mut server, ActorRequest::CloseClient { client: other }).await;
+            assert!(closed.is_ok(), "{closed:?}");
+            assert!(gone_other.try_recv().is_ok());
+            // It hangs up with no client open, as `emergency_teardown`
+            // tells it.
+            drop(gone_other);
+            let _ = server
+                .handle(
+                    ServerCommand::Hangup {
+                        client: None,
+                        queries: Vec::new(),
+                    },
+                    &cmd_tx,
+                )
+                .await;
+        }
+        assert!(
+            server.finished.is_empty(),
+            "{} finished entries held with no connection open",
+            server.finished.len()
+        );
+    }
+
+    /// A sink whose publish never returns, as one does whose reader stopped.
+    #[cfg(not(windows))]
+    struct HungSink;
+
+    #[cfg(not(windows))]
+    #[async_trait]
+    impl EventSink for HungSink {
+        async fn publish(&self, _: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            std::future::pending().await
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_whose_reader_stops_ends_stalled_after_the_limit() {
+        let publishing = publish_query(futures::stream::iter([one_trade()]), &HungSink, 7);
+        tokio::pin!(publishing);
+
+        tokio::time::timeout(Duration::from_secs(29), &mut publishing)
+            .await
+            .expect_err("still waiting on the reader");
+        let outcome = tokio::time::timeout(Duration::from_secs(1), &mut publishing)
+            .await
+            .expect("the query ends at the limit");
+        assert_eq!(outcome, QueryOutcome::Stalled);
+    }
+
+    /// A query whose sink reports its reader stalled ends stalled, as one
+    /// whose publish the daemon timed out does.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_whose_sink_gives_up_on_its_reader_ends_stalled() {
+        let sink = FailingSink::new(datamancer::traits::SinkFailure::Stalled);
+
+        let outcome = publish_query(futures::stream::iter([one_trade()]), &sink, 7).await;
+        assert_eq!(outcome, QueryOutcome::Stalled);
     }
 
     /// A sink that fails, rather than refuses, ends its client's pump at
@@ -3522,7 +4162,7 @@ mod tests {
                 size: Quantity::from_units(1),
             })
         };
-        let sink = Arc::new(FailingSink::default());
+        let sink = Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed));
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         tx.send(trade(0)).await.expect("queued");
         tx.send(trade(1)).await.expect("queued");
@@ -3531,6 +4171,7 @@ mod tests {
             tokio_stream::wrappers::ReceiverStream::new(rx),
             Arc::clone(&sink) as Arc<dyn EventSink>,
             closed,
+            no_tear_down(),
         );
         tokio::time::timeout(Duration::from_secs(2), pump)
             .await
@@ -3571,6 +4212,17 @@ mod tests {
             reclaimed: false,
             ended: None,
         }
+    }
+
+    /// Insert a connected client named `name` on `service` whose sink is
+    /// ready, returning the receiver its connection waits on.
+    #[cfg(not(windows))]
+    fn open_ready_client(server: &mut Server, name: &str, service: &str) -> oneshot::Receiver<()> {
+        let (mut entry, gone) = connected_entry(Arc::new(ReadySink));
+        entry.name = name.to_string();
+        entry.service = service.to_string();
+        server.clients.insert(name.to_string(), entry);
+        gone
     }
 
     /// [`closing_entry`] opened by a connection, and what that connection
@@ -3663,7 +4315,7 @@ mod tests {
         let stream = session.take_events().await.expect("stream");
         let sink: Arc<dyn EventSink> = Arc::new(ReadySink);
         let (closing, closed) = watch::channel(false);
-        let pump = spawn_pump(stream, sink.clone(), closed);
+        let pump = spawn_pump(stream, sink.clone(), closed, no_tear_down());
         let mut entry = ClientEntry {
             name: "closing".to_string(),
             session: None,
@@ -3900,6 +4552,7 @@ mod tests {
             tap_log: None,
             anchors: Vec::new(),
             clients: HashMap::new(),
+            finished: HashMap::new(),
             closing: Vec::new(),
             #[cfg(feature = "ws")]
             ws_sessions: crate::ws::WsSessions::default(),
@@ -4247,6 +4900,134 @@ always_on = true
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_control_socket_is_owner_only_from_bind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let _listener = bind_owner_only(&path).expect("bind");
+        let mode = std::fs::metadata(&path)
+            .expect("socket metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binding_the_control_socket_leaves_only_the_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("c.sock");
+        let names = || -> Vec<_> {
+            std::fs::read_dir(dir.path())
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect()
+        };
+        // What an unclean exit between bind and link leaves behind.
+        let stale = dir.path().join(".c.sock.bind");
+        std::fs::create_dir(&stale).expect("stale dir");
+        drop(std::os::unix::net::UnixListener::bind(stale.join("s")).expect("stale socket"));
+
+        let listener = bind_owner_only(&path).expect("bind");
+        assert_eq!(names(), ["c.sock"]);
+        let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+        client.expect("connect through the final path");
+        accepted.expect("accept");
+
+        let taken = bind_owner_only(&path).expect_err("the path is taken");
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(names(), ["c.sock"]);
+        UnixStream::connect(&path)
+            .await
+            .expect("the first listener still serves");
+    }
+
+    #[tokio::test]
+    async fn a_request_line_over_the_bound_is_refused_and_ends_the_connection() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let line = vec![b'a'; MAX_REQUEST_LINE + 1];
+        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&line))
+            .await
+            .expect("the line is read")
+            .expect("write request");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("an over-long line is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+        assert!(
+            reply.message().unwrap_or_default().contains("1048576"),
+            "{reply:?}"
+        );
+        let next = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the connection ends");
+        assert!(matches!(next, Ok(None)), "{next:?}");
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_line_under_the_bound_is_read() {
+        let (client, task, _cmd_rx, _dir) = spawn_connection(Peer::owner());
+        let (c_read, mut c_write) = tokio::io::split(client);
+        let mut replies = BufReader::new(c_read).lines();
+        let mut sent = vec![b' '; MAX_REQUEST_LINE - 1];
+        sent.push(b'\n');
+        sent.extend_from_slice(
+            br#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL "}]}"#,
+        );
+        sent.push(b'\n');
+        tokio::time::timeout(Duration::from_secs(5), c_write.write_all(&sent))
+            .await
+            .expect("both lines are read")
+            .expect("write requests");
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .expect("the line after a long blank one is answered")
+            .expect("read reply")
+            .expect("reply line present");
+        let reply: Reply = serde_json::from_str(&reply).expect("parse reply");
+        assert_eq!(reply.code(), Some(Code::BadRequest), "{reply:?}");
+        assert!(
+            reply
+                .message()
+                .unwrap_or_default()
+                .contains("invalid symbol `AAPL `"),
+            "{reply:?}"
+        );
+        drop(c_write);
+        drop(replies);
+        task.await.expect("serve_connection task joins");
+    }
+
+    #[tokio::test]
+    async fn a_request_line_read_in_two_goes_is_bounded_whole() {
+        let (mut peer, server) = tokio::io::duplex(MAX_REQUEST_LINE * 2);
+        let mut reader = BufReader::new(server);
+        let mut partial = Vec::new();
+        peer.write_all(&vec![b'a'; MAX_REQUEST_LINE])
+            .await
+            .expect("write the first part");
+        let cut = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_request_line(&mut reader, &mut partial),
+        )
+        .await;
+        assert!(cut.is_err(), "the line has not ended");
+        assert_eq!(partial.len(), MAX_REQUEST_LINE);
+        peer.write_all(b"a\n").await.expect("write the rest");
+        let line = read_request_line(&mut reader, &mut partial)
+            .await
+            .expect("read");
+        assert!(matches!(line, RequestLine::TooLong));
+    }
+
     /// A `capabilities` symbol with outer whitespace fails the request's
     /// decode on the connection, answered `bad_request` naming the symbol.
     #[tokio::test]
@@ -4412,9 +5193,21 @@ always_on = true
         drop(replies);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.try_recv().is_err(),
+            !reached_actor(&mut cmd_rx),
             "a frame that does not parse never reaches the actor"
         );
+    }
+
+    /// Whether anything but the connection's hang-up with nothing to tear
+    /// down reached the actor's command channel. Call once the connection's
+    /// task has joined.
+    fn reached_actor(cmd_rx: &mut mpsc::Receiver<ServerCommand>) -> bool {
+        std::iter::from_fn(|| cmd_rx.try_recv().ok()).any(|cmd| {
+            !matches!(
+                cmd,
+                ServerCommand::Hangup { client: None, ref queries } if queries.is_empty()
+            )
+        })
     }
 
     /// A connection's EOF tears down the client it opened, naming the
@@ -4432,14 +5225,18 @@ always_on = true
         drop(replies);
         task.await.expect("serve_connection task joins");
         match cmd_rx.recv().await {
-            Some(ServerCommand::Disconnect(ClientKey {
-                name: client,
-                service,
-            })) => {
+            Some(ServerCommand::Hangup {
+                client:
+                    Some(ClientKey {
+                        name: client,
+                        service,
+                    }),
+                ..
+            }) => {
                 assert_eq!(client, "exec-1");
                 assert_eq!(service, "svc-1");
             }
-            _ => panic!("EOF sends no Disconnect"),
+            _ => panic!("EOF names no client to tear down"),
         }
     }
 
@@ -4495,7 +5292,7 @@ always_on = true
         assert_eq!(closed, None);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.recv().await.is_none(),
+            !reached_actor(&mut cmd_rx),
             "a teardown was asked for a client already gone"
         );
     }
@@ -4606,7 +5403,7 @@ always_on = true
         assert_eq!(closed, None);
         task.await.expect("serve_connection task joins");
         assert!(
-            cmd_rx.recv().await.is_none(),
+            !reached_actor(&mut cmd_rx),
             "a teardown was asked for a client already gone"
         );
     }
@@ -4703,7 +5500,7 @@ always_on = true
             size: Quantity::from_units(1),
         })])
         .chain(futures::stream::pending());
-        entry.pump = spawn_pump(events, sink, entry.closing.subscribe());
+        entry.pump = spawn_pump(events, sink, entry.closing.subscribe(), no_tear_down());
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let draining = spawn_drain_of(entry, Duration::from_millis(100));
@@ -4776,6 +5573,7 @@ always_on = true
             })]),
             sink,
             entry.closing.subscribe(),
+            no_tear_down(),
         );
 
         let recorder = DrainRecorder::default();
@@ -4924,7 +5722,8 @@ always_on = true
     }
 
     /// Send each request on one connection and return its replies, in order,
-    /// and whether anything reached the actor's command channel. A request
+    /// and whether anything but its hang-up reached the actor's command
+    /// channel. A request
     /// the actor would answer gets no reply here, since no actor runs, so each
     /// read is bounded: a mis-route fails rather than hangs.
     async fn exchange(peer: Peer, requests: &[Request]) -> (Vec<serde_json::Value>, bool) {
@@ -4949,7 +5748,7 @@ always_on = true
         drop(c_write);
         drop(lines);
         task.await.expect("serve_connection task joins");
-        (replies, cmd_rx.try_recv().is_ok())
+        (replies, reached_actor(&mut cmd_rx))
     }
 
     /// Read a control line as the connection loop does: decode, then refuse

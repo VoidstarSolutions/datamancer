@@ -167,7 +167,8 @@ pub struct AlpacaCryptoSection {
     pub venue: CryptoVenueCfg,
 }
 
-/// Which environment key pair `oxidized_alpaca` loads.
+/// The provider's environment: the paper or the live endpoint, and the key
+/// stored for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountTypeCfg {
@@ -285,7 +286,7 @@ pub struct ServerConfig {
     pub admin_socket: PathBuf,
     /// Prefix of every per-client iceoryx2 service this daemon creates
     /// (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}` and
-    /// `.../symbols/{id}`, where `{boot_id}` is `{unix_secs}-{pid}` of the
+    /// `.../symbols/{id}`, where `{boot_id}` is `{unix_nanos}-{pid}` of the
     /// daemon process), advertised verbatim in `open-client` / `open-query`
     /// replies. Daemons with different prefixes never share a service, and a
     /// restart never reuses its predecessor's names. Must be non-empty and
@@ -307,7 +308,7 @@ pub struct ServerConfig {
     pub max_concurrent_backfills: usize,
     /// Windows only: when `true`, the control pipe accepts a daemon or client
     /// at any integrity level instead of requiring Medium. Ignored off Windows.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_any_integrity: bool,
 }
 
@@ -1371,7 +1372,6 @@ impl Config {
     /// # Errors
     ///
     /// [`DaemonError::ConfigSerialize`] if serialization fails.
-    #[allow(dead_code)]
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
     }
@@ -1405,17 +1405,14 @@ impl Config {
         self.save(path, crate::config_hub::WriteTurn::for_test())
     }
 
-    /// The configured providers as `(provider id, account type)` pairs — the
-    /// exact ids the providers register via `Provider::id()`. This is what
-    /// the credential hub seeds its per-provider watch channels from.
+    /// The ids of the configured providers that take a brokerage's key, in
+    /// the order of the provider entry list (`provider_entries::entries`).
     #[must_use]
-    pub fn configured_providers(&self) -> Vec<(ProviderId, AccountType)> {
+    pub fn keyed_providers(&self) -> Vec<ProviderId> {
         entries(&self.provider)
             .iter()
-            .filter_map(|e| {
-                e.env_fallback_account(&self.provider)
-                    .map(|account| (e.id(), account))
-            })
+            .filter(|e| e.enabled(&self.provider) && e.brokerage().is_some())
+            .map(|e| e.id())
             .collect()
     }
 
@@ -1660,6 +1657,23 @@ account_type = "paper"
         )));
     }
 
+    /// A control socket path that fits a socket address but leaves no room
+    /// for the longer private path boot binds at first is invalid: boot
+    /// could not bind it.
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_path_too_long_for_its_private_bind_path_is_invalid() {
+        let path_of = |len: usize| format!("/tmp/{}", "s".repeat(len - "/tmp/".len()));
+        let longest = (6..1024)
+            .take_while(|&len| std::os::unix::net::SocketAddr::from_pathname(path_of(len)).is_ok())
+            .last()
+            .expect("a short path fits a socket address");
+        let config = |path: String| format!("[provider]\n[server]\nadmin_socket = {path:?}\n");
+        assert!(is_invalid(&config(path_of(longest - 4))));
+        // `.<name>.bind/s` is 8 bytes longer, so 8 bytes under still binds.
+        assert!(!is_invalid(&config(path_of(longest - 8))));
+    }
+
     /// An empty control socket path is refused. macOS cannot bind it, and
     /// Linux binds it to an unnamed socket that no client can find.
     #[cfg(unix)]
@@ -1689,8 +1703,11 @@ account_type = "paper"
             .take_while(|&n| fits(n))
             .last()
             .expect("a prefix fits");
-        let widest = datamancer::transport::ServicePrefix::new(&"a".repeat(longest))
-            .and_then(|prefix| prefix.boot_scoped(u64::MAX, u32::MAX));
+        let widest =
+            datamancer::transport::ServicePrefix::new(&"a".repeat(longest)).and_then(|prefix| {
+                let latest = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(u64::MAX);
+                prefix.boot_scoped(latest, u32::MAX)
+            });
         assert!(widest.is_ok(), "{longest} chars: {widest:?}");
     }
 
@@ -2739,6 +2756,7 @@ adjustment = "split"
 admin_socket = "/tmp/dmc/admin.sock"
 service_prefix = "dmc"
 shutdown_timeout_secs = 5
+allow_any_integrity = true
 
 [diagnostics]
 publish_interval_ms = 500
@@ -2850,6 +2868,18 @@ always_on = true
             toml::from_str("admin_socket = \"/tmp/x.sock\"\nallow_any_integrity = true")
                 .expect("parse");
         assert!(set.allow_any_integrity);
+    }
+
+    #[test]
+    fn a_false_allow_any_integrity_is_not_written() {
+        let config = Config::parse("[provider]\n").expect("parse");
+        let text = config.to_toml().expect("serialize");
+        assert!(!text.contains("allow_any_integrity"), "{text}");
+
+        let set = Config::parse("[server]\nallow_any_integrity = true\n").expect("parse");
+        let back = Config::parse(&set.to_toml().expect("serialize")).expect("reparse");
+        assert!(back.server.allow_any_integrity);
+        assert_eq!(back, set);
     }
 
     #[test]

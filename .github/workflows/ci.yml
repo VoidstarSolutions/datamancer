@@ -68,7 +68,7 @@ jobs:
   core:
     name: fmt + clippy + tests (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -83,9 +83,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: tests (all features)
         run: cargo test --workspace --all-features
-      # The hermetic daemon e2e suite.
+      # The daemon's hermetic ignored tests.
+      # About 75 daemon-spawning tests, some booting a daemon twice.
       - name: scripted e2e
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           # Every daemon test in the file is #[ignore]d and runs here,
           # single-threaded; the one plain unit test runs in the step above.
@@ -95,18 +96,43 @@ jobs:
           cargo test -p datamancerd --all-features --test scripted_e2e -- --list | grep ': test$' | sort > "$t/all" || true
           found=$(wc -l < "$t/ignored")
           unignored=$(comm -23 "$t/all" "$t/ignored")
-          if [ "$found" -eq 0 ] || [ "$found" -ne "$expected" ] || [ "$unignored" != "a_hermetic_command_pins_the_store_and_scrubs_the_env: test" ]; then
+          if [ "$found" -eq 0 ] || [ "$found" -ne "$expected" ] || [ "$unignored" != "a_daemon_command_pins_the_store_and_scrubs_the_env: test" ]; then
             echo "scripted e2e: $expected #[ignore] attributes, $found ignored tests listed; not ignored: $unignored"
             exit 1
           fi
           cargo test -p datamancerd --all-features --test scripted_e2e -- --ignored --test-threads=1
-          health=health_reports_the_history_and_live_surfaces_apart
-          found=$(cargo test -p datamancerd --all-features --test health_observability_e2e "$health" -- --ignored --exact --list | grep -c ': test$' || true)
-          if [ "$found" -ne 1 ]; then
-            echo "expected the ignored test $health, found $found"
-            exit 1
-          fi
-          cargo test -p datamancerd --all-features --test health_observability_e2e "$health" -- --ignored --exact --test-threads=1
+          # The other ignored tests that need no Alpaca account, by name. A
+          # name that matches no ignored test fails the step.
+          run_ignored() {
+            suite=$1
+            shift
+            found=$(cargo test -p datamancerd --all-features --test "$suite" -- --ignored --exact --list "$@" | grep -c ': test$' || true)
+            if [ "$found" -ne "$#" ]; then
+              echo "$suite: expected $# ignored tests ($*), found $found"
+              exit 1
+            fi
+            cargo test -p datamancerd --all-features --test "$suite" -- --ignored --exact --test-threads=1 "$@"
+          }
+          run_ignored health_observability_e2e \
+            health_reports_the_history_and_live_surfaces_apart \
+            health_reflects_disabled_enabled_and_pushes
+          run_ignored ws_e2e \
+            missing_bearer_token_is_rejected \
+            missing_subprotocol_is_rejected \
+            correct_bearer_token_is_accepted
+          run_ignored app_facade_e2e \
+            ensure_spawns_daemon_and_health_reports_version \
+            concurrent_ensures_share_one_daemon
+          run_ignored config_service_e2e \
+            config_service_boots_disabled_and_shuts_down_cleanly
+          run_ignored daemon_e2e \
+            control_round_trip_list_and_snapshot \
+            open_client_creates_a_service_then_closes \
+            subscribe_refuses_persistence_the_daemon_has_no_backend_for \
+            subscribe_refuses_a_backfill_older_than_the_limit \
+            a_restarted_daemon_serves_its_first_client_after_a_crash \
+            open_query_rejects_an_inverted_range_and_an_unserved_pair \
+            open_query_on_a_disabled_provider_is_refused_at_open_without_a_cache
       # The iceoryx2 runtime tests, all #[ignore]d.
       - name: iceoryx2 transport runtime
         timeout-minutes: 10
@@ -130,6 +156,20 @@ jobs:
           tool: cargo-hack
       - name: check each feature in isolation
         run: cargo hack check --each-feature --no-dev-deps --workspace
+      # An intra-doc link to a feature-gated item breaks only in the builds
+      # without that feature.
+      - name: docs, all features
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: docs, datamancer with no features
+        run: cargo doc -p datamancer --no-deps --no-default-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: docs, datamancer with the keyless provider only
+        run: cargo doc -p datamancer --no-deps --no-default-features --features provider-yahoo
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   gates:
     name: licenses + advisories + semver

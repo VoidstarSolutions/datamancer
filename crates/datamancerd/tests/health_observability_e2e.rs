@@ -93,7 +93,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     // `DaemonGuard` so a panic in any assertion below still kills/reaps the
     // process instead of leaking it.
     let mut child = DaemonGuard(
-        common::hermetic_command(&config)
+        common::daemon_command(&config)
             .spawn()
             .expect("spawn datamancerd"),
     );
@@ -336,7 +336,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     let (config, socket) = write_config_scripted(dir.path());
 
     let mut child = DaemonGuard(
-        common::hermetic_command(&config)
+        common::daemon_command(&config)
             .spawn()
             .expect("spawn datamancerd"),
     );

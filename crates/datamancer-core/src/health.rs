@@ -30,6 +30,8 @@
 //! `live` surfaces apart, each as the [`crate::SurfaceOutcome`] of its last
 //! concluded attempt.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -54,9 +56,10 @@ pub struct HealthView {
     pub schema_version: u32,
     pub daemon: DaemonHealth,
     pub providers: Vec<ProviderHealth>,
-    /// One entry per `(instrument, kind)`. A pair whose ended session
-    /// clients still hold has its fresh session's entry when it has one, and
-    /// otherwise the ended one's, reading [`SubscriptionState::Ended`].
+    /// One entry per `(instrument, kind)`. Of a pair's sessions it reads one
+    /// that has not ended when there is one (else it reads
+    /// [`SubscriptionState::Ended`]), and among those the one that moved into
+    /// its state last, or the first listed at the same instant.
     pub streams: Vec<StreamHealth>,
 }
 
@@ -349,12 +352,9 @@ impl HealthView {
                 notices: p.notices.clone(),
             })
             .collect();
-        let sessions = &snapshot.authoritative_sessions;
-        let streams = sessions
-            .iter()
-            .enumerate()
-            .filter(|&(i, s)| !superseded(sessions, i, s))
-            .map(|(_, s)| StreamHealth {
+        let streams = kept(&snapshot.authoritative_sessions)
+            .into_iter()
+            .map(|s| StreamHealth {
                 instrument: s.instrument.clone(),
                 kind: s.kind,
                 state: s.state,
@@ -378,23 +378,28 @@ impl HealthView {
     }
 }
 
-/// Whether `s`, at `i` in `sessions`, is an ended session another entry of its
-/// pair stands for: one not ended, or a newer ended one (the earlier listed on
-/// a tie), so each pair keeps one entry.
-fn superseded(
-    sessions: &[AuthoritativeSessionSnapshot],
-    i: usize,
-    s: &AuthoritativeSessionSnapshot,
-) -> bool {
-    s.state == SubscriptionState::Ended
-        && sessions.iter().enumerate().any(|(j, o)| {
-            j != i
-                && o.instrument == s.instrument
-                && o.kind == s.kind
-                && (o.state != SubscriptionState::Ended
-                    || o.state_since > s.state_since
-                    || (o.state_since == s.state_since && j < i))
-        })
+/// The one session standing for each `(instrument, kind)`, in the order
+/// listed: one not ended over an ended one, then the one that moved into its
+/// state last, then the first listed.
+fn kept(sessions: &[AuthoritativeSessionSnapshot]) -> Vec<&AuthoritativeSessionSnapshot> {
+    let rank =
+        |s: &AuthoritativeSessionSnapshot| (s.state != SubscriptionState::Ended, s.state_since);
+    let mut best: HashMap<(&Instrument, EventKind), usize> = HashMap::new();
+    for (i, s) in sessions.iter().enumerate() {
+        best.entry((&s.instrument, s.kind))
+            .and_modify(|b| {
+                if rank(s) > rank(&sessions[*b]) {
+                    *b = i;
+                }
+            })
+            .or_insert(i);
+    }
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| best[&(&s.instrument, s.kind)] == i)
+        .map(|(_, s)| s)
+        .collect()
 }
 
 /// Disabled wins; then a known fault (`Unauthenticated`: the next request
@@ -528,6 +533,7 @@ mod tests {
             assert!(written["daemon"].get("switch").is_none(), "{written}");
         }
     }
+    use crate::snapshot::in_state;
     use crate::{
         AuthoritativeSessionSnapshot, CacheSnapshot, ConnectionState, DisconnectCause, DownCause,
         EventKind, GapSpan, Instrument, MarketDataState, ProviderId, ProviderNotice,
@@ -572,6 +578,20 @@ mod tests {
             last_rx_ns.map(|n| Timestamp(n - 7)),
             last_rx_ns.map(Timestamp),
         )
+    }
+
+    /// Each session moved to a pair of its own, so that each is read as its
+    /// own stream.
+    fn own_pairs(sessions: Vec<AuthoritativeSessionSnapshot>) -> Vec<AuthoritativeSessionSnapshot> {
+        sessions
+            .into_iter()
+            .enumerate()
+            .map(|(n, mut s)| {
+                s.instrument = Instrument::new(s.instrument.provider().clone(), format!("S{n}"))
+                    .expect("a letter and digits are a symbol");
+                s
+            })
+            .collect()
     }
 
     fn snapshot(
@@ -621,11 +641,11 @@ mod tests {
         let now = 100_000_000_000_i64; // 100s in ns
         let snap = snapshot(
             vec![provider_snapshot(ConnectionState::Connected, None)],
-            vec![
+            own_pairs(vec![
                 stream_snapshot(None),                       // no data yet -> Idle
                 stream_snapshot(Some(now - 1_000_000_000)),  // 1s ago -> Live
                 stream_snapshot(Some(now - 30_000_000_000)), // 30s ago, no fault -> Quiet
-            ],
+            ]),
             now,
         );
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
@@ -717,7 +737,7 @@ mod tests {
         let backfilling = stream_snapshot(Some(now - 30_000_000_000)).with_backfilling(true);
         let snap = snapshot(
             vec![provider_snapshot(ConnectionState::Connected, None)],
-            vec![quiet, backfilling],
+            own_pairs(vec![quiet, backfilling]),
             now,
         );
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
@@ -820,12 +840,17 @@ mod tests {
         let down = SubscriptionState::Down {
             cause: DownCause::Provider(DisconnectCause::Unauthenticated),
         };
+        let mut quote = in_state(stream_snapshot(Some(50)), down, Timestamp(NOW - 60 * SEC));
+        quote.kind = EventKind::Quote;
         let snap = snapshot(
             vec![provider_snapshot(ConnectionState::Connected, None)],
             vec![
-                stream_snapshot(Some(50))
-                    .with_state(SubscriptionState::Pending, Timestamp(NOW - 60 * SEC)),
-                stream_snapshot(Some(50)).with_state(down, Timestamp(NOW - 60 * SEC)),
+                in_state(
+                    stream_snapshot(Some(50)),
+                    SubscriptionState::Pending,
+                    Timestamp(NOW - 60 * SEC),
+                ),
+                quote,
             ],
             1_000,
         );
@@ -853,10 +878,16 @@ mod tests {
     /// has one stream entry: the fresh session's.
     #[test]
     fn a_pair_with_an_ended_and_a_fresh_session_has_one_stream_the_fresh_one() {
-        let ended =
-            stream_snapshot(Some(NOW - SEC)).with_state(SubscriptionState::Ended, Timestamp(NOW));
-        let fresh = stream_snapshot(Some(NOW - 2 * SEC))
-            .with_state(SubscriptionState::Pending, Timestamp(NOW - 3 * SEC));
+        let ended = in_state(
+            stream_snapshot(Some(NOW - SEC)),
+            SubscriptionState::Ended,
+            Timestamp(NOW),
+        );
+        let fresh = in_state(
+            stream_snapshot(Some(NOW - 2 * SEC)),
+            SubscriptionState::Pending,
+            Timestamp(NOW - 3 * SEC),
+        );
         for sessions in [
             vec![ended.clone(), fresh.clone()],
             vec![fresh.clone(), ended.clone()],
@@ -872,11 +903,79 @@ mod tests {
     /// entry, reading `Ended`.
     #[test]
     fn a_pair_with_only_an_ended_session_has_one_stream_reading_ended() {
-        let streams = streams_of(vec![
-            stream_snapshot(Some(NOW - SEC)).with_state(SubscriptionState::Ended, Timestamp(NOW)),
-        ]);
+        let streams = streams_of(vec![in_state(
+            stream_snapshot(Some(NOW - SEC)),
+            SubscriptionState::Ended,
+            Timestamp(NOW),
+        )]);
         assert_eq!(streams.len(), 1, "{streams:?}");
         assert_eq!(streams[0].state, SubscriptionState::Ended);
+    }
+
+    /// Two sessions of a pair that are both open read as the one that moved
+    /// into its state last, whichever is listed first.
+    #[test]
+    fn a_pair_with_two_open_sessions_has_one_stream_the_newer() {
+        let older = in_state(
+            stream_snapshot(Some(NOW - SEC)),
+            SubscriptionState::Up {
+                data: MarketDataState::Unknown,
+            },
+            Timestamp(NOW - 60 * SEC),
+        );
+        let newer = in_state(
+            stream_snapshot(None),
+            SubscriptionState::Pending,
+            Timestamp(NOW - 3 * SEC),
+        );
+        for sessions in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let streams = streams_of(sessions);
+            assert_eq!(streams.len(), 1, "{streams:?}");
+            assert_eq!(streams[0].state, SubscriptionState::Pending);
+        }
+    }
+
+    #[test]
+    fn of_two_ended_sessions_of_a_pair_at_one_instant_the_first_listed_stands() {
+        let ended = |last_rx| {
+            in_state(
+                stream_snapshot(Some(last_rx)),
+                SubscriptionState::Ended,
+                Timestamp(NOW),
+            )
+        };
+        let (one, other) = (ended(NOW - SEC), ended(NOW - 2 * SEC));
+        for (first, second) in [(&one, &other), (&other, &one)] {
+            let streams = streams_of(vec![first.clone(), second.clone()]);
+            assert_eq!(streams.len(), 1, "{streams:?}");
+            assert_eq!(streams[0].last_event_source_ts, first.last_source_ts);
+        }
+    }
+
+    /// Of two ended sessions of a pair, the one that ended later stands,
+    /// whichever is listed first.
+    #[test]
+    fn of_two_ended_sessions_of_a_pair_the_later_ended_stands() {
+        let ended = |last_rx, at| {
+            in_state(
+                stream_snapshot(Some(last_rx)),
+                SubscriptionState::Ended,
+                Timestamp(at),
+            )
+        };
+        let earlier = ended(NOW - SEC, NOW - 5 * SEC);
+        let later = ended(NOW - 2 * SEC, NOW);
+        for sessions in [
+            vec![earlier.clone(), later.clone()],
+            vec![later.clone(), earlier.clone()],
+        ] {
+            let streams = streams_of(sessions);
+            assert_eq!(streams.len(), 1, "{streams:?}");
+            assert_eq!(streams[0].last_event_source_ts, later.last_source_ts);
+        }
     }
 
     const NOW: i64 = 100_000_000_000; // 100s in ns
@@ -896,13 +995,10 @@ mod tests {
         state: SubscriptionState,
         since: i64,
     ) -> AuthoritativeSessionSnapshot {
-        stream_with(
-            last_rx_ns,
-            StreamConnection::Up {
-                since: Timestamp(NOW - 60 * SEC),
-            },
-        )
-        .with_state(state, Timestamp(since))
+        let up = StreamConnection::Up {
+            since: Timestamp(NOW - 60 * SEC),
+        };
+        in_state(stream_with(last_rx_ns, up), state, Timestamp(since))
     }
 
     fn down(cause: DownCause) -> SubscriptionState {
@@ -912,7 +1008,7 @@ mod tests {
     fn liveness_of(sessions: Vec<AuthoritativeSessionSnapshot>) -> Vec<Liveness> {
         let snap = snapshot(
             vec![provider_snapshot(ConnectionState::Connected, None)],
-            sessions,
+            own_pairs(sessions),
             NOW,
         );
         HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS)
@@ -1107,11 +1203,11 @@ mod tests {
         };
         let snap = snapshot(
             vec![provider_snapshot(ConnectionState::Connected, Some("boom"))],
-            vec![
+            own_pairs(vec![
                 stream_with(Some(NOW - 3 * SEC), up),
                 stream_with(None, up),
                 stream_with(None, StreamConnection::Pending),
-            ],
+            ]),
             NOW,
         );
         let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);

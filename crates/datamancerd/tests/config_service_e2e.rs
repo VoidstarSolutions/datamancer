@@ -180,9 +180,9 @@ fn round_trip(socket: &std::path::Path, request: &str) -> serde_json::Value {
 }
 
 /// Spawn the daemon directly (not through the facade's spawner), hermetic:
-/// see `common::hermetic_command`.
+/// see `common::daemon_command`.
 fn spawn_daemon(config: &std::path::Path, socket: &std::path::Path) -> Child {
-    let child = common::hermetic_command(config)
+    let child = common::daemon_command(config)
         .spawn()
         .expect("spawn datamancerd");
 

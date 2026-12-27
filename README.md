@@ -120,7 +120,8 @@ let mut session = dm
     .session(instrument, kind, scope, PersistenceOptions::cached())
     .await?;
 
-while let Some(event) = session.events().next().await {
+let mut events = session.take_events().await?;
+while let Some(event) = events.next().await {
     // … one multiplexed, per-pair-deterministic stream of MarketEvent
 }
 ```
@@ -201,9 +202,20 @@ Credentials hot-apply to running providers. `ProviderCredentials` is tagged per 
 *shape*, not a universal key/secret pair — `api_key_pair` today, with a secret-free
 `gateway` shape (host / port / client id) reserved for companion-process providers.
 
-> **Deprecated:** the `ALPACA_PAPER_*` / `ALPACA_LIVE_*` environment fallback is still read
-> at bootstrap when the store is empty, but it warns. Use the broker
-> ([#54](https://github.com/VoidstarSolutions/datamancer/issues/54)).
+The store is the daemon's only source of keys: it reads none from its environment. To
+store a key pair in a running daemon without putting it on a command line, use the
+[`provision_credentials`](crates/datamancer-client/examples/provision_credentials.rs)
+example, which reads the key id and then the secret from standard input (in `bash` or
+`zsh`; `read -s` keeps the secret off the screen):
+
+```bash
+read -r KEY_ID && read -rs SECRET && printf '%s\n%s\n' "$KEY_ID" "$SECRET" |
+  cargo run -p datamancer-client --features app --example provision_credentials -- alpaca-crypto paper
+```
+
+The last argument names the environment the key belongs to. The pair is first checked for
+it, with one read-only request to the provider, and is stored only if accepted. The store
+holds one pair per provider, and the provider's `account_type` selects the endpoints.
 
 ### Clients
 

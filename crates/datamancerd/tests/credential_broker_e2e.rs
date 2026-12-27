@@ -79,11 +79,11 @@ async fn broker_provisions_credentials_and_provider_connects() {
 
     // 1. Spawn datamancerd directly (NOT through the facade's spawner) with
     //    all four ALPACA_* env vars scrubbed — the point of this test is that
-    //    credentials arrive ONLY through the broker, never the env fallback.
+    //    credentials arrive ONLY through the broker.
     //    DATAMANCER_CREDENTIALS_FILE pins the broker's store to this
     //    tempdir: the test must never read, write, or clear the developer's
     //    real keychain entries.
-    let mut child = common::hermetic_command(&config)
+    let mut child = common::daemon_command(&config)
         .spawn()
         .expect("spawn datamancerd");
 

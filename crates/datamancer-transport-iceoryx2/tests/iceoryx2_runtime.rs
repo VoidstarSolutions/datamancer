@@ -35,7 +35,7 @@ const PREFIX: &str = "transport-runtime-test";
 fn name(client: u64) -> DataServiceName {
     let prefix = ServicePrefix::new(PREFIX)
         .expect("valid prefix")
-        .boot_scoped(0, std::process::id())
+        .boot_scoped(std::time::SystemTime::UNIX_EPOCH, std::process::id())
         .expect("fits");
     DataServiceName::new(&prefix, client)
 }
@@ -70,7 +70,7 @@ fn trade(symbol: &str, seq: u64, price: i64) -> MarketEvent {
 fn arrived(sub: &mut DataSubscriber) -> Vec<MarketEvent> {
     match sub.poll().expect("poll") {
         Polled::Events(events) => events,
-        Polled::Closed => panic!("the service closed"),
+        Polled::Closed { .. } => panic!("the service closed"),
     }
 }
 
@@ -413,7 +413,7 @@ async fn a_subscriber_receives_everything_before_its_service_closes() {
     drop(sink);
 
     assert_eq!(drain_until(&mut sub, 1).len(), 1);
-    assert_eq!(sub.poll().expect("poll"), Polled::Closed);
+    assert_eq!(sub.poll().expect("poll"), Polled::Closed { stranded: 0 });
 }
 
 #[tokio::test]

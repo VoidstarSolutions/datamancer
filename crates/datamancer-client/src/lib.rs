@@ -41,7 +41,7 @@ pub mod pipe_control;
 pub mod ws;
 
 pub use client::Client;
-pub use datamancer_core::{LiveScope, REPLAY_STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
+pub use datamancer_core::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use datamancer_core::{ModeFrom, Switch};
 pub use datamancer_provider::{Mode, ProviderCredentials, Secret, UnknownMode};
 pub use error::ClientError;

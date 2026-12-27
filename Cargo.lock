@@ -962,6 +962,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.29.0",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

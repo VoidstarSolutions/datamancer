@@ -18,6 +18,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use iceoryx2::prelude::ServiceName;
 
@@ -88,17 +89,25 @@ impl ServicePrefix {
         Ok(Self(prefix.to_string()))
     }
 
-    /// Scope this prefix to one daemon process: `{prefix}/{unix_secs}-{pid}`.
+    /// Scope this prefix to one daemon process: `{prefix}/{unix_nanos}-{pid}`,
+    /// where `unix_nanos` is `booted_at` in nanoseconds since the Unix epoch.
     /// The result is what names are derived from, so two processes with the
     /// same configuration never create the same name, whatever happened to
     /// the earlier one.
+    ///
+    /// A `booted_at` before the epoch counts as 0, so only `pid` tells such
+    /// boots apart; one more than [`u64::MAX`] nanoseconds after it (the year
+    /// 2554) counts as `u64::MAX`.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::BadServiceName`] if the scoped prefix no
     /// longer fits the longest name it has to produce.
-    pub fn boot_scoped(&self, unix_secs: u64, pid: u32) -> Result<BootScopedPrefix> {
-        Self::new(&format!("{self}/{unix_secs}-{pid}")).map(BootScopedPrefix)
+    pub fn boot_scoped(&self, booted_at: SystemTime, pid: u32) -> Result<BootScopedPrefix> {
+        let unix_nanos = booted_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        Self::new(&format!("{self}/{unix_nanos}-{pid}")).map(BootScopedPrefix)
     }
 
     /// The configured prefix string.
@@ -123,7 +132,7 @@ impl FromStr for ServicePrefix {
 }
 
 /// A [`ServicePrefix`] scoped to one daemon process,
-/// `{configured}/{unix_secs}-{pid}`, obtained only through
+/// `{configured}/{unix_nanos}-{pid}`, obtained only through
 /// [`ServicePrefix::boot_scoped`]. It is the sole input to
 /// [`DataServiceName::new`]: a daemon cannot create a name under its bare
 /// configured prefix, so a restart never re-creates a crashed predecessor's
@@ -133,7 +142,7 @@ impl FromStr for ServicePrefix {
 pub struct BootScopedPrefix(ServicePrefix);
 
 impl BootScopedPrefix {
-    /// The scoped prefix string, `{configured}/{unix_secs}-{pid}`.
+    /// The scoped prefix string, `{configured}/{unix_nanos}-{pid}`.
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -248,14 +257,20 @@ impl FromStr for DataServiceName {
 mod tests {
     use super::{BootScopedPrefix, DataServiceName, ServicePrefix, WIRE_VERSION};
     use iceoryx2::prelude::ServiceName;
+    use std::time::{Duration, SystemTime};
 
-    const SECS: u64 = 1_729_600_000;
+    /// A multiple of 100, the step of a `SystemTime` on Windows.
+    const NANOS: u64 = 1_729_600_000_123_456_700;
     const PID: u32 = 4321;
+
+    fn at(unix_nanos: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(unix_nanos)
+    }
 
     fn scoped(configured: &str) -> BootScopedPrefix {
         ServicePrefix::new(configured)
             .expect("valid prefix")
-            .boot_scoped(SECS, PID)
+            .boot_scoped(at(NANOS), PID)
             .expect("fits")
     }
 
@@ -270,21 +285,21 @@ mod tests {
     }
 
     #[test]
-    fn boot_scoping_appends_secs_and_pid_and_keeps_the_budget() {
+    fn boot_scoping_appends_nanos_and_pid_and_keeps_the_budget() {
         assert_eq!(
             scoped("datamancerd").as_str(),
-            "datamancerd/1729600000-4321"
+            "datamancerd/1729600000123456700-4321"
         );
         assert_eq!(
             scoped("datamancerd").to_string(),
-            "datamancerd/1729600000-4321"
+            "datamancerd/1729600000123456700-4321"
         );
         // A configured prefix can be valid on its own and still leave no room
         // for the boot id: scoping is where that is caught.
         let longest_suffix = format!("/v{WIRE_VERSION}/symbols/{}", u64::MAX);
         let budget = ServiceName::max_len() - longest_suffix.len();
         let configured = ServicePrefix::new(&"p".repeat(budget)).expect("fits unscoped");
-        assert!(configured.boot_scoped(SECS, PID).is_err());
+        assert!(configured.boot_scoped(at(NANOS), PID).is_err());
     }
 
     /// The longest name a scoped prefix can produce is the bound checked when
@@ -296,7 +311,7 @@ mod tests {
         let configured_len = ServiceName::max_len() - longest_suffix.len() - longest_boot_id.len();
         let configured = ServicePrefix::new(&"p".repeat(configured_len)).expect("valid");
         let prefix = configured
-            .boot_scoped(u64::MAX, u32::MAX)
+            .boot_scoped(at(u64::MAX), u32::MAX)
             .expect("exactly at the budget");
         for id in [0, 1, u64::MAX] {
             let (data, announcement) = DataServiceName::new(&prefix, id).service_names();
@@ -307,24 +322,46 @@ mod tests {
             );
         }
         let one_too_many = ServicePrefix::new(&"p".repeat(configured_len + 1)).expect("valid");
-        assert!(one_too_many.boot_scoped(u64::MAX, u32::MAX).is_err());
+        assert!(one_too_many.boot_scoped(at(u64::MAX), u32::MAX).is_err());
+    }
+
+    #[test]
+    fn a_boot_time_outside_the_nanosecond_range_saturates() {
+        let configured = ServicePrefix::new("a").expect("valid");
+        let scoped_at = |time| configured.boot_scoped(time, PID).expect("fits");
+        let before_the_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(scoped_at(before_the_epoch).as_str(), "a/0-4321");
+        let past_the_range = at(u64::MAX) + Duration::from_secs(1);
+        assert_eq!(
+            scoped_at(past_the_range).as_str(),
+            format!("a/{}-4321", u64::MAX)
+        );
     }
 
     #[test]
     fn service_names_embed_the_scoped_prefix_and_the_wire_version() {
         let name = DataServiceName::new(&scoped("datamancerd"), 7);
-        assert_eq!(name.to_string(), "datamancerd/1729600000-4321/v6/data/7");
-        assert_eq!(name.prefix().as_str(), "datamancerd/1729600000-4321");
+        assert_eq!(
+            name.to_string(),
+            "datamancerd/1729600000123456700-4321/v6/data/7"
+        );
+        assert_eq!(
+            name.prefix().as_str(),
+            "datamancerd/1729600000123456700-4321"
+        );
         assert_eq!(name.client_id(), 7);
         let (data, announcement) = name.service_names();
-        assert_eq!(data.as_str(), "datamancerd/1729600000-4321/v6/data/7");
+        assert_eq!(
+            data.as_str(),
+            "datamancerd/1729600000123456700-4321/v6/data/7"
+        );
         assert_eq!(
             announcement.as_str(),
-            "datamancerd/1729600000-4321/v6/symbols/7"
+            "datamancerd/1729600000123456700-4321/v6/symbols/7"
         );
         assert_eq!(
             DataServiceName::new(&scoped("run-42"), 0).to_string(),
-            "run-42/1729600000-4321/v6/data/0"
+            "run-42/1729600000123456700-4321/v6/data/0"
         );
     }
 
@@ -336,8 +373,8 @@ mod tests {
         assert_ne!(a.to_string(), b.to_string());
         assert_ne!(a.service_names().1, b.service_names().1);
         let configured = ServicePrefix::new("a").expect("valid");
-        let earlier = configured.boot_scoped(SECS, PID).expect("fits");
-        let later = configured.boot_scoped(SECS + 1, PID).expect("fits");
+        let earlier = configured.boot_scoped(at(NANOS), PID).expect("fits");
+        let later = configured.boot_scoped(at(NANOS + 100), PID).expect("fits");
         assert_ne!(
             DataServiceName::new(&earlier, 0),
             DataServiceName::new(&later, 0)
@@ -350,7 +387,7 @@ mod tests {
         assert_ne!(name, "datamancer/data/7");
         assert_ne!(name, "datamancer/v2/data/7");
         assert_ne!(name, "datamancer/v3/data/7");
-        assert_ne!(name, "datamancer/1729600000-4321/v3/data/7");
+        assert_ne!(name, "datamancer/1729600000123456700-4321/v3/data/7");
     }
 
     #[test]
@@ -360,7 +397,7 @@ mod tests {
         assert_eq!(parsed, name);
         assert_eq!(
             parsed.prefix().as_str(),
-            "datamancerd-ct-e2e-123-4/1729600000-4321"
+            "datamancerd-ct-e2e-123-4/1729600000123456700-4321"
         );
         assert_eq!(parsed.client_id(), 40);
         // A prefix may itself contain slashes; the last marker wins.

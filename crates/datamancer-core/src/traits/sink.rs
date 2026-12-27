@@ -24,6 +24,16 @@ pub trait EventSink: Send + Sync {
     /// transport cannot accept it for now — e.g. the in-process consumer
     /// dropped its stream — so the caller can divert it to the resume buffer,
     /// and [`PublishOutcome::Failed`] when the transport itself has failed.
+    ///
+    /// # Stall limit
+    ///
+    /// A sink that waits for its reader to take the event waits no longer
+    /// than [`STALL_LIMIT`](crate::STALL_LIMIT) in which the reader takes
+    /// nothing. Past it, `publish` returns [`PublishOutcome::Failed`] with
+    /// [`SinkFailure::Stalled`], and the caller gives that reader up. Every
+    /// transport sink keeps this bound. A sink that does not bound its wait
+    /// is the exception and says so on its own type; a caller that holds
+    /// such a sink and needs a bound puts its own timeout around the call.
     async fn publish(&self, ev: MarketEvent) -> PublishOutcome;
 
     /// Publish one fully-formed, `seq`-stamped event from a borrow.
@@ -82,6 +92,9 @@ pub enum SinkFailure {
     /// from what it sees: the WebSocket sink does, when its writer task has
     /// ended. One that cannot tell reports [`Send`](Self::Send) instead.
     Closed,
+    /// The far end took nothing within the bound the "Stall limit" section
+    /// of [`EventSink::publish`] states.
+    Stalled,
     /// The transport cannot encode this event: an event variant newer than
     /// this transport build, or an encoding error.
     ///
@@ -105,6 +118,7 @@ impl std::fmt::Display for SinkFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => f.write_str("the transport is closed"),
+            Self::Stalled => f.write_str("the consumer took nothing within the transport's wait"),
             Self::Unsupported { detail } => write!(f, "event not encodable: {detail}"),
             Self::Send { detail } => write!(f, "send failed: {detail}"),
         }
@@ -120,6 +134,10 @@ mod tests {
     #[test]
     fn each_failure_displays_its_cause() {
         assert_eq!(SinkFailure::Closed.to_string(), "the transport is closed");
+        assert_eq!(
+            SinkFailure::Stalled.to_string(),
+            "the consumer took nothing within the transport's wait"
+        );
         assert_eq!(
             SinkFailure::Unsupported {
                 detail: "new variant".into()

@@ -91,7 +91,7 @@ fn control_endpoint(_dir: &std::path::Path) -> PathBuf {
 
 /// Spawn the daemon from a written config file (merges `ws_e2e.rs`'s `[ws]`
 /// generation with `daemon_e2e.rs`'s admin-socket wait) and block until both
-/// surfaces are reachable.
+/// surfaces are reachable, then store the paper key pair in it.
 ///
 /// `service_prefix` is unique per daemon (`<pid>-<n>`); no particular value
 /// is required here, the client takes what the `open-client` reply advertises.
@@ -175,6 +175,8 @@ port = {ws_port}
             Err(e) => panic!("ws never became ready: {e}"),
         }
     }
+
+    common::provision_paper(daemon.control_endpoint(), "alpaca-crypto").await;
 
     DaemonHandle { daemon, ws_port }
 }

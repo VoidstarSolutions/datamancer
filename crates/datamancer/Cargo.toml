@@ -14,7 +14,8 @@ transport-ws = ["dep:datamancer-transport-ws"]
 client-ws = ["dep:datamancer-client", "datamancer-client/ws"]
 client-iceoryx2 = ["dep:datamancer-client", "datamancer-client/iceoryx2"]
 # Lets a test of a watched credential source's owner record a refusal,
-# which only a provider's stream writes otherwise. Never on in a release.
+# which only a provider's stream writes otherwise, and gives the tests of
+# dependent crates the log capture in `test_support`. Never on in a release.
 test-support = []
 
 [dependencies]
