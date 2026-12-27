@@ -8,7 +8,7 @@
 //! breaking-change review — they are regression-guarded by tests.
 //!
 //! `#![forbid(unsafe_code)]` on every platform: the Windows named-pipe
-//! client's owner-SID + integrity checks (review B1) delegate all Win32 FFI
+//! client's owner-SID + integrity checks delegate all Win32 FFI
 //! to the shared, audited `datamancer-winsec` crate.
 #![forbid(unsafe_code)]
 

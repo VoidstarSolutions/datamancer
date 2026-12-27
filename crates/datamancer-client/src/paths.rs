@@ -18,7 +18,7 @@ use directories::ProjectDirs;
 ///   (there is no runtime dir on macOS, so the data dir is used).
 /// - **Windows:** a named pipe `\\.\pipe\datamancer\<user>\control` — the pipe
 ///   namespace is machine-global, so it is disambiguated per user. This is
-///   disambiguation, not access control: the Phase 3 server adds an owner-SID
+///   disambiguation, not access control: the server adds an owner-SID
 ///   ACL plus client-side server-identity verification (#29).
 ///
 /// Returns `None` when the endpoint can't be resolved — no home/runtime dir on
@@ -30,7 +30,7 @@ pub fn default_control_socket() -> Option<PathBuf> {
         // Fail closed (like the non-Windows arm) rather than invent a shared
         // name if the user can't be resolved. USERNAME is disambiguation, not
         // access control, and is not globally unique; a SID is the robust key
-        // (Phase 3, #29).
+        // (#29).
         let user = std::env::var("USERNAME").ok().filter(|u| !u.is_empty())?;
         Some(PathBuf::from(format!(
             r"\\.\pipe\datamancer\{user}\control"

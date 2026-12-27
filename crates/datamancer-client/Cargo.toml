@@ -32,9 +32,9 @@ iceoryx2 = [
     # "iceoryx2")); pull winsec only when it can actually be used.
     "dep:datamancer-winsec",
 ]
-# App-facing find-or-spawn facade (Task 4+). Pulls in `ws` because the
+# App-facing find-or-spawn facade. Pulls in `ws` because the
 # Windows hybrid `AppHandle` carries its data plane over WS-loopback
-# (iceoryx2 shm is not viable on Windows — Phase 4). On unix `ws` is compiled
+# (iceoryx2 shm is not viable on Windows). On unix `ws` is compiled
 # but unused by the facade (every WS reference is `#[cfg(windows)]`); the
 # iceoryx2 data path and all unix behavior are unchanged.
 app = ["iceoryx2", "ws"]

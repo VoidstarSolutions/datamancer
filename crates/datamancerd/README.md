@@ -169,6 +169,7 @@ max_backfill_days = 7             # oldest start a client's live_backfill may as
 service_prefix = "datamancerd"
 # Seconds the whole exit may take after SIGTERM/SIGINT, every drain step
 # included. At least 1; the web and WS drains take at most half of it.
+# Over 38, a `datamancer-client` consumer may stop waiting first (see Shutdown).
 shutdown_timeout_secs = 30
 max_concurrent_backfills = 2      # client backfills fetching history at once
 
@@ -321,7 +322,8 @@ A session ends in one of these ways:
 - a request line the daemon cannot take: one over the length limit, or one that
   is not UTF-8;
 - a request whose answer is lost inside the daemon;
-- a peer that does not take a control line within 30 s (`STALL_LIMIT`);
+- a peer that does not take a control line, a beat included, within 30 s
+  (`STALL_LIMIT`; see [Sessions](#sessions));
 - its connection's **EOF**: the client closed it, or its sending half.
 
 Its end cancels its running queries, flushes its sink and releases its
@@ -332,9 +334,9 @@ authoritative refcounts. On the data plane the end reads as
 is whole**, whichever way the session ended. The daemon publishes it after
 everything else it publishes for the session, and nothing after it: a consumer
 that stayed attached and reads it has been given all the daemon sent. A stream
-that ends without one may be missing its last events. A client that stops its
-own reader before it arrives will not see it, as the `datamancer-client`
-library's iceoryx2 client does when it is closed or dropped.
+that ends without one may be missing its last events. The `datamancer-client`
+library's event stream reads on to it after its client is closed or dropped; the
+rustdoc of its `Iceoryx2Client` lists the ways it can still be lost.
 
 The end of the control connection says only that the daemon sends nothing more
 on it. When the daemon ends a session, it closes the connection after the
@@ -343,6 +345,12 @@ closed. Two ends keep no such order: a peer that does not take a control line
 has its connection closed at once, and a drain cut off at its deadline closes
 connections as the process exits (see [Shutdown](#shutdown)). In no case does
 the connection's end say that the stream is whole.
+
+The close also waits for the replies still owed on the connection, each due
+within `answer_within_ms`, and for no more than those. A credential, config or
+mode call that hangs, on a keychain prompt nobody answers say, holds the
+connection open only until it is answered `timed_out`: it then runs on without
+the connection.
 
 Names are unique among live sessions: a `hello` under a live session's name is
 `duplicate_client` (verdict `later`), and the connection that sent it may say
@@ -607,7 +615,8 @@ not.
 ## Control protocol (newline-JSON)
 
 One JSON object per line. Every request the daemon takes gets exactly one reply
-line, except:
+line, within 35 s of its line being taken (see **Timed out** under
+[Sessions](#sessions)), except:
 
 - an `instruments` or `capabilities` lookup still in flight when its session's
   connection ends, which is dropped unanswered;
@@ -636,15 +645,18 @@ its request:
       "version":"<crate version>","heartbeat_ms":1000,"answer_within_ms":35000}
 {"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
   -> {"ok":true,"id":1,"scope":"live"}
-// the daemon is told to stop, and says so unasked:
+// once a second the daemon says, unasked, that it is alive:
+  -> {"push":"beat"}
+// the daemon is told to stop, and says so:
   -> {"push":"closing"}
 // it sends the rest of the stream on the data service, then closes the connection
 ```
 
 - **The `hello` reply** carries the daemon's crate `version`, the session's data
-  `service`, and two figures the daemon states, in milliseconds: `heartbeat_ms`
-  and `answer_within_ms`. The daemon sends no beat, and does not cut a request
-  off at `answer_within_ms`.
+  `service`, and two figures the daemon keeps to, in milliseconds.
+  `heartbeat_ms` (1000) is how often it sends the session a beat.
+  `answer_within_ms` (35000) is the longest a request waits for its answer,
+  counted from the daemon taking its line (see **Timed out** below).
 - **`id`.** On a session every request carries an `id`, an unsigned integer the
   client chooses, and its reply echoes it. A request without one is
   `bad_request`, as is an `id` of `null` or of any other type. Off a session
@@ -652,9 +664,15 @@ its request:
   not decode is refused with the `id` it carried where that can be read, and
   with none otherwise. A line that is not UTF-8 ends the connection unanswered.
 - **`push`.** A line with a `push` key is one the daemon sends unasked; it has
-  no `id` and no `ok`. There is one: `{"push":"closing"}`, sent to every live
-  session when the daemon starts to shut down, before it drains. A session
-  whose connection has no room for the line is not sent it. A client skips a
+  no `id` and no `ok`. There are two:
+  - `{"push":"beat"}`, sent to a session every `heartbeat_ms` from its `hello`
+    reply until its connection closes, through a `close` and a shutdown's drain
+    too. It says the daemon is alive, and any other line from the daemon says
+    the same.
+  - `{"push":"closing"}`, sent to every live session when the daemon starts to
+    shut down, before it drains.
+
+  A push that finds no room on its connection is not sent. A client skips a
   `push` it does not know.
 - **Session calls.** `subscribe`, `unsubscribe`, `open-query`, `cancel-query` and
   `close` act on the session of the connection that sends them and name no
@@ -681,12 +699,36 @@ order the answers do, so match them by `id`:
   and mode calls counting as one between them. At that bound the daemon reads
   nothing more from the connection, its EOF included, until one is answered.
   It also stops reading while 64 credential, config and mode calls wait behind
-  the one running and another arrives.
+  the one running and another arrives, until that one finds room or its time is
+  up.
+
+**Timed out.** A request with no answer within `answer_within_ms` of its line
+being taken is refused `timed_out` (verdict `later`), with a session or without.
+The connection goes on, and its session with it, but for one case: a credential,
+config or mode call answered so that then ends without a result ends them both
+(below). A line the daemon has not taken yet, at the bound of 256 say, has no
+clock running. What becomes of the request:
+
+| Request | After `timed_out` |
+|---|---|
+| any the daemon had not started, one behind another credential, config or mode call included | not carried out |
+| `subscribe` | undone: the session does not hold the pair by it |
+| `hello`, `open-query` | leaves no session and no query open |
+| `instruments`, `capabilities` | dropped |
+| `ping`, `health`, `snapshot`, the lists | nothing: they change nothing |
+| `shutdown` | not carried out: the daemon goes on |
+| `unsubscribe`, `cancel-query`, `close` | may still take effect |
+| a credential, config or mode call under way | runs to its end, so a write may still take effect, and the calls behind it wait for it |
+
+To settle a write answered so, send it again, once connected again if the
+connection has ended: each sets one whole value, as below.
 
 A connection whose peer does not take a line within 30 s (`STALL_LIMIT`) is
-closed at once, and its session ends with it. A credential, config or mode call
-running then finishes, its reply sent to nobody, and the ones queued behind it
-are not run.
+closed at once, and its session ends with it. A beat is such a line. A session
+whose peer never reads its control connection therefore ends once its unread
+beats fill the connection's buffers, however well the peer reads the data
+service. A credential, config or mode call running then finishes, its reply sent
+to nobody, and the ones queued behind it are not run.
 
 A request whose answer is lost inside the daemon is refused `internal` with the
 verdict `relink`, whether or not it carried an `id`, and its connection ends,
@@ -695,9 +737,12 @@ its session with it. So is a `set-credentials`, `clear-credentials`,
 telling the daemon how it went (its task was cut off or failed); a write that
 reports its own failure is refused with that failure's code instead. The
 credential, config and mode calls queued behind such a call are not run, and
-are refused the same way. So a request refused `internal` with `relink` may or
-may not have been carried out. When a connection ends, a lookup still in flight
-is dropped unanswered.
+are refused the same way. Such a write that was already answered `timed_out` gets
+no second reply: its connection ends, its session with it, and the calls queued
+behind it are not run and are refused `internal` with `relink`. If its
+connection has closed already, how it ended is only logged. So a request
+refused `internal` with `relink` may or may not have been carried out. When a
+connection ends, a lookup still in flight is dropped unanswered.
 
 **To settle a change refused so, connect again and send the same request again.**
 Each of the five changes above can be repeated safely: it sets one whole value,
@@ -804,7 +849,8 @@ the catalog gets that read's answer rather than reading again.
   connected includes its connect. If the pair's previous session is still
   tearing down (unsubscribing at the provider, then flushing its tap log),
   the subscribe waits for it, and after 30 s answers `teardown_pending`; it
-  can be retried.
+  can be retried. One with no answer after 35 s is `timed_out`, and the pair is
+  not held by it.
 - A subscribe is checked before it is opened, and one refused by that check (a
   pair already held, an unknown or disabled provider, a `backfill_from` out of
   range) tells the client's stream nothing. One that passes tells the stream
@@ -1120,8 +1166,9 @@ answer, or whose write's result, was lost, since its connection ends; the two
 reads excepted are under [Sessions](#sessions)), `later` (the same request may
 succeed later: `pair_closed`, `teardown_pending`, `session_busy`,
 `service_cap_exceeded`, `provider`, `storage`, any other `internal`,
-`credential_backend_unavailable`, `duplicate_client`) or `refused` (the same
-request will be refused again by the daemon as it is now: every other code).
+`credential_backend_unavailable`, `duplicate_client`, `timed_out`) or `refused`
+(the same request will be refused again by the daemon as it is now: every other
+code).
 The **stable codes** say why
 (`unsupported_event_kind`, `persistence_required`, `backfill_not_in_past`,
 `backfill_too_old`, `duplicate_subscription`, `subscription_differs` (the
@@ -1134,7 +1181,8 @@ pair's previous session was still tearing down), `not_subscribed`,
 `open-query` under a policy that does not read the
 cache, `instruments` filtered to that provider, and `capabilities`),
 `provider` (a provider or I/O fault), `storage`, `config`, `internal`,
-`duplicate_client` (a live session has the name), `service_cap_exceeded`
+`duplicate_client` (a live session has the name), `timed_out` (no answer within
+`answer_within_ms`; see [Sessions](#sessions)), `service_cap_exceeded`
 (`max_clients` on `hello`, `max_queries` on `open-query`), `session_busy`,
 `session_closed`, `events_already_taken`, `bad_request`,
 `shutting_down`, `credential_backend_unavailable`,
@@ -1226,7 +1274,7 @@ since Alpaca takes one market-data socket per key.
 - Credentials of a shape the brokerage does not take (a `gateway` for
   Alpaca) are `bad_request`. A decode failure names the field, never its
   value.
-- **The reply comes within 10 seconds.** A provider that has not answered
+- **The check ends within 10 seconds.** A provider that has not answered
   by then gives the outcome `unreachable` with code `deadline`. A refusal
   body longer than 64 KiB is neither cleaned nor shown (its `reason` says it
   was too long), so the work done after the answer stays small. The check
@@ -1330,6 +1378,12 @@ It connects to the default control socket, or the one given by
 `--socket <path>`, and starts no daemon. The store holds one pair per
 provider, and the provider's `account_type` selects the endpoints.
 
+- **Cleared from memory.** A line on the control connection can carry a
+  secret. The daemon clears each request line it reads and each reply line it
+  writes from its own buffers, and clears what it reads from its credential
+  store. It does not clear the JSON decoder's scratch buffer, which holds a
+  copy of a string written with escapes, the payload it encodes to save to the
+  store, or the buffers of the operating system and of the libraries below.
 - **Store + backend selection.** The store opens at bootstrap: the OS
   keychain where it initializes, else a permissions-locked (`0600`) file at
   `<data dir>/credentials.json`. The choice is never silent — `ping` reports
@@ -1468,8 +1522,9 @@ UI's `PUT` checks). Only a restart picks up a hand edit safely.
   from the boot config, or an `always_on` startup session skipped at boot has
   its provider enabled and stays unopened. Otherwise it answers
   `"applied":"live"`. A write that has started runs to the end even if the
-  asking connection goes away, so the file and the running config never
-  disagree; this holds for the web UI's `PUT` too. `settings` is an object (or absent or `null`, for
+  asking connection goes away or the write has been answered `timed_out`, so the
+  file and the running config never disagree; this holds for the web UI's `PUT`
+  too. `settings` is an object (or absent or `null`, for
   the defaults); an array is `bad_request`, never read field by field.
   A key given twice in one object, `settings` included, is `bad_request`,
   as the web `PUT` refuses one (`400`).
@@ -1655,13 +1710,14 @@ silently deserializing as "supports nothing." `datamancer-client` and
 `datamancerd` bump in lockstep and the `ping` version gate rejects the skew.
 
 Errors reuse the **same stable codes and verdicts** as the UDS control surface
-(`{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}`). Event
-frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/`stream`/
-`session_closing`) and control replies share the one
-outbound socket, ordered by a single per-connection writer task — a client
-distinguishes them by the presence of `type` vs. `id`/`ok`. A provider's
-errors are no control and have no frame; read them, and connectivity, in the
-`snapshot` reply (the provider's `last_error` and `notices`).
+(`{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}`),
+`timed_out` aside: this surface sends no beat and states no bound on an answer.
+Event frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/`stream`/
+`session_closing`) and control replies share the one outbound socket, ordered by
+a single per-connection writer task — a client distinguishes them by the
+presence of `type` vs. `id`/`ok`. A provider's errors are no control and have no
+frame; read them, and connectivity, in the `snapshot` reply (the provider's
+`last_error` and `notices`).
 
 A control frame carries its `at` and no `seq`. A `gap` or `stream` frame names
 its subscription by `instrument` and `kind`, and its provider only inside its
@@ -1699,7 +1755,8 @@ ordering as every other consumer.
 
 SIGTERM, SIGINT or the `shutdown` op triggers a bounded drain. First the daemon
 queues `{"push":"closing"}` for every live session whose connection has room for
-it (a session already ending is not told). Then: drain the web server (if enabled) →
+it (a session already ending is not told). Beats go on through the drain, until
+each connection closes. Then: drain the web server (if enabled) →
 **stop accepting new WS connections and tear down in-flight ones** (feature
 `ws`; a surface past its limit is aborted, and its sessions get up to a second
 to end) → **abort every in-flight historical query** (its service is released;
@@ -1728,6 +1785,13 @@ the connections close as the process exits, with no promise that
 and the cut-off usually lands later (in a stalled tap-log flush, say), so a
 client may hold its `SessionClosing` before its connection closes: one that
 received it reads a graceful close, one that did not reads a lost connection.
+A `datamancer-client` consumer on iceoryx2 waits 38 s from the `closing` it reads
+(`answer_within_ms` and three beats) and then ends the connection itself, beats
+or not. Its stream has normally ended well before: the steps ahead of the client
+closes take about 12 s at most, and a close about 4 s. With
+`server.shutdown_timeout_secs` over 38, a slow tap-log or sink flush can hold the
+daemon's close of the connection past those 38 s, and the client then ends the
+connection first.
 The tap log flushes **before** the best-effort per-client sink flushes (the
 load-bearing tap-log-before-sink-flush contract). `server.shutdown_timeout_secs`
 (at least 1) bounds the whole exit, counted from the signal or the `shutdown`
