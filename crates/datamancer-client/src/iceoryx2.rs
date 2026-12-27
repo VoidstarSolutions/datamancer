@@ -40,7 +40,9 @@ use zeroize::Zeroizing;
 use crate::client::Client;
 use crate::codes::{Code, Refusal};
 use crate::error::ClientError;
-use crate::protocol::uds::{Push, Reply, Request, RequestFrame, RequestId, ServerLine};
+use crate::protocol::uds::{
+    Push, Reply, Request, RequestFrame, RequestId, ServerLine, control_line,
+};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`Iceoryx2Client`].
@@ -471,7 +473,7 @@ impl ControlConn {
 
     /// Send `req` with no id and take the next reply as its own.
     async fn request(&mut self, req: &Request) -> Result<Reply, Iceoryx2ClientError> {
-        let buf = request_line(req)?;
+        let buf = control_line(req)?;
         self.write.write_all(&buf).await?;
         self.read_reply().await
     }
@@ -485,24 +487,11 @@ impl ControlConn {
                 ServerLine::Push(Push::Closing { .. }) => {
                     self.closing.store(true, Ordering::Release);
                 }
-                ServerLine::Push(Push::Unknown) => {}
+                ServerLine::Push(Push::Beat { .. } | Push::Unknown) => {}
             }
         }
         Err(connection_closed(" mid-request", &self.closing))
     }
-}
-
-/// Room for any request line that carries a key of usual length. A line that
-/// outgrows it leaves uncleared copies of its bytes in freed memory.
-const REQUEST_LINE_ROOM: usize = 4096;
-
-/// `request` as the line sent for it. It may carry credentials, so its memory
-/// is cleared when it is dropped.
-fn request_line(request: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
-    let mut line = Zeroizing::new(Vec::with_capacity(REQUEST_LINE_ROOM));
-    serde_json::to_writer(&mut *line, request)?;
-    line.push(b'\n');
-    Ok(line)
 }
 
 /// Why a request on a connection seen closed has no answer. `when` says what
@@ -540,7 +529,7 @@ struct ControlState {
     /// Who waits for the reply of each id.
     pending: HashMap<RequestId, ReplySender>,
     /// The line of the request taken last, read up to what is written of it.
-    unsent: Cursor<Zeroizing<Vec<u8>>>,
+    unsent: Cursor<Zeroizing<Box<[u8]>>>,
     /// See [`ControlHandle::closing`].
     closing: Arc<AtomicBool>,
 }
@@ -574,7 +563,7 @@ impl ControlState {
         };
         let id = self.next_id;
         self.next_id = RequestId::new(id.get() + 1);
-        match request_line(&RequestFrame::new(id, request)) {
+        match control_line(&RequestFrame::new(id, request)) {
             Ok(line) => {
                 self.unsent = Cursor::new(line);
                 if let Some(reply) = reply {
@@ -610,7 +599,7 @@ impl ControlState {
                 self.closing.store(true, Ordering::Release);
                 return;
             }
-            Ok(ServerLine::Push(Push::Unknown)) => return,
+            Ok(ServerLine::Push(Push::Beat { .. } | Push::Unknown)) => return,
             // A reply that does not decode still says whose it is.
             Err(unreadable) => {
                 if unreadable.id.is_none() {

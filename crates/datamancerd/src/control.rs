@@ -80,7 +80,8 @@ pub fn verdict(code: Code) -> Verdict {
         | Code::Storage
         | Code::Internal
         | Code::CredentialBackendUnavailable
-        | Code::DuplicateClient => Verdict::Later,
+        | Code::DuplicateClient
+        | Code::TimedOut => Verdict::Later,
         _ => Verdict::Refused,
     }
 }
@@ -377,6 +378,7 @@ mod tests {
             Code::Internal,
             Code::CredentialBackendUnavailable,
             Code::DuplicateClient,
+            Code::TimedOut,
         ];
         let refused = [
             Code::DuplicateSubscription,
@@ -420,6 +422,11 @@ mod tests {
                 .count();
             assert_eq!(named, 1, "{code} is named {named} times in this test");
         }
+    }
+
+    #[test]
+    fn a_timed_out_request_may_be_sent_again() {
+        assert_eq!(verdict(Code::TimedOut), Verdict::Later);
     }
 
     #[test]

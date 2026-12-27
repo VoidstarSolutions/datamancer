@@ -136,6 +136,10 @@ impl SubscriptionSpec {
     ///
     /// [`ClientError::ScopeNotHonored`] for a session created with another
     /// scope.
+    #[cfg_attr(
+        not(any(feature = "ws", feature = "iceoryx2")),
+        allow(dead_code, reason = "only the transport clients call it")
+    )]
     pub(crate) fn check_subscribed<E: std::error::Error>(
         &self,
         subscribed: &Subscribed,
