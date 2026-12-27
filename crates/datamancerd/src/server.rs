@@ -243,6 +243,30 @@ impl SessionEntry {
         ))
     }
 
+    /// Hand `command`, the subscribe to `spec` queued on `session`, to its asker
+    /// on `reply`. With the asker gone, a subscribe already answered is undone
+    /// here, on the actor, so before any later command of its connection.
+    fn hand_over_subscribe(
+        &self,
+        session: &ClientSession,
+        spec: &SubscriptionSpec,
+        command: InFlight<datamancer::Subscribed>,
+        reply: oneshot::Sender<Answer>,
+    ) {
+        if let Err(Answer::Subscribe(command)) = reply.send(Answer::Subscribe(command))
+            && let Some(Ok(_)) = command.answer.withdraw()
+            // Dropping its answer does not withdraw an unsubscribe.
+            && let Err(refusal) = self.queue_unsubscribe(session, spec.clone().into())
+        {
+            tracing::warn!(
+                client = %self.name,
+                pair = %spec.instrument.key(),
+                code = ?refusal.code(),
+                "a subscribe its asker gave up on is still held: its unsubscribe was refused"
+            );
+        }
+    }
+
     /// Queue an unsubscribe from `spec` on `session`, in the order this is
     /// called.
     fn queue_unsubscribe(
@@ -274,7 +298,9 @@ type Refused<T> = std::result::Result<T, Box<Reply>>;
 
 /// A command a client's session has queued and not yet answered. The command
 /// already holds its place in its pair's order; this only waits for the
-/// answer, and gives it up once the client is torn down.
+/// answer, and gives it up once the client is torn down or the command's time
+/// is up (see [`Self::reply_by`]). Dropped, it gives the answer up at once.
+#[derive(Debug)]
 struct InFlight<T> {
     answer: datamancer::Queued<T>,
     closed: watch::Receiver<bool>,
@@ -301,6 +327,7 @@ impl CommandCount {
 }
 
 /// One command counted in its client's [`CommandCount`].
+#[derive(Debug)]
 struct Counted(Arc<AtomicUsize>);
 
 impl Drop for Counted {
@@ -310,12 +337,61 @@ impl Drop for Counted {
 }
 
 impl<T> InFlight<T> {
-    /// The command's answer, or `None` if the client was torn down first.
-    async fn answer(mut self) -> Option<datamancer::Result<T>> {
-        tokio::select! {
+    /// The command's reply: `session_closed` if its session is torn down
+    /// first, and `timed_out` if neither comes by `deadline`. A subscribe that
+    /// timed out holds nothing, and an unsubscribe that did still takes
+    /// effect; one answered as the time ran out counts as answered.
+    async fn reply_by(
+        mut self,
+        deadline: Instant,
+        answered: impl FnOnce(T) -> Reply,
+        refused: impl FnOnce(&datamancer::Error) -> Reply,
+    ) -> Reply {
+        let answer = tokio::select! {
             biased;
-            _ = self.closed.wait_for(|closed| *closed) => None,
-            answer = self.answer => Some(answer),
+            _ = self.closed.wait_for(|closed| *closed) => return session_closing(),
+            answer = &mut self.answer => answer,
+            () = tokio::time::sleep_until(deadline) => match self.answer.withdraw() {
+                Some(answer) => answer,
+                None => return timed_out(),
+            },
+        };
+        match answer {
+            Ok(answer) => answered(answer),
+            Err(e) => refused(&e),
+        }
+    }
+}
+
+/// What the actor gives for a request: its reply, or a session command the
+/// asker settles itself, since it waits on a provider.
+#[derive(Debug)]
+enum Answer {
+    Now(Box<Reply>),
+    Subscribe(InFlight<datamancer::Subscribed>),
+    Unsubscribe(InFlight<()>),
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self::Now(Box::new(reply))
+    }
+}
+
+impl Answer {
+    /// The reply, `timed_out` if a command has not settled by `deadline`.
+    async fn reply_by(self, deadline: Instant) -> Reply {
+        match self {
+            Self::Now(reply) => *reply,
+            Self::Subscribe(command) => {
+                command
+                    .reply_by(deadline, Reply::from_subscribed, subscribe_refused)
+                    .await
+            }
+            Self::Unsubscribe(command) => {
+                let refused = |e: &datamancer::Error| Reply::refused(unsubscribe_refusal(e));
+                command.reply_by(deadline, |()| Reply::ok(), refused).await
+            }
         }
     }
 }
@@ -522,7 +598,7 @@ enum ServerCommand {
     /// A request the actor answers, plus the channel to reply on.
     Request {
         request: ActorRequest,
-        reply: oneshot::Sender<Reply>,
+        reply: oneshot::Sender<Answer>,
     },
     /// Create a session for the connection that said `hello`.
     Hello {
@@ -554,6 +630,21 @@ enum ServerCommand {
     /// its connection ended, which sends this behind every command it handed
     /// over.
     EndSession(SessionId),
+}
+
+impl ServerCommand {
+    /// Whether this is a request whose asker has stopped waiting: it has told
+    /// its peer `timed_out`, or is gone.
+    fn is_given_up_on(&self) -> bool {
+        match self {
+            Self::Request { reply, .. } => reply.is_closed(),
+            Self::Hello { reply, .. } => reply.is_closed(),
+            Self::Shutdown { reply, .. } => reply.is_closed(),
+            #[cfg(not(windows))]
+            Self::QueryFinished { .. } => false,
+            Self::EndSession(_) => false,
+        }
+    }
 }
 
 use reply_written::{AwaitReplyWritten, ReplyWrite, ReplyWritten};
@@ -1648,13 +1739,17 @@ impl Server {
         }
     }
 
-    /// Act on one command. Breaks on a shutdown, with its `written` and
-    /// `asker`.
+    /// Act on one command, unless it is a request given up on. Breaks on a
+    /// shutdown, with its `written` and `asker`.
     async fn handle(
         &mut self,
         cmd: ServerCommand,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) -> std::ops::ControlFlow<(AwaitReplyWritten, Hold)> {
+        if cmd.is_given_up_on() {
+            tracing::debug!("a request given up on is not carried out");
+            return std::ops::ControlFlow::Continue(());
+        }
         match cmd {
             ServerCommand::Request { request, reply } => {
                 self.dispatch(request, reply, cmd_tx).await;
@@ -1666,8 +1761,8 @@ impl Server {
                 reply,
             } => {
                 let opened = self.hello(client, hold, pushes, cmd_tx).await;
-                // With the connection gone, nobody holds the session and its
-                // end would never be asked for.
+                // With the connection gone, or having given up on this, nobody
+                // holds the session and its end would never be asked for.
                 if let Err(Ok((session, _))) = reply.send(opened) {
                     self.teardown_session(session);
                 }
@@ -1677,8 +1772,12 @@ impl Server {
                 written,
                 asker,
             } => {
+                // One whose asker gave up just now, and hears `timed_out`, does
+                // not stop the daemon.
+                if reply.send(Reply::ok()).is_err() {
+                    return std::ops::ControlFlow::Continue(());
+                }
                 tracing::info!("shutdown requested via control op");
-                let _ = reply.send(Reply::ok());
                 return std::ops::ControlFlow::Break((written, asker));
             }
             #[cfg(not(windows))]
@@ -1692,16 +1791,17 @@ impl Server {
         std::ops::ControlFlow::Continue(())
     }
 
-    /// Answer `request` on `reply`: most at once, and the ones that wait on a
-    /// provider from a task of their own.
+    /// Answer `request` on `reply`: most at once, a snapshot from a task of its
+    /// own, and one that waits on a provider with the command its asker settles
+    /// (see [`Answer`]).
     async fn dispatch(
         &mut self,
         request: ActorRequest,
-        reply: oneshot::Sender<Reply>,
+        reply: oneshot::Sender<Answer>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         if self.draining {
-            let _ = reply.send(refuse(Code::ShuttingDown, "daemon is shutting down"));
+            let _ = reply.send(stopping().into());
             return;
         }
         let response = match request {
@@ -1726,32 +1826,35 @@ impl Server {
                 Reply::from_health(view)
             }
         };
-        let _ = reply.send(response);
+        let _ = reply.send(response.into());
     }
 
     /// Answer an op on `session`, on `reply`: at once, or for the ones that
-    /// wait on a provider from a task of their own.
+    /// wait on a provider with the command their asker settles.
     async fn session_op(
         &mut self,
         session: SessionId,
         op: SessionOp,
-        reply: oneshot::Sender<Reply>,
+        reply: oneshot::Sender<Answer>,
         cmd_tx: &mpsc::Sender<ServerCommand>,
     ) {
         let response = match op {
             // A subscribe waits on its provider, a cold one's connect
             // included, and the session's other commands for that pair wait
-            // behind it, so these answer from a task of their own.
+            // behind it, so the actor waits for neither.
             SessionOp::Subscribe { spec } => return self.subscribe(session, &spec, reply),
             SessionOp::Unsubscribe { spec } => return self.unsubscribe(session, spec, reply),
-            SessionOp::OpenQuery { spec } => self.open_query(spec, session, cmd_tx).await,
+            SessionOp::OpenQuery { spec } => {
+                let answer = self.open_query(spec, session, cmd_tx).await;
+                return self.answer_open_query(reply, answer);
+            }
             SessionOp::CancelQuery { query } => self.cancel_query(query, session),
             SessionOp::Close => {
                 self.teardown_session(session);
                 Reply::ok()
             }
         };
-        let _ = reply.send(response);
+        let _ = reply.send(response.into());
     }
 
     /// Windows: a session streams over the iceoryx2 data plane, which has no
@@ -1902,6 +2005,27 @@ impl Server {
         Reply::from_query(id, service)
     }
 
+    /// Send `answer`, an `open-query`'s, on `reply`. With nobody there to learn
+    /// its id, the query it opened is dropped, which frees its `max_queries`
+    /// slot.
+    #[cfg(not(windows))]
+    fn answer_open_query(&mut self, reply: oneshot::Sender<Answer>, answer: Reply) {
+        let opened = answer.query();
+        if reply.send(answer.into()).is_err()
+            && let Some(query) = opened
+        {
+            self.queries.remove(&query);
+            tracing::debug!(query, "query dropped: its asker gave up on it");
+        }
+    }
+
+    /// Windows opens no query, so there is none to drop.
+    #[cfg(windows)]
+    #[allow(clippy::unused_self)] // symmetric with the unix arm's `&mut self`
+    fn answer_open_query(&mut self, reply: oneshot::Sender<Answer>, answer: Reply) {
+        let _ = reply.send(answer.into());
+    }
+
     /// Windows: `hello` opens no session there, so a connection refuses
     /// `open-query` for want of one and nothing reaches this. It gives that
     /// same refusal.
@@ -1984,7 +2108,7 @@ impl Server {
     /// while one is reading gets that read's answer. The drain does not wait
     /// on the task; the runtime's shutdown, bounded by the exit deadline,
     /// stops one still reading.
-    fn snapshot(&self, reply: oneshot::Sender<Reply>) {
+    fn snapshot(&self, reply: oneshot::Sender<Answer>) {
         let Some(read) = self.snapshot_waiters.join(reply) else {
             return;
         };
@@ -1998,42 +2122,52 @@ impl Server {
         });
     }
 
-    /// Queue a subscribe on `session`, then answer from a task once the
-    /// provider has the pair, or `session_closed` if the session is torn down
-    /// first. Queueing here, on the actor, is what applies a session's
-    /// commands for a pair in the order its connection sent them. None is
-    /// refused `session_busy`: a connection has at most [`CONNECTION_WINDOW`]
-    /// requests in flight, fewer than the commands a session has room for.
+    /// Queue a subscribe on `session`, and hand it to its asker to settle (see
+    /// [`InFlight::reply_by`]). Queueing here, on the actor, is what applies a
+    /// session's commands for a pair in the order its connection sent them.
+    /// None is refused `session_busy`: a connection has at most
+    /// [`CONNECTION_WINDOW`] requests in flight, fewer than the commands a
+    /// session has room for. A subscribe given up on leaves its place. An
+    /// unsubscribe given up on keeps its place until the open ahead of it ends,
+    /// but that open came from an earlier line, whose time is up no later. So
+    /// neither collects.
     fn subscribe(
         &self,
         session: SessionId,
         spec: &SubscriptionSpec,
-        reply: oneshot::Sender<Reply>,
+        reply: oneshot::Sender<Answer>,
     ) {
-        let queued = self
-            .session_entry(session)
-            .and_then(|(entry, client)| entry.queue_subscribe(client, spec));
-        answer_from_task(queued, reply, Reply::from_subscribed, subscribe_refused);
+        let queued = self.session_entry(session).and_then(|(entry, client)| {
+            let command = entry.queue_subscribe(client, spec)?;
+            Ok((entry, client, command))
+        });
+        match queued {
+            Ok((entry, client, command)) => {
+                entry.hand_over_subscribe(client, spec, command, reply);
+            }
+            Err(refusal) => {
+                let _ = reply.send(Answer::Now(refusal));
+            }
+        }
     }
 
-    /// Queue an unsubscribe on `session`, then answer from a task once the
-    /// session has handled it, which for a pair being opened is after that
-    /// open, or `session_closed` if the session is torn down first.
+    /// Queue an unsubscribe on `session`, and hand it to its asker to settle
+    /// (see [`InFlight::reply_by`]). The session handles one for a pair being
+    /// opened after that open. It takes effect whether or not its asker still
+    /// waits.
     fn unsubscribe(
         &self,
         session: SessionId,
         spec: UnsubscribeSpec,
-        reply: oneshot::Sender<Reply>,
+        reply: oneshot::Sender<Answer>,
     ) {
         let queued = self
             .session_entry(session)
             .and_then(|(entry, client)| entry.queue_unsubscribe(client, spec));
-        answer_from_task(
-            queued,
-            reply,
-            |()| Reply::ok(),
-            |e| Reply::refused(unsubscribe_refusal(e)),
-        );
+        let _ = reply.send(match queued {
+            Ok(command) => Answer::Unsubscribe(command),
+            Err(refusal) => Answer::Now(refusal),
+        });
     }
 
     /// `session`'s entry and client session, or `session_closed` once it is
@@ -2077,9 +2211,10 @@ impl Server {
 #[cfg(not(windows))]
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
-/// The bound `hello` tells a session for an answer: the longest a subscribe
-/// waits for its pair's turn, and a margin.
-#[cfg(not(windows))]
+/// How long a request waits for its answer, counted from its line being taken,
+/// before it is answered `timed_out`: the longest a subscribe waits for its
+/// pair's turn, and a margin. `hello` tells it to a session. The ops a
+/// [`run_admin`] worker runs are not held to it.
 const ANSWER_WITHIN: Duration = datamancer::LIVE_TURN_LIMIT.saturating_add(Duration::from_secs(5));
 
 /// `duration` in whole milliseconds, as `hello` tells it.
@@ -2134,7 +2269,7 @@ async fn wait_for_ws_sessions(
 
 /// The snapshots waiting on one cache catalog read: `None` while no read is
 /// in flight.
-type Waiting = Arc<std::sync::Mutex<Option<Vec<oneshot::Sender<Reply>>>>>;
+type Waiting = Arc<std::sync::Mutex<Option<Vec<oneshot::Sender<Answer>>>>>;
 
 /// Where a snapshot joins the cache catalog read in flight, or starts one.
 #[derive(Default)]
@@ -2142,10 +2277,12 @@ struct SnapshotWaiters(Waiting);
 
 impl SnapshotWaiters {
     /// Wait on the read in flight, or, with none, start the wait a new read
-    /// answers and return that read.
-    fn join(&self, reply: oneshot::Sender<Reply>) -> Option<SnapshotRead> {
+    /// answers and return that read. The waits given up on are let go, so a
+    /// read that never ends does not collect them.
+    fn join(&self, reply: oneshot::Sender<Answer>) -> Option<SnapshotRead> {
         let mut waiting = self.0.lock().expect("snapshot waiters mutex poisoned");
         if let Some(waiters) = waiting.as_mut() {
+            waiters.retain(|waiter| !waiter.is_closed());
             waiters.push(reply);
             None
         } else {
@@ -2177,7 +2314,7 @@ impl SnapshotRead {
             .take()
             .unwrap_or_default();
         for waiter in waiters {
-            let _ = waiter.send(answer.clone());
+            let _ = waiter.send(answer.clone().into());
         }
     }
 }
@@ -2196,29 +2333,17 @@ fn session_closing() -> Reply {
     refuse(Code::SessionClosed, "client session is closing")
 }
 
-/// Send `reply` the refusal, or spawn a task that sends it the queued
-/// command's answer once the session gives one.
-fn answer_from_task<T: Send + 'static>(
-    queued: Refused<InFlight<T>>,
-    reply: oneshot::Sender<Reply>,
-    answered: fn(T) -> Reply,
-    refused: fn(&datamancer::Error) -> Reply,
-) {
-    match queued {
-        Err(refusal) => {
-            let _ = reply.send(*refusal);
-        }
-        Ok(command) => {
-            tokio::spawn(async move {
-                let response = match command.answer().await {
-                    None => session_closing(),
-                    Some(Ok(answer)) => answered(answer),
-                    Some(Err(e)) => refused(&e),
-                };
-                let _ = reply.send(response);
-            });
-        }
-    }
+/// The refusal of a request that had no answer within [`ANSWER_WITHIN`].
+fn timed_out() -> Reply {
+    refuse(
+        Code::TimedOut,
+        "no answer within the time the daemon allows",
+    )
+}
+
+/// The refusal of a request that comes once the daemon is stopping.
+fn stopping() -> Reply {
+    refuse(Code::ShuttingDown, "daemon is shutting down")
 }
 
 /// Validate an `open-query` request *before* any query or sink is
@@ -3057,6 +3182,57 @@ async fn beat(pushes: PushQueue) {
     }
 }
 
+use taken_request::TakenRequest;
+mod taken_request {
+    use super::{Instant, Outbound, Reply, ReplyWritten, RequestId};
+
+    /// A request whose line a connection has taken: the id its reply echoes,
+    /// and when it is answered `timed_out` if it has no answer yet.
+    ///
+    /// Made once per line and never copied. Answering gives it up and nothing
+    /// else hands out the id, so a request is not answered twice, nor with the
+    /// id of another.
+    pub(super) struct TakenRequest {
+        id: Option<RequestId>,
+        deadline: Instant,
+    }
+
+    impl TakenRequest {
+        /// The request that carried `id`, if any, to be answered by `deadline`.
+        pub(super) fn new(id: Option<RequestId>, deadline: Instant) -> Self {
+            Self { id, deadline }
+        }
+
+        pub(super) fn deadline(&self) -> Instant {
+            self.deadline
+        }
+
+        pub(super) fn has_id(&self) -> bool {
+            self.id.is_some()
+        }
+
+        /// The id as a log names it.
+        pub(super) fn log_id(&self) -> Option<u64> {
+            self.id.map(RequestId::get)
+        }
+
+        /// Answer with `reply` as [`Outbound::queue`] queues it.
+        pub(super) async fn queue(
+            self,
+            outbound: &Outbound,
+            reply: Reply,
+            written: Option<ReplyWritten>,
+        ) -> bool {
+            outbound.queue(self.id, reply, written).await
+        }
+
+        /// Answer with `reply` as [`Outbound::reply`] writes it.
+        pub(super) async fn reply(self, outbound: &Outbound, reply: Reply) -> bool {
+            outbound.reply(self.id, reply).await
+        }
+    }
+}
+
 /// Start the task that writes a connection's lines to `write`, in the order
 /// they were queued. It ends when every [`Outbound`] is dropped and the queue
 /// is written out, when a write fails, or when one write is not taken within
@@ -3195,6 +3371,16 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// At most [`CONNECTION_WINDOW`] tasks answer one connection's requests; with
 /// that many, nothing is read, an EOF included, until one ends.
 ///
+/// # How long an answer takes
+///
+/// A request the actor answers and a lookup are answered within
+/// [`ANSWER_WITHIN`] of their line being taken, with or without a session. One
+/// with no answer by then is refused `timed_out`, and the connection goes on.
+/// The actor does not start one it comes to later. Of those under way, a
+/// lookup is dropped, a subscribe is undone, an unsubscribe still takes effect
+/// (see [`InFlight::reply_by`]), and a query or a session opened too late is
+/// ended. The ops of the [`run_admin`] worker have no such bound.
+///
 /// # How it ends
 ///
 /// On EOF, a line past [`MAX_REQUEST_LINE`] (which is refused), a line that
@@ -3215,8 +3401,8 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// wait in the transport and the read not find it yet, and it is then left
 /// unread. With [`CONNECTION_WINDOW`] tasks answering, lines are read as the
 /// tasks end: the lookups among them are dropped for that at once, and the
-/// others are waited for, as they are at any end (below), with no limit of the
-/// connection's own.
+/// others are waited for, as they are at any end (below): the actor's requests
+/// up to their bound, and the admin worker's ops for as long as they take.
 ///
 /// A session still live is then ended, behind every command already handed to
 /// the actor, which answers that session's commands still in flight. A lookup
@@ -3292,8 +3478,8 @@ struct Connection<R> {
 
 /// One op for a connection's [`run_admin`] worker.
 struct AdminJob {
-    /// The id its reply echoes.
-    id: Option<RequestId>,
+    /// The request that asks for it.
+    taken: TakenRequest,
     op: AdminOp,
     /// Told once the reply is written, if the reader waits for that.
     written: Option<ReplyWritten>,
@@ -3339,10 +3525,10 @@ fn all_replied(finished: std::result::Result<bool, tokio::task::JoinError>) -> b
     })
 }
 
-/// The reply `answer` gives to the request that carried `id`, or `None` if it
-/// gives none or panics, which is logged.
+/// The reply `answer` gives, or `None` if it gives none or panics, which is
+/// logged with the request's `id`.
 async fn answer_or_lost(
-    id: Option<RequestId>,
+    id: Option<u64>,
     answer: impl std::future::Future<Output = Option<Reply>>,
 ) -> Option<Reply> {
     use futures::FutureExt as _;
@@ -3352,28 +3538,27 @@ async fn answer_or_lost(
     let answer = std::panic::AssertUnwindSafe(answer).catch_unwind().await;
     let reply = answer.ok().flatten();
     if reply.is_none() {
-        tracing::error!(
-            id = id.map(RequestId::get),
-            "a control request ended without an answer"
-        );
+        tracing::error!(id, "a control request ended without an answer");
     }
     reply
 }
 
-/// Queue the reply `answer` gives, echoing `id`, and report on `written` once
+/// Answer `taken` with the reply `answer` gives, and report on `written` once
 /// it is out. An `answer` that gives none, or panics, has its request refused
 /// `internal`. Yields whether the connection goes on: `answer` gave a reply
 /// that knows the request's outcome (see [`is_outcome_unknown`]), and it was
 /// queued.
 async fn queue_answer(
     outbound: &Outbound,
-    id: Option<RequestId>,
+    taken: TakenRequest,
     written: Option<ReplyWritten>,
     answer: impl std::future::Future<Output = Option<Reply>>,
 ) -> bool {
-    let reply = answer_or_lost(id, answer).await.unwrap_or_else(unanswered);
+    let reply = answer_or_lost(taken.log_id(), answer)
+        .await
+        .unwrap_or_else(unanswered);
     let known = !is_outcome_unknown(&reply);
-    outbound.queue(id, reply, written).await && known
+    taken.queue(outbound, reply, written).await && known
 }
 
 /// The refusal of a request that got no answer. Its connection is ending, so
@@ -3382,13 +3567,12 @@ fn unanswered() -> Reply {
     outcome_unknown("the request ended without an answer")
 }
 
-/// Refuse a request that got no answer, echoing its `id` if it carried one,
-/// and end its connection. A refusal without an `id` can only be of the one
-/// request outstanding: a session's requests carry an `id` each, and off a
-/// session a request is served alone.
-async fn end_unanswered(outbound: &Outbound, id: Option<RequestId>) -> std::ops::ControlFlow<End> {
+/// Refuse a request that got no answer, and end its connection. A refusal
+/// without an `id` can only be of the one request outstanding: a session's
+/// requests carry an `id` each, and off a session a request is served alone.
+async fn end_unanswered(outbound: &Outbound, taken: TakenRequest) -> std::ops::ControlFlow<End> {
     // The connection ends whether or not the peer takes this.
-    let _ = outbound.queue(id, unanswered(), None).await;
+    let _ = taken.queue(outbound, unanswered(), None).await;
     std::ops::ControlFlow::Break(End::Broken)
 }
 
@@ -3491,100 +3675,109 @@ where
     /// worker answers is handed to it here, on the reader, so each takes these
     /// requests in line order.
     async fn take(&mut self, line: &str) -> std::ops::ControlFlow<End> {
+        let deadline = Instant::now() + ANSWER_WITHIN;
         let (id, route) = read_route(line);
+        let taken = TakenRequest::new(id, deadline);
         let reply = match route {
             Err(detail) => refuse(Code::BadRequest, detail),
             Ok(Route::Hello { client }) if self.session.is_none() => {
-                return self.hello(id, client).await;
+                return self.hello(taken, client).await;
             }
             Ok(Route::Hello { .. }) => {
                 refuse(Code::BadRequest, "this connection is a session already")
             }
-            Ok(_) if self.session.is_some() && id.is_none() => {
+            Ok(_) if self.session.is_some() && !taken.has_id() => {
                 refuse(Code::BadRequest, "a request on a session carries an id")
             }
             Ok(Route::Instruments { provider }) => {
                 let dm = self.backends.dm.clone();
                 let lookup = async move { dispatch_instruments(&dm, provider.as_ref()).await };
-                return self.look_up(id, lookup).await;
+                return self.look_up(taken, lookup).await;
             }
             Ok(Route::Capabilities { instruments }) => {
                 let dm = self.backends.dm.clone();
                 let lookup = async move { dispatch_capabilities(&dm, &instruments).await };
-                return self.look_up(id, lookup).await;
+                return self.look_up(taken, lookup).await;
             }
-            Ok(Route::GetConfig) => return self.admin(id, AdminOp::GetConfig).await,
+            Ok(Route::GetConfig) => return self.admin(taken, AdminOp::GetConfig).await,
             Ok(Route::Owner(gated)) => match gated.authorize(self.peer) {
                 Err(refusal) => *refusal,
-                Ok(OwnerOp::Settings(op)) => return self.admin(id, AdminOp::Settings(op)).await,
-                Ok(OwnerOp::Shutdown) => return self.shutdown(id).await,
+                Ok(OwnerOp::Settings(op)) => {
+                    return self.admin(taken, AdminOp::Settings(op)).await;
+                }
+                Ok(OwnerOp::Shutdown) => return self.shutdown(taken).await,
             },
-            Ok(Route::Session(op)) => return self.session_op(id, op).await,
-            Ok(Route::Actor(request)) => return self.ask(id, request).await,
+            Ok(Route::Session(op)) => return self.session_op(taken, op).await,
+            Ok(Route::Actor(request)) => return self.ask(taken, request).await,
         };
-        self.answer(id, reply).await
+        self.answer(taken, reply).await
     }
 
-    /// Send `reply`, echoing `id`: queued on a session, and written before
+    /// Answer `taken` with `reply`: queued on a session, and written before
     /// this returns without one or without an id.
-    async fn answer(&self, id: Option<RequestId>, reply: Reply) -> std::ops::ControlFlow<End> {
-        go_on_if(if self.session.is_some() && id.is_some() {
-            self.outbound.queue(id, reply, None).await
+    async fn answer(&self, taken: TakenRequest, reply: Reply) -> std::ops::ControlFlow<End> {
+        go_on_if(if self.session.is_some() && taken.has_id() {
+            taken.queue(&self.outbound, reply, None).await
         } else {
-            self.outbound.reply(id, reply).await
+            taken.reply(&self.outbound, reply).await
         })
     }
 
-    /// Send `reply` as [`Self::answer`] does, or end the connection if the
-    /// request got none.
+    /// Answer `taken` as [`Self::answer`] does, or end the connection if it
+    /// got no `reply`.
     async fn answer_or_end(
         &self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         reply: Option<Reply>,
     ) -> std::ops::ControlFlow<End> {
         match reply {
-            Some(reply) => self.answer(id, reply).await,
-            None => end_unanswered(&self.outbound, id).await,
+            Some(reply) => self.answer(taken, reply).await,
+            None => end_unanswered(&self.outbound, taken).await,
         }
     }
 
-    /// Answer with what `lookup` finds: from a task on a session, and here
-    /// without one.
+    /// Answer with what `lookup` finds by `deadline`: from a task on a session,
+    /// and here without one. One that has found nothing by then is dropped.
     async fn look_up(
         &mut self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         lookup: impl std::future::Future<Output = Reply> + Send + 'static,
     ) -> std::ops::ControlFlow<End> {
+        let deadline = taken.deadline();
+        let lookup = async move {
+            let found = tokio::time::timeout_at(deadline, lookup).await;
+            Some(found.unwrap_or_else(|_elapsed| timed_out()))
+        };
         if self.session.is_none() {
-            let reply = answer_or_lost(id, async { Some(lookup.await) }).await;
-            return self.answer_or_end(id, reply).await;
+            let reply = answer_or_lost(taken.log_id(), lookup).await;
+            return self.answer_or_end(taken, reply).await;
         }
         let outbound = self.outbound.clone();
-        self.lookups.spawn(async move {
-            queue_answer(&outbound, id, None, async { Some(lookup.await) }).await
-        });
+        self.lookups
+            .spawn(async move { queue_answer(&outbound, taken, None, lookup).await });
         std::ops::ControlFlow::Continue(())
     }
 
-    /// Put `request` to the actor, leaving the wait for its answer to a task
-    /// on a session.
+    /// Put `request` to the actor, to be answered by its deadline, leaving the
+    /// wait for its answer to a task on a session.
     async fn ask(
         &mut self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         request: ActorRequest,
     ) -> std::ops::ControlFlow<End> {
         if self.session.is_some() {
-            return self.queue_for_actor(id, request).await;
+            return self.queue_for_actor(taken, request).await;
         }
-        let reply = ask_actor(request, &self.cmd_tx).await;
-        self.answer_or_end(id, reply).await
+        let reply = ask_actor(request, &self.cmd_tx, taken.deadline()).await;
+        self.answer_or_end(taken, reply).await
     }
 
-    /// Put an already-gated shutdown to the actor and write its reply,
-    /// echoing `id`, to the peer, reporting it written for the drain. The
-    /// drain then closes the connection. Breaks if the connection should end
-    /// at once: the answer was lost or the reply was not written.
-    async fn shutdown(&mut self, id: Option<RequestId>) -> std::ops::ControlFlow<End> {
+    /// Put an already-gated shutdown to the actor and write its reply to the
+    /// peer, reporting it written for the drain. The drain then closes the
+    /// connection. One with no answer by its deadline is not carried out, and
+    /// the connection goes on. Breaks if the connection should end at once: the
+    /// answer was lost or the reply was not written.
+    async fn shutdown(&mut self, taken: TakenRequest) -> std::ops::ControlFlow<End> {
         use std::ops::ControlFlow::{Break, Continue};
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -3595,24 +3788,27 @@ where
             written: written_rx,
             asker,
         };
-        hand_to_actor(&self.cmd_tx, shutdown).await;
-        let Ok(reply) = reply_rx.await else {
-            return end_unanswered(&self.outbound, id).await;
+        let answer = ask_for(&self.cmd_tx, shutdown, reply_rx, taken.deadline()).await;
+        let given_up_on = matches!(answer, Err(NoAnswer::TimedOut));
+        let Some(reply) = answer.map_or_else(NoAnswer::refusal, Some) else {
+            return end_unanswered(&self.outbound, taken).await;
         };
-        if self.outbound.reply(id, reply).await {
+        if !taken.reply(&self.outbound, reply).await {
+            return Break(End::Broken);
+        }
+        if !given_up_on {
             // The first ask is the one the drain may hold: a repeat is
             // refused, and does not close the connection early.
             self.shutdown_hold.get_or_insert(hold);
             written_tx.report();
-            Continue(())
-        } else {
-            Break(End::Broken)
         }
+        Continue(())
     }
 
     /// Say `hello` for this connection, which has no session. A session's
-    /// beats start once its reply is written.
-    async fn hello(&mut self, id: Option<RequestId>, client: String) -> std::ops::ControlFlow<End> {
+    /// beats start once its reply is written. One with no answer by its
+    /// deadline makes no session.
+    async fn hello(&mut self, taken: TakenRequest, client: String) -> std::ops::ControlFlow<End> {
         let (hold, ended) = Hold::pair();
         let (reply, answer) = oneshot::channel();
         let hello = ServerCommand::Hello {
@@ -3621,16 +3817,18 @@ where
             pushes: self.outbound.pushes(),
             reply,
         };
-        hand_to_actor(&self.cmd_tx, hello).await;
-        let reply = match answer.await {
+        let reply = match ask_for(&self.cmd_tx, hello, answer, taken.deadline()).await {
             Ok(Ok((id, welcome))) => {
                 self.session = Some(SessionHandle { id, ended });
-                welcome
+                Some(welcome)
             }
-            Ok(Err(refusal)) => *refusal,
-            Err(_) => return end_unanswered(&self.outbound, id).await,
+            Ok(Err(refusal)) => Some(*refusal),
+            Err(why) => why.refusal(),
         };
-        let written = self.outbound.reply(id, reply).await;
+        let Some(reply) = reply else {
+            return end_unanswered(&self.outbound, taken).await;
+        };
+        let written = taken.reply(&self.outbound, reply).await;
         #[cfg(not(windows))]
         if written && self.session.is_some() {
             tokio::spawn(beat(self.outbound.pushes()));
@@ -3638,15 +3836,16 @@ where
         go_on_if(written)
     }
 
-    /// Start an op on this connection's session. `close` is answered before
-    /// the next line is read; the others leave the wait to a task.
+    /// Start an op on this connection's session, to be answered by its
+    /// deadline. `close` is answered before the next line is read; the others
+    /// leave the wait to a task.
     async fn session_op(
         &mut self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         op: SessionOp,
     ) -> std::ops::ControlFlow<End> {
         let Some(session) = &self.session else {
-            return self.answer(id, needs_session(&op)).await;
+            return self.answer(taken, needs_session(&op)).await;
         };
         let closes = matches!(op, SessionOp::Close);
         let request = ActorRequest::Session {
@@ -3654,38 +3853,43 @@ where
             op,
         };
         if !closes {
-            return self.queue_for_actor(id, request).await;
+            return self.queue_for_actor(taken, request).await;
         }
-        let reply = ask_actor(request, &self.cmd_tx).await;
-        self.answer_or_end(id, reply).await
+        let reply = ask_actor(request, &self.cmd_tx, taken.deadline()).await;
+        self.answer_or_end(taken, reply).await
     }
 
-    /// Hand `request` to the actor, and leave the wait for its answer to a
-    /// task.
+    /// Hand `request` to the actor, and leave the wait for its answer, up to
+    /// its deadline, to a task.
     async fn queue_for_actor(
         &mut self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         request: ActorRequest,
     ) -> std::ops::ControlFlow<End> {
+        let deadline = taken.deadline();
         let (reply, answer) = oneshot::channel();
         let command = ServerCommand::Request { request, reply };
-        hand_to_actor(&self.cmd_tx, command).await;
+        let handed = hand_to_actor(&self.cmd_tx, command, deadline).await;
         let outbound = self.outbound.clone();
-        self.in_flight.spawn(async move {
-            let answer = async { answer.await.ok() };
-            queue_answer(&outbound, id, None, answer).await
-        });
+        let reply = async move {
+            match handed {
+                Ok(()) => reply_by(answer, deadline).await,
+                Err(why) => why.refusal(),
+            }
+        };
+        self.in_flight
+            .spawn(async move { queue_answer(&outbound, taken, None, reply).await });
         std::ops::ControlFlow::Continue(())
     }
 
     /// Run `op` on the admin worker, behind the ops it already has. Without a
     /// session this returns once the reply is written.
-    async fn admin(&mut self, id: Option<RequestId>, op: AdminOp) -> std::ops::ControlFlow<End> {
+    async fn admin(&mut self, taken: TakenRequest, op: AdminOp) -> std::ops::ControlFlow<End> {
         if self.session.is_some() {
-            return self.queue_admin(id, op, None).await;
+            return self.queue_admin(taken, op, None).await;
         }
         let (written, awaiting) = AwaitReplyWritten::pair();
-        self.queue_admin(id, op, Some(written)).await?;
+        self.queue_admin(taken, op, Some(written)).await?;
         go_on_if(awaiting.reported().await)
     }
 
@@ -3694,7 +3898,7 @@ where
     /// once the writer has ended.
     async fn queue_admin(
         &mut self,
-        id: Option<RequestId>,
+        taken: TakenRequest,
         op: AdminOp,
         written: Option<ReplyWritten>,
     ) -> std::ops::ControlFlow<End> {
@@ -3707,16 +3911,18 @@ where
             ));
             jobs_tx
         });
-        let queued = tokio::select! {
+        let place = tokio::select! {
             // The op running can hold the queue full for as long as it takes,
             // and the session of a peer that is gone does not wait for it.
             biased;
             () = self.outbound.closed() => return std::ops::ControlFlow::Break(End::Broken),
-            queued = admin.send(AdminJob { id, op, written }) => queued,
+            place = admin.reserve() => place,
         };
-        if queued.is_err() {
-            // The worker has stopped, and refused what it was handed.
-            return end_unanswered(&self.outbound, id).await;
+        if let Ok(place) = place {
+            place.send(AdminJob { taken, op, written });
+        } else {
+            // The worker has stopped, and takes nothing more.
+            return end_unanswered(&self.outbound, taken).await;
         }
         std::ops::ControlFlow::Continue(())
     }
@@ -3773,17 +3979,17 @@ async fn run_admin(
     backends: Backends,
     outbound: Outbound,
 ) -> bool {
-    while let Some(AdminJob { id, op, written }) = jobs.recv().await {
+    while let Some(AdminJob { taken, op, written }) = jobs.recv().await {
         let answer = async {
             Some(match op {
                 AdminOp::GetConfig => backends.config_hub.get_config().await,
                 AdminOp::Settings(op) => dispatch_settings_op(op, &backends).await,
             })
         };
-        if !queue_answer(&outbound, id, written, answer).await {
+        if !queue_answer(&outbound, taken, written, answer).await {
             jobs.close();
-            while let Some(AdminJob { id, written, .. }) = jobs.recv().await {
-                if !outbound.queue(id, unanswered(), written).await {
+            while let Some(AdminJob { taken, written, .. }) = jobs.recv().await {
+                if !taken.queue(&outbound, unanswered(), written).await {
                     break;
                 }
             }
@@ -3815,22 +4021,102 @@ async fn dispatch_settings_op(
     }
 }
 
-/// Put `request` to the actor and wait for its reply. `None` if the actor
-/// took it and its answer was lost.
-async fn ask_actor(request: ActorRequest, cmd_tx: &mpsc::Sender<ServerCommand>) -> Option<Reply> {
+/// Put `request` to the actor and wait for its reply, a refusal if none comes
+/// by `deadline`. `None` if the actor took it and its answer was lost.
+async fn ask_actor(
+    request: ActorRequest,
+    cmd_tx: &mpsc::Sender<ServerCommand>,
+    deadline: Instant,
+) -> Option<Reply> {
     let (reply, answer) = oneshot::channel();
-    hand_to_actor(cmd_tx, ServerCommand::Request { request, reply }).await;
-    answer.await.ok()
+    let command = ServerCommand::Request { request, reply };
+    match hand_to_actor(cmd_tx, command, deadline).await {
+        Ok(()) => reply_by(answer, deadline).await,
+        Err(why) => why.refusal(),
+    }
 }
 
-/// Hand `command`, a peer's request, to the actor. The actor stops taking
-/// commands only when the daemon is stopping, and a command it did not take
-/// comes back from the channel. That one was certainly not carried out, so it
-/// is refused here as the drain refuses it (see [`answer_late`]).
-async fn hand_to_actor(cmd_tx: &mpsc::Sender<ServerCommand>, command: ServerCommand) {
-    if let Err(mpsc::error::SendError(untaken)) = cmd_tx.send(command).await {
-        answer_late(untaken);
+/// Why a request for the actor has no answer from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    /// The actor took it and dropped it unanswered: whether it was carried out
+    /// is not known.
+    Lost,
+    /// The actor had no room for it, or gave no answer, by the deadline. The
+    /// actor does not start it after this.
+    TimedOut,
+    /// The actor has stopped, which it does only when the daemon is stopping,
+    /// and did not take it.
+    Stopped,
+}
+
+impl NoAnswer {
+    /// The refusal that says so, or `None` for a lost answer, whose connection
+    /// ends (see [`end_unanswered`]).
+    fn refusal(self) -> Option<Reply> {
+        match self {
+            Self::Lost => None,
+            Self::TimedOut => Some(timed_out()),
+            Self::Stopped => Some(stopping()),
+        }
     }
+}
+
+/// What the actor answers on `answer` by `deadline`.
+async fn receive_by<T>(
+    mut answer: oneshot::Receiver<T>,
+    deadline: Instant,
+) -> std::result::Result<T, NoAnswer> {
+    if let Ok(answer) = tokio::time::timeout_at(deadline, &mut answer).await {
+        return answer.map_err(|_| NoAnswer::Lost);
+    }
+    // Closed before it is read: the actor sees it closed, or its answer is here.
+    answer.close();
+    answer.try_recv().map_err(|_| NoAnswer::TimedOut)
+}
+
+/// The reply to a request handed to the actor, `timed_out` if none comes by
+/// `deadline`. `None` if it was lost.
+async fn reply_by(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Option<Reply> {
+    match receive_by(answer, deadline).await {
+        Ok(answer) => Some(answer.reply_by(deadline).await),
+        Err(why) => why.refusal(),
+    }
+}
+
+/// Hand `command`, a peer's request, to the actor, waiting for room in its
+/// queue.
+///
+/// # Errors
+///
+/// [`NoAnswer::TimedOut`] if there is no room by `deadline`, and
+/// [`NoAnswer::Stopped`] once the actor has stopped. `command` is dropped then,
+/// and was certainly not carried out.
+async fn hand_to_actor(
+    cmd_tx: &mpsc::Sender<ServerCommand>,
+    command: ServerCommand,
+    deadline: Instant,
+) -> std::result::Result<(), NoAnswer> {
+    match tokio::time::timeout_at(deadline, cmd_tx.reserve()).await {
+        Ok(Ok(place)) => {
+            place.send(command);
+            Ok(())
+        }
+        Ok(Err(_stopped)) => Err(NoAnswer::Stopped),
+        Err(_elapsed) => Err(NoAnswer::TimedOut),
+    }
+}
+
+/// Hand `command` to the actor and wait for what it answers on `answer`, both
+/// by `deadline`.
+async fn ask_for<T>(
+    cmd_tx: &mpsc::Sender<ServerCommand>,
+    command: ServerCommand,
+    answer: oneshot::Receiver<T>,
+    deadline: Instant,
+) -> std::result::Result<T, NoAnswer> {
+    hand_to_actor(cmd_tx, command, deadline).await?;
+    receive_by(answer, deadline).await
 }
 
 /// The refusal of `op` on a connection that has not said `hello`.
@@ -3969,8 +4255,8 @@ fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
 /// shutdown that lost a race with another is handed `shutting_down`; nothing
 /// waits for its connection to write that, so a process ending at once can
 /// still close the connection first. `cmd_rx` is closed on return, with nothing
-/// left in it: a command sent later comes back to its sender (see
-/// [`hand_to_actor`]). Returns `false` if `deadline` passed first.
+/// left in it: the sender of a later command learns that the actor has stopped
+/// (see [`hand_to_actor`]). Returns `false` if `deadline` passed first.
 async fn drain_servicing_late_requests(
     drain_fut: impl std::future::Future<Output = ()>,
     cmd_rx: &mut mpsc::Receiver<ServerCommand>,
@@ -4009,16 +4295,17 @@ async fn drain_servicing_late_requests(
 }
 
 /// Answer a command sent to the actor after the actor loop ended: a request,
-/// `hello` or shutdown hears `shutting_down`; the rest have nothing left to act
-/// on.
+/// `hello` or shutdown hears `shutting_down`; the rest ask for nothing.
 fn answer_late(cmd: ServerCommand) {
-    let refusal = refuse(Code::ShuttingDown, "daemon is shutting down");
     match cmd {
-        ServerCommand::Request { reply, .. } | ServerCommand::Shutdown { reply, .. } => {
-            let _ = reply.send(refusal);
+        ServerCommand::Request { reply, .. } => {
+            let _ = reply.send(stopping().into());
+        }
+        ServerCommand::Shutdown { reply, .. } => {
+            let _ = reply.send(stopping());
         }
         ServerCommand::Hello { reply, .. } => {
-            let _ = reply.send(Err(Box::new(refusal)));
+            let _ = reply.send(Err(Box::new(stopping())));
         }
         #[cfg(not(windows))]
         ServerCommand::QueryFinished { .. } => {}
@@ -4533,10 +4820,14 @@ mod tests {
         let _ = server
             .handle(ServerCommand::Request { request, reply }, &cmd_tx)
             .await;
-        tokio::time::timeout(Duration::from_secs(2), answer)
-            .await
-            .expect("answered in time")
-            .expect("answered")
+        settled(answer).await
+    }
+
+    /// The reply to a request the actor was handed, whose answer comes on
+    /// `answer`.
+    async fn settled(answer: oneshot::Receiver<Answer>) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        reply_by(answer, deadline).await.expect("answered")
     }
 
     /// The push queue of a connection whose writer is gone.
@@ -4788,7 +5079,7 @@ mod tests {
         watch.assert_let_go_after_the_sink().await;
     }
 
-    /// A `hello` whose connection is gone by the time it is answered leaves no
+    /// A `hello` whose connection stops waiting while it is carried out leaves no
     /// session and no name behind: nobody holds the session, so no hang-up
     /// would end it.
     #[cfg(not(windows))]
@@ -4799,17 +5090,105 @@ mod tests {
         let mut server = test_server(dm, dir.path());
 
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (reply, answer) = oneshot::channel();
         let hello = ServerCommand::Hello {
             client: "c".to_string(),
             hold: Hold::pair().0,
             pushes: unread_pushes(),
-            reply: oneshot::channel().0,
+            reply,
         };
-        let _ = server.handle(hello, &cmd_tx).await;
+        let mut handled = Box::pin(server.handle(hello, &cmd_tx));
+        assert!(futures::poll!(&mut handled).is_pending(), "done at once");
+        drop(answer);
+        assert!(handled.await.is_continue());
 
         assert_eq!(server.next_session_id, 1, "a session was opened");
         assert!(server.sessions.is_empty(), "the session has no holder");
         assert!(server.names.is_empty(), "its name stays taken");
+    }
+
+    /// A request given up on before the actor comes to it is not carried out.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_request_given_up_on_is_not_carried_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        server.max_clients = 2;
+        let (session, _gone) = open_session_as(&mut server, "c").await;
+        let next_session_id = server.next_session_id;
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        // Bound first: each receiver is dropped at the end of this statement.
+        let given_up_on = [
+            (
+                "shutdown",
+                ServerCommand::Shutdown {
+                    reply: oneshot::channel().0,
+                    written: AwaitReplyWritten::pair().1,
+                    asker: Hold::pair().0,
+                },
+            ),
+            (
+                "hello",
+                ServerCommand::Hello {
+                    client: "d".to_string(),
+                    hold: Hold::pair().0,
+                    pushes: unread_pushes(),
+                    reply: oneshot::channel().0,
+                },
+            ),
+            (
+                "close",
+                ServerCommand::Request {
+                    request: ActorRequest::Session {
+                        session,
+                        op: SessionOp::Close,
+                    },
+                    reply: oneshot::channel().0,
+                },
+            ),
+        ];
+        for (name, command) in given_up_on {
+            let flow = server.handle(command, &cmd_tx).await;
+            assert!(flow.is_continue(), "{name} stopped the daemon");
+            assert_eq!(server.next_session_id, next_session_id, "{name}");
+            assert_eq!(server.names.get("c"), Some(&session), "{name}");
+            assert_eq!(server.sessions.len(), 1, "{name}");
+        }
+    }
+
+    /// A query opened for a connection that gave up as it opened holds no
+    /// `max_queries` slot, since nobody was told its id.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_open_query_nobody_waits_for_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, _gone) = open_ready_client(&mut server, "c", "s-c");
+        for waited_for in [true, false] {
+            let pump = tokio::spawn(std::future::pending());
+            let running = pump.abort_handle();
+            server.queries.insert(
+                3,
+                QueryEntry {
+                    session,
+                    sink: Arc::new(ReadySink),
+                    pump,
+                    service: "service".to_string(),
+                },
+            );
+            let (reply, answer) = oneshot::channel();
+            let answer = waited_for.then_some(answer);
+
+            server.answer_open_query(reply, Reply::from_query(3, "service".to_string()));
+
+            assert_eq!(server.queries.contains_key(&3), waited_for);
+            tokio::task::yield_now().await;
+            assert_eq!(!running.is_finished(), waited_for, "its pump");
+            drop(answer);
+        }
     }
 
     /// The named-pipe control surface refuses `hello`: the daemon has no
@@ -5068,6 +5447,57 @@ mod tests {
         assert!(released.upgrade().is_some(), "the sink was dropped");
     }
 
+    /// A datamancer whose scripted provider takes `delay` to connect.
+    #[cfg(all(not(windows), feature = "scripted-provider"))]
+    fn scripted_datamancer_connecting_in(delay: Duration) -> Datamancer {
+        use crate::scripted::{ScriptedProvider, ScriptedSettings};
+
+        let settings = ScriptedSettings {
+            connect_delay_ms: millis(delay),
+            ..ScriptedSettings::default()
+        };
+        Datamancer::builder()
+            .provider(Box::new(ScriptedProvider::new(
+                datamancer::SettingsSource::Static(settings),
+            )))
+            .build()
+            .expect("datamancer")
+    }
+
+    /// A subscribe answered as its asker gave up on it is undone, since nobody
+    /// was told of it. One whose asker waits is held.
+    #[cfg(all(not(windows), feature = "scripted-provider"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_answered_to_nobody_is_undone() {
+        let spec: SubscriptionSpec =
+            serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec");
+        let pair = (spec.instrument.clone(), spec.kind);
+        for waited_for in [true, false] {
+            let dm = scripted_datamancer_connecting_in(Duration::ZERO);
+            let session = dm.client_session();
+            let entry = closing_entry(Arc::new(ReadySink));
+            let command = entry.queue_subscribe(&session, &spec).expect("queued");
+            // The session opens the pair, and answers.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(session.subscriptions().await, std::slice::from_ref(&pair));
+
+            let (reply, answer) = oneshot::channel();
+            let answer = waited_for.then_some(answer);
+            entry.hand_over_subscribe(&session, &spec, command, reply);
+
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let held = session.subscriptions().await;
+            assert_eq!(held.contains(&pair), waited_for, "{held:?}");
+            if let Some(answer) = answer {
+                let answer = answer.await.expect("handed over");
+                let reply = answer.reply_by(Instant::now()).await;
+                assert!(reply.is_ok(), "{reply:?}");
+            }
+            assert_eq!(entry.commands_in_flight(), 0);
+        }
+    }
+
     /// A client closed while its subscribe waits for its provider, whose
     /// consumer has stopped reading, does not hold up the anchor drop or the
     /// first tap-log flush. Its teardown still waits for that consumer when
@@ -5076,7 +5506,6 @@ mod tests {
     #[cfg(all(not(windows), feature = "scripted-provider"))]
     #[tokio::test]
     async fn a_client_closed_mid_subscribe_does_not_hold_up_the_first_tap_log_flush() {
-        use crate::scripted::{ScriptedProvider, ScriptedSettings};
         use std::sync::Mutex as StdMutex;
 
         struct TimedTapLog {
@@ -5100,17 +5529,7 @@ mod tests {
             }
         }
 
-        // A provider whose connect takes a minute.
-        let settings = ScriptedSettings {
-            connect_delay_ms: 60_000,
-            ..ScriptedSettings::default()
-        };
-        let dm = Datamancer::builder()
-            .provider(Box::new(ScriptedProvider::new(
-                datamancer::SettingsSource::Static(settings),
-            )))
-            .build()
-            .expect("datamancer");
+        let dm = scripted_datamancer_connecting_in(Duration::from_mins(1));
 
         // The client, as `hello` builds it, with one subscribe in flight.
         let session = dm.client_session();
@@ -5138,17 +5557,17 @@ mod tests {
             .queue_subscribe(&session, &spec)
             .expect("the session takes the subscribe");
         entry.session = Some(session);
-        let answer = tokio::spawn(in_flight.answer());
+        let far = Instant::now() + ANSWER_WITHIN;
+        let answer =
+            tokio::spawn(in_flight.reply_by(far, Reply::from_subscribed, subscribe_refused));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(entry.closes_beside_flush(), "the subscribe is in flight");
 
         // A `close`, exactly as `teardown_session` does it.
         entry.closing.send_replace(true);
         let closing = ClosingClient::start(entry);
-        assert!(
-            answer.await.expect("answer task").is_none(),
-            "the subscribe answers session_closed"
-        );
+        let answer = answer.await.expect("answer task");
+        assert_eq!(answer.code(), Some(Code::SessionClosed), "{answer:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Shutdown, exactly as `run` does it.
@@ -5295,7 +5714,9 @@ mod tests {
                     op: SessionOp::Close
                 }
             ));
-            reply.send(Reply::ok()).expect("the connection waits");
+            reply
+                .send(Reply::ok().into())
+                .expect("the connection waits");
             let closed = next_reply(&mut self.replies)
                 .await
                 .expect("the close's reply");
@@ -5310,7 +5731,7 @@ mod tests {
             self.send(&format!("{{{call},\"id\":3}}")).await;
             let (request, reply) = next_request(&mut self.cmd_rx).await;
             reply
-                .send(answer_of(server, request).await)
+                .send(answer_of(server, request).await.into())
                 .expect("the connection waits");
             let answer = next_reply(&mut self.replies).await.expect("a reply");
             assert_eq!(answer.id(), Some(RequestId::new(3)));
@@ -5335,7 +5756,7 @@ mod tests {
 
         /// Send a full window of pings, their ids counting up from 0, and hand
         /// back where the actor would answer each, in that order.
-        async fn fill_window(&mut self) -> Vec<oneshot::Sender<Reply>> {
+        async fn fill_window(&mut self) -> Vec<oneshot::Sender<Answer>> {
             let mut held = Vec::new();
             for id in 0..CONNECTION_WINDOW {
                 self.send(&format!("{{\"op\":\"ping\",\"id\":{id}}}")).await;
@@ -5588,7 +6009,7 @@ mod tests {
                 &cmd_tx,
             )
             .await;
-        let pong = ping_rx.await.expect("ping answered");
+        let pong = settled(ping_rx).await;
         assert_eq!(
             pong.switch(),
             Some(&datamancer_core::Switch::standalone(
@@ -5670,14 +6091,11 @@ mod tests {
                 &cmd_tx,
             )
             .await;
-        let pong = ping_rx.await.expect("ping answered");
+        let pong = settled(ping_rx).await;
         assert!(pong.is_ok(), "{pong:?}");
 
         release.notify_one();
-        let snapshot = tokio::time::timeout(Duration::from_secs(5), snapshot_rx)
-            .await
-            .expect("snapshot answered once the catalog returns")
-            .expect("reply sent");
+        let snapshot = settled(snapshot_rx).await;
         assert!(snapshot.is_ok(), "{snapshot:?}");
     }
 
@@ -5852,6 +6270,47 @@ mod tests {
         }
     }
 
+    /// A session is told that the daemon is alive until its connection closes:
+    /// after its own `close`, and after the daemon said that it is closing.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn beats_go_on_until_an_ending_sessions_connection_closes() {
+        for daemon_closing in [false, true] {
+            let mut conn = spawn_connection(Peer::owner());
+            conn.send(r#"{"op":"hello","client":"exec-1"}"#).await;
+            let Some(ServerCommand::Hello {
+                hold,
+                pushes,
+                reply,
+                ..
+            }) = conn.cmd_rx.recv().await
+            else {
+                panic!("a hello reaches the actor");
+            };
+            let welcome = Reply::welcome("0.0.0", 1_000, 35_000, "svc-1");
+            assert!(reply.send(Ok((SessionId(7), welcome))).is_ok());
+            next_reply(&mut conn.replies).await.expect("hello's reply");
+
+            let mut expected = vec![r#"{"push":"beat"}"#; 3];
+            if daemon_closing {
+                assert_eq!(pushes.push(&Push::closing()), Pushed::Queued);
+                expected.insert(0, r#"{"push":"closing"}"#);
+            } else {
+                conn.close_session().await;
+            }
+            for expected in expected {
+                let line = tokio::time::timeout(HEARTBEAT * 2, conn.replies.next_line())
+                    .await
+                    .expect("a beat is due")
+                    .expect("read");
+                assert_eq!(line.as_deref(), Some(expected), "{daemon_closing}");
+            }
+
+            drop(hold);
+            assert!(next_reply(&mut conn.replies).await.is_none());
+        }
+    }
+
     /// The beat does not keep a connection's writer running, and ends with it.
     #[cfg(not(windows))]
     #[tokio::test(start_paused = true)]
@@ -5879,11 +6338,14 @@ mod tests {
         // Room for the `hello` reply and a few beats.
         let mut conn = spawn_connection_over(tokio::io::duplex(256), dm, Peer::owner());
         let entry_holds = conn.say_hello().await;
+        let from = Instant::now();
         let end = tokio::time::timeout(Duration::from_mins(2), conn.cmd_rx.recv()).await;
         assert!(matches!(
             end,
             Ok(Some(ServerCommand::EndSession(SessionId(7))))
         ));
+        let took = from.elapsed();
+        assert!(took >= datamancer_core::STALL_LIMIT, "ended after {took:?}");
         drop(entry_holds);
         conn.task.await.expect("serve_connection task joins");
     }
@@ -6071,7 +6533,9 @@ mod tests {
         let Some(ServerCommand::Request { reply, .. }) = conn.cmd_rx.recv().await else {
             panic!("the ping reaches the actor");
         };
-        reply.send(oversize_reply()).expect("the connection waits");
+        reply
+            .send(oversize_reply().into())
+            .expect("the connection waits");
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
@@ -6167,10 +6631,7 @@ mod tests {
         release.notify_one();
 
         for answer in answers {
-            let snapshot = tokio::time::timeout(Duration::from_secs(5), answer)
-                .await
-                .expect("every waiting snapshot answered by the one read")
-                .expect("reply sent");
+            let snapshot = settled(answer).await;
             assert!(snapshot.is_ok(), "{snapshot:?}");
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
@@ -6545,7 +7006,9 @@ always_on = true
             ),
             "the second request was taken before the first was answered"
         );
-        reply.send(Reply::ok()).expect("the connection waits");
+        reply
+            .send(Reply::ok().into())
+            .expect("the connection waits");
         assert!(conn.replies.next_line().await.expect("read").is_some());
         let Some(ServerCommand::Request { request, .. }) = conn.cmd_rx.recv().await else {
             panic!("the second request follows the first reply");
@@ -6606,7 +7069,7 @@ always_on = true
     /// The next request the connection hands the actor.
     async fn next_request(
         cmd_rx: &mut mpsc::Receiver<ServerCommand>,
-    ) -> (ActorRequest, oneshot::Sender<Reply>) {
+    ) -> (ActorRequest, oneshot::Sender<Answer>) {
         let next = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
             .await
             .expect("a request reaches the actor");
@@ -6664,7 +7127,8 @@ always_on = true
         let lookup = reply_with_id(&mut conn.replies, 2).await;
         assert_eq!(lookup["ok"], true, "{lookup}");
 
-        held.send(Reply::ok()).expect("the wait is still there");
+        held.send(Reply::ok().into())
+            .expect("the wait is still there");
         assert_eq!(reply_with_id(&mut conn.replies, 1).await["ok"], true);
         drop(conn.write);
         drop(conn.replies);
@@ -6694,7 +7158,9 @@ always_on = true
         }
         // Answered last to first, each reply still carries its own id.
         for (reply, id) in held.into_iter().zip([1, 2, 3]).rev() {
-            reply.send(Reply::ok()).expect("the wait is still there");
+            reply
+                .send(Reply::ok().into())
+                .expect("the wait is still there");
             assert_eq!(reply_with_id(&mut conn.replies, id).await["ok"], true);
         }
         drop(conn.write);
@@ -6769,7 +7235,7 @@ always_on = true
             "the connection ended with a request in flight"
         );
         // As the teardown answers it.
-        held.send(session_closing())
+        held.send(session_closing().into())
             .expect("the wait is still there");
         conn.task.await.expect("serve_connection task joins");
         assert!(
@@ -6787,12 +7253,14 @@ always_on = true
         let _entry_holds = conn.say_hello().await;
         conn.send(r#"{"op":"ping","id":1}"#).await;
         let (_, reply) = next_request(&mut conn.cmd_rx).await;
-        reply.send(oversize_reply()).expect("the wait is there");
+        reply
+            .send(oversize_reply().into())
+            .expect("the wait is there");
         let second = Duration::from_secs(1);
         tokio::time::sleep(second).await;
         conn.send(r#"{"op":"ping","id":2}"#).await;
         let (_, reply) = next_request(&mut conn.cmd_rx).await;
-        reply.send(Reply::ok()).expect("the wait is there");
+        reply.send(Reply::ok().into()).expect("the wait is there");
 
         tokio::time::sleep(datamancer_core::STALL_LIMIT.saturating_sub(2 * second)).await;
         assert!(!conn.task.is_finished(), "ended before the limit");
@@ -6821,7 +7289,7 @@ always_on = true
             while let Some(cmd) = conn.cmd_rx.recv().await {
                 match cmd {
                     ServerCommand::Request { reply, .. } => {
-                        let _ = reply.send(oversize_reply());
+                        let _ = reply.send(oversize_reply().into());
                     }
                     ServerCommand::EndSession(_) => drop(entry_holds.take()),
                     _ => {}
@@ -6908,7 +7376,9 @@ always_on = true
             "a request past the window was taken"
         );
         let answered = held.swap_remove(9);
-        answered.send(Reply::ok()).expect("the wait is there");
+        answered
+            .send(Reply::ok().into())
+            .expect("the wait is there");
         let (_, last) = next_request(&mut conn.cmd_rx).await;
         assert_eq!(reply_with_id(&mut conn.replies, 9).await["ok"], true);
         drop((held, last, conn.write, conn.replies));
@@ -7133,7 +7603,9 @@ always_on = true
                         panic!("only requests were sent");
                     };
                     carried_out += 1;
-                    reply.send(Reply::ok()).expect("the connection waits");
+                    reply
+                        .send(Reply::ok().into())
+                        .expect("the connection waits");
                 }
                 carried_out
             });
@@ -7184,7 +7656,7 @@ always_on = true
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         for answer in held {
-            answer.send(Reply::ok()).expect("the wait is there");
+            answer.send(Reply::ok().into()).expect("the wait is there");
         }
         let mut ids = Vec::new();
         while let Some(reply) = next_reply(&mut conn.replies).await {
@@ -7262,7 +7734,15 @@ always_on = true
     async fn next_reply(
         replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     ) -> Option<Reply> {
-        let line = tokio::time::timeout(Duration::from_secs(5), next_reply_line(replies))
+        next_reply_within(replies, Duration::from_secs(5)).await
+    }
+
+    /// [`next_reply`], waiting up to `limit` for it.
+    async fn next_reply_within(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        limit: Duration,
+    ) -> Option<Reply> {
+        let line = tokio::time::timeout(limit, next_reply_line(replies))
             .await
             .expect("the daemon writes a reply or closes");
         // A socket the daemon closed with lines of the peer's still unread
@@ -7316,7 +7796,9 @@ always_on = true
             .expect("write");
         let (_, first) = next_request(&mut conn.cmd_rx).await;
         let (_, second) = next_request(&mut conn.cmd_rx).await;
-        first.send(oversize_reply()).expect("the wait is there");
+        first
+            .send(oversize_reply().into())
+            .expect("the wait is there");
         // The first reply fills the pipe before the second answer is lost.
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(second);
@@ -7416,7 +7898,9 @@ always_on = true
         let ended = conn.say_hello().await;
         conn.send(r#"{"op":"ping","id":1}"#).await;
         let (_, reply) = next_request(&mut conn.cmd_rx).await;
-        reply.send(oversize_reply()).expect("the wait is there");
+        reply
+            .send(oversize_reply().into())
+            .expect("the wait is there");
 
         let second = Duration::from_secs(1);
         let hangup =
@@ -7506,7 +7990,9 @@ always_on = true
             conn.send(&set_key(0)).await;
             conn.send(r#"{"op":"ping","id":1000}"#).await;
             let (_, reply) = next_request(&mut conn.cmd_rx).await;
-            reply.send(oversize_reply()).expect("the wait is there");
+            reply
+                .send(oversize_reply().into())
+                .expect("the wait is there");
             for n in 1..=behind {
                 conn.send(&set_key(n as u64)).await;
             }
@@ -7697,6 +8183,183 @@ always_on = true
         drop(conn.write);
     }
 
+    /// Check that `refusal` is that of the request that carried `id`, which
+    /// had no answer in time: it says to ask again.
+    #[track_caller]
+    fn assert_timed_out(refusal: &Reply, id: u64) {
+        assert_eq!(refusal.id(), Some(RequestId::new(id)), "{refusal:?}");
+        assert_eq!(refusal.code(), Some(Code::TimedOut), "{refusal:?}");
+        assert_eq!(refusal.verdict(), Some(Verdict::Later), "{refusal:?}");
+    }
+
+    /// Read the reply to the request `id`, sent at `asked`, and check that it
+    /// is `timed_out` and comes at the bound.
+    async fn assert_timed_out_at_the_bound(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        id: u64,
+        asked: Instant,
+    ) {
+        let refusal = next_reply_within(replies, ANSWER_WITHIN * 2)
+            .await
+            .expect("a reply");
+        assert_timed_out(&refusal, id);
+        let took = asked.elapsed();
+        assert!(
+            took >= ANSWER_WITHIN && took < ANSWER_WITHIN + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    /// Ping with `id`, answering as the actor would, and read the reply.
+    async fn assert_goes_on(conn: &mut Served, id: u64) {
+        conn.send(&format!("{{\"op\":\"ping\",\"id\":{id}}}")).await;
+        let (_, reply) = next_request(&mut conn.cmd_rx).await;
+        assert!(reply.send(Reply::ok().into()).is_ok(), "nobody waits");
+        let pong = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(pong.id(), Some(RequestId::new(id)));
+        assert!(pong.is_ok(), "{pong:?}");
+    }
+
+    /// A request with no answer at the bound is answered `timed_out`, not
+    /// before it, and its connection goes on. One the next line waits for,
+    /// `close`, is no different.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_still_running_at_the_bound_is_answered_timed_out() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        for (id, op) in [(1, "snapshot"), (2, "close")] {
+            let asked = Instant::now();
+            conn.send(&format!("{{\"op\":\"{op}\",\"id\":{id}}}")).await;
+            let (_, held) = next_request(&mut conn.cmd_rx).await;
+
+            assert_timed_out_at_the_bound(&mut conn.replies, id, asked).await;
+            assert!(held.is_closed(), "the actor is not told it was given up on");
+        }
+        assert_goes_on(&mut conn, 3).await;
+    }
+
+    /// A request the actor has no room for is answered `timed_out` at the
+    /// bound and never reaches it. The ones that fill its queue reach their
+    /// own bound there.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_the_actor_has_no_room_for_is_answered_timed_out() {
+        let mut conn = spawn_connection(Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        let asked = Instant::now();
+        let room = conn.cmd_rx.max_capacity() as u64;
+        for id in 0..=room {
+            conn.send(&format!("{{\"op\":\"ping\",\"id\":{id}}}")).await;
+        }
+
+        let mut timed_out = Vec::new();
+        for _ in 0..=room {
+            let refusal = next_reply_within(&mut conn.replies, ANSWER_WITHIN * 2)
+                .await
+                .expect("a reply");
+            let id = refusal.id().expect("an id").get();
+            assert_timed_out(&refusal, id);
+            timed_out.push(id);
+        }
+        assert!(asked.elapsed() >= ANSWER_WITHIN, "{:?}", asked.elapsed());
+        timed_out.sort_unstable();
+        assert_eq!(timed_out, (0..=room).collect::<Vec<_>>());
+
+        for _ in 0..room {
+            let (_, reply) = next_request(&mut conn.cmd_rx).await;
+            assert!(reply.is_closed(), "not given up on");
+        }
+        assert!(
+            !reached_actor(&mut conn.cmd_rx),
+            "the one past the room reached the actor"
+        );
+        assert_goes_on(&mut conn, room + 1).await;
+    }
+
+    /// A `hello` or a `shutdown` with no answer at the bound, taken by the
+    /// actor or not, is answered `timed_out` and leaves its connection to ask
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn a_hello_or_shutdown_at_the_bound_is_answered_timed_out() {
+        for op in [r#""op":"hello","client":"c""#, r#""op":"shutdown""#] {
+            for taken in [true, false] {
+                let mut conn = spawn_connection(Peer::owner());
+                let ahead = if taken { 0 } else { conn.cmd_rx.max_capacity() };
+                // Each waits out its bound and stays in the actor's queue.
+                for id in 0..ahead as u64 {
+                    let asked = Instant::now();
+                    conn.send(&format!("{{\"op\":\"ping\",\"id\":{id}}}")).await;
+                    assert_timed_out_at_the_bound(&mut conn.replies, id, asked).await;
+                }
+                let asked = Instant::now();
+                conn.send(&format!("{{{op},\"id\":9}}")).await;
+                assert_timed_out_at_the_bound(&mut conn.replies, 9, asked).await;
+
+                let mut queued = 0;
+                while let Ok(command) = conn.cmd_rx.try_recv() {
+                    let asked_again = !matches!(command, ServerCommand::Request { .. });
+                    assert_eq!(asked_again, taken, "{op}");
+                    queued += 1;
+                }
+                assert_eq!(queued, ahead.max(1), "{op}");
+                let _entry_holds = conn.say_hello().await;
+                assert_goes_on(&mut conn, 10).await;
+            }
+        }
+    }
+
+    /// A lookup that has found nothing at the bound is answered `timed_out`,
+    /// on a session and off one, and its connection goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_at_the_bound_is_answered_timed_out() {
+        for session in [true, false] {
+            let mut conn = spawn_connection_of(unlisted(false), Peer::owner());
+            let _entry_holds = if session {
+                Some(conn.say_hello().await)
+            } else {
+                None
+            };
+            let asked = Instant::now();
+            conn.send(r#"{"op":"instruments","id":1}"#).await;
+            assert_timed_out_at_the_bound(&mut conn.replies, 1, asked).await;
+            assert_goes_on(&mut conn, 2).await;
+        }
+    }
+
+    /// A subscribe answered `timed_out` leaves its session without the pair,
+    /// though its provider connects later.
+    #[cfg(all(not(windows), feature = "scripted-provider"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_subscribe_holds_no_pair() {
+        let connect = Duration::from_mins(1);
+        let dm = scripted_datamancer_connecting_in(connect);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dm.clone(), dir.path());
+        let mut conn = spawn_connection_of(dm, Peer::owner());
+        let (cmd_tx, _server_rx) = mpsc::channel(4);
+
+        conn.send(r#"{"op":"hello","client":"c"}"#).await;
+        let hello = conn.cmd_rx.recv().await.expect("hello");
+        let _ = server.handle(hello, &cmd_tx).await;
+        let welcome = next_reply(&mut conn.replies).await.expect("a reply");
+        assert!(welcome.is_ok(), "{welcome:?}");
+        let asked = Instant::now();
+        conn.send(&format!("{{{SUBSCRIBE_AAPL},\"id\":1}}")).await;
+        let subscribe = conn.cmd_rx.recv().await.expect("subscribe");
+        let _ = server.handle(subscribe, &cmd_tx).await;
+        let entry = server.sessions.values().next().expect("the session lives");
+        let client = entry.session.as_ref().expect("open");
+        assert_eq!(client.subscriptions().await.len(), 1, "being opened");
+
+        assert_timed_out_at_the_bound(&mut conn.replies, 1, asked).await;
+
+        assert_eq!(entry.commands_in_flight(), 0);
+        let held = client.subscriptions().await;
+        assert!(held.is_empty(), "the pair stayed: {held:?}");
+        tokio::time::sleep(connect).await;
+        let held = client.subscriptions().await;
+        assert!(held.is_empty(), "the late connect took it: {held:?}");
+    }
+
     /// Run `server` as the actor `conn` hands its commands to, and answer how
     /// to hand it more. The server's own tasks reach it too.
     #[cfg(not(windows))]
@@ -7744,7 +8407,12 @@ always_on = true
 
         let end =
             tokio::time::timeout(Duration::from_secs(5), next_reply_line(&mut conn.replies)).await;
-        let clients = ask_actor(ActorRequest::ListClients, &cmd_tx).await;
+        let clients = ask_actor(
+            ActorRequest::ListClients,
+            &cmd_tx,
+            Instant::now() + ANSWER_WITHIN,
+        )
+        .await;
         let clients = clients.expect("the actor answers");
         assert_eq!(clients.clients(), Some(&[][..]), "its name is still held");
         let end = end.expect("its connection is still open").expect("read");
@@ -7948,24 +8616,42 @@ always_on = true
         }
     }
 
-    /// An admin op read once the worker has stopped is refused `internal` and
-    /// ends the connection.
-    #[tokio::test]
-    async fn an_admin_op_for_a_stopped_worker_is_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    /// A connection with no session whose admin queue is `admin`, and its peer.
+    fn connection_with_admin_queue(
+        dir: &std::path::Path,
+        admin: mpsc::Sender<AdminJob>,
+    ) -> (
+        Connection<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+    ) {
         let dm = Datamancer::builder().build().expect("build");
-        let backends = backends_in(dm, dir.path());
+        let backends = backends_in(dm, dir);
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let (peer, daemon_side) = tokio::io::duplex(8192);
         let (read, write) = tokio::io::split(daemon_side);
         let (outbound, _writer) = spawn_writer(write);
         let mut connection = Connection::new(read, outbound, Peer::owner(), cmd_tx, backends);
+        connection.admin = Some(admin);
+        (connection, peer)
+    }
+
+    /// The request that carried `id`, to be answered by `deadline`.
+    fn taken(id: u64, deadline: Instant) -> TakenRequest {
+        TakenRequest::new(Some(RequestId::new(id)), deadline)
+    }
+
+    /// An admin op read once the worker has stopped is refused `internal` and
+    /// ends the connection.
+    #[tokio::test]
+    async fn an_admin_op_for_a_stopped_worker_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let (stopped, jobs) = mpsc::channel(1);
         drop(jobs);
-        connection.admin = Some(stopped);
+        let (mut connection, peer) = connection_with_admin_queue(dir.path(), stopped);
 
+        let deadline = Instant::now() + ANSWER_WITHIN;
         let next = connection
-            .queue_admin(Some(RequestId::new(5)), AdminOp::GetConfig, None)
+            .queue_admin(taken(5, deadline), AdminOp::GetConfig, None)
             .await;
 
         assert_eq!(next, std::ops::ControlFlow::Break(End::Broken));
@@ -7988,7 +8674,7 @@ always_on = true
                 .await
                 .expect("write");
             let (_, ping) = next_request(&mut conn.cmd_rx).await;
-            ping.send(Reply::ok()).expect("the wait is there");
+            ping.send(Reply::ok().into()).expect("the wait is there");
             let answered = next_reply(&mut conn.replies)
                 .await
                 .expect("the ping's reply");
@@ -8103,7 +8789,8 @@ always_on = true
         assert_eq!(answer.id(), Some(RequestId::new(2)));
         assert!(answer.is_ok(), "{answer:?}");
 
-        held.send(Reply::ok()).expect("the wait is still there");
+        held.send(Reply::ok().into())
+            .expect("the wait is still there");
         let ping = next_reply(&mut conn.replies)
             .await
             .expect("the ping's reply");
@@ -8983,8 +9670,8 @@ always_on = true
         );
         read.answer(&Reply::ok());
 
-        assert!(first_rx.await.expect("first answer").is_ok());
-        assert!(second_rx.await.expect("second answer").is_ok());
+        assert!(settled(first_rx).await.is_ok());
+        assert!(settled(second_rx).await.is_ok());
         let (third_tx, _third_rx) = oneshot::channel();
         assert!(
             waiters.join(third_tx).is_some(),
@@ -9002,10 +9689,7 @@ always_on = true
         let read = waiters.join(first_tx).expect("no read in flight");
         drop(read);
 
-        let reply = tokio::time::timeout(Duration::from_secs(2), first_rx)
-            .await
-            .expect("answered on drop")
-            .expect("reply sent");
+        let reply = settled(first_rx).await;
         assert_eq!(reply.code(), Some(Code::Internal));
         let (next_tx, _next_rx) = oneshot::channel();
         assert!(waiters.join(next_tx).is_some(), "the wait ended");

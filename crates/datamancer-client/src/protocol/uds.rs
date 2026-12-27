@@ -1275,8 +1275,8 @@ pub struct Reply {
     /// milliseconds (on `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) heartbeat_ms: Option<u64>,
-    /// The answer bound the daemon states, in milliseconds (on `hello`). The
-    /// daemon does not cut a request off at it.
+    /// How long a request waits for its answer at most, in milliseconds (on
+    /// `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) answer_within_ms: Option<u64>,
     /// Stored credentials (on `get-credentials`).
@@ -1405,8 +1405,9 @@ impl Reply {
         self.heartbeat_ms
     }
 
-    /// The answer bound the daemon states, in milliseconds, on `hello`. The
-    /// daemon does not cut a request off at it.
+    /// How long a request waits for its answer at most, in milliseconds, on
+    /// `hello`. The daemon counts it from taking the request's line, and refuses
+    /// a request with no answer by then [`Code::TimedOut`].
     #[must_use]
     pub fn answer_within_ms(&self) -> Option<u64> {
         self.answer_within_ms
