@@ -8,6 +8,7 @@ use datamancer_core::{
 use futures::Stream;
 
 use crate::error::ClientError;
+use crate::link::LinkWatch;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// A connected datamancerd client, generic over transport.
@@ -16,12 +17,33 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///
 /// - **One connection = one client = one multiplexed stream**, ordered by
 ///   `(instrument, kind, seq)`; per-instrument demux is the consumer's concern.
+/// - **A client is one value many tasks share.** Its clones share one session;
+///   dropping the last asks the daemon to end it on iceoryx2, and leaves it
+///   open on WebSocket. Calls on one client run at once, though over WebSocket
+///   the daemon answers them one at a time, so a slow one holds up the rest.
+///   The daemon applies a session's `subscribe`s and `unsubscribe`s in the order
+///   the calls were first polled.
+/// - **A pair belongs to the session**, not to a clone or a task: one
+///   [`unsubscribe`](Client::unsubscribe) lets it go for every clone and every
+///   task that subscribed to it.
+/// - **A dropped call is not undone** once it is sent, except that on iceoryx2 what a
+///   [`subscribe`](Client::subscribe) or a [`query`](Client::query) opened and
+///   nobody was told of is given back.
 /// - The timestamp triple (`source_ts`, `seq`, `rx_ts`) crosses verbatim;
 ///   `rx_ts` is observability-only and never synthesized client-side.
 /// - A refused request surfaces as [`ClientError::Refused`] with a
 ///   [`Refusal`](crate::codes::Refusal): its [`Code`](crate::codes::Code) and
 ///   the daemon's [`Verdict`](crate::codes::Verdict), identical across
 ///   transports.
+/// - Where the daemon states how long it takes at most to answer, as on
+///   iceoryx2, every call but [`connect`](Client::connect) that has no answer
+///   some time after that fails with [`ClientError::TimedOut`]. It may still
+///   take effect. A WebSocket call has no such limit.
+/// - [`link`](Client::link) says how the connection stands, and once it has
+///   ended, why; a call it leaves without an answer, and every later one, fails
+///   with [`ClientError::Ended`], which says the same. Over WebSocket a call
+///   whose request could not be written can fail with
+///   [`ClientError::Transport`] before the end is seen.
 /// - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
 ///   in-band as `ControlKind::Gap` (a numbered `seq` hole). On both
 ///   transports, a consumer that takes nothing for
@@ -29,8 +51,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   stream ends, and the daemon closes the control connection. On
 ///   WebSocket, on an event frame of a
 ///   known `type` that the client cannot decode, or a text that is not JSON,
-///   the client closes the connection: the stream ends, pending and later
-///   control calls fail, and the daemon drops the client's subscriptions.
+///   the client closes the connection, whose end reads
+///   [`LinkEnd::Unreadable`](crate::LinkEnd::Unreadable): the stream ends,
+///   pending and later control calls fail, and the daemon drops the client's subscriptions.
 ///   A frame of a `type` the client does not know (one
 ///   a newer server added) is skipped, and if it was data its `seq` slot
 ///   reads as a hole, as the WS wire's `WS_SUBPROTOCOL` documents. A stream
@@ -41,7 +64,31 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// - A provider's errors are no control and never ride the stream; read
 ///   them, with connectivity, from [`Client::snapshot`] (the provider's
 ///   `notices` and `last_error`).
-pub trait Client: Sized + Send {
+///
+/// # Failures common to every call
+///
+/// A method's `# Errors` lists the refusals and failures of its own. Every call
+/// that asks the daemon something, [`connect`](Client::connect) aside, can also
+/// fail with:
+///
+/// - [`ClientError::Ended`] when the connection has ended, before the call or
+///   while it waited;
+/// - [`ClientError::TimedOut`] when no answer came in time, on iceoryx2 only;
+/// - [`ClientError::Transport`] when the reply cannot be read or lacks what was
+///   asked for, or, over WebSocket, when the request could not be written;
+/// - [`ClientError::Refused`] with one of these codes, from the same-host
+///   control connection only:
+///   - [`Code::TimedOut`](crate::codes::Code::TimedOut): the daemon had no
+///     answer within its own bound;
+///   - [`Code::Internal`](crate::codes::Code::Internal) with
+///     [`Verdict::Relink`](crate::codes::Verdict::Relink): the daemon lost the
+///     answer, and the connection ends;
+///   - [`Code::ShuttingDown`](crate::codes::Code::ShuttingDown): the daemon is
+///     stopping.
+///
+/// [`ClientError::may_have_taken_effect`] says whether the request may have been
+/// carried out all the same.
+pub trait Client: Clone + Send + Sync + 'static {
     /// Per-transport connection parameters (URL/token vs socket-path/name).
     type Config;
     /// Transport-layer failure type. Control rejections are **not** this —
@@ -49,15 +96,30 @@ pub trait Client: Sized + Send {
     /// convert into `anyhow::Error`/`Box<dyn Error + Send + Sync>`.
     type Error: std::error::Error + Send + Sync + 'static;
     /// The multiplexed event stream, yielded in delivery order. `'static` so
-    /// generic consumers can `tokio::spawn` the drain task — the point of
-    /// the split `(handle, events)` pair. Unlike [`Client::Query`], its items
-    /// are plain events: loss is reported in-band as the transport's loss
-    /// contract says, and the stream's end does not say why it ended.
+    /// generic consumers can `tokio::spawn` the drain task. Unlike
+    /// [`Client::Query`], its items are plain events: loss is reported in-band
+    /// as the transport's loss contract says, and the stream's end does not say
+    /// why it ended.
     type Events: Stream<Item = MarketEvent> + Send + Unpin + 'static;
 
-    /// Connect and return the split pair: the control handle and the owned
-    /// event stream, separate values so a consumer can drain events while
-    /// issuing control calls.
+    /// Connect and return the client and its event stream, separate values so
+    /// a consumer can drain events while making calls. The client's clones all
+    /// share this one session.
+    ///
+    /// # Errors
+    ///
+    /// - [`ClientError::Transport`] when the daemon cannot be reached, its
+    ///   answer cannot be used, or the event stream cannot be attached; over
+    ///   WebSocket also when the daemon refuses the handshake.
+    /// - [`ClientError::Refused`] when the daemon refuses the session, as
+    ///   iceoryx2 reports it: with
+    ///   [`Code::DuplicateClient`](crate::codes::Code::DuplicateClient) or
+    ///   [`Code::ServiceCapExceeded`](crate::codes::Code::ServiceCapExceeded),
+    ///   say.
+    /// - [`ClientError::Ended`] when the daemon closes the connection before it
+    ///   answers, on iceoryx2.
+    ///
+    /// It has no time limit, so it never fails with [`ClientError::TimedOut`].
     fn connect(
         cfg: Self::Config,
     ) -> impl Future<Output = Result<(Self, Self::Events), ClientError<Self::Error>>> + Send;
@@ -68,33 +130,43 @@ pub trait Client: Sized + Send {
     ///
     /// [`ClientError::ScopeNotHonored`] for a session created with a scope
     /// other than the one asked for, and [`ClientError::Transport`] for a
-    /// reply that cannot be read, each with a best-effort unsubscribe;
-    /// [`ClientError::Transport`] or [`ClientError::Ended`] for a failed
-    /// connection, with no unsubscribe; [`ClientError::Refused`] for a refusal.
-    /// An implementation of this trait makes these checks itself.
+    /// reply that cannot be read, each with a best-effort unsubscribe, which
+    /// an implementation of this trait makes itself, unless another call on this
+    /// client was told that it holds the pair, or, over WebSocket, was dropped
+    /// once sent and may have opened it; [`ClientError::Refused`] for a refusal;
+    /// and the failures
+    /// [common to every call](Client#failures-common-to-every-call).
     ///
     /// A subscribe of a pair this client already holds as asked is a
     /// refusal too: [`Code::DuplicateSubscription`](crate::codes::Code::DuplicateSubscription)
     /// with [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
     /// caller may treat as success. The held subscription's [`Subscribed`]
-    /// is not returned on that path.
+    /// is not returned on that path. The pair belongs to the session, not to a
+    /// clone or a task, so one [`unsubscribe`](Client::unsubscribe) lets it go
+    /// for every task that subscribed to it, one refused so included.
     fn subscribe(
-        &mut self,
+        &self,
         spec: &SubscriptionSpec,
     ) -> impl Future<Output = Result<Subscribed, ClientError<Self::Error>>> + Send;
 
-    /// Remove a subscription from this client's set.
+    /// Remove a subscription from this client's set. The pair belongs to the
+    /// session, not to a clone or a task: this lets it go for every clone and
+    /// every task that subscribed to it.
+    ///
+    /// A call that was dropped or timed out may leave the pair held: its
+    /// request may never have been sent, or not be carried out. Calling it
+    /// again settles it.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
-    /// or [`ClientError::Ended`] for a failed connection. An unsubscribe of a pair this client does
-    /// not hold is a refusal too:
+    /// [`ClientError::Refused`] for a refusal, and the failures
+    /// [common to every call](Client#failures-common-to-every-call). An
+    /// unsubscribe of a pair this client does not hold is a refusal too:
     /// [`Code::NotSubscribed`](crate::codes::Code::NotSubscribed) with
     /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
     /// caller may treat as success.
     fn unsubscribe(
-        &mut self,
+        &self,
         spec: &UnsubscribeSpec,
     ) -> impl Future<Output = Result<(), ClientError<Self::Error>>> + Send;
 
@@ -106,16 +178,35 @@ pub trait Client: Sized + Send {
     /// [`SystemSnapshot::captured_at`] is when its live state was assembled;
     /// its [`cache`](SystemSnapshot::cache) was read before that, possibly
     /// before the call.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with
+    /// [`Code::Storage`](crate::codes::Code::Storage) when the cache could not
+    /// be read, or with [`Code::Internal`](crate::codes::Code::Internal) and
+    /// [`Verdict::Later`](crate::codes::Verdict::Later) when that read ended
+    /// without a result; and the failures
+    /// [common to every call](Client#failures-common-to-every-call).
     fn snapshot(
-        &mut self,
+        &self,
     ) -> impl Future<Output = Result<SystemSnapshot, ClientError<Self::Error>>> + Send;
 
     /// The instrument catalog: which instruments each provider serves, which
     /// event kinds each supports, and each provider's data notes (look a
     /// row's note up with [`InstrumentCatalog::note`]). Pass `provider` to
     /// bound the reply (a full equities catalog is ~10k rows).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with
+    /// [`Code::UnknownProvider`](crate::codes::Code::UnknownProvider) or
+    /// [`Code::ProviderDisabled`](crate::codes::Code::ProviderDisabled) for the
+    /// `provider` passed, or with the code of the first provider asked that
+    /// could not list its instruments, such as
+    /// [`Code::Provider`](crate::codes::Code::Provider); and the failures
+    /// [common to every call](Client#failures-common-to-every-call).
     fn instruments(
-        &mut self,
+        &self,
         provider: Option<&ProviderId>,
     ) -> impl Future<Output = Result<InstrumentCatalog, ClientError<Self::Error>>> + Send;
 
@@ -129,24 +220,49 @@ pub trait Client: Sized + Send {
     /// disabled provider is never asked. An unknown provider anywhere in the
     /// request wins, then a disabled one anywhere, then the first failing
     /// lookup in input order.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Refused`] with
+    /// [`Code::UnknownProvider`](crate::codes::Code::UnknownProvider),
+    /// [`Code::ProviderDisabled`](crate::codes::Code::ProviderDisabled) or the
+    /// failed lookup's code, such as
+    /// [`Code::Provider`](crate::codes::Code::Provider); and the failures
+    /// [common to every call](Client#failures-common-to-every-call).
     fn capabilities(
-        &mut self,
+        &self,
         instruments: &[Instrument],
     ) -> impl Future<Output = Result<Vec<InstrumentEntry>, ClientError<Self::Error>>> + Send;
 
-    /// Graceful close: the daemon ends the session, whose stream it ends with
-    /// a terminal `SessionClosing`. This returns when the teardown starts, not
-    /// when it ends.
+    /// The daemon's crate version, as it told it at connect. A transport whose
+    /// daemon does not tell it answers `"unknown"`.
+    fn daemon_version(&self) -> &str;
+
+    /// A watch on this client's connection, shared by every clone. It outlives
+    /// them, and says why the connection ended.
+    fn link(&self) -> LinkWatch;
+
+    /// Ask the daemon to end the session, and return once it has answered, or
+    /// once the connection has ended or the answer is overdue. Every clone's
+    /// session is this one. Calling it again changes nothing more.
     ///
-    /// Whether this client's own event stream yields the rest of the session
-    /// and that `SessionClosing` depends on the transport:
+    /// This returns when the teardown starts, not when it ends. The daemon ends
+    /// the session's stream with a terminal `SessionClosing`. Whether this
+    /// client's own event stream yields the rest of the session and that
+    /// `SessionClosing` depends on the transport:
     ///
     /// - the WebSocket client reads on until the daemon closes the connection,
     ///   so its stream yields them, unless the connection is lost first;
     /// - the iceoryx2 client stops receiving before it asks for the close, and
-    ///   does the same when it is dropped: its stream yields what it had
-    ///   already received and ends, usually without `SessionClosing`.
-    fn close(self) -> impl Future<Output = Result<(), ClientError<Self::Error>>> + Send;
+    ///   does the same when its last clone is dropped: its stream yields what
+    ///   it had already received and ends, usually without `SessionClosing`.
+    ///
+    /// Any other call made after this one is of no more use. On iceoryx2 the
+    /// daemon may still answer it, a `subscribe` or an `unsubscribe` with
+    /// [`Code::SessionClosed`](crate::codes::Code::SessionClosed). Over
+    /// WebSocket it is not sent. A call without an answer fails with
+    /// [`ClientError::Ended`] once the connection has ended.
+    fn close(&self) -> impl Future<Output = ()> + Send;
 
     /// A bounded historical event stream. Yields the query's events in source
     /// order, then ends after a terminal
@@ -172,20 +288,36 @@ pub trait Client: Sized + Send {
     /// backtest does not keep consuming provider rate limit. Call
     /// [`Client::cancel_query`] to abort one whose stream is still held.
     ///
-    /// **Closing or dropping the client ends its running queries**: a stream
-    /// still held then yields [`ClientError::QueryDropped`].
+    /// **Closing the client, or dropping its last clone, ends its running
+    /// queries**: a stream still held then yields
+    /// [`ClientError::QueryDropped`].
     ///
     /// # Errors
     ///
-    /// - `unknown_provider` / `unsupported_event_kind` — no provider serves the
-    ///   pair on its history surface.
-    /// - `bad_request` — the range is inverted (`from > to`).
-    /// - `service_cap_exceeded` — the daemon's `max_queries` cap is reached.
-    /// - `unsupported_transport` — this transport cannot serve queries (WS).
-    /// - [`ClientError::QueryDropped`] — the daemon gave up on the query
-    ///   before this call attached to it.
+    /// [`ClientError::Refused`] with:
+    ///
+    /// - [`Code::UnknownProvider`](crate::codes::Code::UnknownProvider),
+    ///   [`Code::ProviderDisabled`](crate::codes::Code::ProviderDisabled),
+    ///   [`Code::UnsupportedEventKind`](crate::codes::Code::UnsupportedEventKind)
+    ///   or [`Code::PersistenceRequired`](crate::codes::Code::PersistenceRequired):
+    ///   the provider, on its history surface, or the daemon's storage cannot
+    ///   serve what was asked;
+    /// - [`Code::BadRequest`](crate::codes::Code::BadRequest): the range is
+    ///   inverted (`from > to`);
+    /// - [`Code::ServiceCapExceeded`](crate::codes::Code::ServiceCapExceeded):
+    ///   the daemon's `max_queries` cap is reached;
+    /// - [`Code::Internal`](crate::codes::Code::Internal) and
+    ///   [`Verdict::Later`](crate::codes::Verdict::Later): the query's data
+    ///   service could not be created;
+    /// - [`Code::UnsupportedTransport`](crate::codes::Code::UnsupportedTransport):
+    ///   this transport cannot serve queries (WebSocket).
+    ///
+    /// [`ClientError::QueryDropped`] when the daemon gave up on the query before
+    /// this call attached to it, and [`ClientError::Transport`] when the attach
+    /// failed otherwise. [`ClientError::Ended`] and the other failures
+    /// [common to every call](Client#failures-common-to-every-call).
     fn query(
-        &mut self,
+        &self,
         spec: &QuerySpec,
     ) -> impl Future<Output = Result<(QueryId, Self::Query), ClientError<Self::Error>>> + Send;
 
@@ -193,14 +325,17 @@ pub trait Client: Sized + Send {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
-    /// or [`ClientError::Ended`] for a failed connection. A cancel of a query the daemon has not in
-    /// flight (it had already finished or been cancelled) is a refusal too:
+    /// [`ClientError::Refused`] for a refusal, and the failures
+    /// [common to every call](Client#failures-common-to-every-call). A cancel
+    /// of a query the daemon has not in flight (it had already finished or been
+    /// cancelled) is a refusal too:
     /// [`Code::UnknownQuery`](crate::codes::Code::UnknownQuery) with
     /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
-    /// caller may treat as success.
+    /// caller may treat as success. A transport that cannot serve queries
+    /// refuses with
+    /// [`Code::UnsupportedTransport`](crate::codes::Code::UnsupportedTransport).
     fn cancel_query(
-        &mut self,
+        &self,
         query: QueryId,
     ) -> impl Future<Output = Result<(), ClientError<Self::Error>>> + Send;
 }
@@ -210,6 +345,7 @@ mod tests {
     use super::Client;
     use crate::codes::{Code, Refusal, Verdict};
     use crate::error::ClientError;
+    use crate::link::LinkWatch;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{
         Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
@@ -221,7 +357,10 @@ mod tests {
     #[error("never")]
     struct NeverError;
 
-    struct FakeClient;
+    #[derive(Clone)]
+    struct FakeClient {
+        link: LinkWatch,
+    }
 
     impl Client for FakeClient {
         type Config = ();
@@ -231,16 +370,17 @@ mod tests {
         async fn connect(
             (): Self::Config,
         ) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
-            Ok((FakeClient, stream::empty()))
+            let (_reporter, link) = LinkWatch::channel(None);
+            Ok((FakeClient { link }, stream::empty()))
         }
         async fn subscribe(
-            &mut self,
+            &self,
             spec: &SubscriptionSpec,
         ) -> Result<Subscribed, ClientError<Self::Error>> {
             Ok(Subscribed::created(spec.scope))
         }
         async fn unsubscribe(
-            &mut self,
+            &self,
             _spec: &UnsubscribeSpec,
         ) -> Result<(), ClientError<Self::Error>> {
             Err(ClientError::Refused(Refusal::new(
@@ -249,24 +389,28 @@ mod tests {
                 "not subscribed",
             )))
         }
-        async fn snapshot(&mut self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
+        async fn snapshot(&self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
             Err(ClientError::Transport(NeverError))
         }
         async fn instruments(
-            &mut self,
+            &self,
             _provider: Option<&ProviderId>,
         ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
             Ok(InstrumentCatalog::default())
         }
         async fn capabilities(
-            &mut self,
+            &self,
             _instruments: &[Instrument],
         ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
             Ok(Vec::new())
         }
-        async fn close(self) -> Result<(), ClientError<Self::Error>> {
-            Ok(())
+        fn daemon_version(&self) -> &'static str {
+            "unknown"
         }
+        fn link(&self) -> LinkWatch {
+            self.link.clone()
+        }
+        async fn close(&self) {}
 
         type Query = Empty<Result<MarketEvent, ClientError<NeverError>>>;
 
@@ -279,7 +423,7 @@ mod tests {
         // `query_reports_unsupported_transport_code` below has something to
         // assert on.
         async fn query(
-            &mut self,
+            &self,
             _spec: &QuerySpec,
         ) -> Result<(QueryId, Self::Query), ClientError<Self::Error>> {
             Err(ClientError::Refused(Refusal::new(
@@ -289,7 +433,7 @@ mod tests {
             )))
         }
 
-        async fn cancel_query(&mut self, _query: QueryId) -> Result<(), ClientError<Self::Error>> {
+        async fn cancel_query(&self, _query: QueryId) -> Result<(), ClientError<Self::Error>> {
             Err(ClientError::Refused(Refusal::new(
                 Code::UnsupportedTransport,
                 Verdict::Refused,
@@ -301,9 +445,10 @@ mod tests {
     /// The generic consumer shape the trait exists to make possible: code
     /// written once against `C: Client`, transport chosen by type.
     async fn generic_consumer<C: Client>(cfg: C::Config) -> Result<(), ClientError<C::Error>> {
-        let (mut client, _events) = C::connect(cfg).await?;
+        let (client, _events) = C::connect(cfg).await?;
         client.instruments(None).await?;
-        client.close().await
+        client.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -311,9 +456,21 @@ mod tests {
         generic_consumer::<FakeClient>(()).await.expect("fake ok");
     }
 
+    /// A generic consumer can clone a client into tasks and drive each.
+    #[tokio::test]
+    async fn a_client_is_shared_between_tasks() {
+        async fn ask_twice<C: Client>(client: C) -> bool {
+            let other = client.clone();
+            let asked = tokio::spawn(async move { other.instruments(None).await.is_ok() });
+            client.instruments(None).await.is_ok() && asked.await.unwrap()
+        }
+        let (client, _events) = FakeClient::connect(()).await.unwrap();
+        assert!(ask_twice(client).await);
+    }
+
     #[tokio::test]
     async fn control_errors_carry_the_stable_code() {
-        let (mut client, _events) = FakeClient::connect(()).await.unwrap();
+        let (client, _events) = FakeClient::connect(()).await.unwrap();
         match client
             .unsubscribe(
                 &serde_json::from_str::<UnsubscribeSpec>(
@@ -340,7 +497,7 @@ mod tests {
             r#"{"provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1,"to":2}"#,
         )
         .expect("parse");
-        let mut client = FakeClient;
+        let (client, _events) = FakeClient::connect(()).await.unwrap();
         match client.query(&spec).await {
             Err(ClientError::Refused(Refusal { code, .. })) => {
                 assert_eq!(code, Code::UnsupportedTransport);

@@ -1290,10 +1290,10 @@ impl Drop for QueryStream {
 ///   `SessionClosing`, and the daemon closes the control connection after it.
 ///   Any other publish that fails ends the session the same way, as does a
 ///   session that fails inside the daemon: what it had not published is lost.
-/// - What this client had not received when it was closed or dropped, which
-///   stops its reader first (see [`close`](Client::close)). The daemon's
-///   terminal `SessionClosing` is usually among it. A [`QueryStream`] is
-///   stopped so only by its own drop.
+/// - What this client had not received when it was closed or its last clone was
+///   dropped, which stops its reader first (see [`close`](Client::close)). The
+///   daemon's terminal `SessionClosing` is usually among it. A [`QueryStream`]
+///   is stopped so only by its own drop.
 /// - What this client had not received when a receive failed or an announcement
 ///   was malformed, either of which ends the stream.
 /// - What the daemon had not published when the control connection closed: a
@@ -1329,8 +1329,8 @@ impl Drop for QueryStream {
 ///
 /// - The daemon drops the session's service. What it had published is
 ///   delivered first.
-/// - This client is closed or dropped. What it had already received is
-///   delivered first.
+/// - This client is closed or its last clone is dropped. What it had already
+///   received is delivered first.
 /// - A receive fails or an announcement is malformed. Every event the client
 ///   can resolve is delivered first: what it had received, resolved by
 ///   announcements received before and after the failing one.
@@ -1340,8 +1340,8 @@ impl Drop for QueryStream {
 ///   that runtime is not being driven (a current-thread runtime between two
 ///   `block_on` calls), the close is not seen and the streams stay open.
 ///
-/// [`link`](Self::link) says how the connection stands, and once it has ended,
-/// why. A daemon not heard from for
+/// [`link`](Client::link) says how the connection stands, and once it has
+/// ended, why. A daemon not heard from for
 /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of its beats is
 /// [`Unresponsive`](crate::LinkStatus::Unresponsive) there, which ends no
 /// stream and no call.
@@ -1355,10 +1355,15 @@ impl Drop for QueryStream {
 /// The client needs a tokio runtime with I/O and time enabled. Without I/O
 /// [`connect`](Client::connect) panics; without time the task that serves the
 /// connection does, which ends the connection.
-pub struct Iceoryx2Client {
+#[derive(Clone)]
+pub struct Iceoryx2Client(Arc<Inner>);
+
+/// What the clones of an [`Iceoryx2Client`] share.
+struct Inner {
     control: ControlHandle,
     /// The version the daemon stated in its `hello` reply.
     version: String,
+    /// Stops the event stream's reader.
     stop: Arc<AtomicBool>,
     /// Sleep between empty shm polls; carried past `connect` so a later
     /// [`Client::query`] can spawn its own subscriber with the same cadence.
@@ -1366,14 +1371,12 @@ pub struct Iceoryx2Client {
     /// Bound on locally buffered, not-yet-consumed events for a subscriber
     /// spawned after `connect` (i.e. a query's channel).
     event_buffer: usize,
-    /// Set by [`Client::close`] so [`Drop`] does not fire a second `close`.
-    closed: bool,
 }
 
-/// Dropping a client ends its session, and with it every query of the client
-/// still running. As with [`close`](Client::close), the event stream stops
-/// receiving first, so it usually ends without the daemon's terminal
-/// [`SessionClosing`](ControlKind::SessionClosing).
+/// Dropping the last clone of a client ends its session, and with it every
+/// query of the client still running. As with [`close`](Client::close), the
+/// event stream stops receiving first, so it usually ends without the daemon's
+/// terminal [`SessionClosing`](ControlKind::SessionClosing).
 ///
 /// The control connection lives in a task behind a cloneable handle, and a
 /// [`QueryStream`] holds one of those clones without borrowing the client — so
@@ -1381,12 +1384,10 @@ pub struct Iceoryx2Client {
 /// open for as long as the query stream is held, and no EOF tells the daemon
 /// to end the session. The end is asked for explicitly instead: a
 /// fire-and-forget `close` on the unbounded channel (synchronous, so it is
-/// callable from `Drop`), plus the stop flag for the local poll task.
-impl Drop for Iceoryx2Client {
+/// callable from `Drop`), plus the stop flag for the local poll task. The
+/// control task sends nothing for it after a [`close`](Client::close).
+impl Drop for Inner {
     fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
         self.stop.store(true, Ordering::Relaxed);
         self.control.fire(Request::Close);
     }
@@ -1452,20 +1453,19 @@ impl Client for Iceoryx2Client {
         .map_err(ClientError::Transport)?;
 
         Ok((
-            Iceoryx2Client {
+            Iceoryx2Client(Arc::new(Inner {
                 control: ControlHandle::spawn_with(control, control_closed, figures),
                 version,
                 stop,
                 poll_interval: cfg.poll_interval,
                 event_buffer: cfg.event_buffer,
-                closed: false,
-            },
+            })),
             events,
         ))
     }
 
     async fn subscribe(
-        &mut self,
+        &self,
         spec: &SubscriptionSpec,
     ) -> Result<Subscribed, ClientError<Self::Error>> {
         // The control task gives back a pair whose answer cannot be read.
@@ -1473,22 +1473,19 @@ impl Client for Iceoryx2Client {
         let reply = self.control_request(&request).await?;
         let subscribed = reply.opened();
         if let Err(e) = spec.check_subscribed(&subscribed) {
-            self.control.disown(&reply, Leaves::by(&request));
+            self.0.control.disown(&reply, Leaves::by(&request));
             return Err(e);
         }
         Ok(subscribed)
     }
 
-    async fn unsubscribe(
-        &mut self,
-        spec: &UnsubscribeSpec,
-    ) -> Result<(), ClientError<Self::Error>> {
+    async fn unsubscribe(&self, spec: &UnsubscribeSpec) -> Result<(), ClientError<Self::Error>> {
         self.control_request(&Request::Unsubscribe { spec: spec.clone() })
             .await
             .map(|_| ())
     }
 
-    async fn snapshot(&mut self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
+    async fn snapshot(&self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
         let reply = self.control_request(&Request::Snapshot).await?;
         reply.snapshot.ok_or_else(|| {
             ClientError::Transport(Iceoryx2ClientError::Protocol(
@@ -1498,7 +1495,7 @@ impl Client for Iceoryx2Client {
     }
 
     async fn instruments(
-        &mut self,
+        &self,
         provider: Option<&ProviderId>,
     ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
         let reply = self
@@ -1518,7 +1515,7 @@ impl Client for Iceoryx2Client {
     }
 
     async fn capabilities(
-        &mut self,
+        &self,
         instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
         let reply = self
@@ -1547,28 +1544,23 @@ impl Client for Iceoryx2Client {
     ///   a lost connection: tell it that the client was closed;
     /// - a stream that does yield `SessionClosing` is whole.
     ///
-    /// Dropping the client does the same. The streams of its queries are not
-    /// stopped here: each ends as [`QueryStream`] says.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Refused`] when the daemon refuses the close,
-    /// [`ClientError::Ended`] when the connection ends before its answer
-    /// arrives, [`ClientError::TimedOut`] when none comes in time, and
-    /// [`ClientError::Transport`] when that answer cannot be read.
-    /// The event stream ends in each case.
-    async fn close(mut self) -> Result<(), ClientError<Self::Error>> {
-        // `close` consumes the client, so this is the caller's last chance to
-        // signal the poll task. Set the stop flag unconditionally *before* the
-        // round-trip: a transport failure below must not leave the
-        // spawn_blocking loop (and its Node/DataSubscriber) running forever.
-        self.stop.store(true, Ordering::Relaxed);
-        // The explicit close owns the teardown from here; `Drop` (which runs
-        // when this call returns, on both the ok and error paths) must not
-        // repeat the `close`.
-        self.closed = true;
-        let reply = self.control.request(&Request::Close).await?;
-        check(reply).map(|_| ())
+    /// Dropping the client's last clone does the same. The streams of its
+    /// queries are not stopped here: each ends as [`QueryStream`] says.
+    async fn close(&self) {
+        // Before the round trip, which may fail or be dropped part-way: the
+        // blocking reader, with its node and subscriber, must stop anyway.
+        self.0.stop.store(true, Ordering::Relaxed);
+        // Whatever came of it, there is nothing more to ask: the link says how
+        // the connection ends.
+        let _ = self.0.control.request(&Request::Close).await;
+    }
+
+    fn daemon_version(&self) -> &str {
+        &self.0.version
+    }
+
+    fn link(&self) -> LinkWatch {
+        self.0.control.link.clone()
     }
 
     type Query = QueryStream;
@@ -1594,11 +1586,11 @@ impl Client for Iceoryx2Client {
     /// As [`Client::query`]: [`ClientError::QueryDropped`] is the daemon
     /// having given up on the query before this call attached.
     async fn query(
-        &mut self,
+        &self,
         spec: &QuerySpec,
     ) -> Result<(QueryId, Self::Query), ClientError<Self::Error>> {
         // The attach has what the daemon's answer leaves of the call's time.
-        let deadline = tokio::time::Instant::now() + self.control.figures.call();
+        let deadline = tokio::time::Instant::now() + self.0.control.figures.call();
         let reply = self
             .control_request(&Request::OpenQuery { spec: spec.clone() })
             .await?;
@@ -1610,7 +1602,7 @@ impl Client for Iceoryx2Client {
         // The query is open daemon-side: every way out from here on, this call
         // being dropped included, cancels it unless the daemon has dropped it.
         let opened = OpenedQuery {
-            control: &self.control,
+            control: &self.0.control,
             query: id,
             armed: true,
         };
@@ -1625,10 +1617,10 @@ impl Client for Iceoryx2Client {
         let stop = Arc::new(AtomicBool::new(false));
         let attaching = spawn_subscriber(
             service,
-            self.poll_interval,
-            self.event_buffer,
+            self.0.poll_interval,
+            self.0.event_buffer,
             Arc::clone(&stop),
-            Arc::clone(&self.control.closed),
+            Arc::clone(&self.0.control.closed),
             Some,
         );
         let attached = tokio::select! {
@@ -1636,7 +1628,7 @@ impl Client for Iceoryx2Client {
             // its stream delivers what the daemon had published.
             biased;
             attached = attaching => attached,
-            end = self.control.link.ended() => return Err(ClientError::Ended(end)),
+            end = self.0.control.link.ended() => return Err(ClientError::Ended(end)),
             () = tokio::time::sleep_until(deadline) => return Err(ClientError::TimedOut),
         };
         let events = match attached {
@@ -1649,14 +1641,14 @@ impl Client for Iceoryx2Client {
             QueryStream {
                 inner: events,
                 id,
-                control: self.control.clone(),
+                control: self.0.control.clone(),
                 stop,
                 state: QueryState::InFlight,
             },
         ))
     }
 
-    async fn cancel_query(&mut self, query: QueryId) -> Result<(), ClientError<Self::Error>> {
+    async fn cancel_query(&self, query: QueryId) -> Result<(), ClientError<Self::Error>> {
         self.control_request(&Request::CancelQuery { query })
             .await
             .map(|_| ())
@@ -1664,19 +1656,6 @@ impl Client for Iceoryx2Client {
 }
 
 impl Iceoryx2Client {
-    /// The version the daemon stated when this client connected.
-    #[must_use]
-    pub fn daemon_version(&self) -> &str {
-        &self.version
-    }
-
-    /// Watch this client's connection to the daemon. The watch outlives the
-    /// client, and says why its connection ended.
-    #[must_use]
-    pub fn link(&self) -> LinkWatch {
-        self.control.link.clone()
-    }
-
     /// Control round-trip, with a refusal as the error. `pub(crate)` for the
     /// `app` facade's admin methods too (see `crate::app::AppHandle`), whose
     /// ops are deliberately **not** part of the `Client` trait: they are
@@ -1686,7 +1665,7 @@ impl Iceoryx2Client {
         &self,
         req: &Request,
     ) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
-        let reply = self.control.request(req).await?;
+        let reply = self.0.control.request(req).await?;
         check(reply)
     }
 }
@@ -2061,7 +2040,7 @@ mod tests {
             Verdict::Later,
             "name in use",
         ))]);
-        let mut client = client_over(handle_to(&path).await);
+        let client = client_over(handle_to(&path).await);
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
@@ -2086,16 +2065,20 @@ mod tests {
         let control = ControlConn::connect(&path).await.unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let client = client_stopping(ControlHandle::spawn(control), Arc::clone(&stop));
-        match client.close().await {
-            // `Closed` if the `close` was sent before the hang-up was seen,
-            // `Lost` if not.
-            Err(ClientError::Ended(LinkEnd::Closed | LinkEnd::Lost { .. })) => {}
-            other => panic!("expected the connection's end, got {other:?}"),
-        }
+        client.close().await;
+        // `Closed` if the `close` was sent before the hang-up was seen, `Lost`
+        // if not.
+        let status = client.link().status();
+        assert!(
+            matches!(
+                status,
+                LinkStatus::Ended(LinkEnd::Closed | LinkEnd::Lost { .. })
+            ),
+            "{status:?}"
+        );
         assert!(
             stop.load(Ordering::Relaxed),
-            "close() must signal the poll task even when the request fails — \
-             it consumes the client, so this is the last chance"
+            "close() must signal the poll task even when the request fails"
         );
     }
 
@@ -2121,7 +2104,7 @@ mod tests {
                 vec![echoing(line, Reply::ok())]
             }
         });
-        let mut client = client_over(handle_to(&path).await);
+        let client = client_over(handle_to(&path).await);
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
@@ -2131,7 +2114,7 @@ mod tests {
             other => panic!("expected an unreadable reply, got {other:?}"),
         }
         // Sent ahead of any later call.
-        client.control.request(&Request::Ping).await.unwrap();
+        client.0.control.request(&Request::Ping).await.unwrap();
         let lines = seen.lock().unwrap().clone();
         let sent: Vec<Request> = lines.iter().map(|line| request_in(line)).collect();
         assert!(
@@ -2702,14 +2685,13 @@ mod tests {
     /// A client over `control` whose event stream's reader watches `stop`.
     #[cfg(unix)]
     fn client_stopping(control: ControlHandle, stop: Arc<AtomicBool>) -> super::Iceoryx2Client {
-        super::Iceoryx2Client {
+        super::Iceoryx2Client(Arc::new(super::Inner {
             control,
             version: env!("CARGO_PKG_VERSION").to_string(),
             stop,
             poll_interval: std::time::Duration::from_millis(10),
             event_buffer: 16,
-            closed: false,
-        }
+        }))
     }
 
     /// The control connection lives in a task, so dropping the client leaves
@@ -2740,25 +2722,6 @@ mod tests {
             stop.load(Ordering::Relaxed),
             "the drop must also stop the local poll task"
         );
-    }
-
-    /// `close()` owns the teardown; the `Drop` that runs when it returns must
-    /// not send a second `close`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn close_does_not_also_fire_a_drop_close() {
-        use crate::client::Client as _;
-
-        let (path, seen) = fake_uds_recording(vec![Reply::ok()]);
-        let control = handle_to(&path).await;
-        let stop = Arc::new(AtomicBool::new(false));
-        let client = client_stopping(control, stop);
-
-        client.close().await.expect("close");
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let lines = seen.lock().unwrap().clone();
-        assert_eq!(lines.len(), 1, "expected exactly one close: {lines:?}");
     }
 
     /// What the test's thread logs, as text.
@@ -3462,7 +3425,7 @@ mod tests {
         use crate::client::Client as _;
 
         with_no_blocking_thread(async {
-            let (mut client, handle, mut daemon) = client_and_daemon();
+            let (client, handle, mut daemon) = client_and_daemon();
             let spec = aapl_history();
             let mut call = Box::pin(client.query(&spec));
             assert!(futures::poll!(&mut call).is_pending());
@@ -3482,7 +3445,7 @@ mod tests {
         use crate::client::Client as _;
 
         with_no_blocking_thread(async {
-            let (mut client, handle, mut daemon) = client_and_daemon();
+            let (client, handle, mut daemon) = client_and_daemon();
             let spec = aapl_history();
             let mut call = Box::pin(client.query(&spec));
             assert!(futures::poll!(&mut call).is_pending());
@@ -3510,7 +3473,7 @@ mod tests {
         use crate::client::Client as _;
 
         with_no_blocking_thread(async {
-            let (mut client, handle, mut daemon) = client_and_daemon();
+            let (client, handle, mut daemon) = client_and_daemon();
             let spec = aapl_history();
             let mut call = Box::pin(client.query(&spec));
             assert!(futures::poll!(&mut call).is_pending());
@@ -3534,6 +3497,177 @@ mod tests {
     fn client_and_daemon() -> (super::Iceoryx2Client, ControlHandle, Daemon) {
         let (handle, daemon) = handle_and_daemon();
         (client_over(handle.clone()), handle, daemon)
+    }
+
+    /// A call does not wait for another on the same client: the second is
+    /// answered while the first still waits.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn two_calls_on_one_client_run_at_once() {
+        use crate::client::Client as _;
+
+        let (client, _handle, mut daemon) = client_and_daemon();
+        let held = tokio::spawn({
+            let client = client.clone();
+            async move { client.snapshot().await }
+        });
+        let (first, asked) = daemon.next().await;
+        assert_eq!(asked, Request::Snapshot);
+        let answer = async {
+            let (second, asked) = daemon.next().await;
+            assert_eq!(asked, Request::CancelQuery { query: 1 });
+            daemon.answer(second, Reply::ok()).await;
+        };
+        let (second, ()) = tokio::join!(client.cancel_query(1), answer);
+        second.unwrap();
+        assert!(!held.is_finished(), "the first call was answered");
+        daemon.refuse(first, Code::Internal, Verdict::Later).await;
+        assert!(held.await.unwrap().is_err());
+    }
+
+    /// Two clones subscribe one pair at once, and one of them drops its call.
+    /// The pair stays while the other holds it, whichever of the two opened
+    /// it, and is given back when neither does.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_subscribes_on_two_clones_keep_the_pair_one_of_them_holds() {
+        use crate::client::Client as _;
+
+        let spec = aapl_trades();
+        // Which of the calls, in the order they are sent, are dropped.
+        for dropped in [[true, false], [false, true], [true, true]] {
+            let (client, handle, mut daemon) = client_and_daemon();
+            let other = client.clone();
+            let mut first = Some(Box::pin(client.subscribe(&spec)));
+            let mut second = Some(Box::pin(other.subscribe(&spec)));
+            assert!(futures::poll!(first.as_mut().unwrap()).is_pending());
+            assert!(futures::poll!(second.as_mut().unwrap()).is_pending());
+            let (first_id, _) = daemon.next().await;
+            let (second_id, _) = daemon.next().await;
+            if dropped[0] {
+                first = None;
+            }
+            if dropped[1] {
+                second = None;
+            }
+
+            daemon.accept_subscribe(first_id).await;
+            daemon.already_subscribed(second_id).await;
+
+            if let Some(first) = first {
+                first.await.expect("the first opened the pair");
+            }
+            if let Some(second) = second {
+                let told = second.await.unwrap_err();
+                assert!(
+                    matches!(&told, ClientError::Refused(r) if r.verdict == Verdict::AlreadySo),
+                    "{told:?}"
+                );
+            }
+            if dropped == [true, true] {
+                let (_, sent) = daemon.next().await;
+                assert_eq!(sent, unsubscribe_aapl());
+            } else {
+                daemon.ping_is_next(&handle).await;
+            }
+        }
+    }
+
+    /// A subscribe opens a pair, though not as asked, while a clone's subscribe
+    /// of it is told that it is held. The pair stays for that clone, and is
+    /// given back when there is none.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_not_honored_keeps_the_pair_for_a_clone_told_it_is_held() {
+        use crate::client::Client as _;
+
+        let spec = aapl_trades().without_seed();
+        for shared in [true, false] {
+            let (client, handle, mut daemon) = client_and_daemon();
+            let other = client.clone();
+            let mut first = Box::pin(client.subscribe(&spec));
+            assert!(futures::poll!(&mut first).is_pending());
+            let (first_id, _) = daemon.next().await;
+            if shared {
+                let (told, ()) = tokio::join!(other.subscribe(&spec), async {
+                    let (second_id, _) = daemon.next().await;
+                    daemon.accept_subscribe(first_id).await;
+                    daemon.already_subscribed(second_id).await;
+                });
+                let told = told.unwrap_err();
+                assert_eq!(told.verdict(), Some(Verdict::AlreadySo), "{told:?}");
+            } else {
+                daemon.accept_subscribe(first_id).await;
+            }
+
+            let failed = first.await.unwrap_err();
+            assert!(
+                matches!(failed, ClientError::ScopeNotHonored { .. }),
+                "{failed:?}"
+            );
+            if shared {
+                daemon.ping_is_next(&handle).await;
+            } else {
+                let (_, sent) = daemon.next().await;
+                assert_eq!(sent, unsubscribe_aapl());
+            }
+        }
+    }
+
+    /// The session goes on while a clone is left, and ends with the last one,
+    /// though a query stream's handle still holds the connection.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn only_the_last_clone_dropped_ends_the_session() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let last = client.clone();
+
+        drop(client);
+        daemon.ping_is_next(&handle).await;
+
+        drop(last);
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::Close);
+    }
+
+    /// A `close` after the first, of a clone included, returns, and so does
+    /// one after the connection has ended. The drop that follows asks nothing.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_second_close_returns_and_asks_nothing_that_fails() {
+        use crate::client::Client as _;
+
+        let (client, handle, mut daemon) = client_and_daemon();
+        for closing in [client.clone(), client.clone()] {
+            let answer = async {
+                let (id, sent) = daemon.next().await;
+                assert_eq!(sent, Request::Close);
+                // A daemon answers `ok` to the `close` of an ended session.
+                daemon.answer(id, Reply::ok()).await;
+            };
+            tokio::join!(closing.close(), answer);
+        }
+        drop(daemon);
+        client.close().await;
+        assert_eq!(client.link().status(), LinkStatus::Ended(LinkEnd::Closed));
+        drop(client);
+        drop(handle);
+    }
+
+    /// Dropping a closed client fires a `close` that is not sent.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_client_dropped_sends_nothing() {
+        use crate::client::Client as _;
+
+        let (client, handle, mut daemon) = client_and_daemon();
+        let answer = async {
+            let (id, _) = daemon.next().await;
+            daemon.answer(id, Reply::ok()).await;
+        };
+        tokio::join!(client.close(), answer);
+        drop(client);
+        daemon.ping_is_next(&handle).await;
     }
 
     /// Three silent beats make the link unresponsive and end nothing: a call
@@ -4362,7 +4496,7 @@ mod tests {
             count,
         ));
 
-        let (mut client, mut events) = Iceoryx2Client::connect(Iceoryx2Config {
+        let (client, mut events) = Iceoryx2Client::connect(Iceoryx2Config {
             control_socket: path,
             client_name: "reader".to_string(),
             poll_interval: std::time::Duration::from_millis(1),

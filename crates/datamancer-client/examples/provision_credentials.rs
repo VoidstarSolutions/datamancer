@@ -86,7 +86,7 @@ fn not_accepted(check: CheckKind<'_>) -> Option<&'static str> {
 /// Check the pair for the mode and, when it is accepted, store it. The inner
 /// result is the daemon's answer, its error code when it refused.
 async fn check_and_store(
-    daemon: &mut AppHandle,
+    daemon: &AppHandle,
     args: &Args,
     credentials: ProviderCredentials,
 ) -> Result<Result<(), String>, Box<dyn Error>> {
@@ -137,7 +137,7 @@ async fn provision(
     } else {
         "/dev/null"
     }));
-    let (mut daemon, _) = match AppHandle::ensure(config).await {
+    let (daemon, _) = match AppHandle::ensure(config).await {
         Ok(connected) => connected,
         Err(EnsureError::SpawnFailed { .. }) => {
             // Also reached by a daemon that is up but missed the ping's
@@ -157,9 +157,8 @@ async fn provision(
         }
         Err(e) => return Err(e.into()),
     };
-    let answer = check_and_store(&mut daemon, args, credentials).await;
-    // The daemon has answered; a failure to close changes nothing it did.
-    let _ = daemon.close().await;
+    let answer = check_and_store(&daemon, args, credentials).await;
+    daemon.close().await;
     answer
 }
 

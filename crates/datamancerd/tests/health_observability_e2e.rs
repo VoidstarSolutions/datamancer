@@ -108,7 +108,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     }
 
     let cfg = ensure_cfg(dir.path(), "health-e2e", socket.clone(), config.clone());
-    let (mut handle, events) = AppHandle::ensure(cfg)
+    let (handle, events) = AppHandle::ensure(cfg)
         .await
         .expect("ensure must find the already-running daemon");
 
@@ -290,7 +290,7 @@ fn scripted_instrument(symbol: &str) -> datamancer_core::Instrument {
 /// must carry the terminal `SessionClosing`, and return how many data events
 /// it delivered.
 #[cfg(feature = "scripted-provider")]
-async fn drain_query(handle: &mut AppHandle, symbol: &str) -> usize {
+async fn drain_query(handle: &AppHandle, symbol: &str) -> usize {
     use datamancer_client::spec::QuerySpec;
     use datamancer_core::{ControlKind, EventKind, MarketEvent, Timestamp};
 
@@ -321,7 +321,7 @@ async fn drain_query(handle: &mut AppHandle, symbol: &str) -> usize {
 /// Run one history query whose fetch fails through the facade: its stream
 /// must yield [`ClientError::QueryDropped`] and nothing else, then end.
 #[cfg(feature = "scripted-provider")]
-async fn drain_failed_query(handle: &mut AppHandle, symbol: &str) {
+async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
     use datamancer_client::ClientError;
     use datamancer_client::spec::QuerySpec;
     use datamancer_core::{EventKind, Timestamp};
@@ -379,7 +379,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         socket.clone(),
         config.clone(),
     );
-    let (mut handle, events) = AppHandle::ensure(cfg)
+    let (handle, events) = AppHandle::ensure(cfg)
         .await
         .expect("ensure must find the already-running daemon");
 
@@ -400,7 +400,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
 
     // 2. A failing history fetch: the query is dropped with no data, and the
     // history surface alone reads Failing with the provider's message.
-    drain_failed_query(&mut handle, FAILING_SYMBOL).await;
+    drain_failed_query(&handle, FAILING_SYMBOL).await;
     let health = handle.health().await.expect("health after the failure");
     let s = scripted_surfaces(&health);
     let SurfaceOutcome::Failing {
@@ -417,7 +417,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     let failed_at = *failed_at;
 
     // 3. The next ordinary query succeeds: Ok, error cleared.
-    assert_eq!(drain_query(&mut handle, "AAPL").await, 3);
+    assert_eq!(drain_query(&handle, "AAPL").await, 3);
     let health = handle.health().await.expect("health after the success");
     let s = scripted_surfaces(&health);
     assert!(

@@ -27,12 +27,12 @@ pub mod app;
 pub mod codes;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
-// Who holds each subscribed pair, for the iceoryx2 client.
-#[cfg(feature = "iceoryx2")]
+// Who holds each subscribed pair, for both clients.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
 mod pairs;
 pub mod paths;
 pub mod protocol;
-// The control lines the iceoryx2 client reads.
+// The control lines both control clients read.
 #[cfg(feature = "iceoryx2")]
 mod reply_lines;
 pub mod spec;
@@ -40,11 +40,12 @@ pub mod spec;
 // connection and the app-facade ping (both named-pipe clients).
 #[cfg(all(windows, feature = "iceoryx2"))]
 mod win_pipe;
-// Standalone named-pipe control client for the Windows hybrid admin plane
-// (Phase 4): admin ops over the pipe, data over WS. `pub` so `PipeControlError`
+// Standalone named-pipe control client for the Windows hybrid admin plane:
+// admin ops over the pipe, data over WS. `pub` so `PipeControlError`
 // (the admin-plane transport error surfaced by the Windows `AppHandle`) is a
-// publicly reachable type; `PipeControlClient` itself stays `pub(crate)`.
-#[cfg(all(windows, feature = "iceoryx2"))]
+// publicly reachable type; `PipeControlClient` itself stays `pub(crate)`. Test
+// builds have it on every platform: only its `connect` needs a named pipe.
+#[cfg(all(any(windows, test), feature = "iceoryx2"))]
 pub mod pipe_control;
 #[cfg(feature = "ws")]
 pub mod ws;

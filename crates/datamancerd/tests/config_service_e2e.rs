@@ -264,7 +264,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     cfg.log_path = Some(dir.path().join("daemon.log"));
     cfg.ready_timeout = Duration::from_secs(15);
 
-    let (mut handle, events) = AppHandle::ensure(cfg)
+    let (handle, events) = AppHandle::ensure(cfg)
         .await
         .expect("ensure must find the already-running daemon");
 

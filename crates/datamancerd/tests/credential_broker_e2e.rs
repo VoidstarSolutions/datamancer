@@ -54,7 +54,7 @@ fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBu
 }
 
 /// Poll the snapshot until `provider` is in `state`, for up to 20 s.
-async fn reaches_state(handle: &mut AppHandle, provider: &str, state: ConnectionState) -> bool {
+async fn reaches_state(handle: &AppHandle, provider: &str, state: ConnectionState) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let snapshot = handle.snapshot().await.expect("snapshot");
@@ -101,7 +101,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
     //    via the socket rather than spawning a second one) and assert health:
     //    the provider is present and the credential backend is active.
     let cfg = ensure_cfg(dir.path(), "cred-e2e", socket.clone(), config.clone());
-    let (mut handle, _events) = AppHandle::ensure(cfg)
+    let (handle, _events) = AppHandle::ensure(cfg)
         .await
         .expect("ensure must find the already-running daemon");
 
@@ -148,7 +148,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
     handle.subscribe(&spec).await.expect("subscribe");
 
     assert!(
-        reaches_state(&mut handle, "alpaca-crypto", ConnectionState::Connected).await,
+        reaches_state(&handle, "alpaca-crypto", ConnectionState::Connected).await,
         "provider never reached Connected within the bounded wait after set_credentials"
     );
 
@@ -177,17 +177,12 @@ async fn broker_provisions_credentials_and_provider_connects() {
     // Clear withdraws the key from the running provider: it leaves Connected
     // for Unauthenticated within a bounded wait.
     assert!(
-        reaches_state(
-            &mut handle,
-            "alpaca-crypto",
-            ConnectionState::Unauthenticated
-        )
-        .await,
+        reaches_state(&handle, "alpaca-crypto", ConnectionState::Unauthenticated).await,
         "provider never reached Unauthenticated within the bounded wait after clear_credentials"
     );
 
     // 7. close, and stop the daemon.
-    handle.close().await.expect("close");
+    handle.close().await;
     let _ = child.kill();
     let _ = child.wait();
 }

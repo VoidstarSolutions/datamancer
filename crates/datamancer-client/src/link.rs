@@ -15,7 +15,8 @@ pub enum LinkStatus {
     /// go on; the next line from the daemon makes this `Up`.
     Unresponsive,
     /// The connection has ended, and with it the session. Final. The event
-    /// stream may still have events to yield.
+    /// stream may still have events to yield. The WebSocket client reports the
+    /// end before its stream ends.
     Ended(LinkEnd),
 }
 
@@ -23,10 +24,12 @@ pub enum LinkStatus {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LinkEnd {
-    /// This client was closed or dropped.
+    /// This client was closed, or, on iceoryx2, its last clone was dropped.
     #[error("this client closed it")]
     Closed,
-    /// The daemon said it was shutting down first.
+    /// The daemon said it was shutting down first. Only the same-host client
+    /// reports this. The WebSocket client never does: a daemon's planned
+    /// shutdown reads [`Lost`](Self::Lost) there.
     #[error("the daemon shut down")]
     Shutdown,
     /// This client closed it because it could not read what the daemon sent: a
@@ -40,7 +43,9 @@ pub enum LinkEnd {
         /// What could not be read, for a log line.
         reason: String,
     },
-    /// It ended in none of the other ways.
+    /// It ended in none of the other ways. On WebSocket that includes a daemon's
+    /// planned shutdown, so there this alone does not say that anything went
+    /// wrong.
     /// Match it as `Lost { reason, .. }`, and make one with [`LinkEnd::lost`].
     #[non_exhaustive]
     #[error("it was lost: {reason}")]
@@ -145,7 +150,7 @@ impl LinkWatch {
     }
 
     /// How often the daemon says it is alive, or `None` on a transport where
-    /// it does not. A link without one is never
+    /// it does not, as on WebSocket. A link without one is never
     /// [`Unresponsive`](LinkStatus::Unresponsive).
     #[must_use]
     pub fn heartbeat(&self) -> Option<Duration> {

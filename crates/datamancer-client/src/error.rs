@@ -28,13 +28,14 @@ pub enum ClientError<E: std::error::Error> {
     /// The connection has ended, and with it the session, so the request has no
     /// answer. A call ended this way may or may not have been carried out, so
     /// [`may_have_taken_effect`](Self::may_have_taken_effect) is `true` of it.
+    /// WebSocket requests change only the session, which has ended too.
     #[error("the connection has ended: {0}")]
     Ended(LinkEnd),
     /// No answer came within the daemon's own bound and
     /// [`MISSED_BEATS`](crate::LinkWatch::MISSED_BEATS) beats more. The
     /// request may still take effect; a subscribe or a query it still opens is
     /// undone. This is evidence about one call:
-    /// [`LinkStatus`](crate::LinkStatus) says how the connection stands. A
+    /// [`Client::link`](crate::Client::link) says how the connection stands. A
     /// daemon that answers in time that it could not is
     /// [`Refused`](Self::Refused) with
     /// [`Code::TimedOut`](crate::codes::Code::TimedOut). Match it as
@@ -61,8 +62,8 @@ pub enum ClientError<E: std::error::Error> {
     /// - its fetch failed, or its provider was disabled when an uncached
     ///   stretch came due;
     /// - its cache could not be read, or its own task was interrupted;
-    /// - it was cancelled, the client that opened it was closed or dropped, or
-    ///   the daemon shut down;
+    /// - it was cancelled, the client that opened it was closed or its last
+    ///   clone dropped, or the daemon shut down;
     /// - its events could not be published, as when a reader stopped taking
     ///   them.
     ///

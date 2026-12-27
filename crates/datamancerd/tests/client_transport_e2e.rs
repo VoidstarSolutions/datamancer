@@ -191,7 +191,7 @@ port = {ws_port}
 /// `close`, so the poll loop can stop before the final `SessionClosing`
 /// sample); the WS transport has no such race and always passes `false`.
 async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
-    let (mut client, mut events) = C::connect(cfg).await.expect("connect");
+    let (client, mut events) = C::connect(cfg).await.expect("connect");
 
     // Discover: the real catalog lists the daemon's configured provider's
     // instruments with kinds.
@@ -271,7 +271,7 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
     // Graceful close: terminal SessionClosing, then the stream ends. Bounded
     // so a regression that keeps the stream open (or never emits the
     // control) FAILS instead of hanging.
-    client.close().await.expect("close");
+    client.close().await;
     let close_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_closing = false;
     loop {

@@ -179,7 +179,7 @@ use std::time::Duration;
 let mut cfg = Iceoryx2Config::new("/tmp/datamancerd/control.sock", "my-consumer");
 cfg.poll_interval = Duration::from_millis(5);
 cfg.event_buffer = 1024;
-let (mut client, mut events) = Iceoryx2Client::connect(cfg).await?;
+let (client, mut events) = Iceoryx2Client::connect(cfg).await?;
 
 let btc_usd = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
 client
@@ -216,7 +216,7 @@ use futures::StreamExt as _;
 let mut cfg = WsConfig::new("ws://127.0.0.1:8765");
 cfg.auth_token = Some("s3cr3t".to_string());
 cfg.event_buffer = 1024;
-let (mut client, mut events) = WsClient::connect(cfg).await?;
+let (client, mut events) = WsClient::connect(cfg).await?;
 
 let btc_usd = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
 client
@@ -242,7 +242,7 @@ use datamancer_client::{Client, spec::SubscriptionSpec};
 use datamancer_core::{EventKind, Instrument, Timestamp};
 
 # async fn run<C: Client>(
-#     client: &mut C,
+#     client: &C,
 #     instrument: Instrument,
 #     kind: EventKind,
 #     an_hour_ago: Timestamp,
@@ -285,7 +285,7 @@ subscribe as they are:
 ```rust,no_run
 use datamancer_client::{Client, spec::SubscriptionSpec};
 
-# async fn run<C: Client>(client: &mut C) -> Result<(), datamancer_client::ClientError<C::Error>> {
+# async fn run<C: Client>(client: &C) -> Result<(), datamancer_client::ClientError<C::Error>> {
 for info in client.instruments(None).await?.instruments {
     for kind in info.live_kinds {
         client
@@ -313,7 +313,7 @@ use futures::StreamExt as _;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let cfg = EnsureConfig::new("/opt/myapp/bin/datamancerd", "my-app");
-let (mut handle, mut events) = AppHandle::ensure(cfg).await?;
+let (handle, mut events) = AppHandle::ensure(cfg).await?;
 
 let view = handle.health().await?;
 println!("daemon {:?}, {} streams", view.daemon.version, view.streams.len());
@@ -414,7 +414,7 @@ switch and the key checks directly (no new protocol semantics — they map to
 use datamancer_client::{ProviderCredentials, Secret};
 use datamancer_core::ProviderId;
 
-# async fn run(handle: &mut AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+# async fn run(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 let alpaca = ProviderId::from_static("alpaca");
 handle
     .set_credentials(

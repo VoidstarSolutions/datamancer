@@ -85,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     config.poll_interval = Duration::from_millis(5);
     config.event_buffer = 65_536;
-    let (mut client, mut events) = Iceoryx2Client::connect(config).await?;
+    let (client, mut events) = Iceoryx2Client::connect(config).await?;
 
     let requested_at = wall_clock_ns();
     let from = args
