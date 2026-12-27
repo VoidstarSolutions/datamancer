@@ -10,16 +10,24 @@ description = "Consumer-side client trait and control vocabulary for datamancerd
 ws = [
     "dep:datamancer-transport-ws",
     "dep:tokio-tungstenite",
-    "dep:tokio",
     "dep:tokio-stream",
+    "tokio/io-util",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/time",
 ]
 # The same-host iceoryx2 client (UDS control + shared-memory data).
 iceoryx2 = [
     "dep:datamancer-transport-iceoryx2",
     "dep:iceoryx2",
     "dep:tracing",
-    "dep:tokio",
     "dep:tokio-stream",
+    "tokio/io-util",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/time",
     # win_pipe (the only winsec consumer) is cfg(all(windows, feature =
     # "iceoryx2")); pull winsec only when it can actually be used.
     "dep:datamancer-winsec",
@@ -40,6 +48,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 directories = "6"
+# `sync` alone, for `LinkWatch`; the client features add what they need. Not
+# inherited, since the workspace's entry names more features than that.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # ws
 datamancer-transport-ws = { path = "../datamancer-transport-ws", version = "0.11.1", optional = true }
@@ -51,11 +62,10 @@ iceoryx2 = { version = "0.10.0", optional = true }
 tracing = { version = "0.1", optional = true }
 
 # shared by both client impls
-tokio = { workspace = true, features = ["io-util", "sync", "rt", "macros", "net", "time"], optional = true }
 tokio-stream = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util", "net", "test-util"] }
 tempfile = "3"
 tracing-subscriber = "0.3"
 

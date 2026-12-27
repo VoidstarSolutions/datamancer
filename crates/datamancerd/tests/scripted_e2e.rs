@@ -2370,6 +2370,30 @@ async fn a_killed_daemon_ends_the_client_event_stream() {
     assert!(ended.is_ok(), "the stream outlived its killed daemon");
 }
 
+/// A client knows its daemon's version, and a killed daemon ends its link as
+/// lost.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_killed_daemon_ends_the_link_lost() {
+    use datamancer_client::{LinkEnd, LinkStatus};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon =
+        spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let (client, _events) = streaming_client(&daemon, "killed-link").await;
+    assert_eq!(client.daemon_version(), env!("CARGO_PKG_VERSION"));
+    let link = client.link();
+    assert_eq!(link.heartbeat(), Some(Duration::from_secs(1)));
+    assert_eq!(link.status(), LinkStatus::Up);
+
+    daemon.kill_abruptly();
+
+    let end = tokio::time::timeout(Duration::from_secs(5), link.ended())
+        .await
+        .expect("the link ends");
+    assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
+}
+
 /// A shutdown ends a client's stream, and the stream carries the terminal
 /// `SessionClosing` first. The order of the sink's drop and the connection's
 /// close inside the drain is checked by the daemon's unit tests.

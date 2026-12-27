@@ -6,6 +6,7 @@
 use datamancer_core::LiveScope;
 
 use crate::codes::Refusal;
+use crate::link::LinkEnd;
 use crate::spec::QueryId;
 
 /// Error from a [`crate::Client`] operation.
@@ -24,6 +25,10 @@ pub enum ClientError<E: std::error::Error> {
     /// codec).
     #[error(transparent)]
     Transport(#[from] E),
+    /// The connection has ended, and with it the session, so the request has no
+    /// answer. A call ended this way may or may not have been carried out.
+    #[error("the connection has ended: {0}")]
+    Ended(LinkEnd),
     /// The daemon created the session with a scope other than the one asked
     /// for. The client has asked the daemon to drop the subscription; events
     /// the session sent before that, or all of them if that request failed,
@@ -51,7 +56,7 @@ pub enum ClientError<E: std::error::Error> {
     /// On the iceoryx2 transport it is also what a query yields when the
     /// control connection closes first, a killed daemon's included: the client
     /// is then finished, and its next request fails with
-    /// [`ClientError::Transport`], which is how to tell the two apart. The
+    /// [`ClientError::Ended`], which is how to tell the two apart. The
     /// cause is not carried. Events the stream already yielded are a prefix of
     /// the query.
     #[error("the daemon dropped query {query} before delivering all of it")]

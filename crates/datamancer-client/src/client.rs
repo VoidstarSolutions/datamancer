@@ -69,9 +69,9 @@ pub trait Client: Sized + Send {
     /// [`ClientError::ScopeNotHonored`] for a session created with a scope
     /// other than the one asked for, and [`ClientError::Transport`] for a
     /// reply that cannot be read, each after a best-effort unsubscribe;
-    /// [`ClientError::Transport`] for a failed connection, with no
-    /// unsubscribe; [`ClientError::Refused`] for a refusal. An implementation
-    /// of this trait makes these checks itself.
+    /// [`ClientError::Transport`] or [`ClientError::Ended`] for a failed
+    /// connection, with no unsubscribe; [`ClientError::Refused`] for a refusal.
+    /// An implementation of this trait makes these checks itself.
     ///
     /// A subscribe of a pair this client already holds as asked is a
     /// refusal too: [`Code::DuplicateSubscription`](crate::codes::Code::DuplicateSubscription)
@@ -88,7 +88,7 @@ pub trait Client: Sized + Send {
     /// # Errors
     ///
     /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
-    /// for a failed connection. An unsubscribe of a pair this client does
+    /// or [`ClientError::Ended`] for a failed connection. An unsubscribe of a pair this client does
     /// not hold is a refusal too:
     /// [`Code::NotSubscribed`](crate::codes::Code::NotSubscribed) with
     /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a
@@ -194,7 +194,7 @@ pub trait Client: Sized + Send {
     /// # Errors
     ///
     /// [`ClientError::Refused`] for a refusal, and [`ClientError::Transport`]
-    /// for a failed connection. A cancel of a query the daemon has not in
+    /// or [`ClientError::Ended`] for a failed connection. A cancel of a query the daemon has not in
     /// flight (it had already finished or been cancelled) is a refusal too:
     /// [`Code::UnknownQuery`](crate::codes::Code::UnknownQuery) with
     /// [`Verdict::AlreadySo`](crate::codes::Verdict::AlreadySo), which a

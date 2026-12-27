@@ -583,9 +583,9 @@ impl AppHandle {
     /// # Errors
     ///
     /// [`ClientError::Refused`] with [`Code::PermissionDenied`]; or
-    /// [`ClientError::Transport`] for a failure sending the request or
-    /// reading its reply, which can also mean the daemon finished stopping
-    /// before it could answer.
+    /// [`ClientError::Transport`] or [`ClientError::Ended`] for a failure
+    /// sending the request or reading its reply, which can also mean the
+    /// daemon finished stopping before it could answer.
     ///
     /// [`ControlKind::SessionClosing`]: datamancer_core::ControlKind::SessionClosing
     pub async fn shutdown_daemon(mut self) -> Result<(), ClientError<AdminError>> {

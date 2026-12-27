@@ -18,6 +18,7 @@ mod client;
 #[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
 pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
+mod link;
 #[cfg(any(feature = "app", feature = "iceoryx2"))]
 mod version;
 
@@ -47,6 +48,7 @@ pub use datamancer_core::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subs
 pub use datamancer_core::{ModeFrom, Switch};
 pub use datamancer_provider::{Mode, ProviderCredentials, Secret, UnknownMode};
 pub use error::ClientError;
+pub use link::{LinkEnd, LinkReporter, LinkStatus, LinkWatch};
 pub use paths::default_control_socket;
 
 // The README's examples compile as doctests, so they cannot drift from the API.
