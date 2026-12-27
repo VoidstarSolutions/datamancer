@@ -15,8 +15,10 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -47,6 +49,7 @@ use crate::control::refusal_from_library_error;
 use datamancer::providers::runtime::wall_clock_ts;
 #[cfg(not(windows))]
 use datamancer::{Control, ControlKind, MarketEvent, QueryRequest};
+use datamancer_client::protocol::uds::control_line;
 // The specs and the query id are what [`SessionOp`] carries, on every platform.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
@@ -57,14 +60,13 @@ use datamancer::traits::PublishOutcome;
 use futures::{FutureExt as _, StreamExt as _};
 #[cfg(not(windows))]
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::config::Config;
 #[cfg(not(windows))]
@@ -2213,8 +2215,7 @@ const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// How long a request waits for its answer, counted from its line being taken,
 /// before it is answered `timed_out`: the longest a subscribe waits for its
-/// pair's turn, and a margin. `hello` tells it to a session. The ops a
-/// [`run_admin`] worker runs are not held to it.
+/// pair's turn, and a margin. `hello` tells it to a session.
 const ANSWER_WITHIN: Duration = datamancer::LIVE_TURN_LIMIT.saturating_add(Duration::from_secs(5));
 
 /// `duration` in whole milliseconds, as `hello` tells it.
@@ -2397,14 +2398,27 @@ fn reject_unknown_keys(line: &str, frame: &RequestFrame) -> std::result::Result<
 /// The first key of the JSON object `line` that `parsed` (what `line`
 /// decoded to) does not write back, as an error; or a key `line` gives twice
 /// in one object, at any depth.
+///
+/// `line` can hold a secret, so no value of it is kept, and `parsed` is
+/// written into memory that is cleared.
 pub(crate) fn reject_keys_not_round_tripped(
     line: &str,
     parsed: &impl serde::Serialize,
 ) -> std::result::Result<(), String> {
-    let input = crate::config::unique_json(line)?;
-    let canonical = serde_json::to_value(parsed).map_err(|e| format!("invalid request: {e}"))?;
-    if let (Some(input), Some(canonical)) = (input.as_object(), canonical.as_object())
-        && let Some(key) = input.keys().find(|key| !canonical.contains_key(*key))
+    use serde::de::IgnoredAny;
+
+    let Some(input) = crate::config::unique_keys(line)? else {
+        return Ok(());
+    };
+    let canonical = control_line(parsed).map_err(|e| format!("invalid request: {e}"))?;
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "serde reads an object into a map, not into a set of its keys"
+    )]
+    let canonical = serde_json::from_slice::<HashMap<String, IgnoredAny>>(&canonical);
+    // What was just encoded reads back, unless it is no object.
+    if let Ok(canonical) = canonical
+        && let Some(key) = input.iter().find(|key| !canonical.contains_key(*key))
     {
         return Err(format!("unknown field `{key}`"));
     }
@@ -2994,8 +3008,9 @@ const READ_AFTER_END: usize = MAX_REQUEST_LINE + 256 * 1024;
 
 /// What [`read_request_line`] found.
 enum RequestLine {
-    /// One line, without its line ending.
-    Text(String),
+    /// One line, without its line ending. A `set-credentials` or
+    /// `check-credentials` line holds a secret, so every line clears itself.
+    Text(Zeroizing<String>),
     /// The line runs past [`MAX_REQUEST_LINE`]; the rest of it is unread.
     /// `id` is its request's, if the part read holds it whole.
     TooLong { id: Option<RequestId> },
@@ -3003,21 +3018,108 @@ enum RequestLine {
     End,
 }
 
+/// How much a [`ClearingReader`] reads at once.
+const READ_BUFFER: usize = 8 * 1024;
+
+/// A buffered reader for request lines, which can hold secrets: what is
+/// consumed is cleared at once, and the rest when this is dropped.
+struct ClearingReader<R> {
+    inner: R,
+    /// Never resized, so its memory never moves.
+    buffer: Zeroizing<Box<[u8]>>,
+    /// The part of `buffer` that is read and not yet consumed.
+    unread: std::ops::Range<usize>,
+}
+
+impl<R> ClearingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buffer: Zeroizing::new(vec![0; READ_BUFFER].into_boxed_slice()),
+            unread: 0..0,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ClearingReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let available = std::task::ready!(self.as_mut().poll_fill_buf(cx))?;
+        let taken = available.len().min(out.remaining());
+        out.put_slice(&available[..taken]);
+        self.consume(taken);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> AsyncBufRead for ClearingReader<R> {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if this.unread.is_empty() {
+            let mut room = tokio::io::ReadBuf::new(&mut this.buffer);
+            std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut room))?;
+            this.unread = 0..room.filled().len();
+        }
+        Poll::Ready(Ok(&this.buffer[this.unread.clone()]))
+    }
+
+    fn consume(mut self: Pin<&mut Self>, amount: usize) {
+        let start = self.unread.start;
+        let end = self.unread.end.min(start + amount);
+        self.buffer[start..end].zeroize();
+        self.unread.start = end;
+    }
+}
+
+/// Add `bytes` to `line`. A vector that grew by itself would free its old
+/// memory as it is, so one with no room is moved here, and the old memory
+/// cleared.
+fn append_clearing(line: &mut Vec<u8>, bytes: &[u8]) {
+    let length = line.len() + bytes.len();
+    if length > line.capacity() {
+        let mut roomier = Vec::with_capacity(length.max(2 * line.capacity()));
+        roomier.extend_from_slice(line);
+        line.zeroize();
+        *line = roomier;
+    }
+    line.extend_from_slice(bytes);
+}
+
 /// Read one request line of at most [`MAX_REQUEST_LINE`] bytes. `buf` holds
 /// the part of the line read so far: a caller that drops this future keeps it
 /// and passes it to the next call, so the line is still counted whole. It is
 /// left empty by a complete line.
 ///
+/// No copy of the line made here is freed before it is cleared, if `buf`
+/// clears itself. What `reader` holds of it is the reader's to clear (see
+/// [`ClearingReader`]).
+///
 /// # Errors
 ///
-/// A failed read, or `InvalidData` for a line that is not UTF-8.
+/// A failed read, or `InvalidData` for a line that is not UTF-8, which says
+/// nothing of what the line holds.
 async fn read_request_line<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<RequestLine>
 where
     R: AsyncBufRead + Unpin,
 {
     // One byte past the bound holds the newline of a line exactly at it.
-    let limit = (MAX_REQUEST_LINE + 1).saturating_sub(buf.len());
-    reader.take(limit as u64).read_until(b'\n', buf).await?;
+    while buf.len() <= MAX_REQUEST_LINE {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let room = available.len().min(MAX_REQUEST_LINE + 1 - buf.len());
+        let newline = available[..room].iter().position(|b| *b == b'\n');
+        let taken = newline.map_or(room, |at| at + 1);
+        append_clearing(buf, &available[..taken]);
+        reader.consume(taken);
+        if newline.is_some() {
+            break;
+        }
+    }
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {
@@ -3030,9 +3132,15 @@ where
     } else if buf.is_empty() {
         return Ok(RequestLine::End);
     }
-    String::from_utf8(std::mem::take(buf))
-        .map(RequestLine::Text)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    match String::from_utf8(std::mem::take(buf)) {
+        Ok(line) => Ok(RequestLine::Text(Zeroizing::new(line))),
+        Err(e) => {
+            // `e` holds the line, so only its reason goes on.
+            let reason = e.utf8_error();
+            e.into_bytes().zeroize();
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+        }
+    }
 }
 
 /// The request line a connection is to answer, or how the connection ends
@@ -3042,7 +3150,7 @@ where
 async fn line_to_answer(
     read: std::io::Result<RequestLine>,
     outbound: &Outbound,
-) -> std::result::Result<String, End> {
+) -> std::result::Result<Zeroizing<String>, End> {
     match read {
         Ok(RequestLine::Text(line)) => Ok(line),
         Ok(RequestLine::TooLong { id }) => {
@@ -3070,9 +3178,11 @@ const CONNECTION_WINDOW: usize = 256;
 /// waits too.
 const ADMIN_QUEUE: usize = 64;
 
-/// One encoded line for a connection's peer.
+/// One encoded line for a connection's peer. A `get-credentials` reply carries
+/// stored secrets, so every line's memory is cleared when it is dropped:
+/// written, failed to be written, or still queued when the connection ends.
 struct OutLine {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Box<[u8]>>,
     /// Told once the whole line is out; dropped if it is not.
     written: Option<ReplyWritten>,
 }
@@ -3080,8 +3190,7 @@ struct OutLine {
 impl OutLine {
     /// `line` as JSON with its newline, or `None` if it does not encode.
     fn new(line: &impl serde::Serialize, written: Option<ReplyWritten>) -> Option<Self> {
-        let mut bytes = serde_json::to_vec(line).ok()?;
-        bytes.push(b'\n');
+        let bytes = control_line(line).ok()?;
         Some(Self { bytes, written })
     }
 }
@@ -3131,6 +3240,11 @@ impl Outbound {
     /// Resolves once the writer has ended: nothing more reaches the peer.
     async fn closed(&self) {
         self.tx.closed().await;
+    }
+
+    /// Whether the writer has ended, as [`closed`](Self::closed) waits for.
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 }
 
@@ -3373,13 +3487,14 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 ///
 /// # How long an answer takes
 ///
-/// A request the actor answers and a lookup are answered within
-/// [`ANSWER_WITHIN`] of their line being taken, with or without a session. One
-/// with no answer by then is refused `timed_out`, and the connection goes on.
-/// The actor does not start one it comes to later. Of those under way, a
-/// lookup is dropped, a subscribe is undone, an unsubscribe still takes effect
-/// (see [`InFlight::reply_by`]), and a query or a session opened too late is
-/// ended. The ops of the [`run_admin`] worker have no such bound.
+/// Every request is answered within [`ANSWER_WITHIN`] of its line being taken,
+/// with or without a session. One with no answer by then is refused
+/// `timed_out`, and the connection goes on. One the actor or the [`run_admin`]
+/// worker comes to later is not started. Of those under way, a lookup is
+/// dropped, a subscribe is undone, an unsubscribe still takes effect (see
+/// [`InFlight::reply_by`]), a query or a session opened too late is ended, and
+/// an admin op runs to its end, a write among them taking effect, while the
+/// ones behind it wait. It does so whether or not its connection outlives it.
 ///
 /// # How it ends
 ///
@@ -3391,9 +3506,9 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// shutdown, session or not, the end of the drain (see
 /// [`Connection::shutdown_hold`]), the writer ending (see [`spawn_writer`]), or
 /// a request that got no answer, or whose write ended without a result. Such a
-/// request is refused `internal` (see
-/// [`outcome_unknown`]), with its id if it carried one, and its connection
-/// ends rather than go on without it.
+/// request is refused `internal` (see [`outcome_unknown`]), with its id if it
+/// carried one, unless it has been answered `timed_out`, and its connection,
+/// if it is still open, ends rather than go on without it.
 ///
 /// Once the daemon has let go of the connection, the lines found ready to
 /// read are still taken and answered, up to [`READ_AFTER_END`], so a peer that
@@ -3401,16 +3516,20 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// wait in the transport and the read not find it yet, and it is then left
 /// unread. With [`CONNECTION_WINDOW`] tasks answering, lines are read as the
 /// tasks end: the lookups among them are dropped for that at once, and the
-/// others are waited for, as they are at any end (below): the actor's requests
-/// up to their bound, and the admin worker's ops for as long as they take.
+/// others are waited for, as they are at any end (below).
 ///
 /// A session still live is then ended, behind every command already handed to
 /// the actor, which answers that session's commands still in flight. A lookup
-/// still in flight is dropped unanswered; every other request is waited for,
-/// the admin ops already queued among them. The admin ops queued behind such
-/// a request are not run: each is refused `internal`. Once the writer
-/// has given up on the peer, the admin op running finishes with nobody to
-/// answer, and the ones queued behind it are not run either.
+/// still in flight is dropped unanswered; every other request is waited for
+/// until it is answered, [`ANSWER_WITHIN`] of its line being taken at the
+/// latest, the admin ops already queued among them. The ones queued behind an
+/// admin op that got no answer are not run: each is refused `internal`.
+///
+/// An admin op answered `timed_out` is not waited for, however long it hangs,
+/// on a keychain prompt say: it runs on without the connection, and how it
+/// ends is only logged, a write that ends without a result included. Once the
+/// writer has given up on the peer, the admin op running is not waited for
+/// either, and the ones queued behind it are not run.
 ///
 /// So every request taken is answered before the connection closes, the
 /// lookups dropped at its end aside, and one with no reply by then was not
@@ -3449,9 +3568,9 @@ async fn serve_connection<R, W>(
 
 /// One control connection being served (see [`serve_connection`]).
 struct Connection<R> {
-    reader: BufReader<R>,
+    reader: ClearingReader<R>,
     /// The part of the next line read so far.
-    partial_line: Vec<u8>,
+    partial_line: Zeroizing<Vec<u8>>,
     peer: Peer,
     cmd_tx: mpsc::Sender<ServerCommand>,
     backends: Backends,
@@ -3478,11 +3597,61 @@ struct Connection<R> {
 
 /// One op for a connection's [`run_admin`] worker.
 struct AdminJob {
-    /// The request that asks for it.
+    /// The request that asks for it. No job behind it has an earlier deadline.
     taken: TakenRequest,
     op: AdminOp,
     /// Told once the reply is written, if the reader waits for that.
     written: Option<ReplyWritten>,
+}
+
+/// Why an op was not handed to the [`run_admin`] worker, with its request where
+/// that is still owed an answer.
+enum NotQueued {
+    /// The connection's writer has ended, so no answer would reach the peer.
+    PeerGone,
+    /// The worker had no room for it by its deadline.
+    TimedOut(TakenRequest),
+    /// The worker has stopped, and takes nothing more.
+    WorkerStopped(TakenRequest),
+}
+
+/// The ops a [`run_admin`] worker has been handed and not taken up yet.
+struct AdminQueue {
+    jobs: mpsc::Receiver<AdminJob>,
+    /// The first of them, if it has been looked at.
+    first: Option<AdminJob>,
+}
+
+impl AdminQueue {
+    fn new(jobs: mpsc::Receiver<AdminJob>) -> Self {
+        Self { jobs, first: None }
+    }
+
+    /// Take the first job, waiting for one. `None` once the queue is closed and
+    /// empty.
+    async fn take_first(&mut self) -> Option<AdminJob> {
+        match self.first.take() {
+            Some(job) => Some(job),
+            None => self.jobs.recv().await,
+        }
+    }
+
+    /// Take the first job once it reaches its deadline, which none behind it
+    /// does sooner. `None` once the queue is closed and empty. Cancel safe: a
+    /// job not due yet stays first.
+    async fn take_expired(&mut self) -> Option<AdminJob> {
+        if self.first.is_none() {
+            self.first = self.jobs.recv().await;
+        }
+        let deadline = self.first.as_ref()?.taken.deadline();
+        tokio::time::sleep_until(deadline).await;
+        self.first.take()
+    }
+
+    /// Take no more jobs than are here.
+    fn close(&mut self) {
+        self.jobs.close();
+    }
 }
 
 /// What a [`run_admin`] worker runs.
@@ -3543,22 +3712,20 @@ async fn answer_or_lost(
     reply
 }
 
-/// Answer `taken` with the reply `answer` gives, and report on `written` once
-/// it is out. An `answer` that gives none, or panics, has its request refused
-/// `internal`. Yields whether the connection goes on: `answer` gave a reply
-/// that knows the request's outcome (see [`is_outcome_unknown`]), and it was
-/// queued.
+/// Answer `taken` with the reply `answer` gives. An `answer` that gives none,
+/// or panics, has its request refused `internal`. Yields whether the
+/// connection goes on: `answer` gave a reply that knows the request's outcome
+/// (see [`is_outcome_unknown`]), and it was queued.
 async fn queue_answer(
     outbound: &Outbound,
     taken: TakenRequest,
-    written: Option<ReplyWritten>,
     answer: impl std::future::Future<Output = Option<Reply>>,
 ) -> bool {
     let reply = answer_or_lost(taken.log_id(), answer)
         .await
         .unwrap_or_else(unanswered);
     let known = !is_outcome_unknown(&reply);
-    taken.queue(outbound, reply, written).await && known
+    taken.queue(outbound, reply, None).await && known
 }
 
 /// The refusal of a request that got no answer. Its connection is ending, so
@@ -3589,8 +3756,8 @@ where
         backends: Backends,
     ) -> Self {
         Self {
-            reader: BufReader::new(read),
-            partial_line: Vec::new(),
+            reader: ClearingReader::new(read),
+            partial_line: Zeroizing::default(),
             peer,
             cmd_tx,
             backends,
@@ -3663,7 +3830,7 @@ where
             if line.trim().is_empty() {
                 continue;
             }
-            if let std::ops::ControlFlow::Break(end) = self.take(&line).await {
+            if let std::ops::ControlFlow::Break(end) = self.take(line).await {
                 return end;
             }
         }
@@ -3674,9 +3841,11 @@ where
     /// a session (see [`serve_connection`]). What a session's actor or admin
     /// worker answers is handed to it here, on the reader, so each takes these
     /// requests in line order.
-    async fn take(&mut self, line: &str) -> std::ops::ControlFlow<End> {
+    async fn take(&mut self, line: Zeroizing<String>) -> std::ops::ControlFlow<End> {
         let deadline = Instant::now() + ANSWER_WITHIN;
-        let (id, route) = read_route(line);
+        let (id, route) = read_route(&line);
+        // Cleared before the answer, which can take as long as the bound.
+        drop(line);
         let taken = TakenRequest::new(id, deadline);
         let reply = match route {
             Err(detail) => refuse(Code::BadRequest, detail),
@@ -3754,7 +3923,7 @@ where
         }
         let outbound = self.outbound.clone();
         self.lookups
-            .spawn(async move { queue_answer(&outbound, taken, None, lookup).await });
+            .spawn(async move { queue_answer(&outbound, taken, lookup).await });
         std::ops::ControlFlow::Continue(())
     }
 
@@ -3878,30 +4047,65 @@ where
             }
         };
         self.in_flight
-            .spawn(async move { queue_answer(&outbound, taken, None, reply).await });
+            .spawn(async move { queue_answer(&outbound, taken, reply).await });
         std::ops::ControlFlow::Continue(())
     }
 
-    /// Run `op` on the admin worker, behind the ops it already has. Without a
-    /// session this returns once the reply is written.
+    /// Run `op` on the admin worker, behind the ops it already has, to be
+    /// answered by its deadline. Without a session this returns once the reply
+    /// is written.
     async fn admin(&mut self, taken: TakenRequest, op: AdminOp) -> std::ops::ControlFlow<End> {
+        use std::ops::ControlFlow::Continue;
+
         if self.session.is_some() {
-            return self.queue_admin(taken, op, None).await;
+            self.queue_admin(taken, op, None).await?;
+            return Continue(());
         }
         let (written, awaiting) = AwaitReplyWritten::pair();
-        self.queue_admin(taken, op, Some(written)).await?;
-        go_on_if(awaiting.reported().await)
+        if self.queue_admin(taken, op, Some(written)).await? {
+            return go_on_if(awaiting.reported().await);
+        }
+        Continue(())
     }
 
-    /// Hand `op` to the admin worker, starting the worker with the first one
-    /// and waiting for room in its queue. Breaks, with `op` not handed over,
-    /// once the writer has ended.
+    /// Hand `op` to the admin worker as [`Self::hand_to_admin`] does. Yields
+    /// whether it was handed over: with no room by its deadline it is answered
+    /// `timed_out` here instead. Breaks, with `op` not handed over, once the
+    /// writer has ended or the worker has stopped.
     async fn queue_admin(
         &mut self,
         taken: TakenRequest,
         op: AdminOp,
         written: Option<ReplyWritten>,
-    ) -> std::ops::ControlFlow<End> {
+    ) -> std::ops::ControlFlow<End, bool> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        match self.hand_to_admin(taken, op, written).await {
+            Ok(()) => Continue(true),
+            Err(NotQueued::PeerGone) => Break(End::Broken),
+            Err(NotQueued::TimedOut(taken)) => {
+                self.answer(taken, timed_out()).await?;
+                Continue(false)
+            }
+            Err(NotQueued::WorkerStopped(taken)) => {
+                end_unanswered(&self.outbound, taken).await?;
+                Continue(false)
+            }
+        }
+    }
+
+    /// Hand `op` to the admin worker, starting the worker with the first one
+    /// and waiting for room in its queue.
+    ///
+    /// # Errors
+    ///
+    /// Why it was not handed over, by its deadline at the latest.
+    async fn hand_to_admin(
+        &mut self,
+        taken: TakenRequest,
+        op: AdminOp,
+        written: Option<ReplyWritten>,
+    ) -> std::result::Result<(), NotQueued> {
         let admin = self.admin.get_or_insert_with(|| {
             let (jobs_tx, jobs) = mpsc::channel(ADMIN_QUEUE);
             self.in_flight.spawn(run_admin(
@@ -3912,19 +4116,22 @@ where
             jobs_tx
         });
         let place = tokio::select! {
-            // The op running can hold the queue full for as long as it takes,
-            // and the session of a peer that is gone does not wait for it.
+            // The op running can hold the queue full up to the bound, and the
+            // session of a peer that is gone does not wait for it.
             biased;
-            () = self.outbound.closed() => return std::ops::ControlFlow::Break(End::Broken),
+            () = self.outbound.closed() => return Err(NotQueued::PeerGone),
             place = admin.reserve() => place,
+            () = tokio::time::sleep_until(taken.deadline()) => {
+                return Err(NotQueued::TimedOut(taken));
+            }
         };
-        if let Ok(place) = place {
-            place.send(AdminJob { taken, op, written });
-        } else {
-            // The worker has stopped, and takes nothing more.
-            return end_unanswered(&self.outbound, taken).await;
+        match place {
+            Ok(place) => {
+                place.send(AdminJob { taken, op, written });
+                Ok(())
+            }
+            Err(_stopped) => Err(NotQueued::WorkerStopped(taken)),
         }
-        std::ops::ControlFlow::Continue(())
     }
 
     /// End the connection: have what it leaves open torn down, drop its
@@ -3944,7 +4151,8 @@ where
                 .await;
         }
         self.lookups.shutdown().await;
-        // The admin worker ends once it has run what it was handed.
+        // The admin worker ends once it has answered what it was handed, each
+        // by its deadline, or the writer has ended.
         self.admin = None;
         while let Some(finished) = self.in_flight.join_next().await {
             all_replied(finished);
@@ -3968,27 +4176,23 @@ where
 }
 
 /// Run one connection's admin ops one at a time, in the order handed over,
-/// queueing each reply before the next op starts. Ends when the connection
-/// hands over no more, or once an op gives no answer, is refused with its
+/// queueing each reply before the next op starts (see [`run_admin_job`] for
+/// the ones that reach their deadline). Ends when the connection hands over no
+/// more and each op handed over has its answer, though one answered `timed_out`
+/// may still be running; or once an op gives no answer, is refused with its
 /// outcome unknown (a write that ended without a result), or its reply cannot
 /// be queued. The ops behind that one are not run, and each is refused
-/// `internal` while refusals can be queued. Yields whether every op was
-/// answered and its reply queued.
-async fn run_admin(
-    mut jobs: mpsc::Receiver<AdminJob>,
-    backends: Backends,
-    outbound: Outbound,
-) -> bool {
-    while let Some(AdminJob { taken, op, written }) = jobs.recv().await {
-        let answer = async {
-            Some(match op {
-                AdminOp::GetConfig => backends.config_hub.get_config().await,
-                AdminOp::Settings(op) => dispatch_settings_op(op, &backends).await,
-            })
-        };
-        if !queue_answer(&outbound, taken, written, answer).await {
-            jobs.close();
-            while let Some(AdminJob { taken, written, .. }) = jobs.recv().await {
+/// `internal` while refusals can be queued. No op is started once the writer
+/// has ended, whatever became of the one before it. Yields whether every op
+/// was answered and its reply queued.
+async fn run_admin(jobs: mpsc::Receiver<AdminJob>, backends: Backends, outbound: Outbound) -> bool {
+    let mut queue = AdminQueue::new(jobs);
+    while let Some(job) = queue.take_first().await {
+        // An op answered `timed_out` ends with nothing to queue, so its end
+        // does not tell whether the peer is still there.
+        if outbound.is_closed() || !run_admin_job(job, &mut queue, &backends, &outbound).await {
+            queue.close();
+            while let Some(AdminJob { taken, written, .. }) = queue.take_first().await {
                 if !taken.queue(&outbound, unanswered(), written).await {
                     break;
                 }
@@ -3997,6 +4201,122 @@ async fn run_admin(
         }
     }
     true
+}
+
+/// Run one admin op and answer it, `timed_out` if it has not ended by its
+/// deadline. From then on the ops behind it in `queue` whose time runs out are
+/// answered `timed_out` and not run. An op already at its deadline is not
+/// started. Yields whether the worker goes on.
+///
+/// The op itself runs to its end whatever becomes of its answer (see
+/// [`RunningOp`]). It is waited for until then, so that the next one starts
+/// behind it, but for two cases, in which none is to start: every op has its
+/// answer and `queue` is closed, or the writer has ended.
+async fn run_admin_job(
+    job: AdminJob,
+    queue: &mut AdminQueue,
+    backends: &Backends,
+    outbound: &Outbound,
+) -> bool {
+    let AdminJob { taken, op, written } = job;
+    let deadline = taken.deadline();
+    if Instant::now() >= deadline {
+        return taken.queue(outbound, timed_out(), written).await;
+    }
+    let mut running = RunningOp::start(taken.log_id(), op, backends.clone());
+    tokio::select! {
+        biased;
+        reply = running.ended() => {
+            let reply = reply.unwrap_or_else(unanswered);
+            let known = !is_outcome_unknown(&reply);
+            return taken.queue(outbound, reply, written).await && known;
+        }
+        () = outbound.closed() => return false,
+        () = tokio::time::sleep_until(deadline) => {}
+    }
+    if !taken.queue(outbound, timed_out(), written).await {
+        return false;
+    }
+    loop {
+        let expired = tokio::select! {
+            biased;
+            reply = running.ended() => {
+                log_late_end(running.id, reply.as_ref());
+                return reply.is_some_and(|reply| !is_outcome_unknown(&reply));
+            }
+            () = outbound.closed() => return false,
+            expired = queue.take_expired() => expired,
+        };
+        let Some(AdminJob { taken, written, .. }) = expired else {
+            return true;
+        };
+        if !taken.queue(outbound, timed_out(), written).await {
+            return false;
+        }
+    }
+}
+
+/// An admin op on a task of its own, which runs to its end though this is
+/// dropped: a write cut short leaves its outcome unknown, and the op can hold
+/// a lock that other connections' ops wait for. Only the end of the daemon's
+/// process cuts it short.
+///
+/// How it ended is logged if this is dropped before [`ended`](Self::ended) has
+/// told it, whether the op ends before that or after, and a write that ended
+/// without a result included.
+struct RunningOp {
+    /// Its request's id, for the log.
+    id: Option<u64>,
+    /// `None` comes if it gives no reply.
+    reply: oneshot::Receiver<Option<Reply>>,
+}
+
+impl RunningOp {
+    /// Start `op`, which a request with this `id` asks for.
+    fn start(id: Option<u64>, op: AdminOp, backends: Backends) -> Self {
+        let (ended, reply) = oneshot::channel();
+        tokio::spawn(async move {
+            let reply = answer_or_lost(id, async {
+                Some(match op {
+                    AdminOp::GetConfig => backends.config_hub.get_config().await,
+                    AdminOp::Settings(op) => dispatch_settings_op(op, &backends).await,
+                })
+            });
+            if let Err(reply) = ended.send(reply.await) {
+                log_late_end(id, reply.as_ref());
+            }
+        });
+        Self { id, reply }
+    }
+
+    /// Wait for the op to end, and take its reply: `None` if it gave none. Not
+    /// to be asked again once it has told. Cancel safe.
+    async fn ended(&mut self) -> Option<Reply> {
+        (&mut self.reply).await.ok().flatten()
+    }
+}
+
+impl Drop for RunningOp {
+    fn drop(&mut self) {
+        // Closed before it is read: the op's task finds it closed and logs the
+        // end itself, or the reply is here.
+        self.reply.close();
+        if let Ok(reply) = self.reply.try_recv() {
+            log_late_end(self.id, reply.as_ref());
+        }
+    }
+}
+
+/// Log how an admin op ended that its asker hears nothing more of: it was
+/// answered `timed_out`, or its connection's writer has ended. `reply` is
+/// `None` if it ended without one.
+fn log_late_end(id: Option<u64>, reply: Option<&Reply>) {
+    tracing::info!(
+        id,
+        ok = reply.is_some_and(Reply::is_ok),
+        code = ?reply.and_then(Reply::code),
+        "an admin op has ended with nobody waiting for its reply"
+    );
 }
 
 /// Put an authorized credential, config or mode op to what answers it.
@@ -4344,6 +4664,7 @@ mod tests {
     #[cfg(not(windows))]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
+    use tokio::io::BufReader;
 
     #[test]
     fn an_exit_deadline_past_instant_range_does_not_panic() {
@@ -6186,6 +6507,9 @@ mod tests {
         assert_eq!(written.until(far).await, ReplyWrite::Written);
     }
 
+    /// Compiles only for a type that clears its memory when it is dropped.
+    fn clears_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+
     /// A push is queued only if there is room: the actor never waits on a
     /// peer that is not reading.
     #[tokio::test(start_paused = true)]
@@ -6194,7 +6518,7 @@ mod tests {
         let (outbound, _writer) = spawn_writer(daemon_side);
         let pushes = outbound.pushes();
         let line = || OutLine {
-            bytes: b"xx".to_vec(),
+            bytes: Zeroizing::new(Box::from(*b"xx")),
             written: None,
         };
         // The writer holds one line in its stalled write; the queue takes the
@@ -6797,6 +7121,182 @@ always_on = true
             .await
             .expect("read");
         assert!(matches!(line, RequestLine::TooLong { .. }));
+    }
+
+    /// A line taken is cleared from the reader at once, while lines after it
+    /// still wait there. The line, and what is left at the end, are of types
+    /// that clear their memory when dropped.
+    #[tokio::test]
+    async fn a_request_line_taken_is_cleared_from_the_reader() {
+        let (taken, waiting) = (&b"a secret\n"[..], &b"next\n"[..]);
+        let sent = [taken, waiting].concat();
+        let mut reader = ClearingReader::new(sent.as_slice());
+        let read = read_request_line(&mut reader, &mut Vec::new()).await;
+        let Ok(RequestLine::Text(line)) = read else {
+            panic!("a whole line");
+        };
+        assert_eq!(line.as_str(), "a secret");
+        clears_on_drop(&line);
+        clears_on_drop(&reader.buffer);
+        assert_eq!(reader.buffer[..taken.len()], [0; 9]);
+        assert_eq!(&reader.buffer[taken.len()..sent.len()], waiting);
+    }
+
+    /// Lines come whole and in order whatever their length, a last one without
+    /// a newline among them, and leave nothing in the reader.
+    #[tokio::test]
+    async fn request_lines_come_whole_whatever_their_length() {
+        let long = "x".repeat(5 * READ_BUFFER);
+        let text = format!("one\n\n{long}\ntwo\r\nlast");
+        let mut reader = ClearingReader::new(text.as_bytes());
+        let mut partial = Vec::new();
+        for expected in ["one", "", &long, "two", "last"] {
+            let read = read_request_line(&mut reader, &mut partial).await;
+            let Ok(RequestLine::Text(line)) = read else {
+                panic!("a line");
+            };
+            assert_eq!(line.as_str(), expected);
+        }
+        let end = read_request_line(&mut reader, &mut partial).await;
+        assert!(matches!(end, Ok(RequestLine::End)));
+        assert!(reader.buffer.iter().all(|byte| *byte == 0));
+    }
+
+    /// The error for a line that is not text holds only why, not the line.
+    #[tokio::test]
+    async fn the_error_for_a_line_that_is_not_text_does_not_hold_it() {
+        let mut reader = ClearingReader::new(&b"a secret\xff\n"[..]);
+        let read = read_request_line(&mut reader, &mut Vec::new()).await;
+        let Err(error) = read else {
+            panic!("the line is not text");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let reason = error.into_inner().expect("a reason");
+        assert!(reason.is::<std::str::Utf8Error>(), "{reason:?}");
+    }
+
+    /// What [`reject_keys_not_round_tripped`] answers, worked out from whole
+    /// values.
+    fn keys_not_round_tripped_by_value(
+        line: &str,
+        parsed: &impl serde::Serialize,
+    ) -> std::result::Result<(), String> {
+        let input = crate::config::unique_json(line)?;
+        let canonical = serde_json::to_value(parsed).expect("encodes");
+        if let (Some(input), Some(canonical)) = (input.as_object(), canonical.as_object())
+            && let Some(key) = input.keys().find(|key| !canonical.contains_key(*key))
+        {
+            return Err(format!("unknown field `{key}`"));
+        }
+        Ok(())
+    }
+
+    /// The key check answers a line as one that keeps every value would, word
+    /// for word: with keys that are odd, escaped, repeated at any depth or
+    /// unknown, with values that do not read, and with no object at all.
+    #[test]
+    fn the_key_check_answers_as_one_on_whole_values_does() {
+        let deep = |depth: usize| format!("{{\"a\":{}1{}}}", "[".repeat(depth), "]".repeat(depth));
+        let mut lines: Vec<String> = [
+            "",
+            "{",
+            "null",
+            "7",
+            "[1,{\"a\":1,\"a\":2}]",
+            "[{\"b\":1}]",
+            "\"a\"",
+            "{} trailing",
+            "{\"a\":1,}",
+            "{1:2}",
+        ]
+        .map(str::to_owned)
+        .into();
+        lines.extend([deep(20), deep(126), deep(127), deep(200)]);
+        let keys = [
+            r#""a""#,
+            r#""\u0061""#,
+            r#""b""#,
+            r#""z\n\"\\""#,
+            r#""\u00e9""#,
+            "\"\u{e9}\"",
+            r#""""#,
+            r#""\ud83d\ude00""#,
+            r#""\ud800""#,
+        ];
+        let values = [
+            "null",
+            "true",
+            "-1",
+            "18446744073709551616",
+            "1.5",
+            "1e999",
+            r#""s\u0001\"""#,
+            r#""\ud800""#,
+            r#"[1,"x",{"k":[{}]}]"#,
+            r#"{"k":1,"\u006b":2}"#,
+            r#"[[{"k":{"n":1,"n":1}}]]"#,
+            "nul",
+        ];
+        for one in keys {
+            for value in values {
+                lines.push(format!("{{{one}:{value}}}"));
+                for two in keys {
+                    lines.push(format!("{{{one}:{value},{two}:0}}"));
+                    lines.push(format!("{{{two}:0 , {one} : {value}}}"));
+                }
+            }
+        }
+        let parsed = [
+            serde_json::json!({"a": "s\u{1}\"", "\u{e9}": {"b": 1}, "": [1.5, null]}),
+            serde_json::json!({}),
+            serde_json::json!([{"a": 1}]),
+            serde_json::json!("a"),
+        ];
+        for line in &lines {
+            for parsed in &parsed {
+                assert_eq!(
+                    reject_keys_not_round_tripped(line, parsed),
+                    keys_not_round_tripped_by_value(line, parsed),
+                    "{line} against {parsed}"
+                );
+            }
+        }
+    }
+
+    /// The same holds of what the requests that carry a secret decode to.
+    #[test]
+    fn the_key_check_answers_the_same_for_requests_with_a_secret() {
+        let secret =
+            r#""credentials":{"type":"api_key_pair","key_id":"K","secret":"s\"\u0001","more":1}"#;
+        let repeated =
+            r#""credentials":{"type":"api_key_pair","key_id":"K","secret":"s","more":1,"more":2}"#;
+        for credentials in [secret, repeated] {
+            for request in [
+                r#""op":"set-credentials","provider":"alpaca""#,
+                r#""op":"check-credentials","brokerage":"alpaca","mode":"live""#,
+            ] {
+                for more in [
+                    "",
+                    r#","id":3"#,
+                    r#","bogus":1"#,
+                    r#","z":1,"bogus":"\ud800""#,
+                ] {
+                    let line = format!("{{{request},{credentials}{more}}}");
+                    let Ok(frame) = serde_json::from_str::<RequestFrame>(&line) else {
+                        assert!(more.contains("ud800"), "{line} does not decode");
+                        continue;
+                    };
+                    let checked = reject_keys_not_round_tripped(&line, &frame);
+                    assert_eq!(
+                        checked,
+                        keys_not_round_tripped_by_value(&line, &frame),
+                        "{line}"
+                    );
+                    let known = credentials == secret && !more.contains("bogus");
+                    assert_eq!(checked.is_ok(), known, "{line}: {checked:?}");
+                }
+            }
+        }
     }
 
     /// A `capabilities` symbol with outer whitespace fails the request's
@@ -7924,7 +8424,8 @@ always_on = true
     }
 
     /// A credential store whose `set` waits for the test, as one behind a
-    /// keychain prompt does, and counts its calls.
+    /// keychain prompt does, and counts its calls. A call is cut off by a
+    /// message from the test, and goes through once the test drops its end.
     struct HeldStore {
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         sets: Arc<AtomicUsize>,
@@ -7951,8 +8452,8 @@ always_on = true
             _creds: &datamancer_provider::ProviderCredentials,
         ) -> std::result::Result<(), datamancer_credentials::CredentialError> {
             self.sets.fetch_add(1, Ordering::SeqCst);
-            // Fails once the test has dropped its end, which releases it.
-            let _ = self.release.lock().expect("lock").recv();
+            let cut_off = self.release.lock().expect("lock").recv().is_ok();
+            assert!(!cut_off, "the call is cut off");
             Ok(())
         }
 
@@ -7964,26 +8465,56 @@ always_on = true
         }
     }
 
+    /// The backends of a daemon that keeps its files in `dir` and its
+    /// credentials in a [`HeldStore`], with what releases that store's writes
+    /// once dropped, and its count of them.
+    fn held_backends(
+        dir: &std::path::Path,
+    ) -> (Backends, std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+        let (release, held) = std::sync::mpsc::channel();
+        let sets = Arc::new(AtomicUsize::new(0));
+        let store = HeldStore {
+            release: std::sync::Mutex::new(held),
+            sets: Arc::clone(&sets),
+        };
+        let dm = Datamancer::builder().build().expect("build");
+        (backends_over(dm, dir, store), release, sets)
+    }
+
+    /// Move the paused clock on by `time`, in whole seconds, letting every task
+    /// run at each. A clock moved by hand goes on while a store call is on its
+    /// thread, where it stands still by itself.
+    async fn run_clock(time: Duration) {
+        let settle = async || {
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+        };
+        for _ in 0..time.as_secs() {
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        settle().await;
+    }
+
+    /// The next reply, which the daemon has written already.
+    #[track_caller]
+    fn reply_out(replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>) -> Reply {
+        use futures::FutureExt as _;
+
+        let reply = next_reply(replies).now_or_never();
+        reply.expect("no reply is out").expect("closed")
+    }
+
     /// A peer that takes no line for the stall limit has its session ended
     /// then, though a credential call is running, with the admin queue full
-    /// and a further call read as well as with room in it. The running call
-    /// finishes; those behind it are not run.
+    /// and a further call read as well as with room in it. Its connection does
+    /// not wait for the running call, and those behind it are not run.
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_stops_reading_ends_its_session_beside_queued_admin_ops() {
         for behind in [ADMIN_QUEUE, ADMIN_QUEUE + 1] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let dm = Datamancer::builder().build().expect("build");
-            let (release, held) = std::sync::mpsc::channel();
-            let sets = Arc::new(AtomicUsize::new(0));
-            let store =
-                datamancer_credentials::CredentialStore::with_backend(Box::new(HeldStore {
-                    release: std::sync::Mutex::new(held),
-                    sets: sets.clone(),
-                }));
-            let (hub, _sources) =
-                CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
-            let mut backends = backends_in(dm, dir.path());
-            backends.hub = Arc::new(hub);
+            let (backends, release, sets) = held_backends(dir.path());
             let mut conn =
                 spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
             let _entry_holds = conn.say_hello().await;
@@ -7997,29 +8528,215 @@ always_on = true
                 conn.send(&set_key(n as u64)).await;
             }
 
-            // The clock is moved by hand: it stands still while a store call
-            // is on its thread.
-            let settle = async || {
-                for _ in 0..200 {
-                    tokio::task::yield_now().await;
-                }
-            };
-            for _ in 0..=datamancer_core::STALL_LIMIT.as_secs() {
-                settle().await;
-                tokio::time::advance(Duration::from_secs(1)).await;
-            }
-            settle().await;
+            run_clock(datamancer_core::STALL_LIMIT + Duration::from_secs(1)).await;
             let hangup = conn.cmd_rx.try_recv();
             assert!(
                 matches!(hangup, Ok(ServerCommand::EndSession(SessionId(7)))),
                 "{behind} calls behind the running one: the session outlives its connection"
             );
-            assert!(!conn.task.is_finished(), "the running call is waited for");
+            assert!(conn.task.is_finished(), "the running call is waited for");
 
             drop(release);
             conn.task.await.expect("serve_connection task joins");
             assert_eq!(sets.load(Ordering::SeqCst), 1, "a queued call was run");
             assert_one_hangup(&mut conn.cmd_rx, None).await;
+        }
+    }
+
+    /// Once the writer has ended, a peer's stall or its close alike, a call
+    /// queued behind the one running is not run, though the running one was
+    /// answered `timed_out` and so ends with nothing left to send.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_behind_a_timed_out_one_is_not_run_once_the_writer_has_ended() {
+        let second = Duration::from_secs(1);
+        for closes in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (backends, release, sets) = held_backends(dir.path());
+            let mut conn =
+                spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
+            let _entry_holds = conn.say_hello().await;
+            conn.send(&set_key(1)).await;
+            run_clock(ANSWER_WITHIN + second).await;
+            assert_timed_out(&reply_out(&mut conn.replies), 1);
+
+            // The peer reads nothing more, and asks for one more write.
+            conn.send(r#"{"op":"ping","id":1000}"#).await;
+            let (_, reply) = next_request(&mut conn.cmd_rx).await;
+            reply
+                .send(oversize_reply().into())
+                .expect("the wait is there");
+            run_clock(second * 5).await;
+            conn.send(&set_key(2)).await;
+            run_clock(second).await;
+            if closes {
+                drop((conn.write, conn.replies));
+                run_clock(second).await;
+            } else {
+                run_clock(datamancer_core::STALL_LIMIT.saturating_sub(second * 5)).await;
+            }
+            assert!(
+                matches!(
+                    conn.cmd_rx.try_recv(),
+                    Ok(ServerCommand::EndSession(SessionId(7)))
+                ),
+                "closes {closes}: the session outlives its connection"
+            );
+            assert_eq!(sets.load(Ordering::SeqCst), 1, "only the first is running");
+            assert!(conn.task.is_finished(), "closes {closes}: held open");
+
+            drop(release); // the running call finishes, and any run after it
+            conn.task.await.expect("serve_connection task joins");
+            let ran = sets.load(Ordering::SeqCst);
+            assert_eq!(ran, 1, "closes {closes}: a queued call was run");
+        }
+    }
+
+    /// How a connection comes to its end, with a call of its own hung.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ending {
+        /// A request line over the bound.
+        OverLongLine,
+        /// A request line that is not UTF-8.
+        NotUtf8,
+        /// A request whose answer is lost.
+        LostAnswer,
+        /// The session's entry is dropped, as its `close`, its failed pump, its
+        /// stream's end and the shutdown drain all do at last.
+        SessionGone,
+        /// The peer has sent all it will, and still reads.
+        Eof,
+    }
+
+    impl Ending {
+        /// Bring `conn` to this end, and its session's entry, `entry_holds`,
+        /// to its own; then read the refusal of what was sent for it, if it
+        /// gets one.
+        async fn bring(self, conn: &mut Served, entry_holds: Option<Hold>) {
+            let refused = match self {
+                Self::OverLongLine => {
+                    let line = vec![b'a'; MAX_REQUEST_LINE + 1];
+                    conn.write.write_all(&line).await.expect("write");
+                    Some(Code::BadRequest)
+                }
+                Self::NotUtf8 => {
+                    conn.write.write_all(b"\xff\n").await.expect("write");
+                    None
+                }
+                Self::LostAnswer => {
+                    conn.send(r#"{"op":"ping","id":1000}"#).await;
+                    let (_, answer) = next_request(&mut conn.cmd_rx).await;
+                    drop(answer);
+                    Some(Code::Internal)
+                }
+                Self::SessionGone => None,
+                Self::Eof => {
+                    conn.write.shutdown().await.expect("half-close");
+                    None
+                }
+            };
+            drop(entry_holds);
+            if let Some(code) = refused {
+                let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+                assert_eq!(refusal.code(), Some(code), "{self:?}: {refusal:?}");
+            }
+        }
+    }
+
+    /// A credential write that hangs, already answered `timed_out`, does not
+    /// hold its connection open: however the connection ends, with a session
+    /// or without, it closes with the write still hung.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_call_already_answered_does_not_hold_its_connection_open() {
+        for (ending, session) in [
+            (Ending::OverLongLine, true),
+            (Ending::OverLongLine, false),
+            (Ending::NotUtf8, true),
+            (Ending::NotUtf8, false),
+            (Ending::LostAnswer, true),
+            (Ending::LostAnswer, false),
+            (Ending::SessionGone, true),
+            (Ending::Eof, true),
+            (Ending::Eof, false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (backends, release, sets) = held_backends(dir.path());
+            let streams = tokio::io::duplex(8192);
+            let mut conn = spawn_connection_with(streams, dir, backends, Peer::owner());
+            let mut entry_holds = None;
+            if session {
+                entry_holds = Some(conn.say_hello().await);
+            }
+            conn.send(&set_key(1)).await;
+            run_clock(ANSWER_WITHIN + Duration::from_secs(1)).await;
+            assert_timed_out(&reply_out(&mut conn.replies), 1);
+
+            ending.bring(&mut conn, entry_holds).await;
+            run_clock(Duration::from_secs(1)).await;
+
+            assert!(
+                conn.task.is_finished(),
+                "{ending:?}, session {session}: the hung call holds the connection open"
+            );
+            let more = next_reply(&mut conn.replies).await;
+            assert!(more.is_none(), "{ending:?}, session {session}: {more:?}");
+            assert_eq!(sets.load(Ordering::SeqCst), 1);
+            drop(release);
+        }
+    }
+
+    /// A connection that ends with a credential write hung and another behind
+    /// it answers each at its own bound, once, and closes then. The hung write
+    /// runs on, to its end: another connection's write for the same provider
+    /// waits for it. The one behind it is not run.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ending_with_a_hung_call_closes_once_its_last_call_is_answered() {
+        use futures::FutureExt as _;
+
+        let second = Duration::from_secs(1);
+        let apart = Duration::from_secs(10);
+        for ending in [
+            Ending::OverLongLine,
+            Ending::NotUtf8,
+            Ending::LostAnswer,
+            Ending::SessionGone,
+            Ending::Eof,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (backends, release, sets) = held_backends(dir.path());
+            let streams = tokio::io::duplex(8192);
+            let mut conn = spawn_connection_with(streams, dir, backends.clone(), Peer::owner());
+            let entry_holds = conn.say_hello().await;
+            conn.send(&set_key(1)).await;
+            run_clock(apart).await;
+            conn.send(&set_key(2)).await;
+            run_clock(second).await;
+            ending.bring(&mut conn, Some(entry_holds)).await;
+
+            for (n, wait) in [
+                (1, ANSWER_WITHIN.saturating_sub(apart + second)),
+                (2, apart),
+            ] {
+                run_clock(wait.saturating_sub(second)).await;
+                let early = next_reply(&mut conn.replies).now_or_never();
+                assert!(early.is_none(), "{ending:?}: before {n} is due: {early:?}");
+                run_clock(second).await;
+                assert_timed_out(&reply_out(&mut conn.replies), n);
+            }
+            run_clock(second).await;
+            assert!(conn.task.is_finished(), "{ending:?}: held open");
+            let more = next_reply(&mut conn.replies).await;
+            assert!(more.is_none(), "{ending:?}: {more:?}");
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let streams = tokio::io::duplex(8192);
+            let mut other = spawn_connection_with(streams, dir, backends, Peer::owner());
+            other.send(&set_key(3)).await;
+            run_clock(second).await;
+            assert_eq!(sets.load(Ordering::SeqCst), 1, "{ending:?}: cut short");
+            drop(release);
+            let set = next_reply(&mut other.replies).await.expect("a reply");
+            assert!(set.is_ok(), "{ending:?}: {set:?}");
+            assert_eq!(sets.load(Ordering::SeqCst), 2, "{ending:?}: 2 was run");
         }
     }
 
@@ -8360,6 +9077,238 @@ always_on = true
         assert!(held.is_empty(), "the late connect took it: {held:?}");
     }
 
+    /// A credential write past the bound is answered `timed_out` and still
+    /// finishes. The calls behind it are answered at their own bound and not
+    /// run, and a call sent once the write is done is served.
+    #[tokio::test(start_paused = true)]
+    async fn admin_calls_behind_a_held_one_time_out_and_are_not_run() {
+        use futures::FutureExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, release, sets) = held_backends(dir.path());
+        let mut conn = spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        let later = Duration::from_secs(10);
+        let second = Duration::from_secs(1);
+        conn.send(&set_key(1)).await;
+        run_clock(later).await;
+        for n in 2..=4 {
+            conn.send(&set_key(n)).await;
+        }
+
+        run_clock(ANSWER_WITHIN.saturating_sub(later + second)).await;
+        let early = next_reply(&mut conn.replies).now_or_never();
+        assert!(early.is_none(), "before the bound: {early:?}");
+        run_clock(second * 2).await;
+        assert_timed_out(&reply_out(&mut conn.replies), 1);
+        let early = next_reply(&mut conn.replies).now_or_never();
+        assert!(early.is_none(), "before its own bound: {early:?}");
+        run_clock(later).await;
+        for n in 2..=4 {
+            assert_timed_out(&reply_out(&mut conn.replies), n);
+        }
+
+        drop(release); // lets every store call through
+        conn.send(&set_key(5)).await;
+        let served = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(served.id(), Some(RequestId::new(5)));
+        assert!(served.is_ok(), "{served:?}");
+        // The first and the last: calls run in order, so one of the others
+        // would have been counted by the time the last is answered.
+        assert_eq!(
+            sets.load(Ordering::SeqCst),
+            2,
+            "a call answered timed_out was run"
+        );
+    }
+
+    /// A credential write answered `timed_out` that then ends without a result
+    /// ends its connection, with no second answer. The call behind it is not
+    /// run and is refused `internal`.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_write_with_no_result_ends_the_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, release, sets) = held_backends(dir.path());
+        let mut conn = spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        conn.send(&set_key(1)).await;
+        run_clock(Duration::from_secs(10)).await;
+        conn.send(&set_key(2)).await;
+        run_clock(ANSWER_WITHIN.saturating_sub(Duration::from_secs(9))).await;
+        assert_timed_out(&reply_out(&mut conn.replies), 1);
+
+        release.send(()).expect("the write waits");
+        drop(release); // a call run after it would go through
+        let refusal = next_reply(&mut conn.replies).await.expect("the refusal");
+        assert_unanswered(&refusal, Some(2));
+        drop(entry_holds);
+        let more = next_reply(&mut conn.replies).await;
+        assert!(more.is_none(), "{more:?}");
+        conn.task.await.expect("serve_connection task joins");
+        assert_eq!(sets.load(Ordering::SeqCst), 1, "the call behind was run");
+    }
+
+    /// A held credential write whose `timed_out` finds no room, its peer not
+    /// reading, goes on: once the store lets it end, another connection's
+    /// write for the same provider is made, with that peer still not reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stops_reading_does_not_hold_up_anothers_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, release, _) = held_backends(dir.path());
+        let streams = tokio::io::duplex(8192);
+        let mut stalled = spawn_connection_with(streams, dir, backends.clone(), Peer::owner());
+        let _entry_holds = stalled.say_hello().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let streams = tokio::io::duplex(8192);
+        let mut other = spawn_connection_with(streams, dir, backends, Peer::owner());
+        stalled.send(&set_key(1)).await;
+        // Late enough that the writer has not given up on the peer by the
+        // bound: it waits on the first line, and the others fill the queue.
+        let filled = Duration::from_secs(20);
+        run_clock(filled).await;
+        for n in 0..=CONNECTION_WINDOW {
+            let ping = format!("{{\"op\":\"ping\",\"id\":{}}}", 1000 + n);
+            stalled.send(&ping).await;
+            let (_, reply) = next_request(&mut stalled.cmd_rx).await;
+            let answer = if n == 0 {
+                oversize_reply()
+            } else {
+                Reply::ok()
+            };
+            reply.send(answer.into()).expect("the wait is there");
+        }
+        run_clock(ANSWER_WITHIN.saturating_sub(filled) + Duration::from_secs(1)).await;
+
+        other.send(&set_key(2)).await;
+        run_clock(Duration::ZERO).await;
+        drop(release); // lets every store call through
+        let set = next_reply(&mut other.replies).await.expect("a reply");
+        assert_eq!(set.id(), Some(RequestId::new(2)));
+        assert!(set.is_ok(), "{set:?}");
+
+        // Its peer reading again, the first write's answer is out.
+        let refusal = loop {
+            let reply = next_reply(&mut stalled.replies).await.expect("a reply");
+            if reply.id() == Some(RequestId::new(1)) {
+                break reply;
+            }
+        };
+        assert_timed_out(&refusal, 1);
+    }
+
+    /// The job the admin worker is handed for [`set_key`]`(1)`, to be answered by
+    /// `deadline`.
+    fn set_key_job(deadline: Instant) -> AdminJob {
+        let (id, Ok(Route::Owner(gated))) = read_route(&set_key(1)) else {
+            panic!("a credential write is for the owner");
+        };
+        let Ok(OwnerOp::Settings(op)) = gated.authorize(Peer::owner()) else {
+            panic!("a credential write is for the admin worker");
+        };
+        AdminJob {
+            taken: TakenRequest::new(id, deadline),
+            op: AdminOp::Settings(op),
+            written: None,
+        }
+    }
+
+    /// An admin op already at its deadline when its turn comes is answered
+    /// `timed_out` and not run.
+    #[tokio::test]
+    async fn an_admin_op_at_its_deadline_is_not_started() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, release, sets) = held_backends(dir.path());
+        drop(release); // a call started would go through
+        let (jobs_tx, jobs) = mpsc::channel(1);
+        let job = set_key_job(Instant::now());
+        assert!(jobs_tx.send(job).await.is_ok(), "the queue is open");
+        drop(jobs_tx);
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+
+        assert!(run_admin(jobs, backends, outbound).await, "not answered");
+
+        let mut replies = BufReader::new(peer).lines();
+        let refusal = next_reply(&mut replies).await.expect("a reply");
+        assert_timed_out(&refusal, 1);
+        assert_eq!(sets.load(Ordering::SeqCst), 0, "started");
+    }
+
+    /// What this thread logs until the guard is dropped.
+    fn capture_logs() -> (impl Fn() -> String, tracing::subscriber::DefaultGuard) {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let logged = move || String::from_utf8(buf.0.lock().expect("lock").clone()).expect("text");
+        (logged, datamancer::test_support::capture(subscriber))
+    }
+
+    /// An admin op that ends while its `timed_out` waits for room has its end
+    /// logged, once, though the writer then gives up on the peer.
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_op_that_ends_as_its_timed_out_waits_for_room_is_logged() {
+        const LATE_END: &str = "an admin op has ended with nobody waiting for its reply";
+
+        let (logged, _capturing) = capture_logs();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, release, _) = held_backends(dir.path());
+        let (tx, unread) = mpsc::channel(1);
+        let outbound = Outbound { tx };
+        assert!(outbound.queue(None, Reply::ok(), None).await, "has room");
+        let (jobs_tx, jobs) = mpsc::channel(1);
+        let job = set_key_job(Instant::now() + Duration::from_secs(1));
+        assert!(jobs_tx.send(job).await.is_ok(), "the queue is open");
+        let hub = Arc::clone(&backends.hub);
+        let worker = tokio::spawn(run_admin(jobs, backends, outbound));
+        run_clock(Duration::from_secs(2)).await;
+
+        drop(release); // lets the store call end
+        // Writes for one provider take turns, so the op's own is done.
+        let provider = datamancer::providers::alpaca::PROVIDER_ID;
+        assert!(hub.set(&provider, key_pair(2)).await.is_ok());
+        run_clock(Duration::ZERO).await;
+        drop(unread);
+
+        assert!(
+            !worker.await.expect("the worker ends"),
+            "nothing was queued"
+        );
+        assert_eq!(logged().matches(LATE_END).count(), 1, "{}", logged());
+    }
+
+    /// Without a session too, an admin call still running at the bound is
+    /// answered `timed_out`, as is one sent behind it, and the connection goes
+    /// on.
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_call_without_a_session_is_answered_at_the_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (backends, _release, _) = held_backends(dir.path());
+        let mut conn = spawn_connection_with(tokio::io::duplex(8192), dir, backends, Peer::owner());
+        for n in 1..=2 {
+            conn.send(&set_key(n)).await;
+            run_clock(ANSWER_WITHIN + Duration::from_secs(1)).await;
+            assert_timed_out(&reply_out(&mut conn.replies), n);
+        }
+        assert_goes_on(&mut conn, 3).await;
+    }
+
     /// Run `server` as the actor `conn` hands its commands to, and answer how
     /// to hand it more. The server's own tasks reach it too.
     #[cfg(not(windows))]
@@ -8661,6 +9610,35 @@ always_on = true
         assert_unanswered(&refusal, Some(5));
     }
 
+    /// An admin op the worker has no room for by its deadline is answered
+    /// `timed_out` and not handed over, and the connection goes on.
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_op_the_worker_has_no_room_for_is_answered_timed_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (full, mut jobs) = mpsc::channel(1);
+        let (mut connection, peer) = connection_with_admin_queue(dir.path(), full);
+        let asked = Instant::now();
+        let deadline = asked + ANSWER_WITHIN;
+        let ahead = connection
+            .queue_admin(taken(1, deadline), AdminOp::GetConfig, None)
+            .await;
+        assert_eq!(ahead, std::ops::ControlFlow::Continue(true));
+
+        let handed = connection.admin(taken(2, deadline), AdminOp::GetConfig);
+        let next = tokio::time::timeout(ANSWER_WITHIN * 2, handed).await;
+
+        let next = next.expect("answered at its deadline");
+        assert_eq!(next, std::ops::ControlFlow::Continue(()));
+        assert!(asked.elapsed() >= ANSWER_WITHIN, "{:?}", asked.elapsed());
+        let refusal = next_reply(&mut BufReader::new(peer).lines())
+            .await
+            .expect("the refusal");
+        assert_timed_out(&refusal, 2);
+        let queued = jobs.try_recv().expect("the one ahead");
+        assert_eq!(queued.taken.log_id(), Some(1));
+        assert!(jobs.try_recv().is_err(), "handed over all the same");
+    }
+
     /// A lookup its provider never answers does not hold the connection open
     /// once its session is gone, nor once the peer has left.
     #[tokio::test]
@@ -8735,8 +9713,8 @@ always_on = true
         assert_eq!(stored_key(conn.dir.path()), Some(key_pair(4)));
     }
 
-    /// With the peer gone altogether, each queued admin op has run whole or
-    /// was not started once the connection has ended.
+    /// With the peer gone altogether, the first queued admin op has run whole
+    /// once the connection has ended, and no other is cut short.
     #[tokio::test]
     async fn admin_ops_queued_as_the_peer_leaves_are_not_cut_short() {
         let mut conn = spawn_connection(Peer::owner());

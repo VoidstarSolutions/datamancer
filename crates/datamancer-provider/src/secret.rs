@@ -15,8 +15,8 @@ use crate::field_value::FieldValue;
 ///   [`Display`](fmt::Display), so a secret does not end up in a log by
 ///   being formatted;
 /// - its memory is cleared when it is dropped. That covers this value's own
-///   memory only, not copies made on the way in or out, such as the buffer a
-///   request was read into;
+///   memory only. A copy made outside it, by a decoder, an operating system
+///   buffer or a store, is the concern of whoever holds that copy;
 /// - two secrets compare in time that does not depend on their contents:
 ///   only their lengths can be told from how long a comparison takes;
 /// - only a string reads as a secret, and the message this type writes for

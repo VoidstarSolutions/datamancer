@@ -993,6 +993,7 @@ dependencies = [
  "thiserror",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+ "zeroize",
 ]
 
 [[package]]
@@ -1080,6 +1081,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@
 use std::sync::Once;
 
 use datamancer_provider::ProviderCredentials;
+use zeroize::Zeroizing;
 
 use crate::{CredentialBackend, CredentialError, ParseKind, parse_error};
 
@@ -92,7 +93,8 @@ impl CredentialBackend for KeychainBackend {
     }
 
     fn get(&self, provider: &str) -> Result<Option<ProviderCredentials>, CredentialError> {
-        match Self::entry(provider)?.get_password() {
+        // The payload holds the secret in clear, so its memory is cleared.
+        match Self::entry(provider)?.get_password().map(Zeroizing::new) {
             Ok(json) => Ok(Some(serde_json::from_str(&json).map_err(parse_error)?)),
             Err(e) => read_error(e).map_or(Ok(None), Err),
         }

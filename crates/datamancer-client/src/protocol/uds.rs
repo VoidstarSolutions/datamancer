@@ -22,8 +22,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// How long the daemon lets a `check-credentials` check run: a provider
 /// that has not answered by then gives [`Outcome::Unreachable`] with
-/// [`CheckCode::Deadline`]. An app sizing its own wait for the reply reads
-/// this rather than a number of its own.
+/// [`CheckCode::Deadline`]. An app sizing its own wait for the reply starts
+/// from this rather than a number of its own: a check also waits for the
+/// credential, config and mode calls sent before it on its connection.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Tells one control request's reply from the others its sender waits on.
@@ -397,6 +398,12 @@ pub struct UnreadableLine {
 /// [`GetCredentials`](Self::GetCredentials) whose own read ended without a
 /// result is refused [`Code::Internal`] with [`Verdict::Later`] instead: it
 /// changed nothing, and the connection goes on.
+///
+/// Any request may also be refused [`Code::TimedOut`], with [`Verdict::Later`]:
+/// it had no answer within the daemon's bound
+/// ([`Reply::answer_within_ms`]). That code says what may still take effect.
+/// The connection goes on, unless a credential, config or mode call refused so
+/// then ends without a result: the connection ends then, with no second reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
@@ -617,7 +624,7 @@ pub enum Request {
     /// request to the trading host for `mode`, never a stream connect.
     /// UDS-only, peer-cred gated.
     ///
-    /// The reply comes within [`CHECK_DEADLINE`]: a provider that has not
+    /// The check ends within [`CHECK_DEADLINE`]: a provider that has not
     /// answered by then gives the outcome `unreachable`. The reply's
     /// [`check`](Reply::check) says what the check came to.
     CheckCredentials {

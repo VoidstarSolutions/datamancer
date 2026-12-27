@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use datamancer_provider::ProviderCredentials;
+use zeroize::Zeroizing;
 
 use crate::{CredentialBackend, CredentialError, parse_error};
 
@@ -30,7 +31,8 @@ impl FileBackend {
     }
 
     fn load(&self) -> Result<BTreeMap<String, ProviderCredentials>, CredentialError> {
-        match std::fs::read(&self.path) {
+        // The file holds secrets in clear, so what is read of it is cleared.
+        match std::fs::read(&self.path).map(Zeroizing::new) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(parse_error)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(e.into()),
