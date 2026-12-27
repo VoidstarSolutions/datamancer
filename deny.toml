@@ -50,6 +50,16 @@ ignore = [
     # us through turso, so it cannot leave the lockfile until turso moves.
     # Drop this once it does.
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained; via turso" },
+    # zbus before 6.9.0 stops reading its connection at a message header with
+    # an unknown field, so one message from a peer on the same bus cuts the
+    # program off from it. zbus reaches us only as the client of the Linux
+    # secret-service keyring backend, on the user's own session bus, where the
+    # worst outcome is that keyring calls fail until the daemon restarts. No
+    # fixed version is reachable (checked 2026-12-27: keyring 4 holds
+    # zbus-secret-service-keyring-store 1.x and with it zbus 5; the 2.0.0
+    # store resolves zbus 6.6.0, still below the fix). Drop this once the
+    # keyring chain resolves zbus 6.9.0 or later.
+    { id = "RUSTSEC-2026-0724", reason = "zbus: peer on the session bus can stop keyring calls; no fixed version reachable via keyring 4" },
 ]
 
 [bans]
