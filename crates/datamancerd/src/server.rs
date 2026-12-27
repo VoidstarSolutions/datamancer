@@ -64,6 +64,7 @@ use tokio::io::{
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::config::Config;
 #[cfg(not(windows))]
@@ -1638,7 +1639,7 @@ impl Server {
     /// it reads the connection's end alone.
     fn tell_sessions_closing(&self) {
         for entry in self.sessions.values() {
-            if !entry.pushes.push(&Push::closing()) {
+            if entry.pushes.push(&Push::closing()) != Pushed::Queued {
                 tracing::debug!(
                     client = %entry.name,
                     "session not told closing: its peer is gone or not reading"
@@ -2072,7 +2073,7 @@ impl Server {
     }
 }
 
-/// The beat interval `hello` tells a session.
+/// How often a session is sent a beat, as `hello` tells it.
 #[cfg(not(windows))]
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
@@ -3013,14 +3014,46 @@ impl Outbound {
 /// wait for its session's teardown to let go of this.
 struct PushQueue(mpsc::WeakSender<OutLine>);
 
+/// What became of a [`PushQueue::push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pushed {
+    Queued,
+    /// The queue has no room, since the peer is not reading, or the push does
+    /// not encode.
+    Full,
+    /// The connection's writer has ended, so no push will arrive.
+    Gone,
+}
+
 impl PushQueue {
-    /// Queue `push` if there is room, without waiting: a peer that is not
-    /// reading is told nothing more. Whether it was queued.
-    fn push(&self, push: &Push) -> bool {
-        let (Some(tx), Some(line)) = (self.0.upgrade(), OutLine::new(push, None)) else {
-            return false;
+    /// Queue `push` if there is room, without waiting.
+    fn push(&self, push: &Push) -> Pushed {
+        let Some(tx) = self.0.upgrade() else {
+            return Pushed::Gone;
         };
-        tx.try_send(line).is_ok()
+        let Some(line) = OutLine::new(push, None) else {
+            return Pushed::Full;
+        };
+        match tx.try_send(line) {
+            Ok(()) => Pushed::Queued,
+            Err(mpsc::error::TrySendError::Full(_)) => Pushed::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => Pushed::Gone,
+        }
+    }
+}
+
+/// Beat on `pushes` every [`HEARTBEAT`] until its connection's writer has
+/// ended. A beat that finds no room is skipped: the lines ahead of it say as
+/// much once they are read.
+#[cfg(not(windows))]
+async fn beat(pushes: PushQueue) {
+    let mut ticks = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        if pushes.push(&Push::beat()) == Pushed::Gone {
+            return;
+        }
     }
 }
 
@@ -3577,7 +3610,8 @@ where
         }
     }
 
-    /// Say `hello` for this connection, which has no session.
+    /// Say `hello` for this connection, which has no session. A session's
+    /// beats start once its reply is written.
     async fn hello(&mut self, id: Option<RequestId>, client: String) -> std::ops::ControlFlow<End> {
         let (hold, ended) = Hold::pair();
         let (reply, answer) = oneshot::channel();
@@ -3596,7 +3630,12 @@ where
             Ok(Err(refusal)) => *refusal,
             Err(_) => return end_unanswered(&self.outbound, id).await,
         };
-        go_on_if(self.outbound.reply(id, reply).await)
+        let written = self.outbound.reply(id, reply).await;
+        #[cfg(not(windows))]
+        if written && self.session.is_some() {
+            tokio::spawn(beat(self.outbound.pushes()));
+        }
+        go_on_if(written)
     }
 
     /// Start an op on this connection's session. `close` is answered before
@@ -4014,6 +4053,7 @@ mod tests {
     }
 
     use super::*;
+    use datamancer_client::protocol::uds::ServerLine;
     #[cfg(not(windows))]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
@@ -5746,7 +5786,11 @@ mod tests {
         }
 
         let started = tokio::time::Instant::now();
-        assert!(!pushes.push(&Push::closing()), "queued past the bound");
+        assert_eq!(
+            pushes.push(&Push::closing()),
+            Pushed::Full,
+            "queued past the bound"
+        );
         assert_eq!(started.elapsed(), Duration::ZERO, "the push waited");
         drop(peer);
     }
@@ -5759,12 +5803,20 @@ mod tests {
         let (peer, daemon_side) = tokio::io::duplex(1024);
         let (outbound, writer) = spawn_writer(daemon_side);
         let pushes = outbound.pushes();
-        assert!(pushes.push(&Push::closing()), "there is room");
+        assert_eq!(
+            pushes.push(&Push::closing()),
+            Pushed::Queued,
+            "there is room"
+        );
 
         drop(outbound);
         writer.await.expect("the writer ends");
 
-        assert!(!pushes.push(&Push::closing()), "queued for a peer gone");
+        assert_eq!(
+            pushes.push(&Push::closing()),
+            Pushed::Gone,
+            "queued for a peer gone"
+        );
         let mut lines = BufReader::new(peer).lines();
         assert_eq!(
             lines.next_line().await.expect("read").as_deref(),
@@ -5773,16 +5825,78 @@ mod tests {
         assert_eq!(lines.next_line().await.expect("read"), None);
     }
 
+    /// A session is told each second that the daemon is alive, from the
+    /// `hello` reply on, and a connection without one is told nothing.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_hears_a_beat_every_second() {
+        let mut conn = spawn_connection(Peer::owner());
+        let quiet = tokio::time::timeout(Duration::from_secs(10), conn.replies.next_line()).await;
+        assert!(quiet.is_err(), "a line on a connection with no session");
+
+        let _entry_holds = conn.say_hello().await;
+        let from = Instant::now();
+        for beat in 1..=3 {
+            let line = tokio::time::timeout(HEARTBEAT * 2, conn.replies.next_line())
+                .await
+                .expect("a beat is due")
+                .expect("read")
+                .expect("open");
+            assert_eq!(line, r#"{"push":"beat"}"#);
+            let at = from.elapsed();
+            let due = HEARTBEAT * beat;
+            assert!(
+                at >= due && at < due + Duration::from_millis(50),
+                "beat {beat} at {at:?}"
+            );
+        }
+    }
+
+    /// The beat does not keep a connection's writer running, and ends with it.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_beat_ends_with_its_connection() {
+        let (peer, daemon_side) = tokio::io::duplex(1024);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        let beating = tokio::spawn(beat(outbound.pushes()));
+        tokio::time::sleep(HEARTBEAT * 2).await;
+        assert!(!beating.is_finished());
+        drop(outbound);
+        writer.await.expect("the writer ends");
+        tokio::time::timeout(HEARTBEAT * 2, beating)
+            .await
+            .expect("the beat ends")
+            .expect("joins");
+        drop(peer);
+    }
+
+    /// Beats a peer never reads count as lines it does not take: they fill its
+    /// connection, and its session ends at the stall limit after that.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_never_reads_is_ended_by_its_unread_beats() {
+        let dm = Datamancer::builder().build().expect("build");
+        // Room for the `hello` reply and a few beats.
+        let mut conn = spawn_connection_over(tokio::io::duplex(256), dm, Peer::owner());
+        let entry_holds = conn.say_hello().await;
+        let end = tokio::time::timeout(Duration::from_mins(2), conn.cmd_rx.recv()).await;
+        assert!(matches!(
+            end,
+            Ok(Some(ServerCommand::EndSession(SessionId(7))))
+        ));
+        drop(entry_holds);
+        conn.task.await.expect("serve_connection task joins");
+    }
+
     /// Check that the daemon leaves the connection open for as long as `hold`
     /// is held, and closes it once that is dropped.
     async fn assert_closed_by_dropping(
         hold: Hold,
         replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     ) {
-        let still_open = tokio::time::timeout(Duration::from_secs(1), replies.next_line()).await;
-        assert!(still_open.is_err(), "closed too soon: {still_open:?}");
+        assert_only_beats_for(replies, Duration::from_secs(1)).await;
         drop(hold);
-        let closed = tokio::time::timeout(Duration::from_secs(1), replies.next_line())
+        let closed = tokio::time::timeout(Duration::from_secs(1), next_reply_line(replies))
             .await
             .expect("the daemon closes the connection")
             .expect("a clean close");
@@ -6391,16 +6505,15 @@ always_on = true
         let mut conn = spawn_connection(Peer::owner());
         let entry_holds = conn.say_hello().await;
 
-        let still_open =
-            tokio::time::timeout(Duration::from_millis(50), conn.replies.next_line()).await;
-        assert!(still_open.is_err(), "closed while the session was live");
+        assert_only_beats_for(&mut conn.replies, Duration::from_millis(50)).await;
 
         drop(entry_holds);
 
-        let closed = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
-            .await
-            .expect("the daemon closes the connection")
-            .expect("a clean close");
+        let closed =
+            tokio::time::timeout(Duration::from_secs(5), next_reply_line(&mut conn.replies))
+                .await
+                .expect("the daemon closes the connection")
+                .expect("a clean close");
         assert_eq!(closed, None);
         conn.task.await.expect("serve_connection task joins");
         assert!(
@@ -6473,17 +6586,21 @@ always_on = true
         replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
         id: u64,
     ) -> serde_json::Value {
-        loop {
-            let line = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
-                .await
-                .unwrap_or_else(|_| panic!("no reply with id {id}"))
-                .expect("read")
-                .expect("the connection stays open");
-            let reply: serde_json::Value = serde_json::from_str(&line).expect("json");
-            if reply["id"] == id {
-                return reply;
+        let read = async {
+            loop {
+                let line = next_reply_line(replies)
+                    .await
+                    .expect("read")
+                    .expect("the connection stays open");
+                let reply: serde_json::Value = serde_json::from_str(&line).expect("json");
+                if reply["id"] == id {
+                    return reply;
+                }
             }
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap_or_else(|_| panic!("no reply with id {id}"))
     }
 
     /// The next request the connection hands the actor.
@@ -6608,11 +6725,12 @@ always_on = true
         let (_, held) = next_request(&mut conn.cmd_rx).await;
         let mut answers = Vec::new();
         for _ in 1..lines.len() {
-            let line = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line())
-                .await
-                .expect("answered beside the held request")
-                .expect("read")
-                .expect("line");
+            let line =
+                tokio::time::timeout(Duration::from_secs(5), next_reply_line(&mut conn.replies))
+                    .await
+                    .expect("answered beside the held request")
+                    .expect("read")
+                    .expect("line");
             answers.push(serde_json::from_str::<serde_json::Value>(&line).expect("json"));
         }
         let order: Vec<_> = answers.iter().map(|reply| reply["id"].as_u64()).collect();
@@ -6720,14 +6838,18 @@ always_on = true
             conn.write
         });
         let started = tokio::time::Instant::now();
-        for taken in 0..REQUESTS {
+        let mut answered = 0;
+        while answered < REQUESTS {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let line = conn.replies.next_line().await.expect("read");
-            assert!(
-                line.is_some(),
-                "closed after {taken} of {REQUESTS} replies, {:?} in, though a line was taken every second",
-                started.elapsed()
-            );
+            let Some(line) = conn.replies.next_line().await.expect("read") else {
+                panic!(
+                    "closed after {answered} of {REQUESTS} replies, {:?} in, though a line was taken every second",
+                    started.elapsed()
+                );
+            };
+            if !is_push(&line) {
+                answered += 1;
+            }
         }
         drop(requests.await.expect("the requests are sent"));
         drop(conn.replies);
@@ -6918,9 +7040,8 @@ always_on = true
         let entry_holds = conn.say_hello().await;
         conn.close_session().await;
 
-        let still_open =
-            tokio::time::timeout(Duration::from_secs(1), conn.replies.next_line()).await;
-        assert!(still_open.is_err(), "closed before the session was gone");
+        // Until the session is gone.
+        assert_only_beats_for(&mut conn.replies, Duration::from_secs(1)).await;
 
         drop(entry_holds);
         assert!(next_reply(&mut conn.replies).await.is_none());
@@ -7097,14 +7218,53 @@ always_on = true
         assert_one_hangup(&mut conn.cmd_rx, None).await;
     }
 
-    /// The next line the daemon writes, read whole, or `None` at the end of
+    /// Whether `line`, as the daemon wrote it, is a push.
+    fn is_push(line: &str) -> bool {
+        matches!(
+            ServerLine::parse(line).expect("a whole line"),
+            ServerLine::Push(_)
+        )
+    }
+
+    /// The next line the daemon writes that is no push, or `None` at the end
+    /// of the connection. The caller bounds the wait: beats go on for as long
+    /// as the connection does.
+    async fn next_reply_line(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) -> std::io::Result<Option<String>> {
+        loop {
+            match replies.next_line().await? {
+                Some(line) if is_push(&line) => {}
+                line => return Ok(line),
+            }
+        }
+    }
+
+    /// Check that the connection stays open for `limit` and carries nothing in
+    /// that time but beats.
+    async fn assert_only_beats_for(
+        replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+        limit: Duration,
+    ) {
+        let until = Instant::now() + limit;
+        while let Ok(read) = tokio::time::timeout_at(until, replies.next_line()).await {
+            let line = read.expect("read");
+            assert_eq!(
+                line.as_deref(),
+                Some(r#"{"push":"beat"}"#),
+                "a line, or closed too soon"
+            );
+        }
+    }
+
+    /// The next reply the daemon writes, read whole, or `None` at the end of
     /// the connection.
     async fn next_reply(
         replies: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     ) -> Option<Reply> {
-        let line = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+        let line = tokio::time::timeout(Duration::from_secs(5), next_reply_line(replies))
             .await
-            .expect("the daemon writes a line or closes");
+            .expect("the daemon writes a reply or closes");
         // A socket the daemon closed with lines of the peer's still unread
         // ends, on Linux, with a reset where another system reports a plain
         // end. Either way every line written before it has been read.
@@ -7193,12 +7353,8 @@ always_on = true
         let teardown = ClosingClient::start(entry);
         // The connection may be gone already, which the next check reports.
         let _ = conn.write.write_all(b"{\"op\":\"ping\",\"id\":9}\n").await;
-        let still_open =
-            tokio::time::timeout(Duration::from_secs(1), conn.replies.next_line()).await;
-        assert!(
-            still_open.is_err(),
-            "closed before the flush: {still_open:?}"
-        );
+        // Until the flush.
+        assert_only_beats_for(&mut conn.replies, Duration::from_secs(1)).await;
 
         gated.gate.notify_one();
         let sink = Arc::downgrade(&gated);
@@ -7586,7 +7742,8 @@ always_on = true
         let refusal = next_reply(&mut conn.replies).await.expect("a reply");
         assert_eq!(refusal.code(), Some(Code::SessionClosed), "{refusal:?}");
 
-        let end = tokio::time::timeout(Duration::from_secs(5), conn.replies.next_line()).await;
+        let end =
+            tokio::time::timeout(Duration::from_secs(5), next_reply_line(&mut conn.replies)).await;
         let clients = ask_actor(ActorRequest::ListClients, &cmd_tx).await;
         let clients = clients.expect("the actor answers");
         assert_eq!(clients.clients(), Some(&[][..]), "its name is still held");

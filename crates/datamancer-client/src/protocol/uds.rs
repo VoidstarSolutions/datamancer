@@ -1271,8 +1271,8 @@ pub struct Reply {
     /// The daemon's crate version (on `ping` and `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) version: Option<String>,
-    /// The beat interval the daemon states, in milliseconds (on `hello`). The
-    /// daemon sends no beat.
+    /// How often the daemon sends the session a [`Push::Beat`], in
+    /// milliseconds (on `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) heartbeat_ms: Option<u64>,
     /// The answer bound the daemon states, in milliseconds (on `hello`). The
@@ -1398,8 +1398,8 @@ impl Reply {
         self.id
     }
 
-    /// The beat interval the daemon states, in milliseconds, on `hello`. The
-    /// daemon sends no beat.
+    /// How often the daemon sends the session a [`Push::Beat`], in
+    /// milliseconds, on `hello`.
     #[must_use]
     pub fn heartbeat_ms(&self) -> Option<u64> {
         self.heartbeat_ms
