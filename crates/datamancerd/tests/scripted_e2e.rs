@@ -2422,6 +2422,75 @@ async fn shutdown_ends_a_clients_stream_after_its_session_closing() {
     assert!(saw_closing, "the stream ended without its SessionClosing");
 }
 
+/// Read `events`, the stream of a client that was closed or dropped, to its end:
+/// the rest of the session with every event in order, and the terminal
+/// `SessionClosing` last. The link then ends as closed by the client.
+async fn assert_reads_its_tail(
+    mut events: impl futures::Stream<Item = MarketEvent> + Unpin,
+    link: datamancer_client::LinkWatch,
+) {
+    use datamancer_client::LinkEnd;
+    use futures::StreamExt as _;
+
+    let mut last = None;
+    let mut last_seq: Option<u64> = None;
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("the stream ends")
+    {
+        match &event {
+            MarketEvent::Trade(trade) => {
+                if let Some(before) = last_seq.replace(trade.seq.0) {
+                    assert_eq!(trade.seq.0, before + 1, "a silent loss");
+                }
+            }
+            MarketEvent::Control(control) if matches!(control.kind, ControlKind::Gap { .. }) => {
+                last_seq = None;
+            }
+            _ => {}
+        }
+        last = Some(event);
+    }
+    assert!(
+        matches!(&last, Some(MarketEvent::Control(c)) if c.kind == ControlKind::SessionClosing),
+        "{last:?}"
+    );
+
+    let end = tokio::time::timeout(Duration::from_secs(10), link.ended())
+        .await
+        .expect("the link ends");
+    assert_eq!(end, LinkEnd::Closed);
+}
+
+/// A closed client reads the rest of its session.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn closing_a_client_delivers_its_session_closing() {
+    use datamancer_client::Client as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let (client, events) = streaming_client(&daemon, "closed").await;
+    let link = client.link();
+    client.close().await;
+    assert_reads_its_tail(events, link).await;
+}
+
+/// A client whose last clone is dropped leaves a stream that reads the rest of
+/// its session.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn dropping_a_client_delivers_its_session_closing() {
+    use datamancer_client::Client as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
+    let (client, events) = streaming_client(&daemon, "dropped").await;
+    let link = client.link();
+    drop(client);
+    assert_reads_its_tail(events, link).await;
+}
+
 /// Two sessions of `daemon`, each subscribed to scripted trades, with the
 /// subscriber to its data service.
 fn two_streaming_sessions(

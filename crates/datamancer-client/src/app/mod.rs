@@ -762,10 +762,10 @@ impl AppHandle {
         self.data().close().await;
     }
 
-    /// Graceful close of the data plane, as [`crate::Client::close`] says for
-    /// the WebSocket client. The control pipe stays open, and the admin methods
-    /// go on working, until the handle is dropped. The daemon keeps running
-    /// (see [`Self::shutdown_daemon`]).
+    /// Graceful close of the data plane, as [`crate::Client::close`] says. The
+    /// control pipe stays open, and the admin methods go on working, until the
+    /// handle is dropped. The daemon keeps running (see
+    /// [`Self::shutdown_daemon`]).
     #[cfg(windows)]
     pub async fn close(&self) {
         self.data().close().await;

@@ -58,9 +58,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   a newer server added) is skipped, and if it was data its `seq` slot
 ///   reads as a hole, as the WS wire's `WS_SUBPROTOCOL` documents. A stream
 ///   that ends after a `SessionClosing` control closed gracefully; one that
-///   ends without it lost its connection, was given up on, failed inside the
-///   daemon, or was stopped by its own client, as [`close`](Client::close)
-///   says. Reconnect policy is the consumer's choice.
+///   ends without it lost its tail: its connection was lost, say, or the daemon
+///   gave up on it. `Iceoryx2Client` lists every way on its transport.
+///   Reconnect policy is the consumer's choice.
 /// - A provider's errors are no control and never ride the stream; read
 ///   them, with connectivity, from [`Client::snapshot`] (the provider's
 ///   `notices` and `last_error`).
@@ -246,16 +246,11 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// once the connection has ended or the answer is overdue. Every clone's
     /// session is this one. Calling it again changes nothing more.
     ///
-    /// This returns when the teardown starts, not when it ends. The daemon ends
-    /// the session's stream with a terminal `SessionClosing`. Whether this
-    /// client's own event stream yields the rest of the session and that
-    /// `SessionClosing` depends on the transport:
-    ///
-    /// - the WebSocket client reads on until the daemon closes the connection,
-    ///   so its stream yields them, unless the connection is lost first;
-    /// - the iceoryx2 client stops receiving before it asks for the close, and
-    ///   does the same when its last clone is dropped: its stream yields what
-    ///   it had already received and ends, usually without `SessionClosing`.
+    /// This returns when the teardown starts, not when it ends. The event stream
+    /// goes on: it yields what the daemon still publishes for the session, then
+    /// the terminal `SessionClosing`, and ends. It ends without one if the tail
+    /// was lost, as when the connection is lost first or the reader does not
+    /// keep up with the teardown. Read it to its end, or drop it.
     ///
     /// Any other call made after this one is of no more use. On iceoryx2 the
     /// daemon may still answer it, a `subscribe` or an `unsubscribe` with

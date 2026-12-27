@@ -15,8 +15,9 @@ pub enum LinkStatus {
     /// go on; the next line from the daemon makes this `Up`.
     Unresponsive,
     /// The connection has ended, and with it the session. Final. The event
-    /// stream may still have events to yield. The WebSocket client reports the
-    /// end before its stream ends.
+    /// stream may still have events to yield. On the same-host client it may
+    /// also have ended first, as one that yielded its `SessionClosing` usually
+    /// has. The WebSocket client reports the end before its stream ends.
     Ended(LinkEnd),
 }
 

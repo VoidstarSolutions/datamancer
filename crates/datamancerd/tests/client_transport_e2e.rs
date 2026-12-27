@@ -17,14 +17,7 @@
 //! - the event-arrival assert is soft-gated the way `ws_e2e.rs`'s
 //!   `slow_consumer_overrun_tears_down_connection` test soft-gates on a quiet
 //!   feed: a live feed can go quiet within the wait window, which is a
-//!   market-data-availability gap, not a code defect;
-//! - the `SessionClosing`-before-stream-end assert is relaxed to
-//!   "best-effort, always checked, never hard-failed" for the iceoryx2
-//!   transport specifically. `iceoryx2.rs`'s own `Client::close` doc records a
-//!   known race: `close` stops the poll loop before the daemon tears the
-//!   client down, so the stream can end before it delivers the daemon's final
-//!   `SessionClosing` sample. The WS transport has no such race (single-writer
-//!   socket), so its test keeps the assert strict.
+//!   market-data-availability gap, not a code defect.
 //!
 //! Needs a live iceoryx2 runtime, the spawned daemon binary (built WITH the
 //! `ws` feature so it runs the ws listener), and Alpaca paper credentials in
@@ -185,12 +178,7 @@ port = {ws_port}
 /// consumer does — discover, subscribe, receive with the timestamp triple
 /// intact, snapshot, unsubscribe, close gracefully — through the trait, with
 /// the concrete transport chosen only by the type parameter.
-///
-/// `tolerate_missed_closing`: iceoryx2-only escape hatch for the documented
-/// race in `iceoryx2.rs`'s `Client::close` (the stop flag is set before
-/// `close`, so the poll loop can stop before the final `SessionClosing`
-/// sample); the WS transport has no such race and always passes `false`.
-async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
+async fn exercise<C: Client>(cfg: C::Config) {
     let (client, mut events) = C::connect(cfg).await.expect("connect");
 
     // Discover: the real catalog lists the daemon's configured provider's
@@ -290,17 +278,7 @@ async fn exercise<C: Client>(cfg: C::Config, tolerate_missed_closing: bool) {
             Err(elapsed) => panic!("stream never ended after close(): {elapsed}"),
         }
     }
-    if tolerate_missed_closing {
-        if !saw_closing {
-            eprintln!(
-                "note: SessionClosing not observed before stream end (documented \
-                 iceoryx2 poll-loop race in Client::close); stream did end, which \
-                 is the load-bearing guarantee for this transport"
-            );
-        }
-    } else {
-        assert!(saw_closing, "graceful close is marked by SessionClosing");
-    }
+    assert!(saw_closing, "graceful close is marked by SessionClosing");
 }
 
 #[tokio::test]
@@ -310,14 +288,11 @@ async fn ws_client_passes_the_exercise() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path(), 19021).await;
 
-    exercise::<datamancer_client::ws::WsClient>(
-        {
-            let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url());
-            config.event_buffer = 256;
-            config
-        },
-        false,
-    )
+    exercise::<datamancer_client::ws::WsClient>({
+        let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url());
+        config.event_buffer = 256;
+        config
+    })
     .await;
 }
 
@@ -328,17 +303,14 @@ async fn iceoryx2_client_passes_the_exercise() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path(), 19022).await;
 
-    exercise::<datamancer_client::iceoryx2::Iceoryx2Client>(
-        {
-            let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(
-                daemon.uds_path(),
-                "exercise-iceoryx2",
-            );
-            config.poll_interval = Duration::from_millis(5);
-            config.event_buffer = 256;
-            config
-        },
-        true,
-    )
+    exercise::<datamancer_client::iceoryx2::Iceoryx2Client>({
+        let mut config = datamancer_client::iceoryx2::Iceoryx2Config::new(
+            daemon.uds_path(),
+            "exercise-iceoryx2",
+        );
+        config.poll_interval = Duration::from_millis(5);
+        config.event_buffer = 256;
+        config
+    })
     .await;
 }
