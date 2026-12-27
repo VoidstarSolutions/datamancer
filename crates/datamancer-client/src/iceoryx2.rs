@@ -5,7 +5,7 @@
 //! [`Client`] handle. The transport crate's `DataSubscriber` and the
 //! diagnostics-plane subscriber remain public as lower-level escape hatches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,14 +17,12 @@ use datamancer_core::{
     Subscribed, SystemSnapshot,
 };
 use datamancer_transport_iceoryx2::{DataServiceName, DataSubscriber, Polled, TransportError};
-#[cfg(windows)]
-use futures::FutureExt as _;
 use futures::Stream;
 // `::` prefix: this module is itself named `iceoryx2`, so the extern crate is
 // named explicitly (bare paths here happen to resolve to the crate today, but
 // only because this module contains no item named `iceoryx2`).
 use ::iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::AsyncWriteExt as _;
 #[cfg(windows)]
 use tokio::io::{ReadHalf, WriteHalf};
 #[cfg(unix)]
@@ -38,12 +36,14 @@ use tokio_stream::wrappers::ReceiverStream;
 use zeroize::Zeroizing;
 
 use crate::client::Client;
-use crate::codes::{Code, Refusal};
+use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
+use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::uds::{
     Push, Reply, Request, RequestFrame, RequestId, ServerLine, control_line,
 };
+use crate::reply_lines::ReplyLines;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// Connection parameters for [`Iceoryx2Client`].
@@ -171,6 +171,8 @@ struct Welcome {
 struct Figures {
     /// How often the daemon says it is alive.
     heartbeat: Duration,
+    /// How long the daemon takes at most to answer a request.
+    answer_within: Duration,
 }
 
 /// The longest a figure may be. It is far above any the daemon states, and
@@ -181,6 +183,14 @@ impl Figures {
     /// How long the daemon may be silent before it is unresponsive.
     fn silence(self) -> Duration {
         self.heartbeat * LinkWatch::MISSED_BEATS
+    }
+
+    /// How long a call waits for its answer, counted from the call: past the
+    /// daemon's own bound, so that a daemon still alive has usually answered,
+    /// if only that it could not. The daemon counts its bound from taking the
+    /// request, so one that had no room to take it at once can answer later.
+    fn call(self) -> Duration {
+        self.answer_within + self.silence()
     }
 }
 
@@ -213,11 +223,14 @@ fn welcomed(reply: &Reply) -> Result<Welcome, ClientError<Iceoryx2ClientError>> 
         .parse()
         .map_err(|e| ClientError::Transport(Iceoryx2ClientError::Transport(e)))?;
     let heartbeat = figure("heartbeat_ms", reply.heartbeat_ms())?;
-    figure("answer_within_ms", reply.answer_within_ms())?;
+    let answer_within = figure("answer_within_ms", reply.answer_within_ms())?;
     Ok(Welcome {
         service,
         version: daemon.to_string(),
-        figures: Figures { heartbeat },
+        figures: Figures {
+            heartbeat,
+            answer_within,
+        },
     })
 }
 
@@ -232,16 +245,41 @@ fn attach_error(query: QueryId, error: Iceoryx2ClientError) -> ClientError<Iceor
     }
 }
 
+/// A query the daemon has opened and nobody has the stream of yet. Dropped so,
+/// it cancels the query, which otherwise holds one of the daemon's few query
+/// slots, and keeps paging the provider, until it finishes on its own.
+struct OpenedQuery<'a> {
+    control: &'a ControlHandle,
+    query: QueryId,
+    /// Whether the query is this value's to cancel.
+    armed: bool,
+}
+
+impl OpenedQuery<'_> {
+    /// Leave the query be: its stream has it, or the daemon dropped it.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenedQuery<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.control
+                .fire(Request::CancelQuery { query: self.query });
+        }
+    }
+}
+
 /// Give up on a query whose attach failed, and say why: cancel it unless the
 /// daemon already dropped it.
 fn abandon_attach(
-    control: &ControlHandle,
-    query: QueryId,
+    opened: OpenedQuery<'_>,
     error: Iceoryx2ClientError,
 ) -> ClientError<Iceoryx2ClientError> {
-    let error = attach_error(query, error);
-    if !matches!(error, ClientError::QueryDropped { .. }) {
-        control.fire(Request::CancelQuery { query });
+    let error = attach_error(opened.query, error);
+    if matches!(error, ClientError::QueryDropped { .. }) {
+        opened.disarm();
     }
     error
 }
@@ -406,56 +444,45 @@ type ControlWrite = WriteHalf<NamedPipeClient>;
 /// Whether `error` says only that the peer closed the connection. Linux reports
 /// a close that left lines of ours unread as a reset, after what the peer had
 /// written is read.
-fn hung_up(error: &std::io::Error) -> bool {
+pub(crate) fn hung_up(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
     matches!(error.kind(), BrokenPipe | ConnectionReset)
 }
 
-/// The lines a control connection receives.
-struct ControlLines {
-    reader: BufReader<ControlRead>,
-    /// The part of the next line read so far, which outlives a dropped
-    /// [`next`](Self::next).
-    partial: Vec<u8>,
-}
+/// The lines a control connection receives, in [memory that is
+/// cleared](ReplyLines).
+struct ControlLines(ReplyLines<ControlRead>);
 
 impl ControlLines {
-    fn new(read: ControlRead) -> Self {
-        Self {
-            reader: BufReader::new(read),
-            partial: Vec::new(),
-        }
-    }
-
     /// The next line, its ending included, or `None` at the connection's end,
     /// however the peer [ended it](hung_up). Cancel safe.
-    async fn next(&mut self) -> std::io::Result<Option<String>> {
-        match self.reader.read_until(b'\n', &mut self.partial).await {
-            Ok(_) => {}
-            Err(e) if hung_up(&e) => {}
-            Err(e) => return Err(e),
+    async fn next(&mut self) -> std::io::Result<Option<Zeroizing<String>>> {
+        match self.0.next().await {
+            Err(e) if hung_up(&e) => self.0.rest(),
+            read => read,
         }
-        if self.partial.is_empty() {
-            return Ok(None);
-        }
-        String::from_utf8(std::mem::take(&mut self.partial))
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// The whole lines received by now, up to [`READ_OUT_LIMIT`] bytes and to
     /// a line that is not UTF-8. Waits for nothing more to arrive.
-    fn read_out(mut self) -> Vec<String> {
+    fn read_out(mut self) -> Vec<Zeroizing<String>> {
         let ended = self.take_received();
-        self.partial
-            .split_inclusive(|byte| *byte == b'\n')
-            .filter(|line| ended || line.ends_with(b"\n"))
-            .map_while(|line| std::str::from_utf8(line).ok().map(str::to_string))
-            .collect()
+        let mut lines = Vec::new();
+        loop {
+            match self.0.received() {
+                Ok(Some(line)) => lines.push(line),
+                Ok(None) => break,
+                Err(_) => return lines,
+            }
+        }
+        if ended && let Ok(Some(last)) = self.0.rest() {
+            lines.push(last);
+        }
+        lines
     }
 
-    /// Add what has been received to `partial`; whether that reaches the
-    /// connection's end.
+    /// Take in what has been received; whether that reaches the connection's
+    /// end.
     ///
     /// This asks the socket itself. The runtime's own reads, `try_read`
     /// included, report nothing to read until its I/O driver has seen the
@@ -465,8 +492,7 @@ impl ControlLines {
         use std::io::Read as _;
         use std::os::fd::AsFd as _;
 
-        self.partial.extend_from_slice(self.reader.buffer());
-        let half: &UnixStream = self.reader.get_ref().as_ref();
+        let half: &UnixStream = self.0.source().as_ref();
         // The duplicate shares the socket's non-blocking mode.
         let socket = match half.as_fd().try_clone_to_owned() {
             Ok(socket) => std::os::unix::net::UnixStream::from(socket),
@@ -476,22 +502,30 @@ impl ControlLines {
             }
         };
         let mut socket = socket.take(READ_OUT_LIMIT);
-        // Where it would wait, this fails and keeps what it has read.
-        match socket.read_to_end(&mut self.partial) {
-            Ok(_) => socket.limit() > 0,
-            Err(e) => hung_up(&e),
+        loop {
+            match self.0.fill_from(&mut socket) {
+                Ok(1..) => {}
+                Ok(0) => return socket.limit() > 0,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // Where it would wait, this fails and keeps what it has read.
+                Err(e) => return hung_up(&e),
+            }
         }
     }
 
-    /// Add what the runtime has seen received to `partial`; whether that
-    /// reaches the connection's end.
+    /// Take in what the runtime has seen received; whether that reaches the
+    /// connection's end.
     #[cfg(windows)]
     fn take_received(&mut self) -> bool {
-        use tokio::io::AsyncReadExt as _;
-
-        let mut pipe = (&mut self.reader).take(READ_OUT_LIMIT);
-        let read = pipe.read_to_end(&mut self.partial).now_or_never();
-        matches!(read, Some(Ok(_))) && pipe.limit() > 0
+        let mut taken = 0;
+        while taken < READ_OUT_LIMIT {
+            match self.0.read_more().now_or_never() {
+                Some(Ok(read @ 1..)) => taken += read as u64,
+                Some(Ok(0)) => return true,
+                Some(Err(_)) | None => return false,
+            }
+        }
+        false
     }
 }
 
@@ -530,7 +564,7 @@ impl ControlConn {
     /// A connection on the two halves of a stream nothing was read from.
     fn over(read: ControlRead, write: ControlWrite) -> Self {
         Self {
-            lines: ControlLines::new(read),
+            lines: ControlLines(ReplyLines::new(read)),
             write,
             closing: false,
         }
@@ -597,6 +631,25 @@ type Answer = Result<Reply, ClientError<Iceoryx2ClientError>>;
 /// Where one request's answer is delivered.
 type ReplySender = oneshot::Sender<Answer>;
 
+/// What a request leaves held in the daemon if its answer goes unclaimed.
+#[derive(Debug, Clone, PartialEq)]
+enum Leaves {
+    Nothing,
+    Pair(Pair),
+    Query,
+}
+
+impl Leaves {
+    /// What `request` leaves held.
+    fn by(request: &Request) -> Self {
+        match request {
+            Request::Subscribe { spec } => Self::Pair((spec.instrument.clone(), spec.kind)),
+            Request::OpenQuery { .. } => Self::Query,
+            _ => Self::Nothing,
+        }
+    }
+}
+
 /// A command for the control-connection task.
 enum ControlCmd {
     /// A round trip whose reply the caller awaits.
@@ -607,8 +660,26 @@ enum ControlCmd {
         reply: ReplySender,
     },
     /// Fire-and-forget. Exists so `Drop` — which cannot await — can still send
-    /// a `cancel-query`. Used by `QueryStream::drop`.
+    /// a `cancel-query` or a `close`. A `close` after another is not sent.
     Fire(Request),
+    /// The caller of request `id` holds nothing by its answer, which had been
+    /// delivered: it dropped the answer unread, or the answer is not what it
+    /// asked for.
+    Unread {
+        id: RequestId,
+        /// What the request leaves held.
+        leaves: Leaves,
+        /// The query the answer opened, if it did.
+        query: Option<QueryId>,
+    },
+}
+
+/// A request sent and not yet answered.
+struct Waiter {
+    reply: ReplySender,
+    leaves: Leaves,
+    /// The pair an unsubscribe is to let go of.
+    lets_go: Option<Pair>,
 }
 
 /// What the control task keeps between two turns of its loop.
@@ -616,7 +687,12 @@ struct ControlState {
     /// The id the next request is sent with.
     next_id: RequestId,
     /// Who waits for the reply of each id.
-    pending: HashMap<RequestId, ReplySender>,
+    pending: HashMap<RequestId, Waiter>,
+    /// The pairs asked for, to know which to give back.
+    pairs: Pairs,
+    /// Requests that take back what unclaimed answers left held, to be sent
+    /// before any command queued since.
+    undo: VecDeque<Request>,
     /// The line of the request taken last, read up to what is written of it.
     unsent: Cursor<Zeroizing<Box<[u8]>>>,
     /// Whether a `close` was taken.
@@ -630,6 +706,8 @@ impl ControlState {
         Self {
             next_id: RequestId::new(1),
             pending: HashMap::new(),
+            pairs: Pairs::default(),
+            undo: VecDeque::new(),
             unsent: Cursor::default(),
             closed_here: false,
             closing,
@@ -652,25 +730,64 @@ impl ControlState {
         self.unsent.position() >= self.unsent.get_ref().len() as u64
     }
 
-    /// Queue `cmd`'s request for writing with the next id, keeping the
-    /// caller's reply sender, if it has one, under that id. A request that
-    /// does not encode is answered to its caller and not sent. Called only
-    /// once the request before it is [written whole](Self::all_sent), since
-    /// its line takes that one's place.
+    /// Carry out `cmd`: [send](Self::send) its request, or take back what an
+    /// unread answer left held. A request whose caller has given up is not
+    /// sent, unless it is a `close`, from which the session counts as ending
+    /// here.
     fn take(&mut self, cmd: ControlCmd) {
+        match cmd {
+            ControlCmd::Request { request, reply }
+                if reply.is_closed() && request != Request::Close => {}
+            ControlCmd::Request { request, reply } => self.send(request, Some(reply)),
+            // The client was dropped after a `close`: the session is ending.
+            ControlCmd::Fire(Request::Close) if self.closed_here => {}
+            ControlCmd::Fire(request) => self.send(request, None),
+            ControlCmd::Unread { id, leaves, query } => match leaves {
+                Leaves::Pair(pair) => {
+                    if self.pairs.unread(&pair, id) {
+                        self.give_back(pair);
+                    }
+                }
+                Leaves::Query => self.cancel(query),
+                Leaves::Nothing => {}
+            },
+        }
+    }
+
+    /// Queue `request` for writing with the next id, keeping the caller's
+    /// reply sender, if it has one, under that id. A request that does not
+    /// encode is answered to its caller and not sent. Called only once the
+    /// request before it is [written whole](Self::all_sent), since its line
+    /// takes that one's place.
+    fn send(&mut self, request: Request, reply: Option<ReplySender>) {
         debug_assert!(self.all_sent(), "a request is still being written");
-        let (request, reply) = match cmd {
-            ControlCmd::Request { request, reply } => (request, Some(reply)),
-            ControlCmd::Fire(request) => (request, None),
-        };
         self.closed_here |= request == Request::Close;
         let id = self.next_id;
         self.next_id = RequestId::new(id.get() + 1);
+        let leaves = Leaves::by(&request);
+        let lets_go = match &request {
+            Request::Unsubscribe { spec } => Some((spec.instrument.clone(), spec.kind)),
+            _ => None,
+        };
         match control_line(&RequestFrame::new(id, request)) {
             Ok(line) => {
                 self.unsent = Cursor::new(line);
                 if let Some(reply) = reply {
-                    self.pending.insert(id, reply);
+                    if let (Leaves::Pair(pair), _) | (_, Some(pair)) = (&leaves, &lets_go) {
+                        self.pairs.asked(pair.clone());
+                    }
+                    let waiter = Waiter {
+                        reply,
+                        leaves,
+                        lets_go,
+                    };
+                    self.pending.insert(id, waiter);
+                } else if let Some(pair) = lets_go {
+                    // Its answer is not followed, so it counts as carried out.
+                    // Nothing is sent behind it yet, so there is nothing to
+                    // give back.
+                    self.pairs.asked(pair.clone());
+                    self.pairs.let_go(&pair, id);
                 }
             }
             Err(e) => {
@@ -681,11 +798,64 @@ impl ControlState {
         }
     }
 
+    /// Queue an unsubscribe of `pair`.
+    fn give_back(&mut self, (instrument, kind): Pair) {
+        let spec = UnsubscribeSpec::new(instrument, kind);
+        self.undo.push_back(Request::Unsubscribe { spec });
+    }
+
+    /// Queue a cancel of `query`, if there is one.
+    fn cancel(&mut self, query: Option<QueryId>) {
+        let cancel = query.map(|query| Request::CancelQuery { query });
+        self.undo.extend(cancel);
+    }
+
+    /// Deliver `answer` to the caller of request `id`, and take back what it
+    /// left held if that caller has gone. The answer to an unsubscribe says
+    /// whether its pair was let go.
+    fn deliver(&mut self, id: RequestId, waiter: Waiter, answer: Answer) {
+        if let Some(pair) = waiter.lets_go {
+            let gone = answer
+                .as_ref()
+                .is_ok_and(|reply| reply.is_ok() || reply.verdict() == Some(Verdict::AlreadySo));
+            let give_back = if gone {
+                self.pairs.let_go(&pair, id)
+            } else {
+                let in_doubt = match &answer {
+                    Ok(reply) => check(reply.clone()).is_err_and(|e| e.may_have_taken_effect()),
+                    Err(e) => e.may_have_taken_effect(),
+                };
+                self.pairs.not_let_go(&pair, id, in_doubt)
+            };
+            if give_back {
+                self.give_back(pair);
+            }
+        }
+        let (says, query) = match &answer {
+            Ok(reply) => (Says::of(reply), reply.query()),
+            Err(_) => (Says::Unreadable, None),
+        };
+        let met = match waiter.reply.send(answer) {
+            Ok(()) => Met::Claimed,
+            Err(_) => Met::Unclaimed,
+        };
+        match waiter.leaves {
+            Leaves::Pair(pair) => {
+                if self.pairs.answered(&pair, id, says, met) {
+                    self.give_back(pair);
+                }
+            }
+            Leaves::Query if met == Met::Unclaimed => self.cancel(query),
+            Leaves::Query | Leaves::Nothing => {}
+        }
+    }
+
     /// Hand one line from the daemon to whoever waits for it, or record that
     /// the daemon is closing if it says so. A reply nobody waits for is
-    /// dropped, and so is a push of a kind this build does not know. A line
-    /// that says no id, which may be the refusal a caller waits for, is
-    /// dropped with a warning that quotes none of it.
+    /// dropped, once what it left held is [queued to be undone](Self::deliver),
+    /// and so is a push of a kind this build does not know. A line that says no
+    /// id, which may be the refusal a caller waits for, is dropped with a
+    /// warning that quotes none of it.
     fn route(&mut self, line: &str) {
         let (id, reply) = match ServerLine::parse(line) {
             Ok(ServerLine::Reply(reply)) => {
@@ -714,8 +884,10 @@ impl ControlState {
                 )
             }
         };
-        if let Some(waiting) = id.and_then(|id| self.pending.remove(&id)) {
-            let _ = waiting.send(reply);
+        if let Some(id) = id
+            && let Some(waiter) = self.pending.remove(&id)
+        {
+            self.deliver(id, waiter, reply);
         }
     }
 }
@@ -725,14 +897,18 @@ impl ControlState {
 /// Exactly one task owns the connection and callers queue commands. The task
 /// reads the connection at all times, while a request waits for its answer or
 /// is being written included. Every request carries an id, and a reply goes to
-/// the caller whose request has the reply's id; a reply nobody awaits is
-/// dropped. Of the lines the daemon sends unasked, the one that says it is
-/// closing is recorded and the rest are dropped; each of them, a beat above
-/// all, says the daemon is alive. A closed connection or a failed read or
-/// write ends the task: it reports the [end](LinkEnd), and every
-/// caller still waiting then gets [`ClientError::Ended`] with it. After a
-/// failed write the task sends nothing more, but first
-/// [reads out](ControlLines::read_out) what the daemon had already sent.
+/// the caller whose request has the reply's id. A reply nobody awaits is
+/// dropped, and what it says the daemon holds for a caller that has gone is
+/// given back at once: a query is cancelled, and a pair is unsubscribed unless
+/// another subscribe of it is waiting or was granted it, or an unsubscribe of
+/// it is waiting, whose answer then decides. Of the lines the
+/// daemon sends unasked, the one that says it is closing is recorded and the
+/// rest are dropped; each of them, a beat above all, says the daemon is alive.
+/// A closed connection or a failed read or write ends the task: it reports the
+/// [end](LinkEnd), and every caller still waiting then gets
+/// [`ClientError::Ended`] with it. After a failed write the task sends nothing
+/// more, but first [reads out](ControlLines::read_out) what the daemon had
+/// already sent.
 /// Dropping the last handle ends it too, as [`LinkEnd::Closed`], once every
 /// request queued before that is written; their replies are not read.
 ///
@@ -748,6 +924,28 @@ struct ControlHandle {
     closed: Arc<AtomicBool>,
     /// The connection's status, which only the control task reports.
     link: LinkWatch,
+    figures: Figures,
+}
+
+/// A caller waiting for its answer. Dropped with a delivered answer unread,
+/// it has the control task undo what the answer left held.
+struct Awaited<'a> {
+    reply: oneshot::Receiver<Answer>,
+    leaves: Leaves,
+    control: &'a ControlHandle,
+}
+
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        self.reply.close();
+        // `Err` when the answer was taken, or has not come: the control task
+        // then finds this closed and undoes it itself. It has undone an
+        // unreadable answer already.
+        if let Ok(Ok(reply)) = self.reply.try_recv() {
+            let leaves = std::mem::replace(&mut self.leaves, Leaves::Nothing);
+            self.control.disown(&reply, leaves);
+        }
+    }
 }
 
 impl ControlHandle {
@@ -755,7 +953,7 @@ impl ControlHandle {
     /// sets `closed` once it sees the connection closed or broken, which it
     /// does at once, whether or not a request is in flight; the caller gives
     /// the flag so that a reader of it can start before the task. `figures`
-    /// say how long the daemon may be silent.
+    /// say how long the daemon may be silent and a call may wait.
     fn spawn_with(conn: ControlConn, closed: Arc<AtomicBool>, figures: Figures) -> Self {
         let (tx, rx) = mpsc::unbounded_channel::<ControlCmd>();
         let (reporter, link) = LinkWatch::channel(Some(figures.heartbeat));
@@ -766,29 +964,47 @@ impl ControlHandle {
             reporter,
             figures,
         ));
-        Self { tx, closed, link }
+        Self {
+            tx,
+            closed,
+            link,
+            figures,
+        }
     }
 
-    /// `spawn_with` a flag of the task's own, and a beat a second.
+    /// `spawn_with` a flag of the task's own, a beat a second and answers
+    /// within 35 s.
     #[cfg(all(test, unix))]
     fn spawn(conn: ControlConn) -> Self {
         let figures = Figures {
             heartbeat: Duration::from_secs(1),
+            answer_within: Duration::from_secs(35),
         };
         Self::spawn_with(conn, Arc::new(AtomicBool::new(false)), figures)
     }
 
-    /// Send `request` to the control task and await its reply.
+    /// Send `request` to the control task and await its reply, for as long as
+    /// a [call](Figures::call) waits. Given up on, by that limit or by a
+    /// dropped future, it is not sent if the task has not [taken](ControlState::take)
+    /// it to write yet, and otherwise what an answer says it opened is undone
+    /// when that comes.
     async fn request(&self, request: &Request) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, reply) = oneshot::channel();
+        let mut awaited = Awaited {
+            reply,
+            leaves: Leaves::by(request),
+            control: self,
+        };
         let sent = self.tx.send(ControlCmd::Request {
             request: request.clone(),
             reply: reply_tx,
         });
-        if sent.is_ok()
-            && let Ok(answer) = reply_rx.await
-        {
-            return answer;
+        if sent.is_ok() {
+            match tokio::time::timeout(self.figures.call(), &mut awaited.reply).await {
+                Ok(Ok(answer)) => return answer,
+                Ok(Err(_)) => {}
+                Err(_) => return Err(ClientError::TimedOut),
+            }
         }
         // The control task takes no request and drops no reply sender before
         // it has reported the end.
@@ -796,10 +1012,23 @@ impl ControlHandle {
     }
 
     /// Enqueue a request whose reply is discarded. Synchronous and infallible
-    /// while the control task lives — callable from `Drop`. Used by
-    /// `QueryStream::drop`.
+    /// while the control task lives — callable from `Drop`.
     fn fire(&self, request: Request) {
         let _ = self.tx.send(ControlCmd::Fire(request));
+    }
+
+    /// Have the control task undo what `reply`, which was delivered, left held:
+    /// its caller holds nothing by it. A pair that another caller holds stays.
+    fn disown(&self, reply: &Reply, leaves: Leaves) {
+        if let Some(id) = reply.id()
+            && leaves != Leaves::Nothing
+        {
+            let _ = self.tx.send(ControlCmd::Unread {
+                id,
+                leaves,
+                query: reply.query(),
+            });
+        }
     }
 }
 
@@ -821,6 +1050,11 @@ async fn run_control(
     let mut heard = tokio::time::Instant::now();
     let mut silent = false;
     let (seen, write_failed) = loop {
+        while state.all_sent()
+            && let Some(request) = state.undo.pop_front()
+        {
+            state.send(request, None);
+        }
         tokio::select! {
             // The connection first, so replies are not held up by requests,
             // and a beat already received is read before the silence is
@@ -855,7 +1089,7 @@ async fn run_control(
                     state.unsent = Cursor::default();
                 }
             }
-            command = commands.recv(), if state.all_sent() => {
+            command = commands.recv(), if state.all_sent() && state.undo.is_empty() => {
                 // Every handle is gone: this side let go, the connection did
                 // not close.
                 let Some(command) = command else {
@@ -888,7 +1122,7 @@ async fn run_control(
     // Closing and then receiving to the end reaches a command sent while the
     // channel closed; dropping the receiver alone could leave one unanswered,
     // its caller waiting for good.
-    state.pending.clear();
+    drop(state);
     commands.close();
     while commands.recv().await.is_some() {}
 }
@@ -901,6 +1135,10 @@ async fn run_control(
 /// failure surfaces as a `ClientError::Transport` instead of a silently-ended
 /// stream. Used for both the client's live stream and each query's stream — a
 /// query channel is byte-identical to a client channel, only short-lived.
+///
+/// This waits for a thread of the runtime's blocking pool for as long as none is
+/// free; a caller with a limit drops it. Dropped, it leaves nothing attached: an
+/// attach not begun by then is not made, and one under way is released.
 async fn spawn_subscriber<T: Send + 'static>(
     service: DataServiceName,
     poll_interval: Duration,
@@ -912,6 +1150,10 @@ async fn spawn_subscriber<T: Send + 'static>(
     let (ev_tx, ev_rx) = mpsc::channel(event_buffer.max(1));
     let (attach_tx, attach_rx) = tokio::sync::oneshot::channel::<Result<(), Iceoryx2ClientError>>();
     tokio::task::spawn_blocking(move || {
+        if attach_tx.is_closed() {
+            // The caller gave up while this waited for a thread.
+            return;
+        }
         let node = match NodeBuilder::new().create::<ipc_threadsafe::Service>() {
             Ok(node) => node,
             Err(e) => {
@@ -1064,7 +1306,24 @@ impl Drop for QueryStream {
 /// The control connection is the client's session. When the session ends, its
 /// queries still running are cancelled and the daemon closes the connection.
 /// A call still waiting for its reply then fails with
-/// [`ClientError::Ended`], and may or may not have been carried out.
+/// [`ClientError::Ended`], and may or may not have been carried out: see
+/// [`ClientError::may_have_taken_effect`].
+///
+/// A call waits for its answer for the bound the daemon states and
+/// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) beats more, then fails with
+/// [`ClientError::TimedOut`]. That ends no connection and no stream. The daemon
+/// counts its bound from taking the request, which it does later while it has
+/// no room for more of this connection's, so it can still carry the request out
+/// after the call failed. A call given up on, timed
+/// out or dropped, while its request waits its turn to be written is not sent,
+/// [`close`](Client::close) excepted. The one request already taken as the next
+/// to write is sent all the same, though no byte of it may be written yet. A
+/// subscribe or a [`query`](Client::query) that failed so, or whose
+/// future was dropped, leaves nothing held: what the daemon still opens for it
+/// is given back when its answer comes. There are two exceptions: the daemon
+/// can give up on the request that gives it back, and a query whose answer
+/// cannot be read has no id to cancel it by. A pair this client holds by another
+/// subscribe is kept. [`connect`](Client::connect) has no limit.
 ///
 /// The event stream ends in one of four ways, and no item says which:
 ///
@@ -1209,23 +1468,12 @@ impl Client for Iceoryx2Client {
         &mut self,
         spec: &SubscriptionSpec,
     ) -> Result<Subscribed, ClientError<Self::Error>> {
-        let reply = match self
-            .control
-            .request(&Request::Subscribe { spec: spec.clone() })
-            .await
-        {
-            Ok(reply) => reply,
-            // The daemon answered, but the reply cannot be read, so it may
-            // hold the subscription.
-            Err(e @ ClientError::Transport(Iceoryx2ClientError::Codec(_))) => {
-                let _ = self.unsubscribe(&spec.clone().into()).await;
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
-        let subscribed = check(reply)?.opened();
+        // The control task gives back a pair whose answer cannot be read.
+        let request = Request::Subscribe { spec: spec.clone() };
+        let reply = self.control_request(&request).await?;
+        let subscribed = reply.opened();
         if let Err(e) = spec.check_subscribed(&subscribed) {
-            let _ = self.unsubscribe(&spec.clone().into()).await;
+            self.control.disown(&reply, Leaves::by(&request));
             return Err(e);
         }
         Ok(subscribed)
@@ -1306,7 +1554,8 @@ impl Client for Iceoryx2Client {
     ///
     /// [`ClientError::Refused`] when the daemon refuses the close,
     /// [`ClientError::Ended`] when the connection ends before its answer
-    /// arrives, and [`ClientError::Transport`] when that answer cannot be read.
+    /// arrives, [`ClientError::TimedOut`] when none comes in time, and
+    /// [`ClientError::Transport`] when that answer cannot be read.
     /// The event stream ends in each case.
     async fn close(mut self) -> Result<(), ClientError<Self::Error>> {
         // `close` consumes the client, so this is the caller's last chance to
@@ -1336,6 +1585,10 @@ impl Client for Iceoryx2Client {
     /// [`QueryStream`] says how the stream ends when the control connection
     /// closes, a killed daemon's included.
     ///
+    /// The attach, and then the stream until it ends, takes a thread of the
+    /// runtime's blocking pool, as the client's event stream does. The wait for
+    /// one that is free counts toward the call's limit.
+    ///
     /// # Errors
     ///
     /// As [`Client::query`]: [`ClientError::QueryDropped`] is the daemon
@@ -1344,47 +1597,53 @@ impl Client for Iceoryx2Client {
         &mut self,
         spec: &QuerySpec,
     ) -> Result<(QueryId, Self::Query), ClientError<Self::Error>> {
+        // The attach has what the daemon's answer leaves of the call's time.
+        let deadline = tokio::time::Instant::now() + self.control.figures.call();
         let reply = self
-            .control
-            .request(&Request::OpenQuery { spec: spec.clone() })
+            .control_request(&Request::OpenQuery { spec: spec.clone() })
             .await?;
-        let reply = check(reply)?;
         let id = reply.query.ok_or_else(|| {
             ClientError::Transport(Iceoryx2ClientError::Protocol(
                 "open-query reply missing query id".to_string(),
             ))
         })?;
-        // The query is already open daemon-side: every failure from here on
-        // must cancel it unless the daemon has dropped it, or it holds one of
-        // the daemon's few query slots (and keeps paging the provider) until
-        // it finishes on its own.
-        let Some(service) = reply.service else {
-            self.control.fire(Request::CancelQuery { query: id });
-            return Err(ClientError::Transport(Iceoryx2ClientError::Protocol(
+        // The query is open daemon-side: every way out from here on, this call
+        // being dropped included, cancels it unless the daemon has dropped it.
+        let opened = OpenedQuery {
+            control: &self.control,
+            query: id,
+            armed: true,
+        };
+        let service = reply.service.ok_or_else(|| {
+            ClientError::Transport(Iceoryx2ClientError::Protocol(
                 "open-query reply missing service name".to_string(),
-            )));
-        };
-        let service = match service.parse::<DataServiceName>() {
-            Ok(service) => service,
-            Err(e) => {
-                self.control.fire(Request::CancelQuery { query: id });
-                return Err(ClientError::Transport(Iceoryx2ClientError::Transport(e)));
-            }
-        };
+            ))
+        })?;
+        let service = service
+            .parse::<DataServiceName>()
+            .map_err(|e| ClientError::Transport(Iceoryx2ClientError::Transport(e)))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let events = match spawn_subscriber(
+        let attaching = spawn_subscriber(
             service,
             self.poll_interval,
             self.event_buffer,
             Arc::clone(&stop),
             Arc::clone(&self.control.closed),
             Some,
-        )
-        .await
-        {
-            Ok(events) => events,
-            Err(e) => return Err(abandon_attach(&self.control, id, e)),
+        );
+        let attached = tokio::select! {
+            // An attach that is made stands, though the connection has ended:
+            // its stream delivers what the daemon had published.
+            biased;
+            attached = attaching => attached,
+            end = self.control.link.ended() => return Err(ClientError::Ended(end)),
+            () = tokio::time::sleep_until(deadline) => return Err(ClientError::TimedOut),
         };
+        let events = match attached {
+            Ok(events) => events,
+            Err(e) => return Err(abandon_attach(opened, e)),
+        };
+        opened.disarm();
         Ok((
             id,
             QueryStream {
@@ -1455,13 +1714,15 @@ mod tests {
     #[cfg(unix)]
     use crate::error::ClientError;
     #[cfg(unix)]
-    use crate::link::{LinkEnd, LinkStatus};
+    use crate::link::{LinkEnd, LinkStatus, LinkWatch};
     #[cfg(unix)]
     use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId};
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]
     use datamancer_transport_iceoryx2::{Polled, SymbolDecodeError, TransportError};
+    #[cfg(unix)]
+    use futures::FutureExt as _;
     #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
@@ -1523,7 +1784,7 @@ mod tests {
 
     /// Scripted fake UDS daemon: reads one request line, sends one reply line.
     /// UDS-only; the Windows named-pipe control path is exercised by the
-    /// Phase 3 runtime tests.
+    /// runtime tests.
     #[cfg(unix)]
     fn fake_uds(replies: Vec<Reply>) -> std::path::PathBuf {
         let (path, listener) = listening();
@@ -1800,7 +2061,7 @@ mod tests {
             Verdict::Later,
             "name in use",
         ))]);
-        let mut client = client_for_tests(handle_to(&path).await, Arc::new(AtomicBool::new(false)));
+        let mut client = client_over(handle_to(&path).await);
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
@@ -1824,7 +2085,7 @@ mod tests {
         let path = fake_uds(vec![]);
         let control = ControlConn::connect(&path).await.unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let client = client_for_tests(ControlHandle::spawn(control), Arc::clone(&stop));
+        let client = client_stopping(ControlHandle::spawn(control), Arc::clone(&stop));
         match client.close().await {
             // `Closed` if the `close` was sent before the hang-up was seen,
             // `Lost` if not.
@@ -1860,7 +2121,7 @@ mod tests {
                 vec![echoing(line, Reply::ok())]
             }
         });
-        let mut client = client_for_tests(handle_to(&path).await, Arc::new(AtomicBool::new(false)));
+        let mut client = client_over(handle_to(&path).await);
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
@@ -1869,10 +2130,12 @@ mod tests {
             Err(ClientError::Transport(Iceoryx2ClientError::Codec(_))) => {}
             other => panic!("expected an unreadable reply, got {other:?}"),
         }
+        // Sent ahead of any later call.
+        client.control.request(&Request::Ping).await.unwrap();
         let lines = seen.lock().unwrap().clone();
         let sent: Vec<Request> = lines.iter().map(|line| request_in(line)).collect();
         assert!(
-            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }] if spec.instrument.symbol() == "BTC/USD"),
+            matches!(sent.as_slice(), [Request::Subscribe { .. }, Request::Unsubscribe { spec, .. }, Request::Ping] if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {sent:?}"
         );
     }
@@ -2340,6 +2603,16 @@ mod tests {
         ));
     }
 
+    /// Query 42, opened over `control` and not attached to.
+    #[cfg(unix)]
+    fn opened_query(control: &ControlHandle) -> super::OpenedQuery<'_> {
+        super::OpenedQuery {
+            control,
+            query: 42,
+            armed: true,
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_attach_to_a_reaped_query_sends_no_cancel() {
@@ -2349,7 +2622,7 @@ mod tests {
             "p/v4/data/42".to_string(),
         ));
 
-        let error = abandon_attach(&control, 42, reaped);
+        let error = abandon_attach(opened_query(&control), reaped);
 
         assert!(matches!(error, ClientError::QueryDropped { query: 42 }));
         assert_eq!(first_request(&seen).await, None);
@@ -2362,7 +2635,7 @@ mod tests {
         let control = handle_to(&path).await;
         let other = Iceoryx2ClientError::Node("no shared memory".to_string());
 
-        let error = abandon_attach(&control, 42, other);
+        let error = abandon_attach(opened_query(&control), other);
 
         assert!(matches!(
             error,
@@ -2422,7 +2695,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn client_for_tests(control: ControlHandle, stop: Arc<AtomicBool>) -> super::Iceoryx2Client {
+    fn client_over(control: ControlHandle) -> super::Iceoryx2Client {
+        client_stopping(control, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// A client over `control` whose event stream's reader watches `stop`.
+    #[cfg(unix)]
+    fn client_stopping(control: ControlHandle, stop: Arc<AtomicBool>) -> super::Iceoryx2Client {
         super::Iceoryx2Client {
             control,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2446,7 +2725,7 @@ mod tests {
         // the client's drop, so no EOF ends the session.
         let (_query, _tx) = query_stream_for_tests(control.clone(), QueryState::Delivered);
 
-        drop(client_for_tests(control, Arc::clone(&stop)));
+        drop(client_stopping(control, Arc::clone(&stop)));
 
         for _ in 0..50 {
             if !seen.lock().unwrap().is_empty() {
@@ -2473,7 +2752,7 @@ mod tests {
         let (path, seen) = fake_uds_recording(vec![Reply::ok()]);
         let control = handle_to(&path).await;
         let stop = Arc::new(AtomicBool::new(false));
-        let client = client_for_tests(control, stop);
+        let client = client_stopping(control, stop);
 
         client.close().await.expect("close");
 
@@ -2721,6 +3000,540 @@ mod tests {
         let (ours, daemon) = super::UnixStream::pair().unwrap();
         let (read, write) = ours.into_split();
         (ControlConn::over(read, write), daemon)
+    }
+
+    /// The daemon's end of a control connection: reads a request at a time and
+    /// writes the answers it is told to.
+    #[cfg(unix)]
+    struct Daemon {
+        lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    #[cfg(unix)]
+    impl Daemon {
+        fn over(stream: super::UnixStream) -> Self {
+            let (read, write) = stream.into_split();
+            let lines = BufReader::new(read).lines();
+            Self { lines, write }
+        }
+
+        /// The next request, which is sent within a minute.
+        async fn next(&mut self) -> (RequestId, Request) {
+            let line = tokio::time::timeout(Duration::from_mins(1), self.lines.next_line())
+                .await
+                .expect("a request is sent");
+            let line = line.unwrap().expect("a request");
+            (id_of(&line).expect("an id"), request_in(&line))
+        }
+
+        async fn answer(&mut self, id: RequestId, reply: Reply) {
+            let mut line = serde_json::to_vec(&reply.with_id(Some(id))).unwrap();
+            line.push(b'\n');
+            self.write.write_all(&line).await.unwrap();
+        }
+
+        async fn refuse(&mut self, id: RequestId, code: Code, verdict: Verdict) {
+            let refusal = Refusal::new(code, verdict, "no");
+            self.answer(id, Reply::refused(refusal)).await;
+        }
+
+        /// Answer subscribe `id` as one that opened its pair.
+        async fn accept_subscribe(&mut self, id: RequestId) {
+            let opened = datamancer_core::Subscribed::created(datamancer_core::LiveScope::live());
+            self.answer(id, Reply::from_subscribed(opened)).await;
+        }
+
+        /// Answer subscribe `id` as one of a pair held already.
+        async fn already_subscribed(&mut self, id: RequestId) {
+            let (code, verdict) = (Code::DuplicateSubscription, Verdict::AlreadySo);
+            self.refuse(id, code, verdict).await;
+        }
+
+        /// Answer a `ping` of `handle`, checking that it is the next request:
+        /// nothing was sent before it, and every answer before this one has
+        /// reached the control task.
+        async fn ping_is_next(&mut self, handle: &ControlHandle) {
+            let answer = async {
+                let (id, request) = self.next().await;
+                assert_eq!(request, Request::Ping);
+                self.answer(id, Reply::ok()).await;
+            };
+            let (pong, ()) = tokio::join!(handle.request(&Request::Ping), answer);
+            assert!(pong.unwrap().is_ok());
+        }
+    }
+
+    /// A control task and the daemon it talks to.
+    #[cfg(unix)]
+    fn handle_and_daemon() -> (ControlHandle, Daemon) {
+        let (conn, stream) = conn_and_daemon();
+        (ControlHandle::spawn(conn), Daemon::over(stream))
+    }
+
+    #[cfg(unix)]
+    fn aapl_trades() -> crate::spec::SubscriptionSpec {
+        crate::spec::SubscriptionSpec::new(fake_instrument(), datamancer_core::EventKind::Trade)
+    }
+
+    #[cfg(unix)]
+    fn subscribe_aapl() -> Request {
+        let spec = aapl_trades();
+        Request::Subscribe { spec }
+    }
+
+    #[cfg(unix)]
+    fn unsubscribe_aapl() -> Request {
+        let spec =
+            crate::spec::UnsubscribeSpec::new(fake_instrument(), datamancer_core::EventKind::Trade);
+        Request::Unsubscribe { spec }
+    }
+
+    #[cfg(unix)]
+    fn aapl_history() -> crate::spec::QuerySpec {
+        serde_json::from_str(
+            r#"{"provider":"fake","symbol":"AAPL","kind":"trade","from":1,"to":2}"#,
+        )
+        .unwrap()
+    }
+
+    /// An unsubscribe refused `timed_out` may still take effect, so whoever
+    /// held the pair before it does not keep the pair of a later subscribe whose
+    /// answer cannot be read.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_subscribe_after_a_timed_out_unsubscribe_is_given_back() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let subscribe = subscribe_aapl();
+        let (held, ()) = tokio::join!(handle.request(&subscribe), async {
+            let (id, _) = daemon.next().await;
+            daemon.accept_subscribe(id).await;
+        });
+        assert!(held.unwrap().is_ok());
+        let unsubscribe = unsubscribe_aapl();
+        let (refused, ()) = tokio::join!(handle.request(&unsubscribe), async {
+            let (id, _) = daemon.next().await;
+            daemon.refuse(id, Code::TimedOut, Verdict::Later).await;
+        });
+        assert!(!refused.unwrap().is_ok());
+
+        let (unreadable, ()) = tokio::join!(handle.request(&subscribe), async {
+            let (id, _) = daemon.next().await;
+            let line = format!("{{\"ok\":true,\"id\":{id},\"scope\":\"live_backfill\"}}\n");
+            daemon.write.write_all(line.as_bytes()).await.unwrap();
+        });
+        assert!(matches!(unreadable, Err(ClientError::Transport(_))));
+        let (_, request) = tokio::time::timeout(Duration::from_secs(5), daemon.next())
+            .await
+            .expect("an unsubscribe is sent");
+        assert_eq!(request, unsubscribe);
+    }
+
+    /// Send `request` and drop its call once `daemon` has read it. Returns its
+    /// id.
+    #[cfg(unix)]
+    async fn asked_and_dropped(
+        handle: &ControlHandle,
+        daemon: &mut Daemon,
+        request: &Request,
+    ) -> RequestId {
+        tokio::select! {
+            biased;
+            answer = handle.request(request) => panic!("answered: {answer:?}"),
+            (id, sent) = daemon.next() => {
+                assert_eq!(sent, *request);
+                id
+            }
+        }
+    }
+
+    /// Check that it is the call limit since `from`: the daemon's 35 s and three
+    /// beats more.
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_at_the_call_limit(from: tokio::time::Instant) {
+        let took = from.elapsed();
+        assert!(
+            took >= Duration::from_secs(38) && took < Duration::from_secs(39),
+            "{took:?}"
+        );
+    }
+
+    /// Both of the client's limits follow from the daemon's figures and the
+    /// published count of missed beats.
+    #[cfg(unix)]
+    #[test]
+    fn the_limits_derive_from_the_published_missed_beats() {
+        let figures = super::Figures {
+            heartbeat: Duration::from_millis(700),
+            answer_within: Duration::from_secs(11),
+        };
+        let silence = figures.heartbeat * LinkWatch::MISSED_BEATS;
+        assert_eq!(figures.silence(), silence);
+        assert_eq!(figures.call(), figures.answer_within + silence);
+    }
+
+    /// The daemon's own `timed_out` arrives before the client gives up, and a
+    /// call the daemon never answers is given up on three beats after that.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn the_clients_own_timeout_fires_only_past_the_daemons() {
+        let (handle, mut daemon) = handle_and_daemon();
+
+        let asked = tokio::time::Instant::now();
+        let answer = async {
+            let (id, _) = daemon.next().await;
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            daemon.refuse(id, Code::TimedOut, Verdict::Later).await;
+        };
+        let (told, ()) = tokio::join!(handle.request(&Request::Ping), answer);
+        let refusal = super::check(told.unwrap()).unwrap_err();
+        assert!(
+            matches!(&refusal, ClientError::Refused(r) if r.code == Code::TimedOut),
+            "{refusal:?}"
+        );
+        assert!(asked.elapsed() < Duration::from_secs(36));
+
+        let asked = tokio::time::Instant::now();
+        let given_up = handle.request(&Request::Ping).await.unwrap_err();
+        assert!(matches!(given_up, ClientError::TimedOut), "{given_up:?}");
+        assert_at_the_call_limit(asked);
+    }
+
+    /// A request given up on before there was room to write it is not sent. A
+    /// `close` is: the session ends from it here, so the daemon is to know.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_request_given_up_on_before_it_is_written_is_not_sent() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let hello = Request::Hello {
+            client: "x".repeat(4 * 1024 * 1024),
+        };
+        handle.fire(hello.clone());
+        let given_up = handle.request(&Request::Shutdown).await.unwrap_err();
+        assert!(matches!(given_up, ClientError::TimedOut), "{given_up:?}");
+        assert!(handle.request(&Request::Close).now_or_never().is_none());
+
+        for expected in [hello, Request::Close] {
+            let (_, sent) = daemon.next().await;
+            assert!(sent == expected, "sent out of turn");
+        }
+    }
+
+    /// A subscribe whose caller has gone is given back once it is accepted.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_subscribe_that_is_later_accepted_is_unsubscribed() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let id = asked_and_dropped(&handle, &mut daemon, &subscribe_aapl()).await;
+
+        daemon.accept_subscribe(id).await;
+
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, unsubscribe_aapl());
+    }
+
+    /// So is one whose caller was told that no answer came in time.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_subscribe_that_is_later_accepted_is_unsubscribed() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let given_up = handle.request(&subscribe_aapl()).await.unwrap_err();
+        assert!(matches!(given_up, ClientError::TimedOut), "{given_up:?}");
+        let (id, _) = daemon.next().await;
+
+        daemon.accept_subscribe(id).await;
+
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, unsubscribe_aapl());
+    }
+
+    /// So is one dropped after its answer was delivered and before it was read.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_dropped_with_its_answer_unread_is_unsubscribed() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let subscribe = subscribe_aapl();
+        let mut call = Box::pin(handle.request(&subscribe));
+        assert!(futures::poll!(&mut call).is_pending());
+        let (id, _) = daemon.next().await;
+        daemon.accept_subscribe(id).await;
+        daemon.ping_is_next(&handle).await;
+
+        drop(call);
+
+        // Queued behind the drop, so sent behind what it undoes.
+        handle.fire(Request::Ping);
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, unsubscribe_aapl());
+    }
+
+    /// A pair nobody was told of is given back, though the last answer about
+    /// it was `already_so`: the caller that opened it had gone, and the one
+    /// told it was open already dropped that answer unread.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_already_so_dropped_unread_gives_back_a_pair_nobody_holds() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let dropped = asked_and_dropped(&handle, &mut daemon, &subscribe_aapl()).await;
+        let subscribe = subscribe_aapl();
+        let mut again = Box::pin(handle.request(&subscribe));
+        assert!(futures::poll!(&mut again).is_pending());
+        let (id, _) = daemon.next().await;
+        daemon.accept_subscribe(dropped).await;
+        daemon.already_subscribed(id).await;
+        daemon.ping_is_next(&handle).await;
+
+        drop(again);
+
+        // Queued behind the drop, so sent behind what it undoes.
+        handle.fire(Request::Ping);
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, unsubscribe_aapl());
+    }
+
+    /// The same `already_so` dropped unread leaves the pair to a caller that
+    /// holds it.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_already_so_dropped_unread_leaves_a_held_pair_alone() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let subscribe = subscribe_aapl();
+        let accept = async {
+            let (id, _) = daemon.next().await;
+            daemon.accept_subscribe(id).await;
+        };
+        let (held, ()) = tokio::join!(handle.request(&subscribe), accept);
+        assert!(held.unwrap().is_ok());
+        let mut again = Box::pin(handle.request(&subscribe));
+        assert!(futures::poll!(&mut again).is_pending());
+        let (id, _) = daemon.next().await;
+        daemon.already_subscribed(id).await;
+        daemon.ping_is_next(&handle).await;
+
+        drop(again);
+
+        daemon.ping_is_next(&handle).await;
+    }
+
+    /// An unsubscribe the daemon refuses lets go of nothing, so the dropped
+    /// subscribe sent before it is given back all the same, whichever of the
+    /// two is answered first.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_subscribe_is_given_back_though_an_unsubscribe_was_refused() {
+        for refused_first in [true, false] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let dropped = asked_and_dropped(&handle, &mut daemon, &subscribe_aapl()).await;
+            let unsubscribe = unsubscribe_aapl();
+            let refuse = async {
+                let (id, _) = daemon.next().await;
+                if !refused_first {
+                    daemon.accept_subscribe(dropped).await;
+                }
+                daemon.refuse(id, Code::TimedOut, Verdict::Later).await;
+            };
+            let (told, ()) = tokio::join!(handle.request(&unsubscribe), refuse);
+            assert_eq!(told.unwrap().code, Some(Code::TimedOut));
+            if refused_first {
+                daemon.accept_subscribe(dropped).await;
+            }
+
+            let (_, sent) = daemon.next().await;
+            assert_eq!(sent, unsubscribe_aapl(), "refused first: {refused_first}");
+        }
+    }
+
+    /// A pair asked for again after the unclaimed subscribe, and granted, is
+    /// not given back.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_unclaimed_subscribe_leaves_a_pair_asked_for_again() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let dropped = asked_and_dropped(&handle, &mut daemon, &subscribe_aapl()).await;
+
+        let answers = async {
+            let (again, _) = daemon.next().await;
+            daemon.accept_subscribe(dropped).await;
+            daemon.already_subscribed(again).await;
+        };
+        let subscribe = subscribe_aapl();
+        let (told, ()) = tokio::join!(handle.request(&subscribe), answers);
+        assert_eq!(told.unwrap().verdict(), Some(Verdict::AlreadySo));
+
+        daemon.ping_is_next(&handle).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_subscribe_nobody_waits_for_is_not_undone() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let id = asked_and_dropped(&handle, &mut daemon, &subscribe_aapl()).await;
+
+        daemon.refuse(id, Code::TimedOut, Verdict::Later).await;
+
+        // The first may be sent ahead of the refusal being read; the second
+        // is sent after it.
+        daemon.ping_is_next(&handle).await;
+        daemon.ping_is_next(&handle).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_open_query_that_is_later_accepted_is_cancelled() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let open = Request::OpenQuery {
+            spec: aapl_history(),
+        };
+        let id = asked_and_dropped(&handle, &mut daemon, &open).await;
+
+        daemon.answer(id, Reply::from_query(42, "svc")).await;
+
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::CancelQuery { query: 42 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_open_query_dropped_with_its_answer_unread_is_cancelled() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let open = Request::OpenQuery {
+            spec: aapl_history(),
+        };
+        let mut call = Box::pin(handle.request(&open));
+        assert!(futures::poll!(&mut call).is_pending());
+        let (id, _) = daemon.next().await;
+        daemon.answer(id, Reply::from_query(42, "svc")).await;
+        daemon.ping_is_next(&handle).await;
+
+        drop(call);
+
+        handle.fire(Request::Ping);
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::CancelQuery { query: 42 });
+    }
+
+    /// Run `test` with the clock paused and the one blocking thread held, so
+    /// that no attach starts. The clock moves only by hand.
+    #[cfg(unix)]
+    fn with_no_blocking_thread(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        // Dropped before the runtime, which waits for its blocking thread.
+        let (_release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+        runtime.block_on(test);
+    }
+
+    /// Answer the request `call` has made with query 42, and poll `call` until
+    /// it waits for the attach.
+    #[cfg(unix)]
+    async fn open_until_attaching<T>(
+        mut call: std::pin::Pin<&mut impl Future<Output = T>>,
+        handle: &ControlHandle,
+        daemon: &mut Daemon,
+    ) {
+        let (id, _) = daemon.next().await;
+        let version = datamancer_transport_iceoryx2::WIRE_VERSION;
+        let service = format!("datamancerd/v{version}/data/42");
+        daemon.answer(id, Reply::from_query(42, service)).await;
+        daemon.ping_is_next(handle).await;
+        // Takes the answer and asks for the attach.
+        assert!(futures::poll!(&mut call).is_pending());
+    }
+
+    /// Check that the next request `daemon` reads cancels query 42.
+    #[cfg(unix)]
+    async fn assert_cancelled(handle: &ControlHandle, daemon: &mut Daemon) {
+        handle.fire(Request::Ping);
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::CancelQuery { query: 42 });
+    }
+
+    /// A `query` dropped once the daemon has opened the query, and before its
+    /// stream is attached, cancels it.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_dropped_while_attaching_is_cancelled() {
+        use crate::client::Client as _;
+
+        with_no_blocking_thread(async {
+            let (mut client, handle, mut daemon) = client_and_daemon();
+            let spec = aapl_history();
+            let mut call = Box::pin(client.query(&spec));
+            assert!(futures::poll!(&mut call).is_pending());
+            open_until_attaching(call.as_mut(), &handle, &mut daemon).await;
+
+            drop(call);
+
+            assert_cancelled(&handle, &mut daemon).await;
+        });
+    }
+
+    /// A `query` still attaching at the call limit, counted from the call, not
+    /// from the daemon's answer, fails there and cancels the query.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_still_attaching_at_the_call_limit_times_out_and_is_cancelled() {
+        use crate::client::Client as _;
+
+        with_no_blocking_thread(async {
+            let (mut client, handle, mut daemon) = client_and_daemon();
+            let spec = aapl_history();
+            let mut call = Box::pin(client.query(&spec));
+            assert!(futures::poll!(&mut call).is_pending());
+            let answered_after = Duration::from_secs(20);
+            tokio::time::advance(answered_after).await;
+            open_until_attaching(call.as_mut(), &handle, &mut daemon).await;
+
+            let second = Duration::from_secs(1);
+            let left = handle.figures.call().saturating_sub(answered_after);
+            tokio::time::advance(left.saturating_sub(second)).await;
+            assert!(futures::poll!(&mut call).is_pending(), "before the limit");
+            tokio::time::advance(second * 2).await;
+            let Some(Err(error)) = call.as_mut().now_or_never() else {
+                panic!("the query outlives the call limit");
+            };
+            assert!(matches!(error, ClientError::TimedOut), "{error:?}");
+            assert_cancelled(&handle, &mut daemon).await;
+        });
+    }
+
+    /// A `query` still attaching when the connection ends fails with that end.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_still_attaching_ends_with_the_connection() {
+        use crate::client::Client as _;
+
+        with_no_blocking_thread(async {
+            let (mut client, handle, mut daemon) = client_and_daemon();
+            let spec = aapl_history();
+            let mut call = Box::pin(client.query(&spec));
+            assert!(futures::poll!(&mut call).is_pending());
+            open_until_attaching(call.as_mut(), &handle, &mut daemon).await;
+
+            drop(daemon);
+            let end = handle.link.ended().await;
+
+            let Some(Err(error)) = call.as_mut().now_or_never() else {
+                panic!("the query outlives its connection");
+            };
+            let ClientError::Ended(told) = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(told, &end);
+        });
+    }
+
+    /// A client, a handle to its control task, and the daemon it talks to.
+    #[cfg(unix)]
+    fn client_and_daemon() -> (super::Iceoryx2Client, ControlHandle, Daemon) {
+        let (handle, daemon) = handle_and_daemon();
+        (client_over(handle.clone()), handle, daemon)
     }
 
     /// Three silent beats make the link unresponsive and end nothing: a call
@@ -3773,8 +4586,14 @@ mod tests {
         let mut state = super::ControlState::new(false);
         let (whole, mut answered) = tokio::sync::oneshot::channel();
         let (part, mut unanswered) = tokio::sync::oneshot::channel();
-        state.pending.insert(RequestId::new(1), whole);
-        state.pending.insert(RequestId::new(2), part);
+        for (id, reply) in [(1, whole), (2, part)] {
+            let waiter = super::Waiter {
+                reply,
+                leaves: super::Leaves::Nothing,
+                lets_go: None,
+            };
+            state.pending.insert(RequestId::new(id), waiter);
+        }
         daemon
             .write_all(b"{\"ok\":true,\"id\":1}\n{\"ok\":tr")
             .unwrap();

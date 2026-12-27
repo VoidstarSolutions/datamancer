@@ -5,14 +5,14 @@
 
 use datamancer_core::LiveScope;
 
-use crate::codes::Refusal;
+use crate::codes::{Code, Refusal, Verdict};
 use crate::link::LinkEnd;
 use crate::spec::QueryId;
 
 /// Error from a [`crate::Client`] operation.
 ///
-/// `#[non_exhaustive]`: future variants (e.g. a client-side timeout) must
-/// not be a breaking change for downstream `match` arms.
+/// `#[non_exhaustive]`: future variants must not be a breaking change for
+/// downstream `match` arms.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientError<E: std::error::Error> {
@@ -26,9 +26,22 @@ pub enum ClientError<E: std::error::Error> {
     #[error(transparent)]
     Transport(#[from] E),
     /// The connection has ended, and with it the session, so the request has no
-    /// answer. A call ended this way may or may not have been carried out.
+    /// answer. A call ended this way may or may not have been carried out, so
+    /// [`may_have_taken_effect`](Self::may_have_taken_effect) is `true` of it.
     #[error("the connection has ended: {0}")]
     Ended(LinkEnd),
+    /// No answer came within the daemon's own bound and
+    /// [`MISSED_BEATS`](crate::LinkWatch::MISSED_BEATS) beats more. The
+    /// request may still take effect; a subscribe or a query it still opens is
+    /// undone. This is evidence about one call:
+    /// [`LinkStatus`](crate::LinkStatus) says how the connection stands. A
+    /// daemon that answers in time that it could not is
+    /// [`Refused`](Self::Refused) with
+    /// [`Code::TimedOut`](crate::codes::Code::TimedOut). Match it as
+    /// `TimedOut { .. }`, and make one with [`ClientError::timed_out`].
+    #[non_exhaustive]
+    #[error("no answer in time")]
+    TimedOut,
     /// The daemon created the session with a scope other than the one asked
     /// for. The client has asked the daemon to drop the subscription; events
     /// the session sent before that, or all of them if that request failed,
@@ -64,4 +77,198 @@ pub enum ClientError<E: std::error::Error> {
         /// The dropped query.
         query: QueryId,
     },
+}
+
+impl<E: std::error::Error> ClientError<E> {
+    /// A [`TimedOut`](Self::TimedOut) call: for a [`Client`](crate::Client) of
+    /// one's own, a test's fake say.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::ClientError;
+    ///
+    /// let error = ClientError::<std::io::Error>::timed_out();
+    /// assert!(matches!(error, ClientError::TimedOut { .. }));
+    /// ```
+    #[must_use]
+    pub fn timed_out() -> Self {
+        Self::TimedOut
+    }
+
+    /// What the failure calls for, or `None` where this client cannot tell.
+    ///
+    /// Only a [`Refused`](Self::Refused) carries the daemon's word, its
+    /// refusal's own [`verdict`](Refusal::verdict). The others are this
+    /// client's reading of what it saw:
+    ///
+    /// - [`Verdict::Relink`] for [`Ended`](Self::Ended), with two exceptions
+    ///   that are `None`. After [`LinkEnd::Closed`] it is for whoever closed the
+    ///   connection to say whether to connect again. After
+    ///   [`LinkEnd::Unreadable`] a fresh connection to the same daemon will
+    ///   probably meet the same data;
+    /// - [`Verdict::Later`] for [`TimedOut`](Self::TimedOut), which says nothing
+    ///   against the connection.
+    ///
+    /// It does not say what became of the request:
+    /// [`may_have_taken_effect`](Self::may_have_taken_effect) does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::codes::Verdict;
+    /// use datamancer_client::{ClientError, LinkEnd};
+    ///
+    /// type Error = ClientError<std::io::Error>;
+    ///
+    /// assert_eq!(Error::Ended(LinkEnd::Shutdown).verdict(), Some(Verdict::Relink));
+    /// assert_eq!(Error::timed_out().verdict(), Some(Verdict::Later));
+    /// assert_eq!(Error::Ended(LinkEnd::Closed).verdict(), None);
+    /// ```
+    #[must_use]
+    pub fn verdict(&self) -> Option<Verdict> {
+        match self {
+            Self::Refused(refusal) => Some(refusal.verdict),
+            Self::Ended(LinkEnd::Shutdown | LinkEnd::Lost { .. }) => Some(Verdict::Relink),
+            Self::TimedOut => Some(Verdict::Later),
+            Self::Ended(LinkEnd::Closed | LinkEnd::Unreadable { .. })
+            | Self::Transport(_)
+            | Self::ScopeNotHonored { .. }
+            | Self::QueryDropped { .. } => None,
+        }
+    }
+
+    /// Whether the request may have been carried out, in whole or in part,
+    /// though the call failed. `false` is the daemon's word, or the client's
+    /// own for an op it does not send, that the request changed nothing;
+    /// `true` promises nothing either way.
+    ///
+    /// It is `true` for every error but a [`Refused`](Self::Refused), since no
+    /// other says that the request was not carried out. Of the refusals it is
+    /// `true` for:
+    ///
+    /// - [`Code::TimedOut`], whatever was asked;
+    /// - [`Code::Internal`], unless its verdict is [`Verdict::Later`];
+    /// - [`Code::Unknown`], a refusal this build cannot read.
+    ///
+    /// A call that sets one whole value, such as a mode, settles it when made
+    /// again, on another connection if this one has ended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_client::codes::{Code, Refusal, Verdict};
+    /// use datamancer_client::{ClientError, LinkEnd};
+    ///
+    /// type Error = ClientError<std::io::Error>;
+    ///
+    /// assert!(Error::Ended(LinkEnd::Shutdown).may_have_taken_effect());
+    ///
+    /// let busy = Refusal::new(Code::SessionBusy, Verdict::Later, "queue full");
+    /// assert!(!Error::Refused(busy).may_have_taken_effect());
+    /// ```
+    #[must_use]
+    pub fn may_have_taken_effect(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => match refusal.code {
+                Code::TimedOut | Code::Unknown => true,
+                // A verdict this build does not know reads `Refused`, so only
+                // `Later` is the daemon's word that nothing changed.
+                Code::Internal => refusal.verdict != Verdict::Later,
+                _ => false,
+            },
+            Self::Transport(_)
+            | Self::Ended(_)
+            | Self::TimedOut
+            | Self::ScopeNotHonored { .. }
+            | Self::QueryDropped { .. } => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datamancer_core::LiveScope;
+
+    use super::ClientError;
+    use crate::codes::{Code, Refusal, Verdict};
+    use crate::link::LinkEnd;
+
+    type Error = ClientError<std::io::Error>;
+
+    const VERDICTS: [Verdict; 4] = [
+        Verdict::AlreadySo,
+        Verdict::Relink,
+        Verdict::Later,
+        Verdict::Refused,
+    ];
+
+    /// Only a time-out, a lost answer and a code this build does not know leave
+    /// it open whether a refused request was carried out.
+    #[test]
+    fn a_refused_request_may_have_taken_effect_only_where_its_code_says_so() {
+        for &code in Code::ALL.iter().chain([&Code::Unknown]) {
+            for verdict in VERDICTS {
+                let open = match code {
+                    Code::TimedOut | Code::Unknown => true,
+                    Code::Internal => verdict != Verdict::Later,
+                    _ => false,
+                };
+                let refused = Error::Refused(Refusal::new(code, verdict, "m"));
+                assert_eq!(refused.may_have_taken_effect(), open, "{refused}");
+            }
+        }
+    }
+
+    /// A refusal's verdict is the daemon's; an end and a time-out are read by
+    /// the client; nothing is said of the rest.
+    #[test]
+    fn a_failed_call_says_what_it_calls_for_where_the_client_can_tell() {
+        for verdict in VERDICTS {
+            let refused = Error::Refused(Refusal::new(Code::Internal, verdict, "m"));
+            assert_eq!(refused.verdict(), Some(verdict));
+        }
+        for (error, verdict) in [
+            (Error::Ended(LinkEnd::Shutdown), Some(Verdict::Relink)),
+            (Error::Ended(LinkEnd::lost("cut")), Some(Verdict::Relink)),
+            (Error::Ended(LinkEnd::Closed), None),
+            (Error::Ended(LinkEnd::unreadable("not JSON")), None),
+            (Error::TimedOut, Some(Verdict::Later)),
+            (Error::Transport(std::io::Error::other("cut")), None),
+            (
+                Error::ScopeNotHonored {
+                    asked: LiveScope::DEFAULT,
+                    got: LiveScope::DEFAULT,
+                },
+                None,
+            ),
+            (Error::QueryDropped { query: 1 }, None),
+        ] {
+            assert_eq!(error.verdict(), verdict, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_call_can_be_made() {
+        assert!(matches!(Error::timed_out(), ClientError::TimedOut));
+    }
+
+    #[test]
+    fn a_request_left_without_a_word_on_it_may_have_taken_effect() {
+        for error in [
+            Error::Transport(std::io::Error::other("cut")),
+            Error::TimedOut,
+            Error::Ended(LinkEnd::Closed),
+            Error::Ended(LinkEnd::Shutdown),
+            Error::Ended(LinkEnd::lost("cut")),
+            Error::Ended(LinkEnd::unreadable("not JSON")),
+            Error::ScopeNotHonored {
+                asked: LiveScope::DEFAULT,
+                got: LiveScope::DEFAULT,
+            },
+            Error::QueryDropped { query: 1 },
+        ] {
+            assert!(error.may_have_taken_effect(), "{error}");
+        }
+    }
 }

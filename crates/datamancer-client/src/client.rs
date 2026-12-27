@@ -68,7 +68,7 @@ pub trait Client: Sized + Send {
     ///
     /// [`ClientError::ScopeNotHonored`] for a session created with a scope
     /// other than the one asked for, and [`ClientError::Transport`] for a
-    /// reply that cannot be read, each after a best-effort unsubscribe;
+    /// reply that cannot be read, each with a best-effort unsubscribe;
     /// [`ClientError::Transport`] or [`ClientError::Ended`] for a failed
     /// connection, with no unsubscribe; [`ClientError::Refused`] for a refusal.
     /// An implementation of this trait makes these checks itself.

@@ -27,8 +27,14 @@ pub mod app;
 pub mod codes;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
+// Who holds each subscribed pair, for the iceoryx2 client.
+#[cfg(feature = "iceoryx2")]
+mod pairs;
 pub mod paths;
 pub mod protocol;
+// The control lines the iceoryx2 client reads.
+#[cfg(feature = "iceoryx2")]
+mod reply_lines;
 pub mod spec;
 // Windows named-pipe server-identity check, shared by the iceoryx2 control
 // connection and the app-facade ping (both named-pipe clients).

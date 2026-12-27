@@ -112,7 +112,8 @@ pub struct LinkWatch {
 impl LinkWatch {
     /// How many beats pass in silence before a link that has a
     /// [`heartbeat`](Self::heartbeat) reads
-    /// [`Unresponsive`](LinkStatus::Unresponsive).
+    /// [`Unresponsive`](LinkStatus::Unresponsive). A call on such a link waits
+    /// for its answer this many beats past the daemon's own bound.
     pub const MISSED_BEATS: u32 = 3;
 
     /// A connection that is `Up`, and what reports on it: for a
