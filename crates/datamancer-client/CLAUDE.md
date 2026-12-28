@@ -33,18 +33,20 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   why) or, on iceoryx2, `ClientError::TimedOut` (this call's limit). Only
   transport failures are the per-impl `Error` type, `ClientError::Transport`: a
   WS call whose request could not be written fails so when the reader has not
-  yet seen the connection end.
+  yet seen the connection end. The stream of a query that ended on a
+  failed fetch in the daemon ends with `Refused` too, as the last item.
 - **One task owns the iceoryx2 client's control socket** (`run_control` in
   `iceoryx2.rs`). It alone reports the `LinkStatus`, decides how the link ended,
-  and gives back what an answer nobody read left held (`pairs.rs`). It
-  reports the end before it lets any caller or stream go. It reads on after
-  `close` and after the last clone is dropped, until the daemon closes the
-  connection or the time of one call is up.
+  and gives back what an answer nobody read left held (`pairs.rs`). It keeps
+  what the daemon tells of each query's end until that query's stream asks for
+  it (`iceoryx2/queries.rs`). It reports the link's end before it lets any
+  caller or stream go. It reads on after `close` and after the last clone is
+  dropped, until the daemon closes the connection or the time of one call is up.
 - **The figures are the daemon's.** The `hello` reply states the beat (1 s) and
   the answer bound (35 s); the client's limits derive from them: `Unresponsive`
-  after three silent beats, a call and the wait on an ending session after the
-  bound and three beats (38 s). WS states neither, so its link has no heartbeat
-  and its calls no limit.
+  after three silent beats, a call, the wait on an ending session and a query
+  stream's wait to be told its end after the bound and three beats (38 s). WS
+  states neither, so its link has no heartbeat and its calls no limit.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
   `ControlKind::Gap`, with the losses no `Gap` reports, and every way the
   stream ends, listed in the `Iceoryx2Client` rustdoc, which is the contract.

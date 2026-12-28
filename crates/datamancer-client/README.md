@@ -43,11 +43,13 @@ Every implementation upholds the same contract (from the doc comment on
   event stream and every query stream also end when the control connection
   closes, a killed daemon included, after delivering what was already published;
   a query that had not reached its terminal event then yields
-  `ClientError::QueryDropped`. The close is seen by a task on the runtime
-  `connect` was called on, so it is seen only while that runtime is being
-  driven; it needs I/O and time enabled. Reconnect policy is the consumer's
-  choice.
-- A provider's errors are no control and never ride the stream; read them,
+  `ClientError::QueryDropped`, or `ClientError::Refused` if the daemon had told
+  that it ended on an error there (see
+  [Bounded historical queries](#bounded-historical-queries)). The close is seen
+  by a task on the runtime `connect` was called on, so it is seen only while
+  that runtime is being driven; it needs I/O and time enabled. Reconnect policy
+  is the consumer's choice.
+- A provider's errors are no control and never ride the event stream; read them,
   with connectivity, from `Client::snapshot` (the provider's `notices` and
   `last_error`) or from the health view (its `notices` and `detail`).
 
@@ -160,14 +162,27 @@ the client's subscription stream. It needs no prior subscription: the daemon
 runs its own query, allocates a dedicated data service for it, and
 pumps the bounded range into it. The stream's items are `Result`s: a query
 that delivers its whole range ends after a terminal `SessionClosing` control. One
-that does not get that far, because its fetch failed or the daemon could not
-otherwise deliver its range, among other causes, ends with an `Err` as its last
-item (`ClientError::QueryDropped` when the daemon dropped the query first, or
-`ClientError::Transport` when receiving failed). The error of a failed fetch is
-not on the stream: read it from the provider's `notices`, or the daemon log.
-`cancel_query(QueryId)` aborts one in flight;
-`unknown_query` back means it had already finished, which is not an error for
-most callers.
+that does not get that far ends with an `Err` as its last item, after the events
+it had:
+
+- **`ClientError::Refused`**: the query ended on an error in the daemon: its
+  fetch failed or panicked; its provider was disabled when an uncached stretch
+  came due, or refused the fetch as disabled; a read of its cache failed; or the
+  query was interrupted. The [refusal](#refusals-codes-and-verdicts) is the
+  daemon's, with the error's text as its message.
+- **`ClientError::QueryDropped`**: the daemon did not deliver the whole range for
+  another cause, or the connection ended first.
+- **`ClientError::Transport`**: receiving failed.
+
+The daemon tells how the fetch ended on the control connection, apart from the
+events. Once the events have ended, the stream waits to be told before it ends,
+for no longer than a call waits for its answer (38 s, see [The link](#the-link)).
+Told nothing by then, or by the connection's end, it ends clean if it yielded its
+terminal event and with `QueryDropped` if not.
+
+`cancel_query(QueryId)` aborts one in flight, and a stream of it still held goes
+on to its end as above. `unknown_query` back means it had already finished, which
+is not an error for most callers.
 
 **Availability is not uniform, and this is deliberate rather than incidental:**
 
