@@ -288,13 +288,16 @@ enum Inbound {
 
 /// The end that a failed read of the socket is: [`LinkEnd::Unreadable`] when what
 /// the server sent breaks the WebSocket protocol, is a text that is not UTF-8 or
-/// is over the size this client takes, and otherwise [`LinkEnd::Lost`].
-fn read_failure(error: &tokio_tungstenite::tungstenite::Error) -> LinkEnd {
+/// is over the size this client takes, and otherwise [`LinkEnd::Lost`]. Once the
+/// server's Close frame has been read (`server_closed`), a socket error is the
+/// server dropping the connection it closed, and is lost as [`SERVER_CLOSED`].
+fn read_failure(error: &tokio_tungstenite::tungstenite::Error, server_closed: bool) -> LinkEnd {
     use tokio_tungstenite::tungstenite::Error;
     use tokio_tungstenite::tungstenite::error::ProtocolError;
 
     let reason = error.to_string();
     match error {
+        Error::Io(_) if server_closed => LinkEnd::lost(SERVER_CLOSED),
         // These are of a connection that is going, not of data.
         Error::Protocol(
             ProtocolError::ResetWithoutClosingHandshake
@@ -303,17 +306,6 @@ fn read_failure(error: &tokio_tungstenite::tungstenite::Error) -> LinkEnd {
         ) => LinkEnd::lost(reason),
         Error::Protocol(_) | Error::Utf8(_) | Error::Capacity(_) => LinkEnd::unreadable(reason),
         _ => LinkEnd::lost(reason),
-    }
-}
-
-/// The end that a failed read is once the server's Close frame has been read
-/// (`closing`): a socket error is then the server dropping the connection it
-/// closed, which is [`SERVER_CLOSED`] like the clean end it is on a platform
-/// that reports none. Any other failure is [`read_failure`]'s.
-fn read_end(error: &tokio_tungstenite::tungstenite::Error, closing: bool) -> LinkEnd {
-    match error {
-        tokio_tungstenite::tungstenite::Error::Io(_) if closing => LinkEnd::lost(SERVER_CLOSED),
-        _ => read_failure(error),
     }
 }
 
@@ -530,16 +522,16 @@ async fn run_reader(
     // transport behaves this way too — its poll thread dying doesn't touch
     // the control connection). So a failed event send disables forwarding
     // but keeps this loop alive; only the socket dying, or lost data, ends it.
-    let mut closing = false;
+    let mut server_closed = false;
     let end = loop {
         let text = match read.next().await {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Close(_))) => {
-                closing = true;
+                server_closed = true;
                 continue;
             }
             Some(Ok(_)) => continue,
-            Some(Err(e)) => break read_end(&e, closing),
+            Some(Err(e)) => break read_failure(&e, server_closed),
             None => break LinkEnd::lost(SERVER_CLOSED),
         };
         match EventFrame::decode(&text) {
@@ -1776,14 +1768,14 @@ mod tests {
 
         let aborted = || Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
         assert_eq!(
-            super::read_end(&aborted(), true),
+            super::read_failure(&aborted(), true),
             LinkEnd::lost(super::SERVER_CLOSED)
         );
         assert!(
-            matches!(super::read_end(&aborted(), false), LinkEnd::Lost { reason } if reason != super::SERVER_CLOSED)
+            matches!(super::read_failure(&aborted(), false), LinkEnd::Lost { reason } if reason != super::SERVER_CLOSED)
         );
         assert!(matches!(
-            super::read_end(&Error::Protocol(ProtocolError::InvalidOpcode(3)), true),
+            super::read_failure(&Error::Protocol(ProtocolError::InvalidOpcode(3)), true),
             LinkEnd::Unreadable { .. }
         ));
     }
