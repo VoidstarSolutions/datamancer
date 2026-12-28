@@ -25,19 +25,21 @@ Every implementation upholds the same contract (from the doc comment on
   `code`, the daemon's `verdict` on what it calls for, and a message —
   identical across transports.
 - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
-  in-band as `ControlKind::Gap` (a numbered `seq` hole). On WebSocket, a slow
+  in-band as `ControlKind::Gap` (a numbered `seq` hole), and a consumer that
+  takes nothing for `STALL_LIMIT` is disconnected. On WebSocket, a slow
   consumer is disconnected — the stream ends — and on an event frame of a
   known `type` that the client cannot decode, or a text that is not JSON,
   the client closes the connection: the stream ends, pending and later
   control calls fail with `ConnectionClosed`, and the daemon drops the
   client's subscriptions. A frame of a `type` the client does not know (one a
   newer server added) is skipped; if it was data, its `seq` slot reads as a
-  hole. A
-  stream that ends after a `SessionClosing` control closed gracefully; one
-  that ends without it lost its connection. On iceoryx2 the event stream and every query stream also
-  end when the control connection closes, a killed daemon included, after
-  delivering what was already published; a query that had not reached its
-  terminal event then yields `ClientError::QueryDropped`. The close is seen by
+  hole. A stream that ends after a `SessionClosing` control closed gracefully;
+  one that ends without it lost its connection, was given up on or failed
+  inside the daemon, or, on iceoryx2, was ended by its own client's `close` or
+  drop (see [Loss contract](#loss-contract)). On iceoryx2 the event stream and
+  every query stream also end when the control connection closes, a killed daemon
+  included, after delivering what was already published; a query that had not
+  reached its terminal event then yields `ClientError::QueryDropped`. The close is seen by
   a task on the runtime `connect` was called on, so it is seen only while
   that runtime is being driven. Reconnect policy is the consumer's choice.
 - A provider's errors are no control and never ride the stream; read them,
@@ -72,7 +74,7 @@ most callers.
 | --- | --- |
 | iceoryx2 on macOS / Linux | ✅ supported |
 | WebSocket (any platform) | ❌ fails locally with `unsupported_transport` — the WS protocol has no query ops, so no wire traffic is generated and the daemon never sees the request |
-| Any transport against a Windows daemon | ❌ the daemon answers `unsupported_on_windows` — there is no iceoryx2 node to carry a query's result plane |
+| iceoryx2 against a Windows daemon | ❌ `connect` fails: the daemon answers `hello` with `unsupported_on_windows` — it has no iceoryx2 node to carry a stream or a query's results |
 
 Because the `app` facade uses WS for its data plane on Windows, an `AppHandle`
 on Windows cannot run historical queries at all. Consumers that need history on
@@ -84,14 +86,33 @@ Windows must currently go through an in-process `datamancer` query
 A refusal carries a `Code` and a `Verdict` — identical across both transports
 and regression-guarded by tests. The daemon decides what each refusal calls
 for and states it as the verdict, so **act on the verdict**; match on the code
-only to tell a person why. Neither is to be read out of the message.
+only to tell a person why, with one exception: `internal` with `relink`, below.
+Neither is to be read out of the message.
 
 | Verdict | Means |
 | --- | --- |
 | `already_so` | The state asked for already holds; a caller may treat it as success. The daemon states it for a subscribe of a pair held as asked (`duplicate_subscription`; the reply says what the held subscription opened), an unsubscribe of a pair not held (`not_subscribed`) and a cancel of a query that is gone (`unknown_query`). |
-| `relink` | This session is finished; connect again. |
+| `relink` | This session is finished; connect again. With the code `internal`, the call may have been carried out all the same (below). |
 | `later` | The same request may succeed later, unchanged. |
 | `refused` | The same request will be refused again by this daemon as it is now. |
+
+**After `internal` with `relink`, connect again and repeat the call.** The daemon
+lost the call's answer, and the call may or may not have been carried out:
+
+- **a call that only reads** can be repeated as it is;
+- **a subscription or a query** ended with its session, whether or not it had
+  been opened: open it again;
+- **stored credentials, a provider's config or the mode** (`set_credentials`,
+  `clear_credentials`, `configure_provider`, `remove_provider`, `set_mode`): send
+  the same call again. It sets one whole value, over whatever another client has
+  set since, so repeating it is safe, and once it returns `Ok` the change is both
+  stored and running. Reading back does not settle it: `get_credentials` answers
+  what is stored, `get_config` and the `switch` in `health` what is running, and
+  after a lost result the change can be stored and not running.
+
+`internal` with `later` is another case: the connection goes on, and the call
+can be repeated as it is. A `snapshot` or a `get_credentials` whose read ended
+without a result is refused so, since it changed nothing.
 
 Which verdict a code usually carries is the daemon's to decide and is listed
 in its README; a client reads the verdict it was sent.
@@ -107,8 +128,8 @@ The codes, by subject:
 | Group | Codes |
 | --- | --- |
 | Subscription | `duplicate_subscription`, `subscription_differs`, `not_subscribed`, `pair_closed`, `teardown_pending`, `unsupported_event_kind`, `backfill_too_old`, `backfill_not_in_past`, `persistence_required` |
-| Session / client | `session_closed`, `session_busy`, `unknown_client`, `duplicate_client`, `events_already_taken`, `service_cap_exceeded` |
-| Queries | `unknown_query`, `unsupported_transport`, `unsupported_on_windows` |
+| Session / client | `session_closed`, `session_busy`, `duplicate_client`, `events_already_taken`, `service_cap_exceeded` |
+| Queries / platform | `unknown_query`, `unsupported_transport`, `unsupported_on_windows` |
 | Credentials / config | `credential_backend_unavailable`, `key_unsendable` (`set-credentials` was given a key no check would send), `unknown_config_field`, `config_changed` (the daemon web UI's config save only) |
 | Access control | `permission_denied`, `integrity_rejected` |
 | Generic | `unknown_provider`, `provider_disabled`, `unauthenticated`, `provider_refused`, `bad_request`, `storage`, `config`, `provider`, `shutting_down`, `internal` |
@@ -121,24 +142,27 @@ for it; removing or renaming one is a breaking change.
 
 | Transport | Overrun / backpressure                                          | Graceful close                                                                 |
 |-----------|------------------------------------------------------------------|---------------------------------------------------------------------------------|
-| iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. A reader that takes nothing for `STALL_LIMIT` (30 s) is given up on: the daemon tears its client down and its event stream ends (no `Gap`, no `SessionClosing`), as on WS; the control connection stays open. | Terminal `SessionClosing`, **but** see the caveat below — it can race with stream teardown. |
+| iceoryx2  | In-band `ControlKind::Gap` — the daemon's resume buffer numbers the evicted `seq` span; the stream stays open. A reader that takes nothing for `STALL_LIMIT` (30 s) is given up on: the daemon ends its session, its event stream ends (no `Gap`, no `SessionClosing`), as on WS, and the daemon then closes the control connection. | Terminal `SessionClosing` when the daemon ends the session; usually none when this client does, see below. |
 | WS        | The daemon disconnects a slow consumer; the event stream simply ends (no in-band marker for this case). | Terminal `SessionClosing` frame, then a clean WS close.                          |
 
-**The iceoryx2 losses that are not a `Gap`:** a reader the daemon gave up on
-(above) loses the event it stalled on and everything after it; its stream
-ends once it has read what was queued. And samples stranded at the end of
-the stream are lost: the rule is stated on `Iceoryx2Client`'s rustdoc.
+**The iceoryx2 losses that are not a `Gap`** are all at the end of a stream,
+and `Iceoryx2Client`'s rustdoc states each: a reader the daemon gave up on
+(above) loses the event it stalled on and everything after it, its stream
+ending once it has read what was queued; a session that fails inside the daemon
+loses what it had not published; samples stranded at the end of the stream
+are lost; so is what the client had not received when it was closed or
+dropped (below), or when receiving failed; and so is what the daemon had not
+published when the control connection closed.
 
-**iceoryx2 close race (known, narrow):** on `Iceoryx2Client::close`, the
-daemon emits the terminal `SessionClosing` sample before dropping the
-per-client service, but `close` also stops this client's background poll
-loop, which can end the event stream before it drains that final sample. The
-caller that invoked
-`close` already knows the shutdown was intentional; it is stream-readers on
-a *different* task that should not assume they will always observe the
-`SessionClosing` marker on this transport. The WS transport does not have
-this race (single-writer socket: the close frame is always the last thing
-written before the socket closes).
+**Closing an iceoryx2 client stops its own reader first.** `close`, and
+dropping the client, stop receiving before they ask the daemon to end the
+session. The event stream yields what the client had already received and ends;
+events it had not received are lost with no `Gap`, and the daemon's terminal
+`SessionClosing`, published after them, is usually among them. So once its own
+client is closed, a stream that ends without `SessionClosing` says nothing of
+whether it was whole; one that yields it is whole. A reader on another task
+cannot tell this end from a lost connection: tell it that the client was
+closed. The WS client reads on after `close`, so it loses nothing this way.
 
 ## Example: connect and subscribe
 
@@ -168,6 +192,17 @@ while let Some(event) = events.next().await {
 # Ok(())
 # }
 ```
+
+`connect` says `hello` under the config's client name, which makes the control
+connection this client's session, and checks the version the daemon answers
+with. An incompatible version is `Iceoryx2ClientError::VersionSkew`, inside
+`ClientError::Transport`, and names both versions. A `hello` the daemon refuses
+is `ClientError::Refused` with the daemon's own code, verdict and message. A
+daemon that does not know `hello` refuses it as `bad_request`: `connect` then
+asks for its version with a `ping`, and an incompatible one is `VersionSkew`
+too. Replies are matched to requests by id. Closing or dropping the client ends
+its session, and with it every query still running: its stream ends with
+`ClientError::QueryDropped`.
 
 ### WebSocket (remote)
 
@@ -306,9 +341,11 @@ while let Some(event) = events.next().await {
   Deliberately stopping a daemon this app spawned is out of scope for this
   cycle (`AppHandle::close` closes this client only, not the daemon).
 - **Version-gated.** `ensure` rejects with `EnsureError::VersionSkew` unless
-  the daemon's `ping`-reported version is compatible with this crate's own
+  the daemon's version is compatible with this crate's own
   (`CARGO_PKG_VERSION`): equal major version, and — while major is `0` —
-  equal minor too (pre-1.0 minor bumps are breaking by convention).
+  equal minor too (pre-1.0 minor bumps are breaking by convention). The
+  `ping` reports that version, and off Windows the connection that follows
+  checks it again; a skew found by either is this one error.
 
 `AppHandle::health()` returns a [`HealthView`] (from `datamancer-core`,
 re-exported via the orchestrator too): a versioned, per-`(instrument, kind)`
@@ -407,8 +444,11 @@ handle.clear_credentials(&alpaca).await?;
 - **`set_mode`** sets the live/paper mode the whole daemon runs in (a
   `datamancer_client::Mode`, re-exported from `datamancer-provider`); `Ok`
   means the daemon persisted it and now runs in it. The daemon persists the
-  choice before it applies it, so a refusal (`internal` when it cannot)
-  leaves the mode as it was. `health` reports the daemon's `Switch`
+  choice before it applies it, and a mode file it cannot write is refused
+  `config`. After `internal` with `relink` the choice may be persisted and not
+  running: connect again and set it again
+  ([Refusals](#refusals-codes-and-verdicts)). Every other refusal leaves the
+  mode as it was. `health` reports the daemon's `Switch`
   (`datamancer_client::Switch` and `ModeFrom`, re-exported from
   `datamancer-core`), whose mode is a wire name that `str::parse` reads back
   into a `Mode` (an `UnknownMode`, also re-exported here, for a mode this

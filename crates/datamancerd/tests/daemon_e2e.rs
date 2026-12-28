@@ -21,12 +21,10 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Daemon, round_trip};
+use common::{Conn, Daemon, round_trip, session_as};
 use datamancer::{ControlKind, MarketEvent};
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
 
@@ -90,23 +88,12 @@ fn control_round_trip_list_and_snapshot() {
 
 #[test]
 #[ignore = "needs a live iceoryx2 runtime"]
-fn open_client_creates_a_service_then_closes() {
+fn hello_creates_a_service_and_eof_ends_the_session() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path());
 
-    // open-client over its own long-lived connection.
-    let stream = UnixStream::connect(daemon.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-
-    writer
-        .write_all(br#"{"op":"open-client","client":"exec-1"}"#)
-        .expect("write");
-    writer.write_all(b"\n").expect("nl");
-    writer.flush().expect("flush");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("parse");
+    let mut conn = Conn::connect(daemon.socket());
+    let reply = conn.hello("exec-1");
     assert_eq!(reply["ok"], serde_json::Value::Bool(true));
     // The advertised name is the real service name: `spawn_daemon`'s
     // per-daemon `service_prefix`, this daemon process's boot id, the wire
@@ -127,16 +114,12 @@ fn open_client_creates_a_service_then_closes() {
     let clients = listing["clients"].as_array().expect("array");
     assert!(clients.iter().any(|c| c == "exec-1"));
 
-    // Dropping the connection (EOF) tears the client down.
-    drop(writer);
-    drop(reader);
+    // Dropping the connection (EOF) ends its session.
+    drop(conn);
     std::thread::sleep(Duration::from_millis(300));
     let after = round_trip(daemon.socket(), r#"{"op":"list-clients"}"#);
     let clients = after["clients"].as_array().expect("array");
-    assert!(
-        !clients.iter().any(|c| c == "exec-1"),
-        "client not torn down"
-    );
+    assert!(!clients.iter().any(|c| c == "exec-1"), "session not ended");
 }
 
 /// `spawn_daemon` configures neither `[cache]` nor `[tap_log]`.
@@ -146,22 +129,12 @@ fn subscribe_refuses_persistence_the_daemon_has_no_backend_for() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path());
 
-    let stream = UnixStream::connect(daemon.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-    writer
-        .write_all(b"{\"op\":\"open-client\",\"client\":\"exec-1\"}\n")
-        .expect("write");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("parse");
-    assert_eq!(reply["ok"], serde_json::Value::Bool(true), "{reply}");
+    let mut conn = session_as(&daemon, "exec-1");
 
     for persistence in ["cached", "tap_only", "cached_with_tap"] {
-        let reply = round_trip(
-            daemon.socket(),
+        let reply = conn.request(
             &format!(
-                r#"{{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"{persistence}"}}"#
+                r#"{{"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"{persistence}"}}"#
             ),
         );
         assert_eq!(reply["ok"], serde_json::Value::Bool(false), "{reply}");
@@ -175,18 +148,10 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path());
 
-    let stream = UnixStream::connect(daemon.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-    writer
-        .write_all(b"{\"op\":\"open-client\",\"client\":\"exec-1\"}\n")
-        .expect("write");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
+    let mut conn = session_as(&daemon, "exec-1");
 
-    let reply = round_trip(
-        daemon.socket(),
-        r#"{"op":"subscribe","client":"exec-1","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
+    let reply = conn.request(
+        r#"{"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live_backfill","backfill_from":1}"#,
     );
     assert_eq!(reply["code"], "backfill_too_old", "{reply}");
 }
@@ -200,7 +165,7 @@ fn subscribe_refuses_a_backfill_older_than_the_limit() {
 /// daemons here share one configured `service_prefix` and number their first
 /// client 0; the fix is the per-boot segment in the advertised name, so this
 /// test pins two things that hold whatever the kill timing: the successor's
-/// first `open-client` succeeds, and its service name differs from the
+/// first `hello` succeeds, and its service name differs from the
 /// victim's.
 #[test]
 #[ignore = "spawns the daemon twice, needs a live iceoryx2 runtime"]
@@ -213,24 +178,15 @@ fn a_restarted_daemon_serves_its_first_client_after_a_crash() {
 
     // Hold the client's connection open so its data service exists at the
     // moment the daemon dies.
-    let stream = UnixStream::connect(victim.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-    writer
-        .write_all(br#"{"op":"open-client","client":"crash-victim"}"#)
-        .expect("write");
-    writer.write_all(b"\n").expect("nl");
-    writer.flush().expect("flush");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("parse");
+    let mut conn = Conn::connect(victim.socket());
+    let reply = conn.hello("crash-victim");
     if reply["ok"] != serde_json::Value::Bool(true) {
-        dump_iceoryx2_state("victim open-client rejected");
+        dump_iceoryx2_state("victim hello rejected");
     }
     assert_eq!(
         reply["ok"],
         serde_json::Value::Bool(true),
-        "victim open-client: {reply}"
+        "victim hello: {reply}"
     );
     let victim_service = reply["service"]
         .as_str()
@@ -241,17 +197,16 @@ fn a_restarted_daemon_serves_its_first_client_after_a_crash() {
     // Release the suite lock before the successor spawns; the connection is
     // dead with the daemon.
     drop(victim);
-    drop(writer);
-    drop(reader);
+    drop(conn);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let successor = spawn_daemon_with_prefix(dir.path(), configured_prefix.clone());
     let reply = round_trip(
         successor.socket(),
-        r#"{"op":"open-client","client":"crash-successor"}"#,
+        r#"{"op":"hello","client":"crash-successor"}"#,
     );
     if reply["ok"] != serde_json::Value::Bool(true) {
-        dump_iceoryx2_state("successor open-client rejected");
+        dump_iceoryx2_state("successor hello rejected");
     }
     assert_eq!(
         reply["ok"],
@@ -312,42 +267,26 @@ fn dump_iceoryx2_state(why: &str) {
     }
 }
 
+/// An `open-query` for a month of `AAPL` minute bars.
+const AAPL_BARS: &str = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#;
+
 /// A bounded historical bar query nobody attaches to: in flight after the
 /// reply, then gone once the daemon's attach grace passes, without
 /// `cancel-query` and with the opening connection still up. No bar is
 /// published.
 ///
-/// The opening connection is held open for the query's whole lifetime rather
-/// than using `round_trip` to send `open-query` itself: a dropped connection
-/// aborts the queries it opened (see
-/// `dropping_the_control_connection_aborts_its_queries` below), and
-/// `round_trip` drops its connection the moment it has the reply — a real run
-/// against Alpaca confirmed the daemon reaping the query (via that
-/// connection's EOF, logged as `query cancelled`) within milliseconds of the
-/// `open-query` reply, well before the very next `list-queries` round trip
-/// could ever observe it in flight. Holding the connection open here proves
-/// "still in flight" and "self-reaped without cancel-query" for real, instead
-/// of merely proving EOF-teardown a second time.
+/// The opening connection is held open for the query's whole lifetime: a
+/// session's queries end with it (see
+/// `dropping_the_control_connection_aborts_its_queries` below), so only with
+/// the connection up is "self-reaped without cancel-query" what this proves.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn open_query_nobody_attaches_to_is_reaped_after_the_grace() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_provisioned_daemon(dir.path());
 
-    let stream = UnixStream::connect(daemon.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-
-    writer
-        .write_all(
-            br#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
-        )
-        .expect("write");
-    writer.write_all(b"\n").expect("nl");
-    writer.flush().expect("flush");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("parse");
+    let mut conn = session_as(&daemon, "asker");
+    let reply = conn.request(AAPL_BARS);
     assert_eq!(reply["ok"], true, "open-query rejected: {reply}");
     let id = reply["query"].as_u64().expect("query id");
     // The advertised name is the real service name under `spawn_daemon`'s
@@ -378,12 +317,12 @@ fn open_query_nobody_attaches_to_is_reaped_after_the_grace() {
     );
 
     // Nobody attaches, so the daemon gives the query up once its attach grace
-    // passes. The opening connection (`writer`/`reader`) is still alive here
+    // passes. The opening connection (`conn`) is still alive here
     // and nobody called cancel-query, so this can only be the daemon's own
     // reap, not EOF teardown.
     wait_until_reaped(&daemon, id);
 
-    drop((writer, reader));
+    drop(conn);
 }
 
 /// Poll `list-queries` until query `id` is gone, failing after 30 s. Poll
@@ -419,19 +358,8 @@ fn open_query_delivers_bars_to_a_subscriber_then_closes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_provisioned_daemon(dir.path());
 
-    let stream = UnixStream::connect(daemon.socket()).expect("connect");
-    let mut writer = stream.try_clone().expect("clone");
-    let mut reader = BufReader::new(stream);
-    writer
-        .write_all(
-            br#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
-        )
-        .expect("write");
-    writer.write_all(b"\n").expect("nl");
-    writer.flush().expect("flush");
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read");
-    let reply: serde_json::Value = serde_json::from_str(&line).expect("parse");
+    let mut conn = session_as(&daemon, "asker");
+    let reply = conn.request(AAPL_BARS);
     assert_eq!(reply["ok"], true, "open-query rejected: {reply}");
     let id = reply["query"].as_u64().expect("query id");
     let service = reply["service"].as_str().expect("service name");
@@ -485,7 +413,7 @@ fn open_query_delivers_bars_to_a_subscriber_then_closes() {
 
     // The pump reaps the query once the stream has drained and flushed.
     wait_until_reaped(&daemon, id);
-    drop((subscriber, node, writer, reader));
+    drop((subscriber, node, conn));
 }
 
 #[test]
@@ -494,8 +422,8 @@ fn open_query_rejects_an_inverted_range_and_an_unserved_pair() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_daemon(dir.path());
 
-    let inverted = round_trip(
-        daemon.socket(),
+    let mut conn = session_as(&daemon, "asker");
+    let inverted = conn.request(
         r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":200,"to":100}"#,
     );
     assert_eq!(inverted["ok"], false);
@@ -503,8 +431,7 @@ fn open_query_rejects_an_inverted_range_and_an_unserved_pair() {
 
     // Alpaca has no history of one-second bars, so routing rejects the pair
     // before any session opens.
-    let unserved = round_trip(
-        daemon.socket(),
+    let unserved = conn.request(
         r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1s","from":100,"to":200}"#,
     );
     assert_eq!(unserved["ok"], false, "{unserved}");
@@ -524,8 +451,8 @@ fn open_query_on_a_disabled_provider_is_refused_at_open_without_a_cache() {
     );
     assert_eq!(removed["ok"], true, "{removed}");
 
-    let reply = round_trip(
-        daemon.socket(),
+    let mut conn = session_as(&daemon, "asker");
+    let reply = conn.request(
         r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":100,"to":200}"#,
     );
     assert_eq!(reply["ok"], false, "{reply}");
@@ -538,33 +465,13 @@ fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_provisioned_daemon(dir.path());
 
-    let stale = round_trip(daemon.socket(), r#"{"op":"cancel-query","query":9999}"#);
+    let mut conn = session_as(&daemon, "asker");
+    let stale = conn.request(r#"{"op":"cancel-query","query":9999}"#);
     assert_eq!(stale["ok"], false);
     assert_eq!(stale["code"], "unknown_query");
 
-    // max_queries defaults to 2. Each open-query must stay in flight for the
-    // cap to mean anything, so this holds three control connections open
-    // concurrently rather than reusing `round_trip` per open: `round_trip`
-    // closes its connection right after reading the reply, and a closed
-    // connection's queries are reaped by the same EOF teardown that
-    // `dropping_the_control_connection_aborts_its_queries` exercises below —
-    // which would silently free the cap slot before the next open landed and
-    // let all three succeed.
-    let open = r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#;
-    let mut conns = Vec::new();
-    let mut replies = Vec::new();
-    for _ in 0..3 {
-        let stream = UnixStream::connect(daemon.socket()).expect("connect");
-        let mut writer = stream.try_clone().expect("clone");
-        let mut reader = BufReader::new(stream);
-        writer.write_all(open.as_bytes()).expect("write");
-        writer.write_all(b"\n").expect("nl");
-        writer.flush().expect("flush");
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read");
-        replies.push(serde_json::from_str::<serde_json::Value>(&line).expect("parse"));
-        conns.push((writer, reader)); // keep each connection open past this loop
-    }
+    // max_queries defaults to 2, over every query of the daemon.
+    let replies = [(); 3].map(|()| conn.request(AAPL_BARS));
     assert_eq!(replies[0]["ok"], true, "{:?}", replies[0]);
     assert_eq!(replies[1]["ok"], true, "{:?}", replies[1]);
     assert_eq!(replies[2]["ok"], false, "{:?}", replies[2]);
@@ -581,13 +488,8 @@ fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {
     );
 
     let first_id = replies[0]["query"].as_u64().expect("id");
-    let cancelled = round_trip(
-        daemon.socket(),
-        &format!(r#"{{"op":"cancel-query","query":{first_id}}}"#),
-    );
+    let cancelled = conn.request(&format!(r#"{{"op":"cancel-query","query":{first_id}}}"#));
     assert_eq!(cancelled["ok"], true, "{cancelled}");
-
-    drop(conns); // release the still-open connections before the daemon guard runs
 }
 
 /// A dropped control connection must abort the queries it opened — otherwise a
@@ -598,13 +500,10 @@ fn dropping_the_control_connection_aborts_its_queries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_provisioned_daemon(dir.path());
 
-    // `round_trip` opens and drops a connection per call, so the query it
-    // opens is torn down when it returns.
-    let opened = round_trip(
-        daemon.socket(),
-        r#"{"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1m","from":1704067200000000000,"to":1706745600000000000}"#,
-    );
+    let mut conn = session_as(&daemon, "asker");
+    let opened = conn.request(AAPL_BARS);
     assert_eq!(opened["ok"], true, "{opened}");
+    drop(conn);
 
     std::thread::sleep(std::time::Duration::from_millis(500));
     let listed = round_trip(daemon.socket(), r#"{"op":"list-queries"}"#);

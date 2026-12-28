@@ -287,7 +287,7 @@ pub struct ServerConfig {
     /// Prefix of every per-client iceoryx2 service this daemon creates
     /// (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}` and
     /// `.../symbols/{id}`, where `{boot_id}` is `{unix_nanos}-{pid}` of the
-    /// daemon process), advertised verbatim in `open-client` / `open-query`
+    /// daemon process), advertised verbatim in `hello` / `open-query`
     /// replies. Daemons with different prefixes never share a service, and a
     /// restart never reuses its predecessor's names. Must be non-empty and
     /// short enough to form a valid iceoryx2 service name once the boot id is
@@ -370,7 +370,7 @@ const fn default_catalog_cadence() -> u64 {
 
 /// iceoryx2 transport caps. The per-client data-plane service is fixed-size at
 /// creation; `max_clients` bounds how many per-client services the daemon will
-/// create before rejecting `open-client` with a service-cap error. `max_queries`
+/// create before rejecting `hello` with a service-cap error. `max_queries`
 /// bounds concurrent in-flight historical queries. Small by default: provider
 /// rate limit, not daemon capacity, is the binding constraint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

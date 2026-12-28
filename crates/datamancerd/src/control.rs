@@ -9,7 +9,7 @@
 //! `Reply`).
 
 pub use datamancer_client::codes::{Code, Refusal, Verdict};
-pub use datamancer_client::protocol::uds::{Reply, Request};
+pub use datamancer_client::protocol::uds::{Push, Reply, Request, RequestFrame, RequestId};
 pub use datamancer_client::spec::SubscriptionSpec;
 
 /// Map a library [`datamancer::Error`] to a stable JSON error code.
@@ -96,6 +96,21 @@ pub fn refusal(code: Code, message: impl Into<String>) -> Refusal {
 #[must_use]
 pub fn refuse(code: Code, message: impl Into<String>) -> Reply {
     Reply::refused(refusal(code, message))
+}
+
+/// The refusal of a request whose outcome the daemon lost, so it may or may
+/// not have been carried out: `internal` with the verdict `relink`, since the
+/// connection it came on ends with it (see [`is_outcome_unknown`]).
+#[must_use]
+pub fn outcome_unknown(message: impl Into<String>) -> Reply {
+    Reply::refused(Refusal::new(Code::Internal, Verdict::Relink, message))
+}
+
+/// Whether `reply` is an [`outcome_unknown`] refusal, after which its
+/// connection ends.
+#[must_use]
+pub fn is_outcome_unknown(reply: &Reply) -> bool {
+    reply.code() == Some(Code::Internal) && reply.verdict() == Some(Verdict::Relink)
 }
 
 /// A library error as a refusal: its code, that code's verdict, and its
@@ -385,7 +400,6 @@ mod tests {
             Code::IntegrityRejected,
             Code::UnsupportedOnWindows,
             Code::UnsupportedTransport,
-            Code::UnknownClient,
             Code::Unknown,
         ];
         let table = [

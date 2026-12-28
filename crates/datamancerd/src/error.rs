@@ -56,6 +56,15 @@ pub enum DaemonError {
     #[error("credential store: {0}")]
     CredentialStore(#[from] datamancer_credentials::CredentialError),
 
+    /// The task writing the config panicked or was cancelled, so whether the
+    /// file was written is not known. A write that fails reports its own
+    /// error instead, and wrote nothing.
+    #[error(
+        "the config write ended without a result ({0}): it may or may not have been made; \
+         read the config again"
+    )]
+    ConfigWriteLost(tokio::task::JoinError),
+
     /// An I/O error on the control socket or elsewhere.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -80,6 +89,7 @@ impl DaemonError {
             | Self::ConfigSerialize(_)
             | Self::Library(_)
             | Self::CredentialStore(_)
+            | Self::ConfigWriteLost(_)
             | Self::Io(_)
             | Self::AlreadyRunning { .. } => self.to_string(),
             #[cfg(not(windows))]

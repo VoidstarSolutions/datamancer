@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::config::{Config, REDACTED_SECRET, holds_placeholder};
 use crate::config_class::restart_divergence;
-use crate::control::{Code, Reply, refuse};
+use crate::control::{Code, Reply, outcome_unknown, refuse};
 use crate::error::Result;
 use crate::mode_file;
 use crate::provider_entries::{ProviderSeeds, SettingsSlot, find, start};
@@ -191,8 +191,9 @@ impl ConfigHub {
     ///
     /// # Errors
     ///
-    /// [`ModeNotKept`], naming the mode file, when the choice could not be
-    /// kept; nothing changes then.
+    /// [`ModeNotKept`], naming the mode file, when the choice was not kept.
+    /// Nothing changes then, except that after [`NotKept::TaskFailed`] the
+    /// file may hold the choice.
     pub(crate) async fn set_mode(
         self: &Arc<Self>,
         mode: Mode,
@@ -232,7 +233,8 @@ impl ConfigHub {
     /// [`commit`](Self::commit) for a provider op, answered as its reply:
     /// applied `restart_required` when the commit says a restart is owed,
     /// else `live`; a validation failure is the caller's (`bad_request`), a
-    /// serialize/I-O failure ours (`internal`). An op that changes nothing,
+    /// serialize/I-O failure ours (`internal`), and a write that ended without
+    /// a result is [`outcome_unknown`]. An op that changes nothing,
     /// in the running config or the file, commits nothing: it rewrites no
     /// file (keeping what a hand edit added that parses the same) and moves
     /// no revision, but stores the restart flag as a commit would.
@@ -253,6 +255,9 @@ impl ConfigHub {
             Err(e @ crate::error::DaemonError::ConfigInvalid(_)) => {
                 refuse(Code::BadRequest, e.client_message())
             }
+            Err(e @ crate::error::DaemonError::ConfigWriteLost(_)) => {
+                outcome_unknown(e.client_message())
+            }
             Err(e) => refuse(
                 Code::Internal,
                 format!("config persist failed: {}", e.client_message()),
@@ -270,7 +275,8 @@ mod locked {
 
     use tokio::sync::watch;
 
-    use super::{Config, ConfigHub, HubState, ModeNotKept, NotKept, Result, task_failed};
+    use super::{Config, ConfigHub, HubState, ModeNotKept, NotKept, Result};
+    use crate::error::DaemonError;
     use crate::mode_file::{ModeFile, ModeState};
     use datamancer_provider::Mode;
 
@@ -417,7 +423,8 @@ mod locked {
         ///
         /// # Errors
         ///
-        /// The task's [`JoinError`](tokio::task::JoinError) when it panicked.
+        /// The task's [`JoinError`](tokio::task::JoinError) when it panicked
+        /// or was cancelled. A write it had started may have been made.
         pub(super) async fn to_the_end<T, F, S>(
             self: &Arc<Self>,
             step: S,
@@ -439,13 +446,14 @@ mod locked {
         /// persist `candidate`, then make it `current`, move the revision on,
         /// apply it to the watches and store whether it
         /// [takes a restart](Self::takes_restart), which it answers. On failure
-        /// nothing changes.
+        /// nothing changes, except that after
+        /// [`DaemonError::ConfigWriteLost`] the file may hold `candidate`.
         ///
         /// # Errors
         ///
-        /// [`DaemonError::ConfigInvalid`](crate::error::DaemonError::ConfigInvalid)
-        /// for a config that fails validation, else an I/O-shaped
-        /// [`DaemonError`](crate::error::DaemonError).
+        /// [`DaemonError::ConfigInvalid`] for a config that fails validation,
+        /// [`DaemonError::ConfigWriteLost`] when the write ended without a
+        /// result, else an I/O-shaped [`DaemonError`].
         pub(super) async fn commit(&self, state: &mut Locked, candidate: Config) -> Result<bool> {
             let candidate = self.save_to_disk(state, candidate).await?;
             state.accept(candidate);
@@ -455,17 +463,14 @@ mod locked {
 
         /// Atomically persist `candidate` to the config file, off the shared
         /// runtime (small-file blocking I/O), and hand it back. A join failure
-        /// (the blocking task panicked or was cancelled) is an I/O-shaped
-        /// failure of ours, not a validation rejection of the caller's config,
-        /// so it maps to [`DaemonError::Io`](crate::error::DaemonError::Io)
-        /// rather than
-        /// [`DaemonError::ConfigInvalid`](crate::error::DaemonError::ConfigInvalid).
+        /// (the blocking task panicked or was cancelled) leaves it unknown
+        /// whether the file was written: [`DaemonError::ConfigWriteLost`].
         async fn save_to_disk(&self, locked: &Locked, candidate: Config) -> Result<Config> {
             let path = self.path.clone();
             locked
                 .write(move |turn| candidate.save(&path, turn).map(|()| candidate))
                 .await
-                .map_err(|e| task_failed(&e))?
+                .map_err(DaemonError::ConfigWriteLost)?
         }
 
         /// Push the current provider sections onto the settings watches; each
@@ -494,13 +499,7 @@ fn settings_error(e: &serde_json::Error) -> Reply {
     }
 }
 
-/// A config task that panicked or was cancelled: an I/O-shaped failure of
-/// ours.
-fn task_failed(e: &tokio::task::JoinError) -> crate::error::DaemonError {
-    crate::error::DaemonError::Io(std::io::Error::other(format!("config task failed: {e}")))
-}
-
-/// Why `set-mode` kept nothing: the fault and the mode file, and never
+/// Why `set-mode` did not keep the mode: the fault and the mode file, and never
 /// more, which its refusal names.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ModeNotKept {
@@ -514,28 +513,31 @@ pub(crate) enum NotKept {
     /// Writing the mode file failed, of this kind.
     Io(std::io::ErrorKind),
     /// The daemon's write task panicked or was cancelled: a fault of ours,
-    /// not of the file.
+    /// not of the file, which may hold the mode all the same.
     TaskFailed,
 }
 
 impl ModeNotKept {
     /// The refusal the socket answers: `config` for a file that could not be
-    /// written, `internal` for the daemon's own fault.
+    /// written, [`outcome_unknown`] for the daemon's own fault.
     pub(crate) fn into_reply(self) -> Reply {
-        let (code, fault) = match self.fault {
-            NotKept::Io(kind) => (Code::Config, kind.to_string()),
-            NotKept::TaskFailed => (Code::Internal, "the write task failed".to_owned()),
-        };
-        refuse(
-            code,
-            format!("mode persist failed: {fault} ({})", self.file),
-        )
+        let file = self.file;
+        match self.fault {
+            NotKept::Io(kind) => refuse(
+                Code::Config,
+                format!("mode persist failed: {kind} ({file})"),
+            ),
+            NotKept::TaskFailed => outcome_unknown(format!(
+                "mode persist failed: the write task failed ({file})"
+            )),
+        }
     }
 }
 
-/// The reply to a provider op whose write task panicked.
+/// The reply to a provider op whose task panicked or was cancelled, its write
+/// made or not.
 fn write_failed(e: &tokio::task::JoinError) -> Reply {
-    refuse(Code::Internal, format!("config write failed: {e}"))
+    outcome_unknown(format!("config write failed: {e}"))
 }
 
 fn unknown_provider(provider: &ProviderId) -> Reply {
@@ -556,6 +558,7 @@ pub(crate) mod tests {
     use tokio::sync::watch;
 
     mod switch {
+        use datamancer_client::codes::Verdict;
         use datamancer_provider::Mode;
 
         use super::{Code, Config, ConfigHub, WriteTurn};
@@ -620,6 +623,7 @@ pub(crate) mod tests {
             .into_reply();
             let message = reply.message().unwrap_or_default();
             assert_eq!(reply.code(), Some(Code::Internal));
+            assert_eq!(reply.verdict(), Some(Verdict::Relink));
             assert!(message.contains("write task failed"), "{message}");
             assert!(!message.contains("other error"), "{message}");
         }
@@ -665,6 +669,31 @@ pub(crate) mod tests {
                 (0, 0),
                 "(failed set-modes, file != published)"
             );
+        }
+
+        /// A `set-mode` whose task the runtime's shutdown cuts off, as at the
+        /// daemon's exit, may have written the file all the same: a refusal
+        /// that does not say so leaves the mode as it was.
+        #[test]
+        fn a_set_mode_cut_off_at_the_exit_is_not_refused_as_if_nothing_changed() {
+            let mut refused = 0;
+            for after in super::cut_off_delays() {
+                let dir = tempfile::tempdir().unwrap();
+                let mode_file = ModeFile::in_dir(dir.path());
+                mode_file.write(Mode::Paper, WriteTurn::for_test()).unwrap();
+                let (hub, _config_dir) = hub(ModeFile::in_dir(dir.path()));
+                let set = async move { hub.set_mode(Mode::Live).await };
+                if let Err(not_kept) = super::cut_off_at_the_exit(after, set) {
+                    refused += 1;
+                    let reply = not_kept.into_reply();
+                    let unchanged = mode_file.read() == ModeState::Chosen(Mode::Paper);
+                    assert!(
+                        unchanged || reply.verdict() == Some(Verdict::Relink),
+                        "the file changed: {reply:?}"
+                    );
+                }
+            }
+            assert_ne!(refused, 0, "no set-mode was cut off");
         }
 
         #[test]
@@ -841,6 +870,94 @@ pub(crate) mod tests {
         });
         let save = hub.replace(new.into(), Precondition::Any);
         dropped_after_one_poll_still_commits(&hub, &path, &before, &rx, save).await;
+    }
+
+    /// How long after a call starts to shut its runtime down, over the length
+    /// of one small file write.
+    fn cut_off_delays() -> impl Iterator<Item = std::time::Duration> {
+        (0..30).map(|step| std::time::Duration::from_micros(step * 200))
+    }
+
+    /// What `call` answers when the runtime that runs its tasks is shut down
+    /// `after` it starts, as at the daemon's exit. `call` itself stands on a
+    /// thread of its own, a connection the shutdown has not reached yet.
+    fn cut_off_at_the_exit<T: Send + 'static>(
+        after: std::time::Duration,
+        call: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let caller = std::thread::spawn(move || {
+            let _in_runtime = handle.enter();
+            futures::executor::block_on(call)
+        });
+        std::thread::sleep(after);
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        caller.join().unwrap()
+    }
+
+    /// A provider op cut off the same way may have written the config file,
+    /// so its refusal says to connect again and check.
+    #[test]
+    fn a_provider_op_cut_off_at_the_exit_is_not_refused_as_if_nothing_changed() {
+        use datamancer_client::codes::Verdict;
+        for configure in [true, false] {
+            let mut refused = 0;
+            for after in cut_off_delays() {
+                let (hub, _seeds, dir) = hub_with(if configure {
+                    "[provider]\n"
+                } else {
+                    "[provider.alpaca]\naccount_type = \"paper\"\n"
+                });
+                let path = dir.path().join("config.toml");
+                let before = std::fs::read_to_string(&path).unwrap();
+                let reply = cut_off_at_the_exit(after, async move {
+                    let id = alpaca::PROVIDER_ID;
+                    if configure {
+                        hub.configure_provider(&id, serde_json::Value::Null).await
+                    } else {
+                        hub.remove_provider(&id).await
+                    }
+                });
+                if !reply.is_ok() {
+                    refused += 1;
+                    assert_eq!(reply.code(), Some(Code::Internal), "{reply:?}");
+                    let unchanged = std::fs::read_to_string(&path).unwrap() == before;
+                    assert!(
+                        unchanged || reply.verdict() == Some(Verdict::Relink),
+                        "configure {configure}: the file changed: {reply:?}"
+                    );
+                }
+            }
+            assert_ne!(refused, 0, "configure {configure}: no op was cut off");
+        }
+    }
+
+    /// A whole-config save cut off the same way says the file may have been
+    /// written, where any other failed save wrote nothing.
+    #[cfg(feature = "web-ui")]
+    #[test]
+    fn a_full_save_cut_off_at_the_exit_says_the_file_may_have_changed() {
+        let mut refused = 0;
+        for after in cut_off_delays() {
+            let (hub, _seeds, dir) = hub_with("[provider]\n");
+            let path = dir.path().join("config.toml");
+            let before = std::fs::read_to_string(&path).unwrap();
+            let mut new = Config::parse(&before).unwrap();
+            new.session.resume_buffer_events = 42;
+            let saved = cut_off_at_the_exit(after, async move {
+                hub.replace(new.into(), Precondition::Any).await
+            });
+            if let Err(e) = saved {
+                refused += 1;
+                let unchanged = std::fs::read_to_string(&path).unwrap() == before;
+                assert!(
+                    unchanged || e.to_string().contains("may or may not"),
+                    "the file changed: {e}"
+                );
+            }
+        }
+        assert_ne!(refused, 0, "no save was cut off");
     }
 
     /// Configure, refuse and remove `P`, watching the receiving end `rx` of

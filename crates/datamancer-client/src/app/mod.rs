@@ -102,7 +102,7 @@ const DEFAULT_WS_DATA_ENDPOINT: &str = "ws://127.0.0.1:9001";
 /// Gate the connection on the daemon's reported version.
 fn check_version(daemon: &str) -> Result<(), EnsureError> {
     let client = env!("CARGO_PKG_VERSION");
-    if lifecycle::version_compatible(client, daemon) {
+    if crate::version::compatible(client, daemon) {
         Ok(())
     } else {
         Err(EnsureError::VersionSkew {
@@ -125,7 +125,8 @@ pub struct EnsureConfig {
     pub config_path: Option<PathBuf>,
     /// Control socket. `None` = `crate::default_control_socket()`.
     pub control_socket: Option<PathBuf>,
-    /// This client's name for `open-client` (unique per daemon).
+    /// The name this client says `hello` with; unique among the daemon's live
+    /// sessions.
     pub client_name: String,
     /// Bound on spawn-to-ready. Default 10 s.
     pub ready_timeout: Duration,
@@ -323,8 +324,8 @@ impl AppHandle {
 
     /// Set the live/paper mode the whole daemon runs in. `Ok` means the
     /// daemon persisted the mode sent and now runs in it; the daemon persists
-    /// the choice before it applies it, so a refusal leaves the mode as it
-    /// was. [`health`](Self::health) reports the switch as it stands.
+    /// the choice before it applies it. [`health`](Self::health) reports the
+    /// switch as it stands.
     ///
     /// # Arguments
     ///
@@ -334,8 +335,12 @@ impl AppHandle {
     ///
     /// [`ClientError::Refused`] for a refusal, among them
     /// [`Code::PermissionDenied`], [`Code::Config`] (here it means only that
-    /// the daemon could not write the mode file) or [`Code::Internal`] (the
-    /// daemon's write task failed); or a transport failure.
+    /// the daemon could not write the mode file) or [`Code::Internal`]; or a
+    /// transport failure. After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the choice may be
+    /// persisted and not running: connect again and set it again.
+    /// [`health`](Self::health) shows only the mode running. Every other
+    /// refusal leaves the mode as it was.
     pub async fn set_mode(
         &mut self,
         mode: datamancer_provider::Mode,
@@ -440,6 +445,11 @@ impl AppHandle {
     /// [`Code::BadRequest`], [`Code::KeyUnsendable`] (a key no check would
     /// send), [`Code::CredentialBackendUnavailable`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
     pub async fn set_credentials(
         &mut self,
         provider: &ProviderId,
@@ -484,6 +494,11 @@ impl AppHandle {
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
     /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`]; or
     /// a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
     pub async fn clear_credentials(
         &mut self,
         provider: &ProviderId,
@@ -515,6 +530,11 @@ impl AppHandle {
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
     /// [`Code::UnknownConfigField`], [`Code::BadRequest`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_config`](Self::get_config) shows only what is running.
     pub async fn configure_provider(
         &mut self,
         provider: &ProviderId,
@@ -536,6 +556,11 @@ impl AppHandle {
     ///
     /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`] or
     /// [`Code::PermissionDenied`]; or a transport failure.
+    ///
+    /// After [`Code::Internal`] with
+    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) the change may be
+    /// stored and not running: connect again and make the same call again.
+    /// [`get_config`](Self::get_config) shows only what is running.
     pub async fn remove_provider(
         &mut self,
         provider: &ProviderId,
@@ -857,6 +882,47 @@ mod tests {
             other => panic!("expected VersionSkew, got {other:?}"),
         }
         assert!(check_version(env!("CARGO_PKG_VERSION")).is_ok());
+    }
+
+    /// A daemon replaced by one of another version after it answered the
+    /// `ping` is the same version skew as one the `ping` reports.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skew_first_seen_at_hello_is_the_same_error() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let ours = env!("CARGO_PKG_VERSION");
+            for answer in [
+                Reply::pong(ours, "file", datamancer_core::Switch::HostedWaiting),
+                Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0"),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let line = lines.next_line().await.unwrap().expect("a request");
+                let request: crate::protocol::uds::RequestFrame =
+                    serde_json::from_str(&line).unwrap();
+                let mut reply = serde_json::to_vec(&answer.with_id(request.id)).unwrap();
+                reply.push(b'\n');
+                write.write_all(&reply).await.unwrap();
+            }
+        });
+        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "test-client");
+        cfg.control_socket = Some(socket);
+        cfg.log_path = Some(dir.path().join("daemon.log"));
+
+        match AppHandle::ensure(cfg).await {
+            Err(EnsureError::VersionSkew { daemon, client }) => {
+                assert_eq!(daemon, "999.0.0");
+                assert_eq!(client, env!("CARGO_PKG_VERSION"));
+            }
+            Err(other) => panic!("not a version skew: {other:?}"),
+            Ok(_) => panic!("connected"),
+        }
     }
 
     // `fill_health` and its unit tests (`health_fill_sets_daemon_version`,

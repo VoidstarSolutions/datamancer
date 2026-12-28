@@ -10,7 +10,7 @@ use datamancer_credentials::{CredentialError, CredentialStore};
 use datamancer_provider::ProviderCredentials;
 use tokio::sync::watch;
 
-use crate::control::{Code, Reply, refuse};
+use crate::control::{Code, Reply, outcome_unknown, refuse};
 use crate::error::{DaemonError, Result};
 use crate::key_check::KeyChecks;
 
@@ -321,7 +321,9 @@ impl CredentialHub {
     /// provider's lock, run `persist` on the store off-actor and, only once
     /// it succeeds, send `apply` on the provider's watch. The lock spans both
     /// halves so concurrent mutations for one provider cannot leave the store
-    /// on one value and the live watch on another.
+    /// on one value and the live watch on another. When the store's task ends
+    /// without a result, whether it wrote is not known: nothing is sent on the
+    /// watch, and the refusal is [`outcome_unknown`].
     async fn persist_then_apply(
         &self,
         provider: &ProviderId,
@@ -342,7 +344,7 @@ impl CredentialHub {
                 Reply::ok()
             }
             Ok(Err(e)) => backend_error(&e),
-            Err(e) => refuse(Code::Internal, format!("credential task failed: {e}")),
+            Err(e) => outcome_unknown(format!("credential task failed: {e}")),
         }
     }
 }

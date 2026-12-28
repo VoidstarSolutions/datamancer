@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use datamancer_client::protocol::uds::{Push, RequestId, ServerLine};
+
 /// The variables a daemon's environment could carry Alpaca keys in.
 #[allow(
     dead_code,
@@ -324,7 +327,7 @@ publish_interval_ms = 200
 }
 
 /// A held control connection: any number of requests on the same
-/// line-oriented socket.
+/// line-oriented socket, and a session once it has said `hello`.
 #[cfg(unix)]
 #[allow(
     dead_code,
@@ -333,6 +336,12 @@ publish_interval_ms = 200
 pub struct Conn {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
+    /// The id of the next request, once this connection has said `hello`.
+    next_id: Option<RequestId>,
+    /// Replies read while waiting for another id.
+    early: std::collections::HashMap<RequestId, serde_json::Value>,
+    /// Every push read so far, in order.
+    pub pushes: Vec<Push>,
 }
 
 #[cfg(unix)]
@@ -350,47 +359,132 @@ impl Conn {
             .expect("set read timeout");
         let writer = stream.try_clone().expect("clone");
         let reader = BufReader::new(stream);
-        Self { writer, reader }
-    }
-
-    /// Send one JSON line and read one JSON reply line.
-    pub fn request(&mut self, line: &str) -> serde_json::Value {
-        self.writer.write_all(line.as_bytes()).expect("write");
-        self.writer.write_all(b"\n").expect("write nl");
-        self.writer.flush().expect("flush");
-        let mut reply = String::new();
-        self.reader.read_line(&mut reply).expect("read reply");
-        serde_json::from_str(&reply).expect("parse reply")
-    }
-
-    /// Send one JSON line and read one JSON reply line, or `None` if the
-    /// connection closes first.
-    pub fn try_request(&mut self, line: &str) -> Option<serde_json::Value> {
-        self.writer.write_all(line.as_bytes()).ok()?;
-        self.writer.write_all(b"\n").ok()?;
-        self.writer.flush().ok()?;
-        let mut reply = String::new();
-        match self.reader.read_line(&mut reply) {
-            Ok(n) if n > 0 => Some(serde_json::from_str(&reply).expect("parse reply")),
-            _ => None,
+        Self {
+            writer,
+            reader,
+            next_id: None,
+            early: std::collections::HashMap::new(),
+            pushes: Vec::new(),
         }
     }
 
-    /// `open-client` and attach a data-plane subscriber to the advertised
-    /// service.
-    pub fn open_client(
+    /// Say `hello` as `name`; the reply. Later requests carry ids.
+    pub fn hello(&mut self, name: &str) -> serde_json::Value {
+        let reply = self.request(&format!(r#"{{"op":"hello","client":"{name}"}}"#));
+        if reply["ok"] == true {
+            self.next_id = Some(RequestId::new(1));
+        }
+        reply
+    }
+
+    /// Send one JSON line, with the next id once this is a session, and
+    /// return that id.
+    pub fn send(&mut self, line: &str) -> Option<RequestId> {
+        self.write_line(line).expect("write")
+    }
+
+    fn write_line(&mut self, line: &str) -> std::io::Result<Option<RequestId>> {
+        let id = self.next_id;
+        let mut line = match id {
+            Some(id) => {
+                self.next_id = Some(RequestId::new(id.get() + 1));
+                let mut frame: serde_json::Value = serde_json::from_str(line).expect("json line");
+                frame["id"] = id.get().into();
+                frame.to_string()
+            }
+            None => line.to_string(),
+        };
+        line.push('\n');
+        self.writer.write_all(line.as_bytes())?;
+        Ok(id)
+    }
+
+    /// Send `lines` and a newline as they are, in one write.
+    pub fn send_raw(&mut self, lines: &str) {
+        self.writer
+            .write_all(format!("{lines}\n").as_bytes())
+            .expect("write");
+    }
+
+    /// The reply to the request sent with `id`, or `None` if the connection
+    /// closes first. Pushes read on the way are kept in `pushes`.
+    pub fn wait(&mut self, id: Option<RequestId>) -> Option<serde_json::Value> {
+        if let Some(reply) = id.and_then(|id| self.early.remove(&id)) {
+            return Some(reply);
+        }
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(n) if n > 0 => {}
+                _ => return None,
+            }
+            let reply = match ServerLine::parse(&line).expect("parse line") {
+                ServerLine::Reply(reply) => reply,
+                ServerLine::Push(push) => {
+                    self.pushes.push(push);
+                    continue;
+                }
+                other => panic!("neither a reply nor a push: {other:?}"),
+            };
+            // The line as sent, for the tests to check its keys.
+            let value = serde_json::from_str(&line).expect("parse line");
+            if reply.id() == id {
+                return Some(value);
+            }
+            if let Some(other) = reply.id() {
+                self.early.insert(other, value);
+            }
+        }
+    }
+
+    /// Whether the daemon closes this connection, with no reply left unread,
+    /// before a read times out.
+    pub fn is_closed_by_the_daemon(&mut self) -> bool {
+        let mut line = String::new();
+        matches!(self.reader.read_line(&mut line), Ok(0))
+    }
+
+    /// Send one JSON line and read its reply.
+    pub fn request(&mut self, line: &str) -> serde_json::Value {
+        let id = self.send(line);
+        self.wait(id).expect("read reply")
+    }
+
+    /// As `request`, or `None` if the connection closes first.
+    pub fn try_request(&mut self, line: &str) -> Option<serde_json::Value> {
+        let id = self.write_line(line).ok()?;
+        self.wait(id)
+    }
+
+    /// Say `hello` as `name` and attach a data-plane subscriber to the
+    /// service the reply names.
+    pub fn open_session(
         &mut self,
         name: &str,
         node: &iceoryx2::node::Node<iceoryx2::prelude::ipc_threadsafe::Service>,
     ) -> datamancer::transport::DataSubscriber {
-        let reply = self.request(&format!(r#"{{"op":"open-client","client":"{name}"}}"#));
-        assert_eq!(reply["ok"], true, "open-client rejected: {reply}");
+        let reply = self.hello(name);
+        assert_eq!(reply["ok"], true, "hello rejected: {reply}");
         let service = reply["service"].as_str().expect("service name");
         let service_name: datamancer::transport::DataServiceName = service
             .parse()
             .unwrap_or_else(|e| panic!("not a data-service name: {service}: {e}"));
         datamancer::transport::DataSubscriber::open(node, &service_name).expect("subscriber")
     }
+}
+
+/// A connection of its own that has said `hello` as `name`, with nothing
+/// attached to its data service.
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it"
+)]
+pub fn session_as(daemon: &Daemon, name: &str) -> Conn {
+    let mut conn = Conn::connect(daemon.socket());
+    let reply = conn.hello(name);
+    assert_eq!(reply["ok"], true, "hello rejected: {reply}");
+    conn
 }
 
 /// One request on a connection of its own, which closes once the reply is

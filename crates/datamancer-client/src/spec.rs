@@ -67,7 +67,7 @@ pub enum PersistenceCfg {
 }
 
 /// One target `(instrument, kind)` plus per-request scope/persistence
-/// preferences. Used by both `subscribe` and the `open-client` subscription list.
+/// preferences. What `subscribe` carries.
 ///
 /// Reading one refuses any key it does not declare (see [`NoOtherKeys`]),
 /// such as a stale `asset_class`.

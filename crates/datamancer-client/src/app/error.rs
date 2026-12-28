@@ -71,13 +71,23 @@ pub enum EnsureError {
         timeout: Duration,
         diagnosis: ReadyDiagnosis,
     },
+    /// The daemon is of a version this client does not talk to, as its
+    /// `ping` reports it or, off Windows, as the connection that follows
+    /// does.
     #[error("version skew: daemon {daemon} incompatible with client {client}")]
-    VersionSkew { daemon: String, client: String },
+    VersionSkew {
+        /// The version the daemon answered with.
+        daemon: String,
+        /// This client's version.
+        client: String,
+    },
     /// The data-plane client failed to connect. On unix this is the iceoryx2
-    /// client (control + shm); on Windows the hybrid's WS-loopback data client.
+    /// client (control + shm), whose version skew is
+    /// [`Self::VersionSkew`] instead; on Windows the hybrid's WS-loopback data
+    /// client.
     #[cfg(not(windows))]
     #[error(transparent)]
-    Connect(#[from] ClientError<Iceoryx2ClientError>),
+    Connect(ClientError<Iceoryx2ClientError>),
     #[cfg(windows)]
     #[error(transparent)]
     Connect(#[from] ClientError<crate::ws::WsClientError>),
@@ -87,4 +97,16 @@ pub enum EnsureError {
     #[cfg(windows)]
     #[error("admin control pipe connect failed: {0}")]
     AdminConnect(#[from] crate::pipe_control::PipeControlError),
+}
+
+#[cfg(not(windows))]
+impl From<ClientError<Iceoryx2ClientError>> for EnsureError {
+    fn from(err: ClientError<Iceoryx2ClientError>) -> Self {
+        match err {
+            ClientError::Transport(Iceoryx2ClientError::VersionSkew { daemon, client }) => {
+                Self::VersionSkew { daemon, client }
+            }
+            err => Self::Connect(err),
+        }
+    }
 }

@@ -113,19 +113,6 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     }
 }
 
-/// Compatibility floor: equal major version, and equal minor while major
-/// is 0 (cargo semver convention). Unparseable versions are incompatible.
-pub(crate) fn version_compatible(client: &str, daemon: &str) -> bool {
-    fn major_minor(v: &str) -> Option<(u64, u64)> {
-        let mut parts = v.split('.');
-        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-    }
-    match (major_minor(client), major_minor(daemon)) {
-        (Some((cmaj, cmin)), Some((dmaj, dmin))) => cmaj == dmaj && (cmaj != 0 || cmin == dmin),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,14 +333,5 @@ mod tests {
             }
             other => panic!("expected SpawnFailed, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn version_compatibility_is_major_and_pre_1_minor() {
-        assert!(version_compatible("0.1.0", "0.1.9"));
-        assert!(!version_compatible("0.1.0", "0.2.0")); // pre-1.0: minor breaks
-        assert!(version_compatible("1.2.0", "1.9.3")); // post-1.0: major only
-        assert!(!version_compatible("1.0.0", "2.0.0"));
-        assert!(!version_compatible("0.1.0", "garbage"));
     }
 }

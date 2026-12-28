@@ -139,7 +139,7 @@ mod runtime {
     impl DataSubscriber {
         /// Open the data service `name` on `node` plus its companion
         /// announcement service. `name` is the [`DataServiceName`] parsed from
-        /// the daemon's `open-client` / `open-query` reply
+        /// the daemon's `hello` / `open-query` reply
         /// (`{prefix}/v{WIRE_VERSION}/data/{id}`): parsing is the wire-version
         /// check, and the announcement name is derived from the same parts,
         /// never rebuilt from a guessed prefix.

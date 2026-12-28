@@ -16,9 +16,9 @@ theoretical.
 
 ## Connection model
 
-- **One connection = one client.** There is no separate `open-client` request:
-  connecting the socket implicitly opens the client, mirroring the UDS control
-  surface's `open-client` but without a name to negotiate.
+- **One connection = one client.** There is no separate `hello` request:
+  connecting the socket implicitly opens the client, as `hello` does on the UDS
+  control surface but without a name to negotiate.
 - **Single writer per connection.** Outbound event frames (from the sink) and
   outbound control replies both enqueue JSON strings onto one bounded channel;
   one writer task (`run_writer`) drains it to the socket. This guarantees
@@ -38,10 +38,9 @@ theoretical.
 Reuses the UDS control vocabulary — the same `SubscriptionSpec` body and the
 same stable `codes` error table (`datamancer-client`'s `codes`, re-imported by
 `datamancerd`) — but
-drops the per-request `client` field (the connection already identifies the
-client) and adds a correlation `id` that every request carries and every
-reply echoes, because event frames and replies interleave on the shared
-socket.
+has no `hello`. As on a same-host session, the connection identifies the
+client and every request carries a correlation `id` that its reply echoes;
+here event frames and replies interleave on the shared socket.
 
 Requests are tagged JSON, `op` field, kebab-case:
 
@@ -62,7 +61,7 @@ Replies echo the request `id`:
 
 `close-client` with `ok:true` triggers a graceful close of this connection's
 session (terminal `session_closing` frame, then a clean WS Close). There is no
-`service` field on any WS reply — unlike the UDS `open-client` reply, there is
+`service` field on any WS reply — unlike the UDS `hello` reply, there is
 no separate per-client iceoryx2 service to name; the event stream *is* this
 socket.
 

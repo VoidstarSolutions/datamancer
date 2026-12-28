@@ -222,7 +222,7 @@ holds one pair per provider, and the provider's `account_type` selects the endpo
 
 Clients speak newline-delimited JSON over a platform-native local endpoint — a Unix socket
 on macOS/Linux, an owner-only-DACL named pipe on Windows. The op set covers streaming
-(`open-client` → `subscribe`/`unsubscribe` → `close-client`), bounded historical queries
+(`hello` → `subscribe`/`unsubscribe` → `close`), bounded historical queries
 (`open-query` / `cancel-query` / `list-queries`), discovery (`instruments`,
 `capabilities`), credentials, config, and `health`. Privileged ops are same-uid gated
 (peer-cred on Unix, pipe owner SID plus an integrity floor on Windows).
@@ -247,7 +247,7 @@ never on message text.**
 | --- | --- | --- |
 | Control surface | Unix domain socket (peer-cred gated) | named pipe, owner-only DACL + integrity floor |
 | Data plane | iceoryx2 shared memory | WebSocket over loopback (no iceoryx2 node) |
-| Historical queries | ✅ | ❌ answers `unsupported_on_windows` |
+| Historical queries | ✅ | ❌ (no same-host session: `hello` answers `unsupported_on_windows`) |
 
 Windows builds need LLVM and the MSVC toolchain — see
 [`docs/windows-native-build.md`](docs/windows-native-build.md).
