@@ -322,10 +322,12 @@ run on, and until they finish the client still counts toward `max_clients`.
 An `open-client` refused at the cap meanwhile says so: its
 `service_cap_exceeded` message counts the closed clients still holding slots.
 A stalled reader holds that up for about 4 s at most: up to 2 s for the
-session to hand over its stream, then up to 2 s for the sink. While a
-`subscribe` of that client waits for its provider, the subscribe answers
-`session_closed`; the client's stream ends with `SessionClosing` and its
-refcounts are released once the provider's connect returns.
+session to hand over its stream, then up to 2 s for the sink. A `subscribe`
+of that client still waiting for its provider answers `session_closed` and
+does not hold the close up: the open is cancelled, and a stream told the
+pair's `pending` is told its `ended`, then `SessionClosing`. A provider
+connect already under way runs on, and the subscription it returns is
+released then.
 
 ### Lifecycle anchors
 
@@ -627,29 +629,46 @@ the catalog gets that read's answer rather than reading again.
   connected includes its connect. If the pair's previous session is still
   tearing down (unsubscribing at the provider, then flushing its tap log),
   the subscribe waits for it, and after 30 s answers `teardown_pending`; it
-  can be retried. While a client's subscribe waits, for the connect or for that
-  teardown, the client's session forwards none
-  of its other subscriptions' events: a busy one fills its channel and the
-  rest becomes a `Gap`, and the client's teardown after a `close-client`
-  (which answers at once) waits behind it, holding the client's
-  `max_clients` slot meanwhile (#139). The daemon answers other requests
-  meanwhile, and a connection's next request is read after the reply. A
-  client's `subscribe` and `unsubscribe` requests take effect in the order
-  the daemon received them, whichever connections sent them, so an
-  `unsubscribe` of the same client from another connection waits for that
-  subscribe. A client's session queues a bounded number of requests (1024)
-  behind the one it is working on and takes no more until one answers: the
-  next is `session_busy`, to be retried once one of that client's requests
-  has answered. An `open-client` with more initial subscriptions than a
-  session queues can never fit and is `bad_request`, with at most the
-  one in hand made at the provider and then removed. A client whose
-  `open-client` has not answered yet takes no other
+  can be retried.
+- A subscribe is checked before it is opened, and one refused by that check (a
+  pair already held, an unknown or disabled provider, a `backfill_from` out of
+  range) tells the client's stream nothing. One that passes tells the stream
+  the pair's state `pending` without waiting for the provider; if the open
+  then fails, the stream is told `ended` and the reply carries the refusal. A
+  pair whose earlier subscription ended is opened afresh, and nothing of the
+  new one is told before the old one's `ended`.
+- While a subscribe waits, for the connect or for that teardown, the client's
+  other subscriptions keep streaming and the daemon answers other requests. A
+  connection's next request is read after the reply, but a client's subscribes
+  sent on several connections, like the initial subscriptions of one
+  `open-client`, are opened concurrently, and none waits on another: a wide
+  `open-client` reaches its provider all at once. At most 1024 of a client's
+  subscribes are being opened at a time: one more is `session_busy`, to be
+  retried once one of them has answered.
+- A client's `subscribe` and `unsubscribe` requests for one pair take effect
+  in the order the daemon received them, whichever connections sent them: an
+  `unsubscribe` of a pair still being opened answers after that open, and one
+  of any other pair does not wait for it. At most 1024 of a client's requests
+  wait behind its opens: past that, a request for a pair being opened is
+  `session_busy`, to be retried once one of the waiting ones has answered,
+  while one for any other pair still runs. A request of any pair is also
+  `session_busy` when the session's own command queue is full, and a retry
+  shortly after can succeed.
+- An `open-client` takes at most 1024 initial subscriptions: more is
+  `bad_request`, and nothing is opened; open with fewer and subscribe the
+  rest. An `open-client` refused for one of its subscriptions, or whose client
+  is closed before it answers, leaves no subscription at the provider: some
+  may have been made by then, and each is released, one whose connect is still
+  under way once that connect returns.
+- A client whose `open-client` has not answered yet takes no other
   request: one that names it is `unknown_client`, with a message saying
-  it is still opening. A `close-client` meanwhile
-  answers at once and the subscribe
-  answers `session_closed`; the client's stream ends with `SessionClosing`
-  once the provider's connect returns.
-  A client opened with initial subscriptions publishes nothing on its data
+  it is still opening. A `close-client` is taken meanwhile and answers at
+  once, as it does during a `subscribe`; the open or the subscribe answers
+  `session_closed`, and the client's stream ends with `SessionClosing`
+  without waiting for the provider. Until the provider's connect for a
+  cancelled open has ended, and what it returned is released, a new subscribe
+  of that pair waits as it does for a teardown.
+- A client opened with initial subscriptions publishes nothing on its data
   service until its consumer has attached (at most 5 s, as for a query): its
   events wait in the client's session, so a consumer that attaches after the
   reply receives them from the first.
@@ -697,10 +716,10 @@ the catalog gets that read's answer rather than reading again.
 - `"seed_pending":true` on a joiner's reply means the session's latest-value
   seed had not settled at the join: a seeded joiner's first data event is the
   seed, unless it resolves empty or a live print comes first. A `seed: false`
-  joiner starts after the seed's slot; like every joiner it is first sent the
-  subscription's current state, and when the seed settles it is sent the
-  state again if it changed meanwhile (a state, like every control, carries no
-  `seq`).
+  joiner starts after the seed's slot; like every joiner it is first told
+  `pending`, then the state the pair's session is in, and when the seed settles
+  it is sent the state again if it changed meanwhile (a state, like every
+  control, carries no `seq`).
 - `"backfill_in_flight":true` on a joiner's reply means a backfill was running
   at the join: its stream carries what is left of it, then the buffered live
   arrivals, then the live tail. A joiner that needs the whole history uses
@@ -1503,7 +1522,8 @@ its subscription by `instrument` and `kind`, and its provider only inside its
 `{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"state":{"up":{"data":"delayed"}}}`.
 
 A `stream` frame carries the subscription's whole state, in snake case:
-`"pending"` (asked for, not yet acknowledged on the current connection),
+`"pending"` (accepted, and still being opened or not yet acknowledged on the
+current connection),
 `{"up":{"data":…}}` (acknowledged, or data has arrived; `data` is `"realtime"`,
 `"delayed"`, `"frozen"`, `"delayed_frozen"` or `"unknown"`),
 `{"down":{"cause":…}}` (not served for now; the cause is
@@ -1538,12 +1558,12 @@ diagnostics ticker → close every client concurrently, each draining its pump
 drop the startup anchors → **flush the tap log** (the durable record) → flush
 it once more → per client flush the sink → drop the clients/sinks. The client
 closes share one time limit, half of what is left of the deadline; a close
-cut off by it has its pump stopped. A client whose subscribe waits for its
-provider does not hold up the anchor drop or the first tap-log flush: it
-closes alongside them. The second flush covers what was released between
-the two. A client still waiting on its provider at the limit, or a close the
-limit cut off, keeps its sessions until the provider's connect returns; what
-those sessions write to the tap log after the second flush is not flushed.
+cut off by it has its pump stopped. No close waits for a provider: a
+subscribe in flight is cancelled. A client with one, or one a `close-client`
+was still tearing down, closes alongside the anchor drop and the first
+tap-log flush rather than ahead of them. The second flush covers what was
+released between the two. A close the limit cut off may release its sessions
+later; what those write to the tap log after the second flush is not flushed.
 A client `close-client` was still tearing down is drained with the
 rest, so its sink flush and service drop also come after the tap-log flush.
 The drain closes the control connection that opened each client only after

@@ -180,7 +180,7 @@ struct ClientEntry {
     /// no other command.
     opened: Arc<AtomicBool>,
     /// Whether the shutdown drain took this client back from a teardown,
-    /// which may have been waiting on a provider behind a subscribe.
+    /// which may have been waiting for a consumer that stopped reading.
     reclaimed: bool,
     /// How the connection that opened this client learns that it is gone.
     /// Dropped unsent, the daemon ended the client itself and the
@@ -218,10 +218,11 @@ impl ClientEntry {
     }
 
     /// Queue an `open-client`'s initial `subscriptions` on its new `session`,
-    /// in order. A refusal drops the answers of the ones already queued, and
-    /// the session skips those it has not started. A new session's queue is
-    /// empty, so a list it cannot take will never fit: that is `bad_request`,
-    /// not a refusal to retry.
+    /// in order. A refusal drops the answers of the ones already queued, which
+    /// undoes them: the session skips those it has not started and cancels the
+    /// opens of the rest. A new session's empty queue holds
+    /// [`MAX_INITIAL_SUBSCRIPTIONS`], so it is not expected to be full here;
+    /// if it is, the list is refused as one over that limit is.
     #[cfg(not(windows))]
     fn queue_initial(
         &self,
@@ -292,7 +293,7 @@ impl ClientEntry {
 type Refused<T> = std::result::Result<T, Box<Reply>>;
 
 /// A command a client's session has queued and not yet answered. The command
-/// already holds its place in the session's order; this only waits for the
+/// already holds its place in its pair's order; this only waits for the
 /// answer, and gives it up once the client is torn down.
 struct InFlight<T> {
     answer: datamancer::Queued<T>,
@@ -361,8 +362,9 @@ impl DrainClient for ClientEntry {
         // Each command in flight answers `session_closed`.
         self.closing.send_replace(true);
         if let Some(session) = self.session.take() {
-            // Closing emits a terminal `SessionClosing` into the client stream.
-            // It waits behind a subscribe the session is still running.
+            // Closing cancels the opens in flight, telling the stream the end
+            // of each, then emits a terminal `SessionClosing` into it. It
+            // waits for the consumer, up to a bound, and for no provider.
             let _ = session.close().await;
         }
         // Let the pump deliver the remaining stream (incl. `SessionClosing`) into
@@ -380,7 +382,7 @@ impl DrainClient for ClientEntry {
         }
     }
 
-    fn waits_on_provider(&self) -> bool {
+    fn closes_beside_flush(&self) -> bool {
         self.reclaimed || self.commands_in_flight() > 0
     }
 
@@ -1671,8 +1673,8 @@ impl Server {
         }
         let response = match request {
             // A subscribe waits on its provider, a cold one's connect
-            // included, and a client's other commands wait behind it, so
-            // these answer from a task of their own.
+            // included, and the client's other commands for that pair wait
+            // behind it, so these answer from a task of their own.
             ActorRequest::OpenClient {
                 client,
                 subscriptions,
@@ -2027,9 +2029,9 @@ impl Server {
     /// Queue `client`'s subscribe on its session, then answer from a task once
     /// the provider has the pair, or `session_closed` if the client is torn
     /// down first. Queueing here, on the actor, is what applies a client's
-    /// commands in the order the daemon received them, whichever connection
-    /// sent them. A session that cannot take one more command answers
-    /// `session_busy` at once.
+    /// commands for a pair in the order the daemon received them, whichever
+    /// connection sent them. A session that cannot take one more command
+    /// answers `session_busy` at once.
     fn subscribe(&self, client: &str, spec: &SubscriptionSpec, reply: oneshot::Sender<Reply>) {
         let queued = self
             .open_client_entry(client)
@@ -2038,8 +2040,8 @@ impl Server {
     }
 
     /// Queue `client`'s unsubscribe on its session, then answer from a task
-    /// once the session has handled it, or `session_closed` if the client is
-    /// torn down first.
+    /// once the session has handled it, which for a pair being opened is
+    /// after that open, or `session_closed` if the client is torn down first.
     fn unsubscribe(
         &self,
         client: &str,
@@ -2117,8 +2119,9 @@ impl Server {
 
     /// Remove `client` and flush and close it on a task of its own, which
     /// counts toward `max_clients` until it ends. A subscribe or unsubscribe
-    /// in flight answers `session_closed`; the session takes the close once a
-    /// subscribe it is running has returned.
+    /// in flight answers `session_closed`. The close cancels the opens in
+    /// flight and does not wait for their providers: a subscription a
+    /// provider still returns for one is released then.
     fn teardown_client(&mut self, client: &str) {
         if let Some(mut entry) = self.clients.remove(client) {
             tracing::info!(client, service = %entry.service, "tearing down client");
@@ -2318,9 +2321,26 @@ fn validate_query_open(
     None
 }
 
-/// Validate every initial subscription before subscribing any.
+/// The most initial subscriptions one `open-client` takes. It must not exceed
+/// what a new client session's command queue holds, or whether a longer list
+/// is refused would depend on how fast the session empties that queue.
+#[cfg(not(windows))]
+const MAX_INITIAL_SUBSCRIPTIONS: usize = 1024;
+
+/// Validate the initial subscriptions, their number and each one, before
+/// subscribing any.
 #[cfg(not(windows))]
 fn validate_initial_subscriptions(subscriptions: &[SubscriptionSpec]) -> Option<Reply> {
+    if subscriptions.len() > MAX_INITIAL_SUBSCRIPTIONS {
+        return Some(refuse(
+            Code::BadRequest,
+            format!(
+                "open-client has {} initial subscriptions, more than the \
+                 {MAX_INITIAL_SUBSCRIPTIONS} it takes; open with fewer and subscribe the rest",
+                subscriptions.len()
+            ),
+        ));
+    }
     subscriptions
         .iter()
         .find(|spec| !matches!(spec.scope, LiveScope::Live { .. }))
@@ -3726,11 +3746,11 @@ mod tests {
     /// A client opened with initial subscriptions has no command in flight
     /// once its consumer has attached: its pump stops watching the client's
     /// close when the attach wait ends, so an idle client is not taken for
-    /// one waiting on its provider while its pump runs on.
+    /// one with a command in flight while its pump runs on.
     #[cfg(not(windows))]
     #[tokio::test]
     #[ignore = "needs the iceoryx2 runtime"]
-    async fn an_idle_client_whose_consumer_attached_waits_on_no_provider() {
+    async fn an_idle_client_whose_consumer_attached_does_not_close_beside_the_flush() {
         use datamancer::transport::DataSubscriber;
 
         let node = create_node().expect("node");
@@ -3753,7 +3773,7 @@ mod tests {
         }
         assert!(!entry.pump.is_finished(), "the pump still runs");
         assert_eq!(entry.commands_in_flight(), 0);
-        assert!(!entry.waits_on_provider());
+        assert!(!entry.closes_beside_flush());
         drop(tx);
     }
 
@@ -3778,7 +3798,10 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(entry.commands_in_flight(), 0, "no command was queued");
-        assert!(!entry.waits_on_provider(), "nothing waits on a provider");
+        assert!(
+            !entry.closes_beside_flush(),
+            "an idle client closes before the flush"
+        );
         drop(tx);
     }
 
@@ -4265,13 +4288,12 @@ mod tests {
         assert!(released.upgrade().is_some(), "the sink was dropped");
     }
 
-    /// A client whose subscribe waits for its provider does not hold up the
-    /// anchor drop or the first tap-log flush.
-    /// One that `close-client` reached first (its teardown waiting in the
-    /// session close, behind the subscribe) is taken back by the drain with
-    /// no command in flight, so it is closed with the clients the first
-    /// flush waits for.
-    #[cfg(feature = "scripted-provider")]
+    /// A client closed while its subscribe waits for its provider, whose
+    /// consumer has stopped reading, does not hold up the anchor drop or the
+    /// first tap-log flush. Its teardown still waits for that consumer when
+    /// the drain takes it back, with no command in flight, and the drain
+    /// closes it beside the clients the first flush waits for.
+    #[cfg(all(not(windows), feature = "scripted-provider"))]
     #[tokio::test]
     async fn a_client_closed_mid_subscribe_does_not_hold_up_the_first_tap_log_flush() {
         use crate::scripted::{ScriptedProvider, ScriptedSettings};
@@ -4313,7 +4335,8 @@ mod tests {
         // The client, as `open_client` builds it, with one subscribe in flight.
         let session = dm.client_session();
         let stream = session.take_events().await.expect("stream");
-        let sink: Arc<dyn EventSink> = Arc::new(ReadySink);
+        // Its consumer never takes the pair's first state.
+        let sink: Arc<dyn EventSink> = Arc::new(HungSink);
         let (closing, closed) = watch::channel(false);
         let pump = spawn_pump(stream, sink.clone(), closed, no_tear_down());
         let mut entry = ClientEntry {
@@ -4337,7 +4360,7 @@ mod tests {
         entry.session = Some(session);
         let answer = tokio::spawn(in_flight.answer());
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(entry.waits_on_provider(), "the subscribe is in flight");
+        assert!(entry.closes_beside_flush(), "the subscribe is in flight");
 
         // `close-client`, exactly as `teardown_client` does it.
         entry.closing.send_replace(true);
@@ -4352,7 +4375,8 @@ mod tests {
         let entry = closing
             .reclaim()
             .await
-            .expect("the teardown was still running");
+            .expect("the teardown still waits for the consumer");
+        assert_eq!(entry.commands_in_flight(), 0);
         let tap = Arc::new(TimedTapLog {
             flushes: StdMutex::new(Vec::new()),
         });
@@ -4370,7 +4394,7 @@ mod tests {
         let first_flush = tap.flushes.lock().unwrap()[0] - started;
         assert!(
             first_flush < Duration::from_millis(500),
-            "the first tap-log flush waited {first_flush:?} for a client whose subscribe waits on its provider"
+            "the first tap-log flush waited {first_flush:?} for a client taken back from its teardown"
         );
     }
 

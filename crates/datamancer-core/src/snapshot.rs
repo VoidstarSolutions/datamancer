@@ -430,6 +430,12 @@ pub struct ResumeBufferSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientSessionSnapshot {
     pub id: ClientSessionId,
+    /// The pairs the client holds and the pairs it is opening, as of the
+    /// client session's last change to either. A pair being opened is listed
+    /// before any authoritative session of it exists, so it can be absent
+    /// from the snapshot's authoritative sessions for a while, and one whose
+    /// subscribe was dropped unanswered stays listed until the client session
+    /// has let its open go.
     pub subscriptions: Vec<SubscriptionRef>,
     pub resume_buffer: ResumeBufferSnapshot,
 }

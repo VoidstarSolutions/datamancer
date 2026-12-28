@@ -38,8 +38,8 @@ use crate::{ControlTag, Instrument, Price, Quantity};
 ///   events of a subscription, with no `Ended` state between them, has a
 ///   [`ControlKind::Gap`] between them, naming the subscription. A joiner's
 ///   stream starts at the session's current `seq`, which is no jump: a
-///   joiner that does not seed gets its subscription's current state at
-///   join, then live data from there. Data still unread in a stream's
+///   joiner that does not seed is told its subscription's state, then gets
+///   live data from where it joined. Data still unread in a stream's
 ///   channel when its consumer drops the stream is gone: the next stream
 ///   opens with a `Gap` of unknown span for each live subscription the
 ///   dropped one had been sent anything for. A transport
@@ -436,11 +436,12 @@ pub enum DisconnectCause {
 pub enum ControlKind {
     /// The subscription's state, a [`SubscriptionState`].
     ///
-    /// - **First.** It opens each subscription on a stream: a creator's stream
-    ///   opens with it, and so does a joiner's, which is sent the current
-    ///   state before anything else. A stream retaken after one was dropped
-    ///   may open with a `Gap` first (`datamancer::resume`).
-    /// - **On change.** The source raises it only when the state changes: an
+    /// - **First.** It opens each subscription on a stream, a creator's and a
+    ///   joiner's alike. It may be `Pending` for a pair already up, and
+    ///   `Ended` may follow it if the open failed (`datamancer::resume`). A
+    ///   stream retaken after one was dropped may open with a `Gap` first
+    ///   (`datamancer::resume`).
+    /// - **On change.** After that it is told only when the state changes: an
     ///   input that leaves the state as it is raises nothing. A stream that
     ///   falls behind is owed only the latest state, and a retaken one may
     ///   repeat a state it already had (`datamancer::resume`).
@@ -585,14 +586,15 @@ pub struct SubscriptionRef {
 /// The set is closed: adding a variant is a breaking change.
 ///
 /// The default is [`SubscriptionState::Pending`], the state of a
-/// subscription its provider has not yet acknowledged.
+/// subscription not yet known to be flowing.
 ///
 /// Serde spells it in snake case: `"pending"`, `{"up":{"data":..}}`,
 /// `{"down":{"cause":..}}` and `"ended"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionState {
-    /// Asked for, and not yet acknowledged by its provider on the current
+    /// Accepted, and not yet known to be flowing: its open is still in
+    /// flight, or its provider has not yet acknowledged it on the current
     /// connection.
     #[default]
     Pending,
