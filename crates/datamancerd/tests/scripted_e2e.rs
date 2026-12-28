@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use common::{Conn, Daemon, session_as};
 use datamancer::transport::{DataServiceName, DataSubscriber, Polled};
 use datamancer::{ControlKind, MarketEvent};
+use datamancer_client::codes::{Code, Refusal, Verdict};
 use datamancer_client::protocol::uds::{Push, RequestId};
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
 
@@ -654,7 +655,8 @@ fn drain_trade_query(subscriber: &mut DataSubscriber) -> Vec<f64> {
 }
 
 /// A query whose fetch fails ends its service with no `SessionClosing`, so its
-/// consumer cannot take it for an empty range, and it is reaped.
+/// consumer cannot take it for an empty range, and it is reaped. Its session is
+/// told the refusal, once.
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_failed_query_ends_without_session_closing() {
@@ -681,6 +683,52 @@ fn a_failed_query_ends_without_session_closing() {
     wait_until_reaped(&daemon, id);
     let listed = conn.request(r#"{"op":"list-queries"}"#);
     assert_eq!(listed["queries"], serde_json::json!([]), "{listed}");
+    let refusal = Refusal::new(
+        Code::Provider,
+        Verdict::Later,
+        "provider scripted: scripted history failure for FAIL",
+    );
+    assert_eq!(conn.pushes, [Push::query_end(id, Err(refusal))]);
+}
+
+/// A query that delivers its whole range is told ended, once, with no refusal.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_delivered_query_is_told_ok() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_query_daemon(dir.path(), 3);
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("node");
+    let mut conn = session_as(&daemon, "asker");
+
+    let (id, service) = open_trade_query(&mut conn, "AAPL");
+    let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
+    assert_eq!(drain_trade_query(&mut subscriber), [1.0, 2.0, 3.0]);
+
+    wait_until_reaped(&daemon, id);
+    conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(conn.pushes, [Push::query_end(id, Ok(()))]);
+}
+
+/// A query nobody attaches to is told ended once its grace is over, with no
+/// refusal: its fetch did not fail.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_query_nobody_attaches_to_is_told_ended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_query_daemon(dir.path(), 3);
+    let mut conn = session_as(&daemon, "asker");
+
+    let asked = Instant::now();
+    let (id, _) = open_trade_query(&mut conn, "AAPL");
+    conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(conn.pushes, [], "told ended before its grace was over");
+
+    wait_until_reaped(&daemon, id);
+    assert!(asked.elapsed() >= Duration::from_secs(5), "reaped early");
+    conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(conn.pushes, [Push::query_end(id, Ok(()))]);
 }
 
 /// Poll `list-queries` until `id` is gone, within 30 s.
