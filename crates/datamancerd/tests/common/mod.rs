@@ -326,6 +326,15 @@ publish_interval_ms = 200
     daemon
 }
 
+/// How long a [`Conn`] waits for a line, and for the reply or the close it is
+/// after when beats keep arriving.
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "not every suite that includes this module uses it"
+)]
+const READ_LIMIT: Duration = Duration::from_secs(30);
+
 /// A held control connection: any number of requests on the same
 /// line-oriented socket, and a session once it has said `hello`.
 #[cfg(unix)]
@@ -340,7 +349,7 @@ pub struct Conn {
     next_id: Option<RequestId>,
     /// Replies read while waiting for another id.
     early: std::collections::HashMap<RequestId, serde_json::Value>,
-    /// Every push read so far, in order.
+    /// Every push read so far but beats, in order.
     pub pushes: Vec<Push>,
 }
 
@@ -350,12 +359,12 @@ pub struct Conn {
     reason = "not every suite that includes this module uses it"
 )]
 impl Conn {
-    /// Connect to the control socket at `socket`. A read that sees no reply
-    /// within 30 s fails, so a wedged daemon fails its test.
+    /// Connect to the control socket at `socket`. A read that sees no line
+    /// within [`READ_LIMIT`] fails, so a wedged daemon fails its test.
     pub fn connect(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).expect("connect socket");
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(READ_LIMIT))
             .expect("set read timeout");
         let writer = stream.try_clone().expect("clone");
         let reader = BufReader::new(stream);
@@ -407,12 +416,14 @@ impl Conn {
     }
 
     /// The reply to the request sent with `id`, or `None` if the connection
-    /// closes first. Pushes read on the way are kept in `pushes`.
+    /// closes first or beats go on past [`READ_LIMIT`] with no reply. Pushes
+    /// read on the way are kept in `pushes`, but beats.
     pub fn wait(&mut self, id: Option<RequestId>) -> Option<serde_json::Value> {
         if let Some(reply) = id.and_then(|id| self.early.remove(&id)) {
             return Some(reply);
         }
-        loop {
+        let started = Instant::now();
+        while started.elapsed() < READ_LIMIT {
             let mut line = String::new();
             match self.reader.read_line(&mut line) {
                 Ok(n) if n > 0 => {}
@@ -421,7 +432,7 @@ impl Conn {
             let reply = match ServerLine::parse(&line).expect("parse line") {
                 ServerLine::Reply(reply) => reply,
                 ServerLine::Push(push) => {
-                    self.pushes.push(push);
+                    self.keep(push);
                     continue;
                 }
                 other => panic!("neither a reply nor a push: {other:?}"),
@@ -435,13 +446,35 @@ impl Conn {
                 self.early.insert(other, value);
             }
         }
+        None
     }
 
-    /// Whether the daemon closes this connection, with no reply left unread,
-    /// before a read times out.
+    /// Whether the daemon closes this connection, with no reply left unread. It
+    /// is given [`READ_LIMIT`], looked at between two lines, and each line is
+    /// waited for as long, so this can take twice that. Pushes read on the way
+    /// are kept, but beats.
     pub fn is_closed_by_the_daemon(&mut self) -> bool {
-        let mut line = String::new();
-        matches!(self.reader.read_line(&mut line), Ok(0))
+        let started = Instant::now();
+        while started.elapsed() < READ_LIMIT {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return true,
+                // Linux reports a close over lines still unread as a reset.
+                Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+                Ok(_) => match ServerLine::parse(&line).expect("parse line") {
+                    ServerLine::Push(push) => self.keep(push),
+                    _ => return false,
+                },
+            }
+        }
+        false
+    }
+
+    /// Keep `push` in `pushes`, unless it is a beat.
+    fn keep(&mut self, push: Push) {
+        if push != Push::beat() {
+            self.pushes.push(push);
+        }
     }
 
     /// Send one JSON line and read its reply.

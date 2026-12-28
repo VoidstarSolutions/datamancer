@@ -15,7 +15,7 @@ use datamancer_provider::Secret;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[cfg(feature = "scripted-provider")]
 use crate::scripted::ScriptedSettings;
@@ -723,22 +723,104 @@ fn take_placeholder(value: &mut serde_json::Value, secret: SecretPlace) -> bool 
 /// A JSON value read from a client, refusing an object that gives one key
 /// twice, at any depth, as serde refuses it when it reads a struct straight
 /// from text. A [`serde_json::Value`] keeps the last of them. The web save
-/// reads its body through it, and [`unique_json`] a control line.
+/// reads its body through it. A control line, which can hold a secret, is
+/// checked by [`unique_keys`] instead.
+#[cfg(any(feature = "web-ui", test))]
 struct Unique(serde_json::Value);
 
-/// `line`'s JSON, refused when one of its objects gives a key twice, at any
-/// depth: a control op's settings arrive as a [`serde_json::Value`], which
-/// would take the last of them.
-///
-/// # Errors
-///
-/// The repeated key, or `line`'s JSON error.
+/// `line`'s JSON as [`Unique`] reads it, with [`unique_keys`]'s errors.
+#[cfg(test)]
 pub(crate) fn unique_json(line: &str) -> std::result::Result<serde_json::Value, String> {
     serde_json::from_str::<Unique>(line)
         .map(|Unique(value)| value)
         .map_err(|e| format!("invalid request: {e}"))
 }
 
+/// The top-level keys of `line`, or `None` if it is JSON but no object. It is
+/// refused when one of its objects gives a key twice, at any depth: a control
+/// op's settings arrive as a [`serde_json::Value`], which would take the last
+/// of them. No value of `line` is kept, since one can be a secret.
+///
+/// # Errors
+///
+/// The repeated key, or `line`'s JSON error.
+pub(crate) fn unique_keys(line: &str) -> std::result::Result<Option<BTreeSet<String>>, String> {
+    serde_json::from_str::<UniqueKeys>(line)
+        .map(|UniqueKeys(keys)| keys)
+        .map_err(|e| format!("invalid request: {e}"))
+}
+
+/// The keys of a JSON object, or `None` for another value, read as
+/// [`unique_keys`] says.
+struct UniqueKeys(Option<BTreeSet<String>>);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueKeysVisitor)
+    }
+}
+
+struct UniqueKeysVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeysVisitor {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value with no key given twice in one object")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        while seq.next_element::<UniqueKeys>()?.is_some() {}
+        Ok(UniqueKeys(None))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some((key, _)) = map.next_entry::<String, UniqueKeys>()? {
+            if keys.contains(&key) {
+                return Err(serde::de::Error::custom(format_args!(
+                    "duplicate field `{key}`"
+                )));
+            }
+            keys.insert(key);
+        }
+        Ok(UniqueKeys(Some(keys)))
+    }
+}
+
+#[cfg(any(feature = "web-ui", test))]
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -747,8 +829,10 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
+#[cfg(any(feature = "web-ui", test))]
 struct UniqueVisitor;
 
+#[cfg(any(feature = "web-ui", test))]
 impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
     type Value = serde_json::Value;
 

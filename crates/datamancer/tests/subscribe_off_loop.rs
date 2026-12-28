@@ -962,10 +962,80 @@ async fn requeue() {
     .await;
 }
 
-/// However close to its answer a subscribe is dropped, it is undone if the
-/// session had not answered it, and stays if it had.
+/// Giving up on a subscribe says which way it went: undone if the session
+/// had not answered, and held if it had.
 #[tokio::test(start_paused = true)]
-async fn a_subscribe_dropped_around_its_answer_is_undone_unless_answered() {
+async fn a_withdrawn_subscribe_is_undone_unless_it_was_answered() {
+    let (dm, client, gate) = gated();
+    let mut queued = queue_subscribe(&client, aapl());
+    assert_unanswered(&mut queued).await;
+    assert_eq!(client.subscriptions().await, [(aapl(), EventKind::Trade)]);
+    let withdrawal = queued.withdraw();
+    assert!(withdrawal.is_none(), "{withdrawal:?}");
+    assert!(client.subscriptions().await.is_empty());
+    gate.notify_one();
+    tokio::time::sleep(SETTLE).await;
+    assert!(client.subscriptions().await.is_empty());
+    assert_eq!(fake_requested(&dm.snapshot_live()), 0);
+
+    let queued = queue_subscribe(&client, aapl());
+    gate.notify_one();
+    tokio::time::sleep(SETTLE).await;
+    let Some(answer) = queued.withdraw() else {
+        panic!("the session had answered");
+    };
+    assert_eq!(answer.unwrap(), Subscribed::created(SCOPE));
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(client.subscriptions().await, [(aapl(), EventKind::Trade)]);
+    assert_eq!(fake_requested(&dm.snapshot_live()), 1);
+}
+
+/// An unsubscribe given up on before its answer still takes effect.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_unsubscribe_still_takes_effect() {
+    let (_dm, client, gate) = gated();
+    let subscribed = queue_subscribe(&client, aapl());
+    let mut unsubscribed = queue_unsubscribe(&client, aapl());
+    assert_unanswered(&mut unsubscribed).await;
+    let withdrawal = unsubscribed.withdraw();
+    assert!(withdrawal.is_none(), "{withdrawal:?}");
+
+    gate.notify_one();
+    assert_eq!(subscribed.await.unwrap(), Subscribed::created(SCOPE));
+    assert!(client.subscriptions().await.is_empty());
+}
+
+/// A subscribe already answered to its caller has nothing left to withdraw,
+/// and stays.
+#[tokio::test(start_paused = true)]
+async fn withdrawing_a_subscribe_whose_answer_was_taken_leaves_it() {
+    let dm = datamancer(EndableProvider::new(Sink::default()));
+    let client = dm.client_session();
+    let mut queued = queue_subscribe(&client, aapl());
+    assert_eq!((&mut queued).await.unwrap(), Subscribed::created(SCOPE));
+
+    let withdrawal = queued.withdraw();
+    assert!(
+        matches!(withdrawal, Some(Err(Error::SessionClosed))),
+        "{withdrawal:?}"
+    );
+    assert_eq!(client.subscriptions().await, [(aapl(), EventKind::Trade)]);
+}
+
+/// However close to its answer a subscribe is dropped or withdrawn, it is
+/// undone if the session had not answered it, and stays if it had.
+#[tokio::test(start_paused = true)]
+async fn a_subscribe_given_up_on_around_its_answer_is_undone_unless_answered() {
+    let dropped = |queued: Queued<Subscribed>| queued.now_or_never().is_some();
+    let withdrawn = |queued: Queued<Subscribed>| queued.withdraw().is_some();
+    given_up_on_around_its_answer(dropped).await;
+    given_up_on_around_its_answer(withdrawn).await;
+}
+
+/// Give up on a subscribe a few turns either side of its answer, through
+/// `answered`, which says whether the session had answered it, and check that
+/// it is held if so and undone if not.
+async fn given_up_on_around_its_answer(answered: fn(Queued<Subscribed>) -> bool) {
     let mut kept = 0;
     let mut undone = 0;
     for turns in 0..16 {
@@ -974,24 +1044,24 @@ async fn a_subscribe_dropped_around_its_answer_is_undone_unless_answered() {
         let mut queued = queue_subscribe(&client, aapl());
         assert_unanswered(&mut queued).await;
         gate.notify_one();
-        let dropper = tokio::spawn(async move {
+        let giving_up = tokio::spawn(async move {
             for _ in 0..turns {
                 requeue().await;
             }
-            queued.now_or_never().is_some()
+            answered(queued)
         });
 
         let told = states(&read_quiet(&mut events).await, &aapl());
         let requested = fake_requested(&dm.snapshot_live());
         let held = client.subscriptions().await.len();
-        if dropper.await.unwrap() {
+        if giving_up.await.unwrap() {
             kept += 1;
             assert_eq!(told, [SubscriptionState::Pending]);
-            assert_eq!((held, requested), (1, 1), "dropped after {turns} turns");
+            assert_eq!((held, requested), (1, 1), "given up on after {turns} turns");
         } else {
             undone += 1;
             assert_eq!(told, [SubscriptionState::Pending, SubscriptionState::Ended]);
-            assert_eq!((held, requested), (0, 0), "dropped after {turns} turns");
+            assert_eq!((held, requested), (0, 0), "given up on after {turns} turns");
         }
     }
     assert!(kept > 0 && undone > 0, "kept {kept}, undone {undone}");
@@ -1028,11 +1098,11 @@ async fn a_reopen_dropped_around_its_answer_keeps_the_ended_subscription() {
         if was_answered {
             answered += 1;
             assert_eq!(after, [SubscriptionState::Pending]);
-            assert_eq!(requested, 1, "dropped after {turns} turns");
+            assert_eq!(requested, 1, "given up on after {turns} turns");
         } else {
             undone += 1;
             assert_eq!(after, []);
-            assert_eq!(requested, 0, "dropped after {turns} turns");
+            assert_eq!(requested, 0, "given up on after {turns} turns");
         }
     }
     assert!(
@@ -1380,7 +1450,7 @@ async fn subscriptions_after_a_subscribe_dropped_around_its_answer_tells_whether
         assert_eq!(
             (checked, held, requested),
             (stays, stays, u32::from(answered)),
-            "dropped after {turns} turns"
+            "given up on after {turns} turns"
         );
         if answered {
             kept += 1;

@@ -3492,9 +3492,11 @@ type InitialSubscription = (
 /// [`Pending`](SubscriptionState::Pending) is then told its
 /// [`Ended`](SubscriptionState::Ended), and an ended subscription the pair
 /// was being opened afresh over stays as it was. Once the session has
-/// answered, the subscription stays, awaited or not. The two cannot be told
-/// apart from outside, so a caller that gives up on a subscribe checks
-/// [`ClientSession::subscriptions`] or unsubscribes the pair.
+/// answered, the subscription stays, awaited or not. A drop does not tell the
+/// two apart, so a caller that gives up on a subscribe and must know calls
+/// [`withdraw`](Self::withdraw), which leaves each command as a drop does: a
+/// subscribe not yet answered is undone, and an unsubscribe still takes
+/// effect.
 ///
 /// # Errors
 ///
@@ -3555,6 +3557,26 @@ impl<T> Queued<T> {
         };
         (command, Self(Some(answer)))
     }
+
+    /// Give up waiting, and return the answer if the session had given one.
+    ///
+    /// An answer stands: a subscribe that succeeded holds its pair. `None` if
+    /// the session had not answered: a subscribe is then undone and holds
+    /// nothing, and an unsubscribe still takes effect, unless the session
+    /// shuts down first. No answer comes after this.
+    ///
+    /// If this had already resolved, its answer was taken before, and this
+    /// returns [`Error::SessionClosed`], as polling it again does. That
+    /// changes nothing: a subscribe that succeeded still holds its pair.
+    #[must_use = "a subscribe that was answered still holds its pair"]
+    pub fn withdraw(self) -> Option<Result<T>> {
+        let Some(mut answer) = self.0 else {
+            return Some(Err(Error::SessionClosed));
+        };
+        // Closed before it is read, so an answer either is here or never comes.
+        answer.receiver.close();
+        answer.receiver.try_recv().ok()
+    }
 }
 
 impl<T> Future for Queued<T> {
@@ -3577,7 +3599,8 @@ fn subscribe_command(
     scope: LiveScope,
     options: PersistenceOptions,
 ) -> (ClientCommand, Queued<Subscribed>) {
-    Queued::of((instrument, kind), |reply, caller| PairCommand::Subscribe {
+    let pair = (instrument, kind);
+    Queued::of(pair, |reply, caller| PairCommand::Subscribe {
         scope,
         options,
         reply,
@@ -3587,9 +3610,8 @@ fn subscribe_command(
 
 /// An unsubscribe of a pair, and its answer.
 fn unsubscribe_command(instrument: Instrument, kind: EventKind) -> (ClientCommand, Queued<()>) {
-    Queued::of((instrument, kind), |reply, _| PairCommand::Unsubscribe {
-        reply,
-    })
+    let pair = (instrument, kind);
+    Queued::of(pair, |reply, _| PairCommand::Unsubscribe { reply })
 }
 
 /// Internal handle to a spawned [`ClientController`]. Shared by the public

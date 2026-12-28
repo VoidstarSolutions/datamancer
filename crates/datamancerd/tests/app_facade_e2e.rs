@@ -115,7 +115,7 @@ async fn stop_daemon(handle: AppHandle) {
 #[ignore = "needs live iceoryx2 runtime and host-global single-instance lock"]
 async fn ensure_spawns_daemon_and_health_reports_version() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut handle, _events) = AppHandle::ensure(ensure_cfg(dir.path(), "e2e-a"))
+    let (handle, _events) = AppHandle::ensure(ensure_cfg(dir.path(), "e2e-a"))
         .await
         .expect("ensure must spawn and connect");
     assert!(!handle.daemon_version().is_empty());
@@ -140,12 +140,12 @@ async fn concurrent_ensures_share_one_daemon() {
     let cfg_a = ensure_cfg(dir.path(), "e2e-race-a");
     let cfg_b = ensure_cfg(dir.path(), "e2e-race-b");
     let (ra, rb) = tokio::join!(AppHandle::ensure(cfg_a), AppHandle::ensure(cfg_b));
-    let (mut a, _ea) = ra.expect("racer A must succeed (spawn or lost-race connect)");
+    let (a, _ea) = ra.expect("racer A must succeed (spawn or lost-race connect)");
     let (b, _eb) = rb.expect("racer B must succeed (spawn or lost-race connect)");
     assert_eq!(a.daemon_version(), b.daemon_version());
     // Both clients registered on the one daemon.
     let snapshot = a.snapshot().await.expect("snapshot");
     assert!(snapshot.client_sessions.len() >= 2);
-    let _ = b.close().await;
+    b.close().await;
     stop_daemon(a).await;
 }

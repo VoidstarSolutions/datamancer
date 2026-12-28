@@ -174,6 +174,12 @@ codes! {
     /// (the rule is stated in the daemon's control protocol). Nothing was
     /// stored; pasting the key again may fix it.
     KeyUnsendable => "key_unsendable",
+    /// The request had no answer within the `answer_within_ms` the daemon
+    /// states in its `hello` reply. One not started is not carried out, and a
+    /// subscribe or a query is undone. An unsubscribe, a `cancel-query`, a
+    /// `close`, or a credential, config or mode write already under way may
+    /// still take effect.
+    TimedOut => "timed_out",
 }
 
 /// What a refusal calls for. The daemon decides it for each operation and
@@ -321,6 +327,7 @@ mod tests {
                 "provider_refused",
                 "config_changed",
                 "key_unsendable",
+                "timed_out",
             ]
         );
     }

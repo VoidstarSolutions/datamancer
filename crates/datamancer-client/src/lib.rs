@@ -8,7 +8,7 @@
 //! breaking-change review — they are regression-guarded by tests.
 //!
 //! `#![forbid(unsafe_code)]` on every platform: the Windows named-pipe
-//! client's owner-SID + integrity checks (review B1) delegate all Win32 FFI
+//! client's owner-SID + integrity checks delegate all Win32 FFI
 //! to the shared, audited `datamancer-winsec` crate.
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,7 @@ mod client;
 #[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
 pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
+mod link;
 #[cfg(any(feature = "app", feature = "iceoryx2"))]
 mod version;
 
@@ -26,18 +27,25 @@ pub mod app;
 pub mod codes;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
+// Who holds each subscribed pair, for both clients.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
+mod pairs;
 pub mod paths;
 pub mod protocol;
+// The control lines both control clients read.
+#[cfg(feature = "iceoryx2")]
+mod reply_lines;
 pub mod spec;
 // Windows named-pipe server-identity check, shared by the iceoryx2 control
 // connection and the app-facade ping (both named-pipe clients).
 #[cfg(all(windows, feature = "iceoryx2"))]
 mod win_pipe;
-// Standalone named-pipe control client for the Windows hybrid admin plane
-// (Phase 4): admin ops over the pipe, data over WS. `pub` so `PipeControlError`
+// Standalone named-pipe control client for the Windows hybrid admin plane:
+// admin ops over the pipe, data over WS. `pub` so `PipeControlError`
 // (the admin-plane transport error surfaced by the Windows `AppHandle`) is a
-// publicly reachable type; `PipeControlClient` itself stays `pub(crate)`.
-#[cfg(all(windows, feature = "iceoryx2"))]
+// publicly reachable type; `PipeControlClient` itself stays `pub(crate)`. Test
+// builds have it on every platform: only its `connect` needs a named pipe.
+#[cfg(all(any(windows, test), feature = "iceoryx2"))]
 pub mod pipe_control;
 #[cfg(feature = "ws")]
 pub mod ws;
@@ -47,6 +55,7 @@ pub use datamancer_core::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subs
 pub use datamancer_core::{ModeFrom, Switch};
 pub use datamancer_provider::{Mode, ProviderCredentials, Secret, UnknownMode};
 pub use error::ClientError;
+pub use link::{LinkEnd, LinkReporter, LinkStatus, LinkWatch};
 pub use paths::default_control_socket;
 
 // The README's examples compile as doctests, so they cannot drift from the API.

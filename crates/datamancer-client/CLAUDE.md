@@ -23,17 +23,35 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   re-imports them — one definition.
 - **The trait is generic (assoc types), not dyn.** Transport is a
   compile-time choice. Runtime selection is a consumer-side enum, deferred.
-- **`connect` returns a split `(handle, events)` pair** so control calls and
-  stream draining never contend.
+- **A client is one cloneable value.** `connect` returns it beside its event
+  stream; every method takes `&self`, `close` included, and the clones share one
+  session. On iceoryx2 dropping the last clone ends the session; on WS only
+  `close` does.
 - **Two-layer errors.** Daemon rejections → `ClientError::Refused` with a
-  stable code and the daemon's verdict (identical across transports); only transport failures are the
-  per-impl `Error` type.
+  stable code and the daemon's verdict (identical across transports). A call
+  left without an answer is `ClientError::Ended` (the connection has ended, and
+  why) or, on iceoryx2, `ClientError::TimedOut` (this call's limit). Only
+  transport failures are the per-impl `Error` type, `ClientError::Transport`: a
+  WS call whose request could not be written fails so when the reader has not
+  yet seen the connection end.
+- **One task owns the iceoryx2 client's control socket** (`run_control` in
+  `iceoryx2.rs`). It alone reports the `LinkStatus`, decides how the link ended,
+  and gives back what an answer nobody read left held (`pairs.rs`). It
+  reports the end before it lets any caller or stream go. It reads on after
+  `close` and after the last clone is dropped, until the daemon closes the
+  connection or the time of one call is up.
+- **The figures are the daemon's.** The `hello` reply states the beat (1 s) and
+  the answer bound (35 s); the client's limits derive from them: `Unresponsive`
+  after three silent beats, a call and the wait on an ending session after the
+  bound and three beats (38 s). WS states neither, so its link has no heartbeat
+  and its calls no limit.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
   `ControlKind::Gap`, with the losses no `Gap` reports, and every way the
   stream ends, listed in the `Iceoryx2Client` rustdoc, which is the contract.
-  WS: stream end. A session the daemon closes ends its stream with a terminal
-  `SessionClosing`; a client that closes or drops itself may not see it, per
-  transport, as `Client::close`'s rustdoc says.
+  WS: stream end. A session that is closed ends its stream with a terminal
+  `SessionClosing`, whichever side closed it: the stream reads on after `close`
+  and, on iceoryx2, after the last clone is dropped. A reader too slow for the
+  daemon's teardown can miss it; the rustdoc of each client has the exceptions.
   The client never synthesizes events (`rx_ts` included).
 - **Pinned versions in lockstep:** tokio-tungstenite 0.29.0 and iceoryx2
   0.10.0 must match the transport crates and `datamancerd`. Separately, the
@@ -58,14 +76,17 @@ Consumer-side surface for datamancerd: the shared control vocabulary
 - **The facade adds no protocol semantics.** Every `AppHandle` method maps to
   an existing control-surface op (`ping`, `hello`/`connect` (a Windows
   client sends no `hello`: its WS connect opens it),
-  `subscribe`, `unsubscribe`, `snapshot`, `close`, `set-credentials`/
+  `subscribe`, `unsubscribe`, `open-query`, `cancel-query`, `instruments`,
+  `capabilities`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
   `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,
   `shutdown`, `health`) — it composes, it does not extend,
-  the vocabulary this crate already owns. `watch_health()` is the one
-  exception to "one method, one op": it is a read-only health-push
-  subscription, not a control-surface op — it never touches the **control**
-  connection, takes `&self`, and cannot fail synchronously (a setup failure
+  the vocabulary this crate already owns. Every method takes `&self`; the handle
+  is not `Clone`, so tasks share one in an `Arc`. On Windows `close` ends the data
+  plane alone, and the pipe serves one admin call at a time. Three methods map to
+  no op: `daemon_version()` and `link()` read what the handle holds, and
+  `watch_health()` is a read-only health-push subscription. It makes no call on
+  the **control** connection and cannot fail synchronously (a setup failure
   just ends the returned `HealthStream` immediately). Its carrier is
   cfg-split: **unix** subscribes lazily to the daemon's `datamancer/health`
   iceoryx2 push plane on each call; **Windows** rides the WS data socket —

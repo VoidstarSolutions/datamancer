@@ -14,6 +14,7 @@
 
 use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::SubscribedFields;
 use crate::codes::{Code, Refusal, Verdict};
@@ -21,8 +22,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 /// How long the daemon lets a `check-credentials` check run: a provider
 /// that has not answered by then gives [`Outcome::Unreachable`] with
-/// [`CheckCode::Deadline`]. An app sizing its own wait for the reply reads
-/// this rather than a number of its own.
+/// [`CheckCode::Deadline`]. An app sizing its own wait for the reply starts
+/// from this rather than a number of its own: a check also waits for the
+/// credential, config and mode calls sent before it on its connection.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Tells one control request's reply from the others its sender waits on.
@@ -240,6 +242,10 @@ pub enum Push {
     /// and the daemon closes the connection after it.
     #[non_exhaustive]
     Closing {},
+    /// The daemon is alive. It says so on every session each `heartbeat_ms`
+    /// of its `hello` reply; any other line says the same.
+    #[non_exhaustive]
+    Beat {},
     /// A push this build does not know.
     #[serde(other)]
     Unknown,
@@ -250,6 +256,12 @@ impl Push {
     #[must_use]
     pub fn closing() -> Self {
         Self::Closing {}
+    }
+
+    /// The push that says the daemon is alive.
+    #[must_use]
+    pub fn beat() -> Self {
+        Self::Beat {}
     }
 }
 
@@ -386,6 +398,12 @@ pub struct UnreadableLine {
 /// [`GetCredentials`](Self::GetCredentials) whose own read ended without a
 /// result is refused [`Code::Internal`] with [`Verdict::Later`] instead: it
 /// changed nothing, and the connection goes on.
+///
+/// Any request may also be refused [`Code::TimedOut`], with [`Verdict::Later`]:
+/// it had no answer within the daemon's bound
+/// ([`Reply::answer_within_ms`]). That code says what may still take effect.
+/// The connection goes on, unless a credential, config or mode call refused so
+/// then ends without a result: the connection ends then, with no second reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
@@ -606,7 +624,7 @@ pub enum Request {
     /// request to the trading host for `mode`, never a stream connect.
     /// UDS-only, peer-cred gated.
     ///
-    /// The reply comes within [`CHECK_DEADLINE`]: a provider that has not
+    /// The check ends within [`CHECK_DEADLINE`]: a provider that has not
     /// answered by then gives the outcome `unreachable`. The reply's
     /// [`check`](Reply::check) says what the check came to.
     CheckCredentials {
@@ -1260,12 +1278,12 @@ pub struct Reply {
     /// The daemon's crate version (on `ping` and `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) version: Option<String>,
-    /// The beat interval the daemon states, in milliseconds (on `hello`). The
-    /// daemon sends no beat.
+    /// How often the daemon sends the session a [`Push::Beat`], in
+    /// milliseconds (on `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) heartbeat_ms: Option<u64>,
-    /// The answer bound the daemon states, in milliseconds (on `hello`). The
-    /// daemon does not cut a request off at it.
+    /// How long a request waits for its answer at most, in milliseconds (on
+    /// `hello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) answer_within_ms: Option<u64>,
     /// Stored credentials (on `get-credentials`).
@@ -1387,15 +1405,16 @@ impl Reply {
         self.id
     }
 
-    /// The beat interval the daemon states, in milliseconds, on `hello`. The
-    /// daemon sends no beat.
+    /// How often the daemon sends the session a [`Push::Beat`], in
+    /// milliseconds, on `hello`.
     #[must_use]
     pub fn heartbeat_ms(&self) -> Option<u64> {
         self.heartbeat_ms
     }
 
-    /// The answer bound the daemon states, in milliseconds, on `hello`. The
-    /// daemon does not cut a request off at it.
+    /// How long a request waits for its answer at most, in milliseconds, on
+    /// `hello`. The daemon counts it from taking the request's line, and refuses
+    /// a request with no answer by then [`Code::TimedOut`].
     #[must_use]
     pub fn answer_within_ms(&self) -> Option<u64> {
         self.answer_within_ms
@@ -1775,12 +1794,183 @@ impl Reply {
     }
 }
 
+/// Counts the bytes written to it and keeps none.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `value` as one line of this protocol: its JSON and the newline that ends
+/// it, in memory that is cleared when dropped.
+///
+/// A [`RequestFrame`] or a [`Reply`] can carry credentials, so write one with
+/// this and not into a buffer that grows, which would leave an uncleared copy
+/// of the line's start in each memory it outgrew. The line is written into one
+/// allocation of exactly its length, which cannot grow. `value` is serialized
+/// twice, first to measure the line.
+///
+/// Only that allocation is cleared, whether the line is returned or fails
+/// partway. `value` itself, what its `Serialize` implementation or the JSON
+/// serializer allocates on the way, and any copy the caller makes are not.
+///
+/// # Errors
+///
+/// The serializer's error, if `value` does not serialize as JSON, or a custom
+/// one if its JSON is longer or shorter the second time than was measured, or
+/// holds a line break, which would end the line early. JSON that a value keeps
+/// as its own text can hold one between two tokens.
+///
+/// # Examples
+///
+/// ```
+/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId, control_line};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let line = control_line(&RequestFrame::new(RequestId::new(7), Request::Ping))?;
+/// assert_eq!(&line[..], b"{\"id\":7,\"op\":\"ping\"}\n");
+/// # Ok(())
+/// # }
+/// ```
+pub fn control_line(value: &impl Serialize) -> serde_json::Result<Zeroizing<Box<[u8]>>> {
+    use serde::ser::Error as _;
+
+    let differs = || serde_json::Error::custom("the value serialized to two different lengths");
+
+    let mut measured = ByteCount(0);
+    serde_json::to_writer(&mut measured, value)?;
+    let ByteCount(length) = measured;
+
+    let mut line = Zeroizing::new(vec![0; length + 1].into_boxed_slice());
+    let mut room = &mut line[..length];
+    // Writing to a slice fails only when it is full.
+    serde_json::to_writer(&mut room, value).map_err(|e| if e.is_io() { differs() } else { e })?;
+    if !room.is_empty() {
+        return Err(differs());
+    }
+    if line[..length].contains(&b'\n') {
+        return Err(serde_json::Error::custom(
+            "the value's JSON holds a line break",
+        ));
+    }
+    line[length] = b'\n';
+    Ok(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spec::PersistenceCfg;
     use datamancer_core::{EventKind, Instrument, ProviderId};
     use datamancer_core::{LiveScope, Timestamp};
+
+    /// Secrets whose lines differ in length and in how much is escaped.
+    fn secrets() -> [String; 3] {
+        ["s".repeat(20), "s".repeat(10_000), "\u{1}".repeat(700)]
+    }
+
+    /// Check that the line of `value` is whole, carries `secret`, and is built
+    /// in memory that cannot grow, so no outgrown buffer is freed with a secret
+    /// in it. The line's type clears the one that holds it.
+    fn assert_line_keeps_to_its_room(value: &impl Serialize, secret: &str) {
+        fn clears_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+
+        let line: Zeroizing<Box<[u8]>> = control_line(value).expect("the value encodes");
+
+        clears_on_drop(&line);
+        assert!(line.ends_with(b"\n"));
+        let sent: serde_json::Value = serde_json::from_slice(&line).expect("JSON");
+        assert_eq!(sent["credentials"]["secret"], secret);
+    }
+
+    #[test]
+    fn a_request_line_with_credentials_does_not_outgrow_its_room() {
+        for secret in secrets() {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "op": "set-credentials",
+                "provider": "alpaca",
+                "credentials": {"type": "api_key_pair", "key_id": "AKID", "secret": secret},
+            }))
+            .expect("a request");
+            let frame = RequestFrame::new(RequestId::new(1), request);
+            assert_line_keeps_to_its_room(&frame, &secret);
+        }
+    }
+
+    #[test]
+    fn a_reply_line_with_credentials_does_not_outgrow_its_room() {
+        for secret in secrets() {
+            let reply =
+                Reply::from_credentials(datamancer_provider::ProviderCredentials::ApiKeyPair {
+                    key_id: "AKID".to_owned(),
+                    secret: datamancer_provider::Secret::new(secret.clone()),
+                });
+            assert_line_keeps_to_its_room(&reply, &secret);
+        }
+    }
+
+    /// Serializes as each of its strings in turn.
+    struct Changing(std::cell::RefCell<std::vec::IntoIter<&'static str>>);
+
+    impl Changing {
+        fn new(first: &'static str, second: &'static str) -> Self {
+            Self(std::cell::RefCell::new(vec![first, second].into_iter()))
+        }
+    }
+
+    impl Serialize for Changing {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let text = self.0.borrow_mut().next().expect("serialized twice");
+            serializer.serialize_str(text)
+        }
+    }
+
+    #[test]
+    fn a_value_that_changes_length_between_passes_is_an_error() {
+        // One byte longer would fit in the room of the newline.
+        for (first, second) in [
+            ("ab", "abc"),
+            ("ab", "abcdefgh"),
+            ("abc", "ab"),
+            ("abc", ""),
+        ] {
+            let error = control_line(&Changing::new(first, second))
+                .expect_err("no line of a value that changed length");
+
+            assert!(error.is_data(), "{first:?} then {second:?}: {error}");
+            assert_eq!(
+                error.to_string(),
+                "the value serialized to two different lengths"
+            );
+        }
+    }
+
+    /// JSON kept as its text may hold the byte that ends a line.
+    #[cfg(feature = "ws")]
+    #[test]
+    fn a_value_whose_json_spans_lines_is_an_error() {
+        let raw: Box<serde_json::value::RawValue> =
+            serde_json::from_str("{\"op\":\n\"ping\"}").expect("JSON");
+
+        let error = control_line(&raw).expect_err("no line of JSON that spans two");
+
+        assert!(error.is_data(), "{error}");
+        assert_eq!(error.to_string(), "the value's JSON holds a line break");
+    }
+
+    #[test]
+    fn a_line_is_its_json_and_one_newline() {
+        let line = control_line(&Changing::new("ab", "cd")).expect("the value encodes");
+
+        assert_eq!(&line[..], b"\"cd\"\n");
+    }
 
     #[test]
     fn control_protocol_round_trips_hello() {
@@ -2901,6 +3091,22 @@ mod tests {
         };
         assert_eq!(reply.id(), Some(RequestId::new(9)));
         assert!(reply.is_ok());
+    }
+
+    /// A beat is read as one, whatever fields a later daemon adds to it.
+    #[test]
+    fn a_beat_is_a_push() {
+        assert_eq!(
+            serde_json::to_string(&Push::beat()).expect("ser"),
+            r#"{"push":"beat"}"#
+        );
+        for line in [r#"{"push":"beat"}"#, r#"{"push":"beat","later":1}"#] {
+            assert_eq!(
+                ServerLine::parse(line).expect("push"),
+                ServerLine::Push(Push::beat()),
+                "{line}"
+            );
+        }
     }
 
     /// A line that does not decode says whose request it answers, where it
