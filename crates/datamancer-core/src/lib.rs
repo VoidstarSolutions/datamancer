@@ -31,7 +31,7 @@ mod wire;
 pub use adjustment::{Adjustment, UnknownAdjustment};
 pub use capabilities::{InstrumentCapabilities, OrderType, TimeInForce};
 pub use decimal::ParseDecimalError;
-pub use error::{Error, Result, StartError, SubscribeError};
+pub use error::{Error, Interruption, Result, StartError, SubscribeError};
 pub use event::{
     Bar, BarInterval, Control, ControlKind, DisconnectCause, DownCause, EventKind, GapSpan,
     MarketDataState, MarketEvent, Quote, Seq, SubscriptionRef, SubscriptionState, Surface,

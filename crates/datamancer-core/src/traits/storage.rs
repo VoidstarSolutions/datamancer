@@ -53,8 +53,10 @@ pub trait HistoricalCache: Send + Sync {
     /// exists.
     async fn lookup(&self, key: &CacheKey) -> Result<Option<CacheCoverage>>;
 
-    /// Store a batch of events under `key`. Implementations may merge with
-    /// existing coverage.
+    /// Store a batch of events under `key`. The batch replaces what the cache
+    /// holds in the range `key` names, so a range stored again is held once,
+    /// not twice: two readers of one range may each fetch and store it.
+    /// Implementations may merge the range with the coverage beside it.
     async fn store(&self, key: &CacheKey, events: &[MarketEvent]) -> Result<()>;
 
     /// Enumerate the source-timestamp gaps within `key`'s requested range
@@ -172,9 +174,25 @@ impl CacheCatalogEntry {
 #[async_trait]
 pub trait ReplaySource: Send + Sync {
     /// Open the stream over `request`. Implementations yield events in
-    /// `seq` order; the returned stream completes when the request range is
-    /// exhausted. The future may be dropped before it completes.
-    async fn open(&self, request: ReplayRequest) -> Result<BoxStream<'static, MarketEvent>>;
+    /// `seq` order. The future may be dropped before it completes.
+    ///
+    /// The source should yield the events whose source time is inside the
+    /// request's range, `from` included and `to` excluded. Datamancer drops any
+    /// data outside it, for a query and for a live backfill alike: it is not
+    /// delivered and takes no `seq`.
+    ///
+    /// The stream yields each stored event of the request as `Ok`. A read that
+    /// fails part-way yields its error as the last item: the events before the
+    /// `Err` are the first of the request's, with none left out between them.
+    /// A stream that ends with no `Err` yielded every stored event of the
+    /// request, so a source never ends its stream early without one.
+    ///
+    /// # Errors
+    ///
+    /// The source's own error, [`Error::Storage`](crate::Error::Storage) for a
+    /// store, when the read fails before its first event.
+    async fn open(&self, request: ReplayRequest)
+    -> Result<BoxStream<'static, Result<MarketEvent>>>;
 }
 
 /// Identifies one cached range. The provider is carried inside

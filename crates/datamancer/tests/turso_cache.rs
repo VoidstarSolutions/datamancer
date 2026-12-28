@@ -92,7 +92,7 @@ async fn store_then_replay_round_trip_preserves_order_and_values() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut got = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         got.push(ev);
     }
     assert_eq!(got.len(), 3);
@@ -251,7 +251,7 @@ async fn store_replaces_existing_rows_in_the_claimed_range() {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut got = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Bar(b) = ev {
             got.push(b.source_ts.0);
         }
@@ -270,7 +270,7 @@ async fn read_trades(cache: &TursoCache, k: &CacheKey) -> Vec<(i64, f64)> {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut got = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             got.push((t.source_ts.0, t.price.to_f64()));
         }
@@ -394,7 +394,7 @@ async fn read_closes(cache: &TursoCache, k: &CacheKey) -> Vec<f64> {
     };
     let mut stream = source.open(request).await.unwrap();
     let mut closes = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Bar(b) = ev {
             closes.push(b.close.to_f64());
         }

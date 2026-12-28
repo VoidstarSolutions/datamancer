@@ -80,11 +80,11 @@
 //! session reads first is a race. When it is the seed, the subscribe's bar
 //! follows it, and the consumer receives the same daily bar twice: identical
 //! but for its `seq` and `rx_ts`. A session opened with
-//! [`Scope::live_unseeded`](crate::Scope::live_unseeded) asks once and
+//! [`LiveScope::unseeded`](crate::LiveScope::unseeded) asks once and
 //! receives the bar once.
 //!
 //! A live session opened with a backfill
-//! ([`Scope::live_backfill`](crate::Scope::live_backfill)) always receives
+//! ([`LiveScope::backfill`](crate::LiveScope::backfill)) always receives
 //! the day in progress twice: as the last bar of the history, then as the
 //! subscribe's bar, with the same `source_ts`, in that order. No scope gives
 //! a backfilled live session that day once.
@@ -110,8 +110,7 @@
 //! and every history request of the instance carries it, to this provider
 //! and to any other registered beside it. So stock and ETF history needs an
 //! instance built with `.adjustment(Adjustment::Split)`; on one built at the
-//! default, a historical session for a stock or an ETF gets the refusal in
-//! its stream and no bar.
+//! default, a query for a stock or an ETF yields the refusal and no bar.
 //!
 //! For the first half hour of each UTC day, by the provider's clock, two of
 //! a crypto symbol's days are unsettled: the day just finished and the new
@@ -130,14 +129,13 @@
 //! polling does, so a live session's backfill never sends an older day
 //! after a newer one.
 //!
-//! A historical session's consumer therefore gets the settled days, a gap
-//! from the last settled day through the rest of the range (a failed fetch
-//! leaves its last instant unconfirmed), and the error. An instance that
-//! caches history keeps the settled days before the last, and asks Yahoo for
-//! the rest when the range is next asked. A live session's backfill made
-//! inside the half hour gets its settled days, one gap from the last of them
-//! to the live edge and the error, and its live bars follow. The failed
-//! request is recorded like any other failed history fetch.
+//! A query therefore yields the settled days, then the error. An instance
+//! that caches history keeps the settled days before the last (a failed fetch
+//! leaves its last instant unconfirmed), and asks Yahoo for the rest when the
+//! range is next asked. A live session's backfill made inside the half hour
+//! gets its settled days and one gap from the last of them to the live edge,
+//! and its live bars follow. The failed request is recorded like any other
+//! failed history fetch.
 //!
 //! # Faults
 //!

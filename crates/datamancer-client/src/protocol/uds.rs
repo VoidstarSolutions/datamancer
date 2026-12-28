@@ -51,7 +51,8 @@ pub enum Request {
     CloseClient { client: String },
     /// Open a bounded historical query. Ungated (a read, like `snapshot`).
     /// Not a subscription: it needs no prior `open-client`, opens its own
-    /// short-lived data service, and ends with a terminal `SessionClosing`.
+    /// short-lived data service, and ends with a terminal `SessionClosing`
+    /// once its whole range is delivered. One that fails is sent none.
     OpenQuery {
         #[serde(flatten)]
         spec: QuerySpec,

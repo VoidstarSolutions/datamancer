@@ -24,6 +24,7 @@ pub fn error_code(err: &datamancer::Error) -> Code {
         Error::DuplicateSubscription { .. } => Code::DuplicateSubscription,
         Error::NotSubscribed { .. } => Code::NotSubscribed,
         Error::UnknownProvider(_) => Code::UnknownProvider,
+        Error::InvertedRange { .. } => Code::BadRequest,
         Error::ProviderDisabled { .. } => Code::ProviderDisabled,
         Error::SessionClosed => Code::SessionClosed,
         Error::SessionBusy => Code::SessionBusy,
@@ -171,6 +172,13 @@ mod tests {
             Code::BackfillTooOld
         );
         assert_eq!(
+            error_code(&Error::InvertedRange {
+                from: datamancer::Timestamp(2),
+                to: datamancer::Timestamp(1),
+            }),
+            Code::BadRequest
+        );
+        assert_eq!(
             error_code(&Error::DuplicateSubscription {
                 instrument: inst.clone(),
                 kind: EventKind::Trade,
@@ -208,6 +216,16 @@ mod tests {
                 message: "m".into()
             }),
             Code::Provider
+        );
+        // The query's own task ended it, not its provider, and asking again
+        // may succeed.
+        let interrupted = refusal_from_library_error(&Error::QueryInterrupted {
+            message: "m".into(),
+            cause: datamancer::Interruption::Cancelled,
+        });
+        assert_eq!(
+            (interrupted.code, interrupted.verdict),
+            (Code::Internal, Verdict::Later)
         );
     }
 

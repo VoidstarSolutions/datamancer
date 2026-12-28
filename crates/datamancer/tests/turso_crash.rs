@@ -126,7 +126,7 @@ async fn completed_flush_survives_sigkill() {
         .await
         .expect("replay after SIGKILL");
     let mut seqs = Vec::new();
-    while let Some(ev) = stream.next().await {
+    while let Some(ev) = stream.next().await.transpose().unwrap() {
         if let MarketEvent::Trade(t) = ev {
             seqs.push(t.seq.0);
         }

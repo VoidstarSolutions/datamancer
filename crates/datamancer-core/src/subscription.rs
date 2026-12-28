@@ -17,7 +17,12 @@ use crate::Timestamp;
 ///   live arrivals buffered meanwhile) waits for every pacing subscriber to
 ///   have room. It stops waiting on one that has freed no room for this long,
 ///   or that it has waited on for this long in all while another had room;
-///   that subscriber gets a `Gap` for what it then misses.
+///   that subscriber gets a `Gap` for what it then misses;
+/// - a single wait of a bounded query for its reader to make room, while
+///   identical queries wait for their turn behind it. A wait that lasts this
+///   long gives the turn up; a reader that makes room sooner each time
+///   keeps it for the query's whole range. The query itself waits on, and
+///   loses nothing.
 pub const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a live subscription covers. On the wire it is a `scope` name, then
@@ -44,14 +49,13 @@ pub enum LiveScope {
     /// Build it with [`LiveScope::backfill`].
     ///
     /// The live edge is the local clock read once the provider has
-    /// acknowledged the subscription, and nothing dedupes at the seam. An
-    /// event between the provider's acknowledgement and that reading can
-    /// arrive twice, once in the history and once live. With clock skew or a
-    /// lagging history endpoint, events at the edge can be missing with no
-    /// [`Gap`](crate::ControlKind::Gap). A `Gap` reports a failed fetch, a
-    /// buffer overflow or a subscriber that stops pacing the replay; the
-    /// order a consumer is told what it lost in, at the seam and past it, is
-    /// set by the guarantees of the `datamancer` crate's resume contract (its
+    /// acknowledged the subscription. An event stamped at or after it arrives
+    /// only from the live stream, and nothing dedupes at the seam: an event at
+    /// the edge can arrive twice, once in the history and once live, or, when
+    /// the venue's clock and the local one differ or the history endpoint
+    /// lags, be missing with no [`Gap`](crate::ControlKind::Gap). What a `Gap`
+    /// reports, and the order a consumer is told what it lost in, at the seam
+    /// and past it, are set by the `datamancer` crate's resume contract (its
     /// `resume` module docs).
     /// When the provider ends the subscription, the history fetch stops
     /// there: what it had not fetched is told as a failed fetch's `Gap`,

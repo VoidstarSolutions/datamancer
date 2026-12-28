@@ -15,7 +15,7 @@ use common::joined_as;
 use datamancer::{
     CloseOutcome, Datamancer, Error, EventKind, Instrument, LiveHandle, LiveScope,
     LiveSubscription, PersistenceOptions, Provider, ProviderData, ProviderEvent, ProviderId,
-    Result, Scope, StartError, SubscribeError, Subscribed, Surface, Timestamp,
+    QueryRequest, Result, StartError, SubscribeError, Subscribed, Surface, Timestamp,
 };
 use datamancer_core::HistoryRequest;
 use tokio::sync::mpsc;
@@ -134,11 +134,16 @@ fn assert_disabled(err: &Error, want: &str) {
     );
 }
 
-const LIVE: Scope = Scope::live();
+const LIVE: LiveScope = LiveScope::live();
 
 /// An instrument whose id no test provider owns.
 fn unowned() -> Instrument {
     Instrument::from_static(ProviderId::from_static("nobody"), "AAPL")
+}
+
+/// A query for `instrument`'s trades that reads no cache.
+fn trades_query(instrument: Instrument) -> QueryRequest {
+    QueryRequest::new(instrument, EventKind::Trade, Timestamp(1), Timestamp(2))
 }
 
 /// Asserts the error names the surface that was missing, not merely that the
@@ -156,7 +161,7 @@ async fn live_only_provider_serves_a_plain_live_session() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await;
@@ -166,18 +171,9 @@ async fn live_only_provider_serves_a_plain_live_session() {
 #[tokio::test]
 async fn live_only_provider_is_rejected_for_history() {
     let err = dm(vec![live_only("fake")])
-        .session(
-            instrument(),
-            EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1_000),
-            },
-            PersistenceOptions::default(),
-        )
+        .query(trades_query(instrument()))
         .await
-        .err()
-        .expect("history surface is unserved");
+        .expect_err("history surface is unserved");
     assert_missing_surface(err, Surface::History);
 }
 
@@ -187,7 +183,7 @@ async fn history_only_provider_is_rejected_for_live() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -204,7 +200,7 @@ async fn backfill_requires_both_surfaces() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -250,7 +246,7 @@ async fn backfill_refuses_to_split_surfaces_across_providers() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -272,7 +268,7 @@ async fn provider_serving_both_surfaces_satisfies_backfill() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await;
@@ -340,7 +336,7 @@ async fn instrument_provider_id_picks_among_overlapping_providers() {
         .session(
             Instrument::from_static(ProviderId::from_static("second"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -358,30 +354,26 @@ async fn instrument_provider_id_picks_among_overlapping_providers() {
     let _ = session.close().await;
 }
 
-/// An id no registered provider owns is refused, live and historical alike,
+/// An id no registered provider owns is refused, live and as a query alike,
 /// with no other provider standing in.
 #[tokio::test]
 async fn id_no_provider_owns_is_an_unknown_provider() {
     let first = recording("first");
     let dm = dm(vec![first.clone()]);
-    let historical = Scope::Historical {
-        from: Timestamp(1),
-        to: Timestamp(2),
-    };
-    for scope in [LIVE, historical] {
-        let err = dm
-            .session(
-                unowned(),
-                EventKind::Trade,
-                scope,
-                PersistenceOptions::default(),
-            )
-            .await
-            .err()
-            .expect("nobody owns the id");
+    let live = dm
+        .session(
+            unowned(),
+            EventKind::Trade,
+            LIVE,
+            PersistenceOptions::default(),
+        )
+        .await
+        .err();
+    let query = dm.query(trades_query(unowned())).await.err();
+    for refused in [live, query] {
         assert!(
-            matches!(&err, Error::UnknownProvider(id) if id.as_str() == "nobody"),
-            "{err:?}"
+            matches!(&refused, Some(Error::UnknownProvider(id)) if id.as_str() == "nobody"),
+            "{refused:?}"
         );
     }
     assert_eq!(starts(&first), 0);
@@ -419,7 +411,7 @@ async fn named_provider_that_cannot_serve_is_an_error_not_a_fallthrough() {
         .session(
             Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -443,7 +435,7 @@ async fn disabled_named_provider_is_an_error_not_a_fallthrough() {
         .session(
             Instrument::from_static(ProviderId::from_static("named"), "AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -453,26 +445,15 @@ async fn disabled_named_provider_is_an_error_not_a_fallthrough() {
     assert_eq!(starts(&other), 0);
 }
 
-/// Without a cache to read, a disabled provider leaves a historical open
-/// nothing to serve.
+/// Without a cache to read, a disabled provider leaves a query nothing to
+/// serve.
 #[tokio::test]
-async fn disabled_provider_refuses_a_historical_open_that_reads_no_cache() {
+async fn disabled_provider_refuses_a_query_that_reads_no_cache() {
     let dm = dm(vec![disabled("fake")]);
-    let historical = Scope::Historical {
-        from: Timestamp(1),
-        to: Timestamp(2),
-    };
-    let Err(err) = dm
-        .session(
-            instrument(),
-            EventKind::Trade,
-            historical,
-            PersistenceOptions::default(),
-        )
+    let err = dm
+        .query(trades_query(instrument()))
         .await
-    else {
-        panic!("nothing can serve the range");
-    };
+        .expect_err("nothing can serve the range");
     assert_disabled(&err, "fake");
 }
 
@@ -534,7 +515,7 @@ async fn backfill_request_joins_a_pair_held_pure_live_by_a_live_only_provider() 
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::default(),
         )
         .await
@@ -562,8 +543,8 @@ async fn backfill_request_joins_a_pair_held_pure_live_by_a_live_only_provider() 
 // ---------------------------------------------------------------------------
 
 /// A disabled provider that serves no surface for the pair: enabling it would
-/// not let it serve, so the surface refusal answers first, live and
-/// historical alike.
+/// not let it serve, so the surface refusal answers first, live and as a
+/// query alike.
 #[tokio::test]
 async fn a_disabled_pair_answers_the_surface_refusal_first_on_both_paths() {
     let alpaca: Arc<dyn Provider> = Arc::new(SurfaceFake {
@@ -585,18 +566,9 @@ async fn a_disabled_pair_answers_the_surface_refusal_first_on_both_paths() {
         .expect("no live surface");
     assert_missing_surface(live, Surface::Live);
     let history = dm
-        .session(
-            pair,
-            EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(1),
-                to: Timestamp(2),
-            },
-            PersistenceOptions::default(),
-        )
+        .query(trades_query(pair))
         .await
-        .err()
-        .expect("no history surface");
+        .expect_err("no history surface");
     assert_missing_surface(history, Surface::History);
 }
 
@@ -610,7 +582,7 @@ async fn a_future_start_on_a_disabled_provider_answers_the_start_refusal() {
         .session(
             instrument(),
             EventKind::Trade,
-            Scope::live_backfill(future),
+            LiveScope::backfill(future),
             PersistenceOptions::default(),
         )
         .await

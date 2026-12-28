@@ -4,6 +4,7 @@
 
 #![cfg(feature = "storage-turso")]
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -11,13 +12,14 @@ use async_trait::async_trait;
 use datamancer::Surface;
 use datamancer::storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig};
 use datamancer::{
-    Adjustment, CacheKey, CloseOutcome, ControlKind, Datamancer, EventKind, GapSpan,
-    HistoricalCache, Instrument, LiveHandle, LiveSubscription, MarketEvent, PersistenceOptions,
-    Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade, ReplayRequest, Result,
-    Scope, Seq, StartError, SubscribeError, TapLog, Timestamp, Trade,
+    Adjustment, CacheCoverage, CacheKey, CloseOutcome, ControlKind, Datamancer, EventKind, GapSpan,
+    HistoricalCache, Instrument, LiveHandle, LiveScope, LiveSubscription, MarketEvent,
+    PersistenceOptions, Price, Provider, ProviderData, ProviderEvent, ProviderId, ProviderTrade,
+    Query, QueryRequest, ReplayRequest, ReplaySource, Result, Seq, StartError, SubscribeError,
+    TapLog, Timestamp, Trade,
 };
 use datamancer_core::HistoryRequest;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use tokio::sync::{Mutex, Notify, mpsc};
 
 // --- synthetic provider ------------------------------------------------------
@@ -38,6 +40,12 @@ struct FakeProvider {
     fetched: Arc<StdMutex<Vec<(i64, i64)>>>,
     gate: Option<Arc<Notify>>,
     fail_at: Option<i64>,
+    /// How far past each side of a request's range the fetch sends.
+    margin: i64,
+    /// Whether each fetch ends with a trade at the request's own `to`.
+    sends_its_end: bool,
+    /// Whether each fetch fails once it has sent everything.
+    fails_at_its_end: bool,
     /// How long `LiveHandle::subscribe` takes to return: a cold socket's
     /// connect, auth and acknowledgement.
     connect_delay: Duration,
@@ -63,6 +71,9 @@ impl FakeProvider {
                 fetched: fetched.clone(),
                 gate: None,
                 fail_at: None,
+                margin: 0,
+                sends_its_end: false,
+                fails_at_its_end: false,
                 connect_delay: Duration::ZERO,
                 acked_at: acked_at.clone(),
             },
@@ -86,6 +97,21 @@ impl FakeProvider {
     /// (single `Notify` permit), so do not build multi-fetch barriers on it.
     fn gated(mut self, gate: Arc<Notify>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    fn with_margin(mut self, margin: i64) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    fn sending_its_end(mut self) -> Self {
+        self.sends_its_end = true;
+        self
+    }
+
+    fn failing_at_its_end(mut self) -> Self {
+        self.fails_at_its_end = true;
         self
     }
 
@@ -159,7 +185,7 @@ impl Provider for FakeProvider {
         let history = self.state.lock().await.history.clone();
         for ev in history {
             let ts = ev.source_ts().0;
-            if ts < request.from.0 || ts >= request.to.0 {
+            if ts < request.from.0 - self.margin || ts >= request.to.0 + self.margin {
                 continue;
             }
             if let Some(fail) = self.fail_at
@@ -173,6 +199,15 @@ impl Provider for FakeProvider {
             if sink.send(ev).await.is_err() {
                 return Ok(());
             }
+        }
+        if self.sends_its_end {
+            let _ = sink.send(trade(request.to.0)).await;
+        }
+        if self.fails_at_its_end {
+            return Err(datamancer::Error::Provider {
+                provider: self.id.clone(),
+                message: "synthetic failure at the end".to_string(),
+            });
         }
         Ok(())
     }
@@ -246,11 +281,9 @@ fn cached_trade(ts: i64) -> MarketEvent {
     })
 }
 
-/// Replay the tap log and return the captured trade `source_ts` in seq order.
-async fn tapped(log: &TursoTapLog) -> Vec<i64> {
-    log.flush().await.unwrap();
-    let source = log.as_replay_source();
-    let mut replay = source
+/// Every trade `source` holds, as `(source_ts, seq)` pairs in replay order.
+async fn replayed(source: &dyn ReplaySource) -> Vec<(i64, u64)> {
+    source
         .open(ReplayRequest {
             instruments: vec![inst("AAPL")],
             kinds: vec![EventKind::Trade],
@@ -258,14 +291,19 @@ async fn tapped(log: &TursoTapLog) -> Vec<i64> {
             to: Timestamp(i64::MAX),
         })
         .await
-        .unwrap();
-    let mut tss = Vec::new();
-    while let Some(ev) = replay.next().await {
-        if let MarketEvent::Trade(t) = ev {
-            tss.push(t.source_ts.0);
-        }
-    }
-    tss
+        .unwrap()
+        .map(|ev| match ev.unwrap() {
+            MarketEvent::Trade(t) => (t.source_ts.0, t.seq.0),
+            other => panic!("expected a trade, got {other:?}"),
+        })
+        .collect()
+        .await
+}
+
+/// Replay the tap log and return the captured trade `source_ts` in seq order.
+async fn tapped(log: &TursoTapLog) -> Vec<i64> {
+    let trades = tapped_with_seq(log).await;
+    trades.into_iter().map(|(ts, _)| ts).collect()
 }
 
 /// Poll the tap log until it has captured `n` trades (bounded wait). This
@@ -303,7 +341,7 @@ async fn overflow_reports_one_gap_and_tap_log_captures_everything() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -433,7 +471,7 @@ async fn stitched_session_splices_cache_provider_and_live_in_order() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -501,7 +539,7 @@ async fn backfill_edge_follows_the_providers_subscription_ack() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::none(),
         )
         .await
@@ -552,7 +590,7 @@ async fn failed_backfill_gaps_to_the_live_edge_and_live_continues() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -597,6 +635,183 @@ async fn next_spanned_gap(stream: &mut datamancer::EventStream) -> (i64, GapSpan
     }
 }
 
+/// A cache that covers every range asked of it, and opens none of them.
+struct Unopenable;
+
+#[async_trait]
+impl HistoricalCache for Unopenable {
+    async fn lookup(&self, _key: &CacheKey) -> Result<Option<CacheCoverage>> {
+        Ok(None)
+    }
+    async fn gaps(&self, _key: &CacheKey) -> Result<Vec<GapSpan>> {
+        Ok(Vec::new())
+    }
+    async fn store(&self, _key: &CacheKey, _events: &[MarketEvent]) -> Result<()> {
+        Ok(())
+    }
+    fn as_replay_source(&self, _key: CacheKey) -> Box<dyn ReplaySource> {
+        Box::new(Unopenable)
+    }
+}
+
+#[async_trait]
+impl ReplaySource for Unopenable {
+    async fn open(
+        &self,
+        _request: ReplayRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<MarketEvent>> + Send>>> {
+        Err(datamancer::Error::Storage(
+            "the file is damaged".to_string(),
+        ))
+    }
+}
+
+/// A backfill carries on past a cached span it cannot read: the span is a
+/// `Gap`, and the live tail follows.
+#[tokio::test(start_paused = true)]
+async fn a_backfills_unreadable_cached_span_is_a_gap() {
+    let (provider, handles) = FakeProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .historical_cache(Box::new(Unopenable))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(1_000)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+
+    let (_, span) = next_spanned_gap(&mut stream).await;
+    assert_eq!(span.from_source_ts, Timestamp(1_000));
+
+    handles.push_live(trade(5_000)).await;
+    let (data, _) = drain_data(&mut stream, 1).await;
+    assert_eq!(data, vec![(5_000, 0)]);
+    assert!(handles.fetched().is_empty());
+    let _ = session.close().await;
+}
+
+/// Covers what is asked of it up to 2000. A read of it yields the trades at
+/// `yields`, then fails.
+#[derive(Clone)]
+struct CutShort {
+    yields: Vec<i64>,
+}
+
+#[async_trait]
+impl HistoricalCache for CutShort {
+    async fn lookup(&self, _key: &CacheKey) -> Result<Option<CacheCoverage>> {
+        Ok(None)
+    }
+    async fn gaps(&self, key: &CacheKey) -> Result<Vec<GapSpan>> {
+        Ok(vec![GapSpan::new(Timestamp(2_000), key.to)])
+    }
+    async fn store(&self, _key: &CacheKey, _events: &[MarketEvent]) -> Result<()> {
+        Ok(())
+    }
+    fn as_replay_source(&self, _key: CacheKey) -> Box<dyn ReplaySource> {
+        Box::new(self.clone())
+    }
+}
+
+#[async_trait]
+impl ReplaySource for CutShort {
+    async fn open(
+        &self,
+        _request: ReplayRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<MarketEvent>> + Send>>> {
+        let failure = datamancer::Error::Storage("the file is damaged".to_string());
+        let trades: Vec<_> = self.yields.iter().map(|ts| Ok(cached_trade(*ts))).collect();
+        Ok(Box::pin(futures::stream::iter(
+            trades.into_iter().chain([Err(failure)]),
+        )))
+    }
+}
+
+/// A cached span whose read fails part-way is delivered as far as it was read,
+/// and the rest of it is a `Gap`. The backfill goes on: the history after the
+/// span is fetched, and the live tail follows.
+#[tokio::test(start_paused = true)]
+async fn a_backfills_cached_span_that_fails_part_way_gaps_the_rest_of_it() {
+    for (yields, unread_from) in [(vec![1_100, 1_200], 1_200), (vec![], 1_000)] {
+        let (provider, handles) = FakeProvider::new("fake");
+        handles.set_history(vec![trade(1_500), trade(3_000)]).await;
+        let dm = Datamancer::builder()
+            .provider_arc(Arc::new(provider))
+            .historical_cache(Box::new(CutShort {
+                yields: yields.clone(),
+            }))
+            .build()
+            .unwrap();
+        let session = dm
+            .session(
+                inst("AAPL"),
+                EventKind::Trade,
+                LiveScope::backfill(Timestamp(1_000)),
+                PersistenceOptions::cached(),
+            )
+            .await
+            .unwrap();
+        let mut stream = session.take_events().await.unwrap();
+
+        let (data, gaps) = drain_data(&mut stream, yields.len()).await;
+        let read: Vec<_> = data.iter().map(|(ts, _)| *ts).collect();
+        assert_eq!(read, yields);
+        assert!(gaps.is_empty(), "{gaps:?}");
+
+        handles.push_live(trade(5_000)).await;
+        let (data, gaps) = drain_data(&mut stream, 2).await;
+        let next = u64::try_from(yields.len()).unwrap();
+        assert_eq!(data, [(3_000, next), (5_000, next + 1)]);
+        assert_eq!(gaps, [(unread_from, 2_000)]);
+        let fetched = handles.fetched();
+        assert!(
+            matches!(fetched[..], [(2_000, _)]),
+            "the unread rest is not fetched: {fetched:?}"
+        );
+        let snap = dm.snapshot_live();
+        assert!(snap.providers[0].notices.is_empty());
+        let _ = session.close().await;
+    }
+}
+
+/// What a cache yields from outside a cached span is not delivered, and does
+/// not count as read when the read then fails: the `Gap` runs from the last
+/// instant read inside the span to the span's end.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_past_its_cached_span_gaps_from_its_last_instant_inside_the_span() {
+    let (provider, handles) = FakeProvider::new("fake");
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .historical_cache(Box::new(CutShort {
+            yields: vec![999, 1_100, 2_000, 2_500],
+        }))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(1_000)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    handles.push_live(trade(5_000)).await;
+
+    let (data, gaps) = drain_data(&mut stream, 2).await;
+    assert_eq!(data, [(1_100, 0), (5_000, 1)]);
+    assert_eq!(gaps, [(1_100, 2_000)]);
+    let _ = session.close().await;
+}
+
 /// In a live session a spanned `Gap` is raised at the wall clock, like a data
 /// event's `rx_ts`: its span alone carries source time. Both a failed
 /// backfill fetch's `Gap` and a provider's own `Gap` are stamped so.
@@ -614,7 +829,7 @@ async fn a_live_sessions_spanned_gap_is_raised_at_the_clock_not_its_span_start()
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::default(),
         )
         .await
@@ -645,41 +860,6 @@ async fn a_live_sessions_spanned_gap_is_raised_at_the_clock_not_its_span_start()
     let _ = session.close().await;
 }
 
-/// In a historical session too, `at` is the wall clock when the control
-/// was raised, as the fetched data's `rx_ts` is: a failed fetch's `Gap`
-/// carries its source time in its span alone.
-#[tokio::test]
-async fn a_historical_sessions_gap_is_raised_at_the_clock() {
-    let (provider, handles) = FakeProvider::new("fake");
-    let provider = provider.with_fail_at(900);
-    handles.set_history(vec![trade(600), trade(900)]).await;
-    let dm = Datamancer::builder()
-        .provider_arc(Arc::new(provider))
-        .build()
-        .unwrap();
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1_000),
-            },
-            PersistenceOptions::default(),
-        )
-        .await
-        .unwrap();
-    let sent = wall_now();
-    let mut stream = session.take_events().await.unwrap();
-    let (at, span) = next_spanned_gap(&mut stream).await;
-    assert_eq!(span.from_source_ts, Timestamp(600));
-    assert!(
-        at >= sent && at <= wall_now(),
-        "raised at the clock, not at its span's start: {at}"
-    );
-    let _ = session.close().await;
-}
-
 #[tokio::test]
 async fn tap_log_captures_only_the_live_tail_of_a_stitched_session() {
     let gate = Arc::new(Notify::new());
@@ -699,7 +879,7 @@ async fn tap_log_captures_only_the_live_tail_of_a_stitched_session() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached().with_tap_log(true),
         )
         .await
@@ -724,23 +904,7 @@ async fn tap_log_captures_only_the_live_tail_of_a_stitched_session() {
 /// seq order.
 async fn tapped_with_seq(log: &TursoTapLog) -> Vec<(i64, u64)> {
     log.flush().await.unwrap();
-    let source = log.as_replay_source();
-    let mut replay = source
-        .open(ReplayRequest {
-            instruments: vec![inst("AAPL")],
-            kinds: vec![EventKind::Trade],
-            from: Timestamp(i64::MIN),
-            to: Timestamp(i64::MAX),
-        })
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    while let Some(ev) = replay.next().await {
-        if let MarketEvent::Trade(t) = ev {
-            out.push((t.source_ts.0, t.seq.0));
-        }
-    }
-    out
+    replayed(&*log.as_replay_source()).await
 }
 
 #[tokio::test]
@@ -759,7 +923,7 @@ async fn tap_log_replay_reproduces_the_source_seq() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live(),
+            LiveScope::live(),
             PersistenceOptions::none().with_tap_log(true),
         )
         .await
@@ -792,34 +956,38 @@ async fn tap_log_replay_reproduces_the_source_seq() {
     let _ = session.close().await;
 }
 
-/// Drain a historical session to completion, returning data events as
-/// `(seq, source_ts)` pairs in delivery order.
-async fn drain_historical(session: &datamancer::Session) -> Vec<(u64, i64)> {
-    let mut stream = session.take_events().await.unwrap();
-    let mut out = Vec::new();
-    // Stop at SessionClosing: the historical controller emits it then waits for
-    // the consumer to drop the stream, so reading until `None` would deadlock.
-    loop {
-        let ev = tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("timed out draining historical stream")
-            .expect("stream ended before SessionClosing");
-        match ev {
-            MarketEvent::Trade(t) => out.push((t.seq.0, t.source_ts.0)),
-            MarketEvent::Control(c) if matches!(c.kind, ControlKind::SessionClosing) => break,
-            _ => {}
-        }
-    }
-    out
+/// Drain a query that must not fail, returning its data as `(seq, source_ts)`
+/// pairs in delivery order.
+async fn drain_query(query: Query) -> Vec<(u64, i64)> {
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(5), query.collect())
+        .await
+        .expect("timed out draining a query");
+    items
+        .into_iter()
+        .map(|item| match item {
+            Ok(MarketEvent::Trade(t)) => (t.seq.0, t.source_ts.0),
+            other => panic!("expected a trade, got {other:?}"),
+        })
+        .collect()
+}
+
+/// AAPL's trades over `[0, 1000)`.
+fn aapl_query(persistence: PersistenceOptions) -> QueryRequest {
+    QueryRequest::new(
+        inst("AAPL"),
+        EventKind::Trade,
+        Timestamp(0),
+        Timestamp(1_000),
+    )
+    .with_persistence(persistence)
 }
 
 #[tokio::test]
-async fn historical_seq_is_deterministic_across_independent_sessions() {
-    // Two independent historical sessions over the same instrument+range,
-    // backed by identical input, produce identical (seq, source_ts) sequences.
-    // Historical scope has no live-registry participation, so both run
-    // concurrently. Proves seq is now a function of source order, not of
-    // per-consumer poll timing.
+async fn a_querys_seq_is_the_same_across_independent_queries() {
+    // Two independent queries over the same instrument+range, backed by
+    // identical input, produce identical (seq, source_ts) sequences. Both run
+    // concurrently: seq is a function of source order, not of per-consumer
+    // poll timing.
     let (provider, handles) = FakeProvider::new("fake");
     handles
         .set_history(vec![trade(100), trade(200), trade(300), trade(400)])
@@ -829,31 +997,17 @@ async fn historical_seq_is_deterministic_across_independent_sessions() {
         .build()
         .unwrap();
 
-    let scope = Scope::Historical {
-        from: Timestamp(0),
-        to: Timestamp(1_000),
-    };
-    let session_a = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            scope,
-            PersistenceOptions::none(),
-        )
+    let query_a = dm
+        .query(aapl_query(PersistenceOptions::none()))
         .await
         .unwrap();
-    let session_b = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            scope,
-            PersistenceOptions::none(),
-        )
+    let query_b = dm
+        .query(aapl_query(PersistenceOptions::none()))
         .await
         .unwrap();
 
-    let a = drain_historical(&session_a).await;
-    let b = drain_historical(&session_b).await;
+    let a = drain_query(query_a).await;
+    let b = drain_query(query_b).await;
 
     assert_eq!(a, vec![(0, 100), (1, 200), (2, 300), (3, 400)]);
     assert_eq!(a, b, "seq is a deterministic function of source order");
@@ -878,7 +1032,7 @@ async fn an_edge_claim_does_not_mask_the_rest_of_its_last_instant() {
         .session(
             inst("AAPL"),
             EventKind::Trade,
-            Scope::live_backfill(Timestamp(0)),
+            LiveScope::backfill(Timestamp(0)),
             PersistenceOptions::cached(),
         )
         .await
@@ -896,19 +1050,11 @@ async fn an_edge_claim_does_not_mask_the_rest_of_its_last_instant() {
 
     // The endpoint has caught up: two prints share 600.
     handles.set_history(vec![trade(600), trade(600)]).await;
-    let session = dm
-        .session(
-            inst("AAPL"),
-            EventKind::Trade,
-            Scope::Historical {
-                from: Timestamp(0),
-                to: Timestamp(1_000),
-            },
-            PersistenceOptions::cached(),
-        )
+    let query = dm
+        .query(aapl_query(PersistenceOptions::cached()))
         .await
         .unwrap();
-    let got: Vec<i64> = drain_historical(&session)
+    let got: Vec<i64> = drain_query(query)
         .await
         .into_iter()
         .map(|(_, ts)| ts)
@@ -920,4 +1066,161 @@ async fn an_edge_claim_does_not_mask_the_rest_of_its_last_instant() {
         handles.fetched(),
         cache.gaps(&key(0, 1_000)).await.unwrap()
     );
+}
+
+/// The instant where a fetched stretch meets a cached one is the cached
+/// one's, whatever the provider sends for it.
+#[tokio::test]
+async fn a_backfill_delivers_the_first_cached_instant_once() {
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    cache
+        .store(&key(500, 1_000), &[cached_trade(500)])
+        .await
+        .unwrap();
+    let (provider, handles) = FakeProvider::new("fake");
+    handles.set_history(vec![trade(100), trade(500)]).await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider.with_margin(1)))
+        .historical_cache_arc(cache)
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    handles.push_live(trade(5_000)).await;
+
+    let (data, gaps) = drain_data(&mut stream, 3).await;
+    assert_eq!(data, [(100, 0), (500, 1), (5_000, 2)]);
+    assert!(gaps.is_empty(), "{gaps:?}");
+    let _ = session.close().await;
+}
+
+/// What a provider sends from before a fetch's start is neither delivered nor
+/// cached.
+#[tokio::test]
+async fn a_backfill_excludes_what_its_provider_sends_before_the_start() {
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    let (provider, handles) = FakeProvider::new("fake");
+    handles
+        .set_history(vec![trade(499), trade(500), trade(600)])
+        .await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider.with_margin(1)))
+        .historical_cache_arc(cache.clone())
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(500)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    handles.push_live(trade(5_000)).await;
+
+    let (data, gaps) = drain_data(&mut stream, 3).await;
+    assert_eq!(data, [(500, 0), (600, 1), (5_000, 2)]);
+    assert!(gaps.is_empty(), "{gaps:?}");
+    assert_eq!(
+        cache.gaps(&key(0, 600)).await.unwrap(),
+        [GapSpan::new(Timestamp(0), Timestamp(500))]
+    );
+    let trades = replayed(&*cache.as_replay_source(key(0, 600))).await;
+    let stored: Vec<_> = trades.into_iter().map(|(ts, _)| ts).collect();
+    assert_eq!(stored, [500]);
+    let _ = session.close().await;
+}
+
+/// An event at the live edge is the live side's: a history fetch that sends it
+/// too adds no second copy.
+#[tokio::test]
+async fn an_event_at_the_live_edge_is_delivered_once() {
+    let gate = Arc::new(Notify::new());
+    let (provider, handles) = FakeProvider::new("fake");
+    let provider = provider.gated(gate.clone()).sending_its_end();
+    handles.set_history(vec![trade(600)]).await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::none(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    let edge = fetch_end(&handles).await;
+    handles.push_live(trade(edge)).await;
+    handles.push_live(trade(edge + 1)).await;
+    gate.notify_one();
+
+    let (data, gaps) = drain_data(&mut stream, 3).await;
+    assert_eq!(data, [(600, 0), (edge, 1), (edge + 1, 2)]);
+    assert!(gaps.is_empty(), "{gaps:?}");
+    let _ = session.close().await;
+}
+
+/// The end of the first range a history fetch is asked for, once it is.
+async fn fetch_end(handles: &FakeHandles) -> i64 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some((_, to)) = handles.fetched().first() {
+                return *to;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a fetch")
+}
+
+/// A failed fetch that sent an event at the live edge confirms no more than
+/// its last instant inside the range: the `Gap` runs from there to the edge,
+/// and the cache claims nothing past it.
+#[tokio::test]
+async fn a_failed_backfill_that_reached_the_edge_gaps_from_its_last_instant_inside_the_range() {
+    let (provider, handles) = FakeProvider::new("fake");
+    let provider = provider.sending_its_end().failing_at_its_end();
+    handles.set_history(vec![trade(600)]).await;
+    let cache = Arc::new(TursoCache::open(TursoCacheConfig::Memory).await.unwrap());
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .historical_cache_arc(cache.clone())
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+
+    let edge = fetch_end(&handles).await;
+    let (_, span) = next_spanned_gap(&mut stream).await;
+    assert_eq!(span, GapSpan::new(Timestamp(600), Timestamp(edge)));
+    assert_eq!(cache.gaps(&key(0, edge)).await.unwrap(), [span]);
+
+    handles.push_live(trade(edge + 1)).await;
+    let (data, gaps) = drain_data(&mut stream, 1).await;
+    assert_eq!(data, [(edge + 1, 1)]);
+    assert!(gaps.is_empty(), "{gaps:?}");
+    let _ = session.close().await;
 }
