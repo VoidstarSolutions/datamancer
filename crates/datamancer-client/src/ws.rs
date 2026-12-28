@@ -306,6 +306,17 @@ fn read_failure(error: &tokio_tungstenite::tungstenite::Error) -> LinkEnd {
     }
 }
 
+/// The end that a failed read is once the server's Close frame has been read
+/// (`closing`): a socket error is then the server dropping the connection it
+/// closed, which is [`SERVER_CLOSED`] like the clean end it is on a platform
+/// that reports none. Any other failure is [`read_failure`]'s.
+fn read_end(error: &tokio_tungstenite::tungstenite::Error, closing: bool) -> LinkEnd {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Io(_) if closing => LinkEnd::lost(SERVER_CLOSED),
+        _ => read_failure(error),
+    }
+}
+
 /// Whom [`run_reader`] reads for. Dropped, it [ends the link](Self::end_link)
 /// and the event stream, however the reader ends: a panic and its runtime's
 /// shutdown included.
@@ -519,11 +530,16 @@ async fn run_reader(
     // transport behaves this way too — its poll thread dying doesn't touch
     // the control connection). So a failed event send disables forwarding
     // but keeps this loop alive; only the socket dying, or lost data, ends it.
+    let mut closing = false;
     let end = loop {
         let text = match read.next().await {
             Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) => {
+                closing = true;
+                continue;
+            }
             Some(Ok(_)) => continue,
-            Some(Err(e)) => break read_failure(&e),
+            Some(Err(e)) => break read_end(&e, closing),
             None => break LinkEnd::lost(SERVER_CLOSED),
         };
         match EventFrame::decode(&text) {
@@ -1748,6 +1764,28 @@ mod tests {
             Err(ClientError::Ended(LinkEnd::Closed)) => {}
             other => panic!("expected the connection's end, got {other:?}"),
         }
+    }
+
+    /// A socket error behind the server's Close frame is the server's close,
+    /// whatever the platform calls it; without the frame it is what was seen,
+    /// and a protocol error is never taken for a close.
+    #[test]
+    fn a_socket_error_behind_the_servers_close_is_the_servers_close() {
+        use tokio_tungstenite::tungstenite::Error;
+        use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+        let aborted = || Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
+        assert_eq!(
+            super::read_end(&aborted(), true),
+            LinkEnd::lost(super::SERVER_CLOSED)
+        );
+        assert!(
+            matches!(super::read_end(&aborted(), false), LinkEnd::Lost { reason } if reason != super::SERVER_CLOSED)
+        );
+        assert!(matches!(
+            super::read_end(&Error::Protocol(ProtocolError::InvalidOpcode(3)), true),
+            LinkEnd::Unreadable { .. }
+        ));
     }
 
     /// Whether the server closes the connection or it breaks, the link says it
