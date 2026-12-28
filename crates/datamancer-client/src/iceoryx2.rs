@@ -48,8 +48,10 @@ use crate::protocol::uds::{
 use crate::reply_lines::ReplyLines;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
+mod limit;
 mod queries;
 
+use limit::Limit;
 use queries::{FetchEnd, Queries};
 
 /// Connection parameters for [`Iceoryx2Client`].
@@ -1427,8 +1429,8 @@ enum QueryState {
 /// - [`ClientError::Refused`], with the daemon's refusal, when the daemon says
 ///   that the query ended on an error;
 /// - [`ClientError::QueryDropped`] when it stopped the query early for another
-///   reason, of which the variant has the list, or the link ended with no
-///   refusal told;
+///   reason, of which the variant has the list, or the link or the wait for
+///   the daemon's word ended with no refusal told;
 /// - [`ClientError::Transport`] when receiving failed or an announcement was
 ///   malformed ([`TransportError::Announcement`]).
 ///
@@ -1439,7 +1441,15 @@ enum QueryState {
 /// The daemon tells how the query ended on the control connection, apart from
 /// the events. Once the events have ended, the stream waits for that, or for
 /// the link's end, before it yields its last error or, after a terminal event,
-/// ends. Nothing told after a terminal event changes that ending.
+/// ends. Nothing told after a terminal event changes that ending. The wait
+/// lasts at most
+/// [as long as a call waits for its answer](ClientError::TimedOut), counted
+/// from the end of the events, whether or not any runtime is driven; a stream
+/// told nothing by then ends without it. What the daemon tells is read on the
+/// runtime `connect` was called on, so while that runtime is not driven the
+/// stream is told nothing. If the system cannot start the thread that times the
+/// wait, the stream does not wait, and ends with what it was told by then, if
+/// anything.
 ///
 /// **Dropping this stream cancels the query** — an abandoned backtest must not
 /// keep the daemon fetching. The drop does not wait for the daemon's answer. A
@@ -1460,9 +1470,45 @@ pub struct QueryStream {
     /// How the fetch ended. Not polled again once it has resolved: the state
     /// is `Ended` from then on.
     told: oneshot::Receiver<FetchEnd>,
+    /// When to stop waiting to be told, while the stream waits for that. Its
+    /// drop ends the thread it may have.
+    give_up: Option<Limit>,
 }
 
 impl QueryStream {
+    /// The events have ended, as `state` says: wait to be told of the fetch's
+    /// end, for as long as a [call](Figures::call) waits.
+    fn events_ended(&mut self, state: QueryState) {
+        self.state = state;
+        self.give_up = Some(Limit::new(self.control.figures.call()));
+    }
+
+    /// What is told of the fetch's end: nothing once the link has ended or the
+    /// wait is over. Resolves once.
+    fn poll_told(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Option<FetchEnd>> {
+        if let Poll::Ready(told) = Pin::new(&mut self.told).poll(cx) {
+            self.give_up = None;
+            return Poll::Ready(told.ok());
+        }
+        if let Some(give_up) = &mut self.give_up {
+            ready!(give_up.poll(cx));
+            self.give_up = None;
+            // The word may be there all the same: `poll` keeps it from a task
+            // that has spent its cooperative budget, and `try_recv` does not.
+            let told = self.told.try_recv();
+            if told == Err(oneshot::error::TryRecvError::Empty)
+                && self.state == QueryState::Unfinished
+            {
+                tracing::warn!(
+                    query = self.id,
+                    "the daemon did not say how the query ended"
+                );
+            }
+            return Poll::Ready(told.ok());
+        }
+        Poll::Pending
+    }
+
     /// The last item of a query that did not deliver its terminal event, by
     /// what was `told` of its fetch, if anything was.
     fn unfinished(&self, told: Option<FetchEnd>) -> ClientError<Iceoryx2ClientError> {
@@ -1485,15 +1531,15 @@ impl Stream for QueryStream {
                 QueryState::InFlight => match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                     Some(Ok(event)) => {
                         if is_session_closing(&event) {
-                            self.state = QueryState::Delivered;
+                            self.events_ended(QueryState::Delivered);
                         }
                         return Poll::Ready(Some(Ok(event)));
                     }
-                    Some(Err(StreamEnd::Closed)) => self.state = QueryState::Unfinished,
+                    Some(Err(StreamEnd::Closed)) => self.events_ended(QueryState::Unfinished),
                     // The subscriber thread is gone, and what it had not
                     // forwarded with it.
                     None => {
-                        self.state = QueryState::Unfinished;
+                        self.events_ended(QueryState::Unfinished);
                         self.cut_short = true;
                     }
                     Some(Err(StreamEnd::ControlClosed)) => {
@@ -1510,11 +1556,11 @@ impl Stream for QueryStream {
                 },
                 QueryState::Delivered => {
                     // The whole range came, whatever is told of the fetch.
-                    let _ = ready!(Pin::new(&mut self.told).poll(cx));
+                    let _ = ready!(self.poll_told(cx));
                     self.state = QueryState::Ended;
                 }
                 QueryState::Unfinished => {
-                    let told = ready!(Pin::new(&mut self.told).poll(cx)).ok();
+                    let told = ready!(self.poll_told(cx));
                     self.state = QueryState::Ended;
                     self.cut_short &= told.is_none();
                     return Poll::Ready(Some(Err(self.unfinished(told))));
@@ -1932,6 +1978,7 @@ impl Client for Iceoryx2Client {
                 state: QueryState::InFlight,
                 cut_short: false,
                 told,
+                give_up: None,
             },
         ))
     }
@@ -2487,6 +2534,7 @@ mod tests {
             state,
             cut_short: false,
             told,
+            give_up: None,
         };
         (stream, tx, tell)
     }
@@ -3015,6 +3063,14 @@ mod tests {
         (stream, tx)
     }
 
+    /// Have `stream` wait half a second to be told of its query's end, and
+    /// return that limit. The calls of the handle it came from keep theirs.
+    #[cfg(unix)]
+    fn shorten_wait(stream: &mut QueryStream) -> Duration {
+        stream.control.figures = SHORT_CALLS;
+        stream.control.figures.call()
+    }
+
     /// A stream still held when its query is cancelled ends with what the
     /// daemon then tells: the refusal, if the query had ended on a failed fetch.
     #[cfg(unix)]
@@ -3138,6 +3194,299 @@ mod tests {
             drop(stream);
             daemon.ping_is_next(&handle).await;
         }
+    }
+
+    /// However its events ended short, a stream told nothing waits as long as a
+    /// call does, says so in the log, and leaves no place behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_whose_end_is_never_told_is_dropped_after_a_calls_time() {
+        use futures::StreamExt as _;
+
+        for closed_by_daemon in [true, false] {
+            let (handle, mut daemon) = handle_and_daemon();
+            open_query_42(&handle, &mut daemon).await;
+            let (mut stream, tx) = watching_stream(&handle);
+            let limit = shorten_wait(&mut stream);
+            if closed_by_daemon {
+                tx.send(Err(StreamEnd::Closed)).await.unwrap();
+            }
+            drop(tx);
+
+            let from = std::time::Instant::now();
+            let mut last = None;
+            let log = logged(|| {
+                while last.is_none() && from.elapsed() < limit * 10 {
+                    last = stream.next().now_or_never();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+
+            assert!(from.elapsed() >= limit, "ended before {limit:?}: {last:?}");
+            assert!(
+                matches!(
+                    last,
+                    Some(Some(Err(ClientError::QueryDropped { query: 42 })))
+                ),
+                "{last:?}"
+            );
+            assert!(log.contains("WARN") && log.contains("query=42"), "{log}");
+            assert!(stream.next().await.is_none());
+
+            drop(stream);
+            if !closed_by_daemon {
+                let (_, sent) = daemon.next().await;
+                assert_eq!(sent, Request::CancelQuery { query: 42 });
+            }
+            assert_forgotten(&handle, &mut daemon).await;
+        }
+    }
+
+    /// The limit counts from the terminal event, not from the next poll: a
+    /// stream next polled past the limit ends in that poll.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delivered_query_whose_end_is_never_told_still_ends_clean() {
+        use futures::StreamExt as _;
+
+        for polled_past_the_limit in [false, true] {
+            let (handle, _daemon) = handle_of_short_calls_and_daemon();
+            let limit = handle.figures.call();
+            let (mut stream, tx, _tell) = query_stream_for_tests(handle, QueryState::InFlight);
+            tx.send(Ok(session_closing_event())).await.unwrap();
+            let from = std::time::Instant::now();
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+
+            if polled_past_the_limit {
+                tokio::time::sleep(limit * 2).await;
+                let last = stream.next().now_or_never();
+                assert!(matches!(last, Some(None)), "{last:?}");
+            } else {
+                let last = tokio::time::timeout(limit * 10, stream.next()).await;
+                assert!(matches!(last, Ok(None)), "{last:?}");
+                assert!(from.elapsed() >= limit, "ended before {limit:?}");
+            }
+            assert!(stream.next().await.is_none(), "the end is not the last");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_still_delivering_has_no_limit() {
+        use futures::StreamExt as _;
+
+        let (handle, _daemon) = handle_of_short_calls_and_daemon();
+        let gap = handle.figures.call() + Duration::from_millis(100);
+        let (mut stream, tx, _tell) = query_stream_for_tests(handle, QueryState::InFlight);
+        for seq in 0..3 {
+            let quiet = tokio::time::timeout(gap, stream.next()).await;
+            assert!(quiet.is_err(), "{quiet:?}");
+            tx.send(Ok(trade(seq))).await.unwrap();
+            assert!(matches!(stream.next().await, Some(Ok(event)) if event == trade(seq)));
+        }
+    }
+
+    /// The events can end in a poll made outside the runtime.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_stream_waits_for_its_end_when_polled_outside_a_runtime() {
+        use futures::StreamExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut stream, _daemon, tell) = runtime.block_on(async {
+            let (handle, daemon) = handle_and_daemon();
+            let (stream, tx, tell) = query_stream_for_tests(handle, QueryState::InFlight);
+            tx.send(Err(StreamEnd::Closed)).await.unwrap();
+            (stream, daemon, tell)
+        });
+        assert!(stream.next().now_or_never().is_none());
+
+        tell.send(Err(fetch_failed())).unwrap();
+
+        let last = stream.next().now_or_never();
+        assert!(
+            matches!(last, Some(Some(Err(ClientError::Refused(_))))),
+            "{last:?}"
+        );
+    }
+
+    /// What a stream of query 42 yields, read by another executor while the
+    /// runtime of `connect` is alive and not driven (a current-thread one
+    /// between two `block_on`). `forwarded` ends its events, and the daemon has
+    /// told the query's end. The stream is checked to end at a call's time.
+    #[cfg(unix)]
+    fn read_outside_its_idle_runtime(
+        forwarded: Forwarded,
+    ) -> Vec<Result<MarketEvent, ClientError<Iceoryx2ClientError>>> {
+        use futures::StreamExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stream, _daemon, _tx, limit) = runtime.block_on(async {
+            let (handle, mut daemon) = handle_and_daemon();
+            open_query_42(&handle, &mut daemon).await;
+            let (mut stream, tx) = watching_stream(&handle);
+            let limit = shorten_wait(&mut stream);
+            tx.send(forwarded).await.unwrap();
+            daemon.push(&Push::query_end(42, Ok(()))).await;
+            (stream, daemon, tx, limit)
+        });
+
+        let from = std::time::Instant::now();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(futures::executor::block_on(stream.collect()));
+        });
+        let items = ended
+            .recv_timeout(limit * 10)
+            .unwrap_or_else(|e| panic!("not ended after ten times {limit:?}: {e}"));
+        assert!(from.elapsed() >= limit, "ended before {limit:?}");
+        drop(runtime);
+        items
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delivered_query_read_outside_its_runtime_ends_within_a_calls_time() {
+        let items = read_outside_its_idle_runtime(Ok(session_closing_event()));
+        assert!(matches!(items.as_slice(), [Ok(_)]), "{items:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unfinished_query_read_outside_its_runtime_is_dropped_within_a_calls_time() {
+        let items = read_outside_its_idle_runtime(Err(StreamEnd::Closed));
+        assert!(
+            matches!(
+                items.as_slice(),
+                [Err(ClientError::QueryDropped { query: 42 })]
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// The thread that times the wait goes with the wait, long before its
+    /// limit, whether the stream is told its end or dropped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_that_stops_waiting_leaves_no_thread() {
+        use futures::StreamExt as _;
+
+        for is_told in [true, false] {
+            let (handle, _daemon) = handle_and_daemon();
+            let limit = handle.figures.call();
+            let (mut stream, tx, tell) = query_stream_for_tests(handle, QueryState::InFlight);
+            tx.send(Ok(session_closing_event())).await.unwrap();
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+            assert!(futures::poll!(stream.next()).is_pending());
+            let thread_runs = stream.give_up.as_ref().unwrap().thread_probe();
+            assert!(thread_runs());
+
+            let held = if is_told {
+                tell.send(Ok(())).unwrap();
+                assert!(stream.next().await.is_none());
+                Some(stream)
+            } else {
+                drop(stream);
+                None
+            };
+
+            let from = std::time::Instant::now();
+            while thread_runs() {
+                assert!(from.elapsed() < limit / 2, "told {is_told}: still there");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held);
+        }
+    }
+
+    /// A stream read after its runtime has gone ends too.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_read_after_its_runtime_is_gone_ends() {
+        use futures::StreamExt as _;
+
+        for last in [Ok(session_closing_event()), Err(StreamEnd::Closed)] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (stream, _daemon) = runtime.block_on(async {
+                let (handle, mut daemon) = handle_and_daemon();
+                open_query_42(&handle, &mut daemon).await;
+                let (stream, tx) = watching_stream(&handle);
+                tx.send(last).await.unwrap();
+                (stream, daemon)
+            });
+            drop(runtime);
+            let items: Vec<_> = futures::executor::block_on(stream.collect());
+            assert_eq!(items.len(), 1, "{items:?}");
+        }
+    }
+
+    /// `query` was awaited on a runtime that has since shut down, not the one
+    /// `connect` was called on, which lives. The limit holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_opened_on_a_runtime_since_shut_down_still_ends() {
+        use futures::StreamExt as _;
+
+        for last in [Ok(session_closing_event()), Err(StreamEnd::Closed)] {
+            let connected = tokio::runtime::Runtime::new().unwrap();
+            let (handle, _daemon) =
+                connected.block_on(async { handle_of_short_calls_and_daemon() });
+            let limit = handle.figures.call();
+            let opened_on = tokio::runtime::Runtime::new().unwrap();
+            let from = std::time::Instant::now();
+            let (stream, _tx, _tell) = opened_on.block_on(async {
+                let (stream, tx, tell) = query_stream_for_tests(handle, QueryState::InFlight);
+                tx.send(last).await.unwrap();
+                (stream, tx, tell)
+            });
+            drop(opened_on);
+
+            let items: Vec<_> = connected
+                .block_on(async { tokio::time::timeout(limit * 10, stream.collect()).await })
+                .expect("the stream ends");
+
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert!(from.elapsed() >= limit, "ended before {limit:?}");
+        }
+    }
+
+    /// The daemon told the refusal well before the limit. A reader that next
+    /// polls after the limit, in a task that has used up its cooperative
+    /// budget, gets it all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_told_in_time_is_not_lost_to_a_spent_budget() {
+        use futures::StreamExt as _;
+
+        let (handle, _daemon) = handle_of_short_calls_and_daemon();
+        let limit = handle.figures.call();
+        let (mut stream, tx, tell) = query_stream_for_tests(handle, QueryState::InFlight);
+        tx.send(Err(StreamEnd::Closed)).await.unwrap();
+        assert!(futures::poll!(stream.next()).is_pending());
+        tell.send(Err(fetch_failed())).unwrap();
+        std::thread::sleep(limit);
+
+        // What a busy sibling in the same task does.
+        let (busy, mut sibling) = tokio::sync::mpsc::unbounded_channel();
+        for n in 0..1000 {
+            busy.send(n).unwrap();
+        }
+        while futures::poll!(std::pin::pin!(sibling.recv())).is_ready() {}
+        assert!(!sibling.is_empty(), "the budget is spent, not the channel");
+
+        let mut last = None;
+        let log = logged(|| last = stream.next().now_or_never());
+        assert!(
+            matches!(&last, Some(Some(Err(ClientError::Refused(r)))) if *r == fetch_failed()),
+            "told a refusal, yielded {last:?}"
+        );
+        assert!(!log.contains("did not say"), "{log}");
     }
 
     /// The end of the link lets go of who waits for a query's end.
@@ -3694,6 +4043,25 @@ mod tests {
     fn handle_and_daemon() -> (ControlHandle, Daemon) {
         let (conn, stream) = conn_and_daemon();
         (ControlHandle::spawn(conn), Daemon::over(stream))
+    }
+
+    /// Figures whose [call](super::Figures::call) is half a second.
+    #[cfg(unix)]
+    const SHORT_CALLS: super::Figures = super::Figures {
+        heartbeat: Duration::from_millis(100),
+        answer_within: Duration::from_millis(200),
+    };
+
+    /// A control task whose calls wait half a second for their answer, and the
+    /// daemon it talks to. For a test that makes no call: one made to set up
+    /// or to check could outlast that on a busy machine.
+    #[cfg(unix)]
+    fn handle_of_short_calls_and_daemon() -> (ControlHandle, Daemon) {
+        let (conn, daemon) = conn_and_daemon();
+        let (_, receive_failed) = tokio::sync::oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let handle = ControlHandle::spawn_with(conn, closed, receive_failed, SHORT_CALLS);
+        (handle, Daemon::over(daemon))
     }
 
     #[cfg(unix)]

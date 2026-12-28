@@ -2552,6 +2552,74 @@ async fn a_query_on_a_lost_link_is_dropped() {
     assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
 }
 
+/// A query delivered whole, opened by `block_on` on a runtime that is shut
+/// down before its stream is read, while the runtime of `connect` lives on.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_query_opened_on_a_short_lived_runtime_ends_clean() {
+    use datamancer_client::Client as _;
+    use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "history_delay_ms = 200\n", "");
+    let connected = tokio::runtime::Runtime::new().expect("runtime");
+    let (client, _events) = connected
+        .block_on(Iceoryx2Client::connect(Iceoryx2Config::new(
+            daemon.socket(),
+            "asker",
+        )))
+        .expect("connect");
+
+    for round in 0..20 {
+        let opened_on = tokio::runtime::Runtime::new().expect("runtime");
+        let (_id, stream) = opened_on
+            .block_on(client.query(&trade_query_spec("AAPL")))
+            .expect("query accepted");
+        // The subscriber's thread lives on and forwards the range.
+        opened_on.shutdown_background();
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            connected.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), stream.collect::<Vec<_>>()).await
+            })
+        }));
+        let items = read
+            .unwrap_or_else(|_| panic!("reading the stream of query {round} panicked"))
+            .expect("the query stream ends");
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+    }
+}
+
+/// A stream held through its query's cancel yields what was published and ends
+/// dropped as soon as the daemon tells the query's end, well before the stream
+/// would give up waiting for it. The link stays up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_stream_held_through_its_querys_cancel_ends_dropped_when_told() {
+    use datamancer_client::{Client as _, ClientError, LinkStatus};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_stall_daemon(dir.path(), 1);
+    let (client, _events, id, stream) = hold_query(&daemon).await;
+
+    client.cancel_query(id).await.expect("cancel accepted");
+
+    // Untold, the stream would wait for as long as a call does, 38 s.
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(10), stream.collect())
+        .await
+        .expect("the query stream is told its end");
+    let (last, before) = items.split_last().expect("a last item");
+    assert!(
+        matches!(last, Err(ClientError::QueryDropped { query }) if *query == id),
+        "{last:?}"
+    );
+    assert!(before.iter().all(Result::is_ok), "{before:?}");
+    assert_eq!(client.link().status(), LinkStatus::Up);
+    let listed = common::round_trip(daemon.socket(), r#"{"op":"list-queries"}"#);
+    assert_eq!(listed["queries"], serde_json::json!([]), "{listed}");
+}
+
 /// A shutdown ends a client's stream, and the stream carries the terminal
 /// `SessionClosing` first. The order of the sink's drop and the connection's
 /// close inside the drain is checked by the daemon's unit tests.

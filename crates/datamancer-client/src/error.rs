@@ -73,10 +73,15 @@ pub enum ClientError<E: std::error::Error> {
     /// - its events could not be published, as when a reader stopped taking
     ///   them, or the daemon's task that publishes them failed.
     ///
-    /// On the iceoryx2 transport it is also what a query yields when the
-    /// control connection closes before the query's end is told, a killed
-    /// daemon's included: the client is then finished, and its next request
-    /// fails with [`ClientError::Ended`], which is how to tell the two apart.
+    /// On the iceoryx2 transport it is also what a query whose events ended
+    /// short yields when its end is not told. Either the control connection
+    /// closed first, a killed daemon's included: the client is then finished,
+    /// and its next request fails with [`ClientError::Ended`], which is how to
+    /// tell this apart. Or the daemon told nothing for
+    /// [as long as a call waits for its answer](Self::TimedOut), or by the end
+    /// of the events if the client could not start the thread that times that
+    /// wait.
+    ///
     /// The cause is not carried. Events the stream already yielded are a prefix
     /// of the query.
     #[error("the daemon dropped query {query} before delivering all of it")]

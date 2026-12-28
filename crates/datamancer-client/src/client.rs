@@ -273,6 +273,13 @@ pub trait Client: Clone + Send + Sync + 'static {
     ///
     /// A stream that ends without an error delivered everything the daemon
     /// published.
+    ///
+    /// After the terminal event, the stream ends once the daemon tells how the
+    /// query ended. If that word does not come, the stream ends all the same,
+    /// having waited at most
+    /// [as long as a call waits for its answer](ClientError::TimedOut). Either
+    /// way the items already yielded are final, and the terminal event means
+    /// that the range was delivered whole.
     type Query: Stream<Item = Result<MarketEvent, ClientError<Self::Error>>>
         + Send
         + Unpin
