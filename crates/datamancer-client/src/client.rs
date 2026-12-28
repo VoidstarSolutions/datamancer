@@ -264,12 +264,15 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing), which
     /// means the whole range was delivered. A stream that does not get that
     /// far yields the error that ended it as its last item:
-    /// [`ClientError::QueryDropped`], which lists why a daemon stops a query
-    /// early, or [`ClientError::Transport`]. A stream that ends without an
-    /// error delivered everything the daemon published.
     ///
-    /// A failed fetch's error is not on the stream: it is among the provider's
-    /// `notices` in the health view, and in the daemon log.
+    /// - [`ClientError::Refused`], with the daemon's refusal, when the query
+    ///   ended on an error in the daemon;
+    /// - [`ClientError::QueryDropped`], which lists why else a daemon stops a
+    ///   query early;
+    /// - [`ClientError::Transport`] when receiving failed.
+    ///
+    /// A stream that ends without an error delivered everything the daemon
+    /// published.
     type Query: Stream<Item = Result<MarketEvent, ClientError<Self::Error>>>
         + Send
         + Unpin
@@ -286,6 +289,9 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// **Closing the client, or dropping its last clone, ends its running
     /// queries**: a stream still held then yields
     /// [`ClientError::QueryDropped`].
+    ///
+    /// The errors below are of opening the query. One that ends it later is the
+    /// stream's last item, as [`Client::Query`] says.
     ///
     /// # Errors
     ///
@@ -316,7 +322,11 @@ pub trait Client: Clone + Send + Sync + 'static {
         spec: &QuerySpec,
     ) -> impl Future<Output = Result<(QueryId, Self::Query), ClientError<Self::Error>>> + Send;
 
-    /// Abort an in-flight query.
+    /// Abort an in-flight query. A stream of it still held yields what was
+    /// published, then [`ClientError::QueryDropped`], or
+    /// [`ClientError::Refused`] if the query had already ended on an error
+    /// when the cancel reached it. It ends clean if its terminal event was
+    /// published already.
     ///
     /// # Errors
     ///

@@ -19,6 +19,13 @@ pub enum ClientError<E: std::error::Error> {
     /// The request was refused: by the daemon, identically across transports,
     /// or by the client itself for an op its transport does not carry. The
     /// refusal's [`verdict`](Refusal::verdict) says what it calls for.
+    ///
+    /// It is also the last item of a [query's stream](crate::Client::Query)
+    /// when the query ended on an error in the daemon: its fetch failed or
+    /// panicked; its provider was disabled when an uncached stretch came due, or
+    /// refused the fetch as disabled; a read of its cache failed; or the query
+    /// was interrupted. Events the stream already yielded are a prefix of the
+    /// query.
     #[error("request refused: {0}")]
     Refused(Refusal),
     /// The transport itself failed (socket, handshake, shared-memory attach,
@@ -56,23 +63,22 @@ pub enum ClientError<E: std::error::Error> {
     },
     /// The daemon ended the query without its terminal
     /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing),
-    /// whatever the cause:
+    /// and told no error that ended it, which is [`Refused`](Self::Refused):
     ///
     /// - no client had attached when it gave up waiting;
-    /// - its fetch failed, or its provider was disabled when an uncached
-    ///   stretch came due;
-    /// - its cache could not be read, or its own task was interrupted;
-    /// - it was cancelled, the client that opened it was closed or its last
-    ///   clone dropped, or the daemon shut down;
+    /// - it was cancelled before it had ended on an error, though it may have
+    ///   met one with events still to be published;
+    /// - the client that opened it was closed or its last clone dropped, or the
+    ///   daemon shut down;
     /// - its events could not be published, as when a reader stopped taking
-    ///   them.
+    ///   them, or the daemon's task that publishes them failed.
     ///
     /// On the iceoryx2 transport it is also what a query yields when the
-    /// control connection closes first, a killed daemon's included: the client
-    /// is then finished, and its next request fails with
-    /// [`ClientError::Ended`], which is how to tell the two apart. The
-    /// cause is not carried. Events the stream already yielded are a prefix of
-    /// the query.
+    /// control connection closes before the query's end is told, a killed
+    /// daemon's included: the client is then finished, and its next request
+    /// fails with [`ClientError::Ended`], which is how to tell the two apart.
+    /// The cause is not carried. Events the stream already yielded are a prefix
+    /// of the query.
     #[error("the daemon dropped query {query} before delivering all of it")]
     QueryDropped {
         /// The dropped query.

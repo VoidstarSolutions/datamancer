@@ -8,8 +8,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use datamancer_core::{
@@ -45,6 +47,10 @@ use crate::protocol::uds::{
 };
 use crate::reply_lines::ReplyLines;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
+
+mod queries;
+
+use queries::{FetchEnd, Queries};
 
 /// Connection parameters for [`Iceoryx2Client`].
 #[derive(Debug, Clone)]
@@ -265,6 +271,8 @@ impl OpenedQuery<'_> {
 impl Drop for OpenedQuery<'_> {
     fn drop(&mut self) {
         if self.armed {
+            // The call given up on may be watching.
+            self.control.forget_query(self.query);
             self.control
                 .fire(Request::CancelQuery { query: self.query });
         }
@@ -279,6 +287,7 @@ fn abandon_attach(
 ) -> ClientError<Iceoryx2ClientError> {
     let error = attach_error(opened.query, error);
     if matches!(error, ClientError::QueryDropped { .. }) {
+        opened.control.forget_query(opened.query);
         opened.disarm();
     }
     error
@@ -730,6 +739,13 @@ enum ControlCmd {
         /// The query the answer opened, if it did.
         query: Option<QueryId>,
     },
+    /// Tell `told` how the fetch of `query` ended, once the daemon has.
+    Watch {
+        query: QueryId,
+        told: oneshot::Sender<FetchEnd>,
+    },
+    /// Nobody will ask how the fetch of this query ended.
+    Forget(QueryId),
 }
 
 /// A request sent and not yet answered.
@@ -748,6 +764,8 @@ struct ControlState {
     pending: HashMap<RequestId, Waiter>,
     /// The pairs asked for, to know which to give back.
     pairs: Pairs,
+    /// The queries opened, and what was told of their ends.
+    queries: Queries,
     /// Requests that take back what unclaimed answers left held, to be sent
     /// before any command queued since.
     undo: VecDeque<Request>,
@@ -768,6 +786,7 @@ impl ControlState {
             next_id: RequestId::new(1),
             pending: HashMap::new(),
             pairs: Pairs::default(),
+            queries: Queries::default(),
             undo: VecDeque::new(),
             queued: VecDeque::new(),
             unsent: Cursor::default(),
@@ -799,9 +818,11 @@ impl ControlState {
     }
 
     /// Queue `cmd` behind the commands before it. A `close` counts from here,
-    /// however long the daemon takes to read what is ahead of it.
+    /// however long the daemon takes to read what is ahead of it. A command
+    /// that writes nothing is carried out at once.
     fn receive(&mut self, cmd: ControlCmd) {
         match &cmd {
+            ControlCmd::Watch { .. } | ControlCmd::Forget(_) => return self.take(cmd),
             // The client was dropped after a `close`: the session is ending.
             ControlCmd::Fire(Request::Close) if self.closed_here => return,
             ControlCmd::Fire(Request::Close)
@@ -828,10 +849,10 @@ impl ControlState {
         }
     }
 
-    /// Carry out `cmd`: [send](Self::send) its request, or take back what an
-    /// unread answer left held. A request whose caller has given up is not
-    /// sent, unless it is a `close`, from which the session counts as ending
-    /// here.
+    /// Carry out `cmd`: [send](Self::send) its request, take back what an
+    /// unread answer left held, or see to who is told of a query's end. A
+    /// request whose caller has given up is not sent, unless it is a `close`,
+    /// from which the session counts as ending here.
     fn take(&mut self, cmd: ControlCmd) {
         match cmd {
             ControlCmd::Request { request, reply }
@@ -847,18 +868,24 @@ impl ControlState {
                 Leaves::Query => self.cancel(query),
                 Leaves::Nothing => {}
             },
+            ControlCmd::Watch { query, told } => self.queries.watch(query, told),
+            ControlCmd::Forget(query) => self.queries.forget(query),
         }
     }
 
     /// Queue `request` for writing with the next id, keeping the caller's
     /// reply sender, if it has one, under that id. A request that does not
-    /// encode is answered to its caller and not sent. Called only once the
-    /// request before it is [written whole](Self::all_sent), since its line
-    /// takes that one's place.
+    /// encode is answered to its caller and not sent. The end of a query to
+    /// be cancelled is kept for a stream that waits for it, and for nobody
+    /// else. Called only once the request before it is
+    /// [written whole](Self::all_sent), since its line takes that one's place.
     fn send(&mut self, request: Request, reply: Option<ReplySender>) {
         debug_assert!(self.all_sent(), "a request is still being written");
         let id = self.next_id;
         self.next_id = RequestId::new(id.get() + 1);
+        if let Request::CancelQuery { query } = &request {
+            self.queries.cancelled(*query);
+        }
         let leaves = Leaves::by(&request);
         let lets_go = match &request {
             Request::Unsubscribe { spec } => Some((spec.instrument.clone(), spec.kind)),
@@ -907,7 +934,8 @@ impl ControlState {
 
     /// Deliver `answer` to the caller of request `id`, and take back what it
     /// left held if that caller has gone. The answer to an unsubscribe says
-    /// whether its pair was let go.
+    /// whether its pair was let go. A query opened has a place for its end from
+    /// here on: the daemon can tell the end right behind this answer.
     fn deliver(&mut self, id: RequestId, waiter: Waiter, answer: Answer) {
         if let Some(pair) = waiter.lets_go {
             let gone = answer
@@ -930,6 +958,12 @@ impl ControlState {
             Ok(reply) => (Says::of(reply), reply.query()),
             Err(_) => (Says::Unreadable, None),
         };
+        if waiter.leaves == Leaves::Query
+            && answer.as_ref().is_ok_and(Reply::is_ok)
+            && let Some(query) = query
+        {
+            self.queries.opened(query);
+        }
         let met = match waiter.reply.send(answer) {
             Ok(()) => Met::Claimed,
             Err(_) => Met::Unclaimed,
@@ -945,12 +979,12 @@ impl ControlState {
         }
     }
 
-    /// Hand one line from the daemon to whoever waits for it, or record that
-    /// the daemon is closing if it says so. A reply nobody waits for is
-    /// dropped, once what it left held is [queued to be undone](Self::deliver),
-    /// and so is a push of a kind this build does not know. A line that says no
-    /// id, which may be the refusal a caller waits for, is dropped with a
-    /// warning that quotes none of it.
+    /// Hand one line from the daemon to whoever waits for it, a query's end to
+    /// its stream, or record that the daemon is closing if it says so. A reply
+    /// nobody waits for is dropped, once what it left held is
+    /// [queued to be undone](Self::deliver), and so is a push of a kind this
+    /// build does not know. A line that says no id, which may be the refusal a
+    /// caller waits for, is dropped with a warning that quotes none of it.
     fn route(&mut self, line: &str) {
         let (id, reply) = match ServerLine::parse(line) {
             Ok(ServerLine::Reply(reply)) => {
@@ -967,9 +1001,11 @@ impl ControlState {
                 self.closing = true;
                 return;
             }
-            Ok(ServerLine::Push(Push::Beat { .. } | Push::QueryEnd { .. } | Push::Unknown)) => {
+            Ok(ServerLine::Push(Push::QueryEnd { query, outcome })) => {
+                self.queries.ended(query, outcome);
                 return;
             }
+            Ok(ServerLine::Push(Push::Beat { .. } | Push::Unknown)) => return,
             // A reply that does not decode still says whose it is.
             Err(unreadable) => {
                 if unreadable.id.is_none() {
@@ -999,8 +1035,13 @@ impl ControlState {
 /// given back at once: a query is cancelled, and a pair is unsubscribed unless
 /// another subscribe of it is waiting or was granted it, or an unsubscribe of
 /// it is waiting, whose answer then decides. Of the lines the
-/// daemon sends unasked, the one that says it is closing is recorded and the
-/// rest are dropped; each of them, a beat above all, says the daemon is alive.
+/// daemon sends unasked, the one that says it is closing is recorded, one that
+/// says how a query's fetch ended goes to that query's [stream](QueryStream),
+/// or is kept until the stream [asks](Self::watch_query), and the rest are
+/// dropped; each of them, a beat above all, says the daemon is alive. The end
+/// of a query is kept from its `open-query` reply on, until its stream has it
+/// or the query is [forgotten](Self::forget_query), as it is when cancelled
+/// with no stream waiting.
 /// The task reads on until the daemon closes the connection, after a `close`
 /// and after the last handle is dropped too: an event stream may still be
 /// reading the session's tail, and learns from that close that it is whole. A
@@ -1138,6 +1179,21 @@ impl ControlHandle {
         let _ = self.tx.send(ControlCmd::Fire(request));
     }
 
+    /// How the fetch of `query`, which this client opened, ends, once the
+    /// daemon tells it, or at once if it has. Fails once the link has ended or
+    /// the query is forgotten, with nothing told by then.
+    fn watch_query(&self, query: QueryId) -> oneshot::Receiver<FetchEnd> {
+        let (told, end) = oneshot::channel();
+        let _ = self.tx.send(ControlCmd::Watch { query, told });
+        end
+    }
+
+    /// Have the control task keep nothing of `query`, whose end nobody will
+    /// ask for. Callable from `Drop`, as [`fire`](Self::fire) is.
+    fn forget_query(&self, query: QueryId) {
+        let _ = self.tx.send(ControlCmd::Forget(query));
+    }
+
     /// Have the control task undo what `reply`, which was delivered, left held:
     /// its caller holds nothing by it. A pair that another caller holds stays.
     fn disown(&self, reply: &Reply, leaves: Leaves) {
@@ -1267,15 +1323,22 @@ async fn run_control(
     // reported before any stream or caller is let go, so each finds it.
     let EndReport { link, closed } = report;
     link.end(state.end(seen));
-    drop(closed);
     // Every caller gets that end: one waiting for its reply or already queued
     // from its dropped reply sender, a later one from the closed channel.
     // Closing and then receiving to the end reaches a command sent while the
     // channel closed; dropping the receiver alone could leave one unanswered,
     // its caller waiting for good.
-    drop(state);
     commands.close();
-    while commands.recv().await.is_some() {}
+    while let Some(command) = commands.recv().await {
+        // Ahead of the streams' end: a query stream that finds the link ended
+        // looks once for what it was told.
+        if matches!(command, ControlCmd::Watch { .. }) {
+            state.take(command);
+        }
+    }
+    drop(closed);
+    // With it go the callers still waiting, and the query streams not told.
+    drop(state);
 }
 
 /// Attach to the data service `service` and stream what `forward` sends from its
@@ -1336,16 +1399,22 @@ async fn spawn_subscriber<T: Send + 'static>(
     }
 }
 
-/// What the daemon is doing with a [`QueryStream`]'s query, as far as the
-/// stream has seen.
+/// How far a [`QueryStream`] has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryState {
-    /// Nothing says the daemon has finished with it.
+    /// Nothing says the daemon has finished with the query.
     InFlight,
-    /// The stream yielded its terminal `SessionClosing`.
+    /// The stream yielded its terminal `SessionClosing`, and waits to be told
+    /// that the fetch has ended.
     Delivered,
-    /// The daemon dropped its service without one.
-    Dropped,
+    /// The events ended without a terminal one, and the stream waits to be
+    /// told why.
+    Unfinished,
+    /// Receiving failed, which was yielded last. The daemon may still be
+    /// publishing.
+    Failed,
+    /// Nothing more is yielded.
+    Ended,
 }
 
 /// A bounded historical event stream.
@@ -1353,57 +1422,117 @@ enum QueryState {
 /// It yields the query's events and ends after its terminal
 /// [`ControlKind::SessionClosing`], which means the whole range was delivered.
 /// If the query does not get that far, the last item is the error that ended
-/// it: [`ClientError::QueryDropped`], which lists why a daemon stops a query
-/// early, or [`ClientError::Transport`] when receiving failed or an
-/// announcement was malformed ([`TransportError::Announcement`]). A query whose
-/// control connection closes, a killed daemon's included, first yields what was
-/// already published and then ends the same way: cleanly if that held its
-/// terminal event, with [`ClientError::QueryDropped`] if not.
+/// it:
+///
+/// - [`ClientError::Refused`], with the daemon's refusal, when the daemon says
+///   that the query ended on an error;
+/// - [`ClientError::QueryDropped`] when it stopped the query early for another
+///   reason, of which the variant has the list, or the link ended with no
+///   refusal told;
+/// - [`ClientError::Transport`] when receiving failed or an announcement was
+///   malformed ([`TransportError::Announcement`]).
+///
+/// Events already published always come first. A query whose control connection
+/// closes, a killed daemon's included, yields them and then ends the same way:
+/// cleanly if they held its terminal event, with the error if not.
+///
+/// The daemon tells how the query ended on the control connection, apart from
+/// the events. Once the events have ended, the stream waits for that, or for
+/// the link's end, before it yields its last error or, after a terminal event,
+/// ends. Nothing told after a terminal event changes that ending.
 ///
 /// **Dropping this stream cancels the query** — an abandoned backtest must not
-/// keep the daemon fetching. Cancellation is a fire-and-forget `cancel-query`
-/// on the control task's unbounded channel, which is why `Drop` can send it
-/// without awaiting. A stream that already yielded
-/// [`ControlKind::SessionClosing`] or [`ClientError::QueryDropped`] sends
-/// nothing: the daemon has already
-/// reaped that query, and asking it to cancel an id it no longer has would
-/// only produce `unknown_query` and log noise.
+/// keep the daemon fetching. The drop does not wait for the daemon's answer. A
+/// stream whose events the daemon ended, by a [`ControlKind::SessionClosing`]
+/// or without one, sends no cancel: the daemon has finished with that query.
+/// One that ended with [`ClientError::Transport`] does cancel, since the daemon
+/// may still be publishing. So does one whose events stopped because this
+/// client's own receiving thread was gone, unless the stream was told how the
+/// query ended.
 pub struct QueryStream {
     inner: ReceiverStream<Forwarded>,
     id: QueryId,
     control: ControlHandle,
     state: QueryState,
+    /// Whether the subscriber thread was gone with no word of an end, and the
+    /// fetch's end is not told: the daemon may still be fetching.
+    cut_short: bool,
+    /// How the fetch ended. Not polled again once it has resolved: the state
+    /// is `Ended` from then on.
+    told: oneshot::Receiver<FetchEnd>,
+}
+
+impl QueryStream {
+    /// The last item of a query that did not deliver its terminal event, by
+    /// what was `told` of its fetch, if anything was.
+    fn unfinished(&self, told: Option<FetchEnd>) -> ClientError<Iceoryx2ClientError> {
+        match told {
+            Some(Err(refusal)) => ClientError::Refused(refusal),
+            Some(Ok(())) | None => ClientError::QueryDropped { query: self.id },
+        }
+    }
 }
 
 impl Stream for QueryStream {
     type Item = Result<MarketEvent, ClientError<Iceoryx2ClientError>>;
 
     fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let forwarded = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_next(cx));
-        std::task::Poll::Ready(match forwarded {
-            Some(Ok(ev)) => {
-                if is_session_closing(&ev) {
-                    self.state = QueryState::Delivered;
+    ) -> Poll<Option<Self::Item>> {
+        loop {
+            match self.state {
+                QueryState::InFlight => match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+                    Some(Ok(event)) => {
+                        if is_session_closing(&event) {
+                            self.state = QueryState::Delivered;
+                        }
+                        return Poll::Ready(Some(Ok(event)));
+                    }
+                    Some(Err(StreamEnd::Closed)) => self.state = QueryState::Unfinished,
+                    // The subscriber thread is gone, and what it had not
+                    // forwarded with it.
+                    None => {
+                        self.state = QueryState::Unfinished;
+                        self.cut_short = true;
+                    }
+                    Some(Err(StreamEnd::ControlClosed)) => {
+                        self.state = QueryState::Ended;
+                        // The link has ended, so what was not told by now
+                        // never is.
+                        let told = self.told.try_recv().ok();
+                        return Poll::Ready(Some(Err(self.unfinished(told))));
+                    }
+                    Some(Err(StreamEnd::Failed(e))) => {
+                        self.state = QueryState::Failed;
+                        return Poll::Ready(Some(Err(ClientError::Transport(e.into()))));
+                    }
+                },
+                QueryState::Delivered => {
+                    // The whole range came, whatever is told of the fetch.
+                    let _ = ready!(Pin::new(&mut self.told).poll(cx));
+                    self.state = QueryState::Ended;
                 }
-                Some(Ok(ev))
+                QueryState::Unfinished => {
+                    let told = ready!(Pin::new(&mut self.told).poll(cx)).ok();
+                    self.state = QueryState::Ended;
+                    self.cut_short &= told.is_none();
+                    return Poll::Ready(Some(Err(self.unfinished(told))));
+                }
+                QueryState::Failed | QueryState::Ended => return Poll::Ready(None),
             }
-            Some(Err(_)) if self.state == QueryState::Delivered => None,
-            Some(Err(StreamEnd::Closed | StreamEnd::ControlClosed)) => {
-                self.state = QueryState::Dropped;
-                Some(Err(ClientError::QueryDropped { query: self.id }))
-            }
-            Some(Err(StreamEnd::Failed(e))) => Some(Err(ClientError::Transport(e.into()))),
-            None => None,
-        })
+        }
     }
 }
 
 impl Drop for QueryStream {
     fn drop(&mut self) {
-        if self.state == QueryState::InFlight {
+        self.control.forget_query(self.id);
+        // `fire` only queues the request, on the control task's unbounded
+        // channel, so nothing here has to await. A query the daemon has
+        // finished with is not cancelled: it would only answer
+        // `unknown_query`, which is log noise.
+        if self.cut_short || matches!(self.state, QueryState::InFlight | QueryState::Failed) {
             self.control.fire(Request::CancelQuery { query: self.id });
         }
     }
@@ -1445,8 +1574,10 @@ impl Drop for QueryStream {
 /// An event stream that yields `SessionClosing` lost nothing in any of these
 /// ways.
 ///
-/// The control connection is the client's session. When the session ends, its
-/// queries still running are cancelled and the daemon closes the connection.
+/// The control connection is the client's session. The daemon tells on it how
+/// the fetch of each query ended, which that query's [`QueryStream`] waits for.
+/// When the session ends, its queries still running are cancelled, with nothing
+/// told of them, and the daemon closes the connection.
 /// A call still waiting for its reply then fails with
 /// [`ClientError::Ended`], and may or may not have been carried out: see
 /// [`ClientError::may_have_taken_effect`].
@@ -1765,6 +1896,7 @@ impl Client for Iceoryx2Client {
             query: id,
             armed: true,
         };
+        let told = self.0.control.watch_query(id);
         let service = reply.service.ok_or_else(|| {
             ClientError::Transport(Iceoryx2ClientError::Protocol(
                 "open-query reply missing service name".to_string(),
@@ -1798,6 +1930,8 @@ impl Client for Iceoryx2Client {
                 id,
                 control: self.0.control.clone(),
                 state: QueryState::InFlight,
+                cut_short: false,
+                told,
             },
         ))
     }
@@ -1839,7 +1973,7 @@ mod tests {
     use super::Iceoryx2ClientError;
     #[cfg(unix)]
     use super::{
-        ControlConn, ControlHandle, Feed, Forwarded, QueryState, QueryStream, StreamEnd,
+        ControlConn, ControlHandle, Feed, FetchEnd, Forwarded, QueryState, QueryStream, StreamEnd,
         abandon_attach, attach_error, forward_events, forward_live,
     };
     #[cfg(unix)]
@@ -1849,7 +1983,7 @@ mod tests {
     #[cfg(unix)]
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
     #[cfg(unix)]
-    use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId};
+    use crate::protocol::uds::{Push, Reply, Request, RequestFrame, RequestId};
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]
@@ -2333,36 +2467,49 @@ mod tests {
         (path, seen)
     }
 
+    /// A stream of query 42 in `state`, where its subscriber thread forwards,
+    /// and where the end of its fetch is told.
     #[cfg(unix)]
     fn query_stream_for_tests(
         control: ControlHandle,
         state: QueryState,
-    ) -> (QueryStream, tokio::sync::mpsc::Sender<Forwarded>) {
+    ) -> (
+        QueryStream,
+        tokio::sync::mpsc::Sender<Forwarded>,
+        tokio::sync::oneshot::Sender<FetchEnd>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (tell, told) = tokio::sync::oneshot::channel();
         let stream = QueryStream {
             inner: ReceiverStream::new(rx),
             id: 42,
             control,
             state,
+            cut_short: false,
+            told,
         };
-        (stream, tx)
+        (stream, tx, tell)
     }
 
     /// Everything a query stream yields when its subscriber thread forwards
-    /// `forwarded` and ends, the stream itself, and the lines its fake daemon
-    /// has received.
+    /// `forwarded` and ends, and the stream itself, whose end is checked to
+    /// last. The end of its fetch is `told` before it is read; `None` is the
+    /// link's end, with nothing told.
     #[cfg(unix)]
     async fn query_stream_fed(
+        control: &ControlHandle,
         forwarded: Vec<Forwarded>,
+        told: Option<FetchEnd>,
     ) -> (
         Vec<Result<MarketEvent, ClientError<Iceoryx2ClientError>>>,
         QueryStream,
-        Arc<Mutex<Vec<String>>>,
     ) {
         use futures::StreamExt as _;
-        let (path, seen) = fake_uds_recording(vec![]);
-        let control = handle_to(&path).await;
-        let (mut stream, tx) = query_stream_for_tests(control, QueryState::InFlight);
+        let (mut stream, tx, tell) = query_stream_for_tests(control.clone(), QueryState::InFlight);
+        match told {
+            Some(end) => tell.send(end).unwrap(),
+            None => drop(tell),
+        }
         for item in forwarded {
             tx.send(item).await.unwrap();
         }
@@ -2371,7 +2518,14 @@ mod tests {
         while let Some(item) = stream.next().await {
             yielded.push(item);
         }
-        (yielded, stream, seen)
+        assert!(stream.next().await.is_none(), "the end is not the last");
+        (yielded, stream)
+    }
+
+    /// The refusal of a query whose fetch failed.
+    #[cfg(unix)]
+    fn fetch_failed() -> Refusal {
+        Refusal::new(Code::Provider, Verdict::Later, "no history")
     }
 
     /// The first request the fake daemon receives within half a second.
@@ -2653,45 +2807,398 @@ mod tests {
         assert_eq!(received, vec![trade(1)]);
     }
 
+    /// Nothing told after the terminal event changes the ending.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_query_closed_after_session_closing_ends_without_an_error() {
-        let (yielded, stream, seen) =
-            query_stream_fed(vec![Ok(session_closing_event()), Err(StreamEnd::Closed)]).await;
-        assert!(matches!(yielded.as_slice(), [Ok(MarketEvent::Control(_))]));
+        for told in [Some(Ok(())), Some(Err(fetch_failed())), None] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let forwarded = vec![Ok(session_closing_event()), Err(StreamEnd::Closed)];
+            let (yielded, stream) = query_stream_fed(&handle, forwarded, told).await;
+            assert!(
+                matches!(yielded.as_slice(), [Ok(MarketEvent::Control(_))]),
+                "{yielded:?}"
+            );
 
-        drop(stream);
-        assert_eq!(first_request(&seen).await, None);
+            drop(stream);
+            daemon.ping_is_next(&handle).await;
+        }
     }
 
+    /// With no terminal event and no refusal told, the query was dropped,
+    /// whether its end was told or the link ended first.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_query_closed_without_session_closing_ends_with_query_dropped() {
-        let (yielded, stream, seen) = query_stream_fed(vec![Err(StreamEnd::Closed)]).await;
-        assert!(matches!(
-            yielded.as_slice(),
-            [Err(ClientError::QueryDropped { query: 42 })]
-        ));
+        for told in [Some(Ok(())), None] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let (yielded, stream) =
+                query_stream_fed(&handle, vec![Err(StreamEnd::Closed)], told).await;
+            assert!(
+                matches!(
+                    yielded.as_slice(),
+                    [Err(ClientError::QueryDropped { query: 42 })]
+                ),
+                "{yielded:?}"
+            );
 
-        drop(stream);
-        assert_eq!(first_request(&seen).await, None, "the daemon dropped it");
+            drop(stream);
+            // The daemon dropped the query, so nothing is cancelled.
+            daemon.ping_is_next(&handle).await;
+        }
     }
 
+    /// Whether the refusal is told before the service closes or after, the
+    /// events come first and the refusal is the last item.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_query_yields_its_events_then_the_refusal_then_ends() {
+        use futures::StreamExt as _;
+
+        for told_first in [true, false] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let (mut stream, tx, tell) =
+                query_stream_for_tests(handle.clone(), QueryState::InFlight);
+            let mut tell = Some(tell);
+            if told_first {
+                tell.take().unwrap().send(Err(fetch_failed())).unwrap();
+            }
+            tx.send(Ok(trade(1))).await.unwrap();
+            tx.send(Err(StreamEnd::Closed)).await.unwrap();
+            drop(tx);
+
+            assert!(matches!(stream.next().await, Some(Ok(event)) if event == trade(1)));
+            if let Some(tell) = tell {
+                assert!(futures::poll!(stream.next()).is_pending());
+                tell.send(Err(fetch_failed())).unwrap();
+            }
+            let last = stream.next().await;
+            assert!(
+                matches!(&last, Some(Err(ClientError::Refused(r))) if *r == fetch_failed()),
+                "{last:?}"
+            );
+            assert!(stream.next().await.is_none());
+            assert!(stream.next().await.is_none(), "the end is not the last");
+
+            drop(stream);
+            daemon.ping_is_next(&handle).await;
+        }
+    }
+
+    /// The stream of a query delivered whole ends once the fetch's end is told
+    /// too, whichever comes first.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_delivered_query_ends_clean_on_query_end_and_the_terminal_event() {
+        use futures::StreamExt as _;
+
+        for told_first in [true, false] {
+            let (handle, _daemon) = handle_and_daemon();
+            let (mut stream, tx, tell) = query_stream_for_tests(handle, QueryState::InFlight);
+            let mut tell = Some(tell);
+            if told_first {
+                tell.take().unwrap().send(Ok(())).unwrap();
+            }
+            tx.send(Ok(session_closing_event())).await.unwrap();
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+
+            if let Some(tell) = tell {
+                assert!(futures::poll!(stream.next()).is_pending());
+                tell.send(Ok(())).unwrap();
+            }
+            assert!(matches!(
+                futures::poll!(stream.next()),
+                std::task::Poll::Ready(None)
+            ));
+            assert!(stream.next().await.is_none(), "the end is not the last");
+        }
+    }
+
+    /// What was told of the fetch does not hide a failed receive.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
     async fn a_query_whose_receive_fails_ends_with_the_failure_and_is_cancelled_on_drop() {
+        let (handle, mut daemon) = handle_and_daemon();
         let failure = TransportError::Receive("receive failed".to_string());
-        let (yielded, stream, seen) =
-            query_stream_fed(vec![Err(StreamEnd::Failed(failure.clone()))]).await;
+        let forwarded = vec![Err(StreamEnd::Failed(failure.clone()))];
+        let (yielded, stream) =
+            query_stream_fed(&handle, forwarded, Some(Err(fetch_failed()))).await;
         assert!(matches!(
             yielded.as_slice(),
             [Err(ClientError::Transport(Iceoryx2ClientError::Transport(e)))] if *e == failure
         ));
 
         drop(stream);
+        assert_cancelled(&handle, &mut daemon).await;
+    }
+
+    /// Have `handle` open query 42 of `daemon`.
+    #[cfg(unix)]
+    async fn open_query_42(handle: &ControlHandle, daemon: &mut Daemon) {
+        let open = Request::OpenQuery {
+            spec: aapl_history(),
+        };
+        let (opened, ()) = tokio::join!(handle.request(&open), async {
+            let (id, _) = daemon.next().await;
+            daemon.answer(id, Reply::from_query(42, "svc")).await;
+        });
+        assert_eq!(opened.unwrap().query(), Some(42));
+    }
+
+    /// What `watching` a query's end yields, within a minute: `None` when it is
+    /// let go with nothing told.
+    #[cfg(unix)]
+    async fn told_by(watching: tokio::sync::oneshot::Receiver<FetchEnd>) -> Option<FetchEnd> {
+        tokio::time::timeout(Duration::from_mins(1), watching)
+            .await
+            .expect("the watcher is told or let go")
+            .ok()
+    }
+
+    /// Check that `handle` keeps no place for query 42, before an end told now
+    /// and after: a watcher is let go with nothing told.
+    #[cfg(unix)]
+    async fn assert_forgotten(handle: &ControlHandle, daemon: &mut Daemon) {
+        for _ in 0..2 {
+            let mut watching = handle.watch_query(42);
+            daemon.ping_is_next(handle).await;
+            assert_eq!(
+                watching.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            daemon.push(&Push::query_end(42, Err(fetch_failed()))).await;
+        }
+    }
+
+    /// The end of a fetch can arrive right behind the `open-query` reply,
+    /// before the caller has taken the reply.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_end_before_its_stream_exists_is_not_lost() {
+        let (handle, mut daemon) = handle_and_daemon();
+        let open = Request::OpenQuery {
+            spec: aapl_history(),
+        };
+        let mut call = Box::pin(handle.request(&open));
+        assert!(futures::poll!(&mut call).is_pending());
+        let (id, _) = daemon.next().await;
+        daemon.answer(id, Reply::from_query(42, "svc")).await;
+        daemon.push(&Push::query_end(42, Err(fetch_failed()))).await;
+        daemon.ping_is_next(&handle).await;
+
+        assert_eq!(call.await.unwrap().query(), Some(42));
+        let end = told_by(handle.watch_query(42)).await;
+        assert_eq!(end, Some(Err(fetch_failed())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_is_forgotten() {
+        let (handle, mut daemon) = handle_and_daemon();
+        open_query_42(&handle, &mut daemon).await;
+
+        handle.fire(Request::CancelQuery { query: 42 });
+
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::CancelQuery { query: 42 });
+        assert_forgotten(&handle, &mut daemon).await;
+    }
+
+    /// A stream of query 42 that its control task tells of the fetch's end, and
+    /// where its subscriber thread forwards.
+    #[cfg(unix)]
+    fn watching_stream(
+        handle: &ControlHandle,
+    ) -> (QueryStream, tokio::sync::mpsc::Sender<Forwarded>) {
+        let (mut stream, tx, _) = query_stream_for_tests(handle.clone(), QueryState::InFlight);
+        stream.told = handle.watch_query(42);
+        (stream, tx)
+    }
+
+    /// A stream still held when its query is cancelled ends with what the
+    /// daemon then tells: the refusal, if the query had ended on a failed fetch.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_held_through_a_cancel_ends_with_what_is_told() {
+        use futures::StreamExt as _;
+
+        for told in [Ok(()), Err(fetch_failed())] {
+            let (handle, mut daemon) = handle_and_daemon();
+            open_query_42(&handle, &mut daemon).await;
+            let (mut stream, tx) = watching_stream(&handle);
+            handle.fire(Request::CancelQuery { query: 42 });
+            let (_, sent) = daemon.next().await;
+            assert_eq!(sent, Request::CancelQuery { query: 42 });
+            tx.send(Err(StreamEnd::Closed)).await.unwrap();
+            assert!(futures::poll!(stream.next()).is_pending());
+
+            daemon.push(&Push::query_end(42, told.clone())).await;
+
+            let last = stream.next().await;
+            match (&last, told) {
+                (Some(Err(ClientError::Refused(r))), Err(refusal)) => assert_eq!(*r, refusal),
+                (Some(Err(ClientError::QueryDropped { query: 42 })), Ok(())) => {}
+                (_, told) => panic!("told {told:?}: {last:?}"),
+            }
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    /// A stream dropped in flight cancels its query and leaves no place behind,
+    /// though it was watching.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_watching_stream_dropped_in_flight_has_its_query_forgotten() {
+        let (handle, mut daemon) = handle_and_daemon();
+        open_query_42(&handle, &mut daemon).await;
+        let (stream, _tx) = watching_stream(&handle);
+
+        drop(stream);
+
+        let (_, sent) = daemon.next().await;
+        assert_eq!(sent, Request::CancelQuery { query: 42 });
+        assert_forgotten(&handle, &mut daemon).await;
+    }
+
+    /// A refusal the daemon told before the link ended is the stream's last
+    /// item: one routed to a stream already watching, and one kept while the
+    /// stream's watch still waits behind a request whose write finds the daemon
+    /// gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_told_before_the_link_ended_is_the_last_item() {
+        use futures::StreamExt as _;
+
+        for watched_first in [true, false] {
+            let (handle, mut daemon) = handle_and_daemon();
+            open_query_42(&handle, &mut daemon).await;
+            let refusal = Push::query_end(42, Err(fetch_failed()));
+            let (stream, tx) = if watched_first {
+                let watching = watching_stream(&handle);
+                daemon.ping_is_next(&handle).await;
+                daemon.push(&refusal).await;
+                daemon.ping_is_next(&handle).await;
+                watching
+            } else {
+                daemon.push(&refusal).await;
+                handle.fire(Request::Ping);
+                watching_stream(&handle)
+            };
+
+            drop(daemon);
+
+            let closed = Arc::clone(&handle.closed);
+            let reader = tokio::task::spawn_blocking(move || {
+                forward_events(&mut SilentFeed, &tx, Some, &closed, Duration::ZERO)
+            });
+            let items: Vec<_> = stream.collect().await;
+            assert!(
+                matches!(items.as_slice(), [Err(ClientError::Refused(r))] if *r == fetch_failed()),
+                "watched first {watched_first}: {items:?}"
+            );
+            assert_eq!(reader.await.unwrap(), Some(StreamEnd::ControlClosed));
+        }
+    }
+
+    /// A stream whose subscriber thread is gone with no word of an end did not
+    /// deliver everything, so it does not end clean.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_whose_forwarding_stops_short_ends_with_an_error() {
+        for told in [None, Some(Ok(())), Some(Err(fetch_failed()))] {
+            let (handle, _daemon) = handle_and_daemon();
+            let refused = matches!(told, Some(Err(_)));
+            let (yielded, _stream) = query_stream_fed(&handle, vec![Ok(trade(1))], told).await;
+            match yielded.as_slice() {
+                [Ok(_), Err(ClientError::Refused(r))] if refused => assert_eq!(*r, fetch_failed()),
+                [Ok(_), Err(ClientError::QueryDropped { query: 42 })] if !refused => {}
+                other => panic!("refused {refused}: {other:?}"),
+            }
+        }
+    }
+
+    /// The daemon may still be fetching for a stream whose subscriber thread is
+    /// gone with no word of an end, so dropping it cancels the query, unless the
+    /// daemon told the fetch's end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_whose_forwarding_stops_short_is_cancelled_on_drop_unless_told_ended() {
+        use futures::StreamExt as _;
+
+        let (handle, mut daemon) = handle_and_daemon();
+        let (mut stream, tx, _tell) = query_stream_for_tests(handle.clone(), QueryState::InFlight);
+        drop(tx);
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(stream);
+        assert_cancelled(&handle, &mut daemon).await;
+
+        for told in [Ok(()), Err(fetch_failed())] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let (_, stream) = query_stream_fed(&handle, vec![], Some(told)).await;
+            drop(stream);
+            daemon.ping_is_next(&handle).await;
+        }
+    }
+
+    /// The end of the link lets go of who waits for a query's end.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_watched_when_the_link_ends_is_told_nothing() {
+        let (handle, mut daemon) = handle_and_daemon();
+        open_query_42(&handle, &mut daemon).await;
+        let watching = handle.watch_query(42);
+
+        drop(daemon);
+
+        assert_eq!(told_by(watching).await, None);
+        let late = told_by(handle.watch_query(42)).await;
+        assert_eq!(late, None, "asked after the end");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_query_stream_has_its_query_forgotten() {
+        use futures::StreamExt as _;
+
+        for last in [Ok(session_closing_event()), Err(StreamEnd::Closed)] {
+            let (handle, mut daemon) = handle_and_daemon();
+            open_query_42(&handle, &mut daemon).await;
+            let (mut stream, tx, _tell) =
+                query_stream_for_tests(handle.clone(), QueryState::InFlight);
+            let delivered = last.is_ok();
+            tx.send(last).await.unwrap();
+            assert_eq!(futures::poll!(stream.next()).is_ready(), delivered);
+
+            drop(stream);
+
+            assert_forgotten(&handle, &mut daemon).await;
+        }
+    }
+
+    /// A `query-end` line reaches the watcher of the query it names alone, and
+    /// one of a query not opened here reaches nobody.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_end_line_is_routed_to_its_query() {
+        let mut state = super::ControlState::new(false);
+        let mut watching = [41, 42].map(|query| {
+            let (told, end) = tokio::sync::oneshot::channel();
+            state.queries.opened(query);
+            state.receive(super::ControlCmd::Watch { query, told });
+            end
+        });
+        let line =
+            |query| serde_json::to_string(&Push::query_end(query, Err(fetch_failed()))).unwrap();
+
+        state.route(&line(7));
+        assert!(watching.iter_mut().all(|end| end.try_recv().is_err()));
+        state.route(&line(42));
+
+        let [other, told] = &mut watching;
+        assert_eq!(told.try_recv(), Ok(Err(fetch_failed())));
         assert_eq!(
-            first_request(&seen).await,
-            Some(Request::CancelQuery { query: 42 })
+            other.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         );
     }
 
@@ -2729,18 +3236,19 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn an_attach_to_a_reaped_query_sends_no_cancel() {
-        let (path, seen) = fake_uds_recording(vec![]);
-        let control = handle_to(&path).await;
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_to_a_reaped_query_sends_no_cancel_and_forgets_it() {
+        let (handle, mut daemon) = handle_and_daemon();
+        open_query_42(&handle, &mut daemon).await;
         let reaped = Iceoryx2ClientError::Transport(TransportError::ServiceNotFound(
             "p/v4/data/42".to_string(),
         ));
 
-        let error = abandon_attach(opened_query(&control), reaped);
+        let error = abandon_attach(opened_query(&handle), reaped);
 
         assert!(matches!(error, ClientError::QueryDropped { query: 42 }));
-        assert_eq!(first_request(&seen).await, None);
+        // Its ping is the next request: no cancel was sent.
+        assert_forgotten(&handle, &mut daemon).await;
     }
 
     #[cfg(unix)]
@@ -2778,7 +3286,7 @@ mod tests {
     async fn dropping_a_query_stream_still_in_flight_cancels_it() {
         let (path, seen) = fake_uds_recording(vec![]);
         let control = handle_to(&path).await;
-        let (stream, _tx) = query_stream_for_tests(control, QueryState::InFlight);
+        let (stream, _tx, _tell) = query_stream_for_tests(control, QueryState::InFlight);
 
         drop(stream);
 
@@ -2795,7 +3303,7 @@ mod tests {
 
         let (path, seen) = fake_uds_recording(vec![]);
         let control = handle_to(&path).await;
-        let (mut stream, tx) = query_stream_for_tests(control, QueryState::InFlight);
+        let (mut stream, tx, _tell) = query_stream_for_tests(control, QueryState::InFlight);
 
         tx.send(Ok(session_closing_event())).await.expect("send");
         let event = stream.next().await.expect("the terminal control");
@@ -2829,7 +3337,7 @@ mod tests {
         let control = handle_to(&path).await;
         // A live query stream keeps a clone of the control handle alive past
         // the client's drop, so no EOF ends the session.
-        let (_query, _tx) = query_stream_for_tests(control.clone(), QueryState::Delivered);
+        let (_query, _tx, _tell) = query_stream_for_tests(control.clone(), QueryState::Delivered);
 
         drop(client_over(control));
 
@@ -3140,6 +3648,12 @@ mod tests {
 
         async fn answer(&mut self, id: RequestId, reply: Reply) {
             let mut line = serde_json::to_vec(&reply.with_id(Some(id))).unwrap();
+            line.push(b'\n');
+            self.write.write_all(&line).await.unwrap();
+        }
+
+        async fn push(&mut self, push: &Push) {
+            let mut line = serde_json::to_vec(push).unwrap();
             line.push(b'\n');
             self.write.write_all(&line).await.unwrap();
         }
@@ -3566,7 +4080,7 @@ mod tests {
     }
 
     /// A `query` dropped once the daemon has opened the query, and before its
-    /// stream is attached, cancels it.
+    /// stream is attached, cancels it and leaves no place for its end.
     #[cfg(unix)]
     #[test]
     fn a_query_dropped_while_attaching_is_cancelled() {
@@ -3582,6 +4096,9 @@ mod tests {
             drop(call);
 
             assert_cancelled(&handle, &mut daemon).await;
+            // The ping behind the cancel.
+            daemon.next().await;
+            assert_forgotten(&handle, &mut daemon).await;
         });
     }
 
@@ -4717,27 +5234,35 @@ mod tests {
         assert!(handle.request(&Request::ListQueries).await.unwrap().ok);
     }
 
+    /// A refusal told before the link ended is still the last item.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_query_ended_by_the_control_connection_closing_is_dropped_and_sends_no_cancel() {
-        let (yielded, stream, seen) = query_stream_fed(vec![Err(StreamEnd::ControlClosed)]).await;
-        assert!(
-            matches!(yielded.as_slice(), [Err(ClientError::QueryDropped { .. })]),
-            "{yielded:?}"
-        );
-        drop(stream);
-        assert_eq!(first_request(&seen).await, None);
+    #[tokio::test(start_paused = true)]
+    async fn a_query_whose_link_ends_is_dropped() {
+        for told in [None, Some(Ok(())), Some(Err(fetch_failed()))] {
+            let (handle, mut daemon) = handle_and_daemon();
+            let refused = matches!(told, Some(Err(_)));
+            let (yielded, stream) =
+                query_stream_fed(&handle, vec![Err(StreamEnd::ControlClosed)], told).await;
+            match yielded.as_slice() {
+                [Err(ClientError::Refused(r))] if refused => assert_eq!(*r, fetch_failed()),
+                [Err(ClientError::QueryDropped { query: 42 })] if !refused => {}
+                other => panic!("refused {refused}: {other:?}"),
+            }
+
+            drop(stream);
+            // Nothing is cancelled.
+            daemon.ping_is_next(&handle).await;
+        }
     }
 
+    /// The control connection can close before the stream has the end told.
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_query_whose_terminal_event_arrived_ends_cleanly_when_the_control_connection_closes()
     {
-        let (yielded, _stream, _seen) = query_stream_fed(vec![
-            Ok(session_closing_event()),
-            Err(StreamEnd::ControlClosed),
-        ])
-        .await;
+        let (handle, _daemon) = handle_and_daemon();
+        let forwarded = vec![Ok(session_closing_event()), Err(StreamEnd::ControlClosed)];
+        let (yielded, _stream) = query_stream_fed(&handle, forwarded, None).await;
         assert!(matches!(yielded.as_slice(), [Ok(_)]), "{yielded:?}");
     }
 

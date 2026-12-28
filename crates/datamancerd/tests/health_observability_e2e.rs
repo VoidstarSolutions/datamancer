@@ -319,10 +319,11 @@ async fn drain_query(handle: &AppHandle, symbol: &str) -> usize {
 }
 
 /// Run one history query whose fetch fails through the facade: its stream
-/// must yield [`ClientError::QueryDropped`] and nothing else, then end.
+/// must yield the daemon's refusal and nothing else, then end.
 #[cfg(feature = "scripted-provider")]
 async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
     use datamancer_client::ClientError;
+    use datamancer_client::codes::Code;
     use datamancer_client::spec::QuerySpec;
     use datamancer_core::{EventKind, Timestamp};
 
@@ -337,7 +338,7 @@ async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
         .await
         .expect("the query stream must end within 10s");
     assert!(
-        matches!(&items[..], [Err(ClientError::QueryDropped { .. })]),
+        matches!(&items[..], [Err(ClientError::Refused(r))] if r.code == Code::Provider),
         "{items:?}"
     );
 }

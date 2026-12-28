@@ -2443,6 +2443,115 @@ async fn a_killed_daemon_ends_the_link_lost() {
     assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
 }
 
+/// A spec for scripted trades of `symbol` over the window of [`trade_query`].
+fn trade_query_spec(symbol: &str) -> datamancer_client::spec::QuerySpec {
+    datamancer_client::spec::QuerySpec::new(
+        datamancer::Instrument::new(datamancer::ProviderId::from_static("scripted"), symbol)
+            .expect("instrument"),
+        datamancer::EventKind::Trade,
+        datamancer::Timestamp(1_000_000_000),
+        datamancer::Timestamp(2_000_000_000),
+    )
+}
+
+/// A client's query whose fetch fails yields the daemon's refusal and ends. The
+/// query is over by then, and the link is not.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_failed_query_yields_the_refusal_then_ends() {
+    use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
+    use datamancer_client::{Client as _, ClientError, LinkStatus};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(
+        dir.path(),
+        "history_delay_ms = 0\nfailing_symbol = \"FAIL\"\n",
+        "",
+    );
+    let (client, _events) = Iceoryx2Client::connect(Iceoryx2Config::new(daemon.socket(), "asker"))
+        .await
+        .expect("connect");
+
+    let (_id, stream) = client
+        .query(&trade_query_spec("FAIL"))
+        .await
+        .expect("query accepted");
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(10), stream.collect())
+        .await
+        .expect("the query stream ends");
+
+    let [Err(ClientError::Refused(refusal))] = items.as_slice() else {
+        panic!("{items:?}");
+    };
+    assert_eq!(refusal.code, Code::Provider);
+    assert_eq!(refusal.verdict, Verdict::Later);
+    assert_eq!(client.link().status(), LinkStatus::Up);
+    let listed = common::round_trip(daemon.socket(), r#"{"op":"list-queries"}"#);
+    assert_eq!(listed["queries"], serde_json::json!([]), "{listed}");
+}
+
+/// A client of `daemon`, a [`spawn_stall_daemon`], that has read the first
+/// trade of a query and holds it open: the client, its event stream, and the
+/// query's id and stream.
+async fn hold_query(
+    daemon: &Daemon,
+) -> (
+    datamancer_client::iceoryx2::Iceoryx2Client,
+    impl Sized + use<>,
+    u64,
+    datamancer_client::iceoryx2::QueryStream,
+) {
+    use datamancer_client::Client as _;
+    use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
+    use futures::StreamExt as _;
+
+    let mut config = Iceoryx2Config::new(daemon.socket(), "asker");
+    // With so little room, the unread stream holds the query open.
+    config.event_buffer = 1;
+    let (client, events) = Iceoryx2Client::connect(config).await.expect("connect");
+    let (id, mut stream) = client
+        .query(&trade_query_spec("AAPL"))
+        .await
+        .expect("query accepted");
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("a trade arrives");
+    assert!(
+        matches!(first, Some(Ok(MarketEvent::Trade(_)))),
+        "{first:?}"
+    );
+    assert!(is_listed(daemon, id), "the query is held open");
+    (client, events, id, stream)
+}
+
+/// A query still being read when its daemon is killed yields what was
+/// published and ends dropped, and the link says that it was lost.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_query_on_a_lost_link_is_dropped() {
+    use datamancer_client::{Client as _, ClientError, LinkEnd};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = spawn_stall_daemon(dir.path(), 1);
+    let (client, _events, id, stream) = hold_query(&daemon).await;
+
+    daemon.kill_abruptly();
+
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(10), stream.collect())
+        .await
+        .expect("the query stream ends");
+    let (last, before) = items.split_last().expect("a last item");
+    assert!(
+        matches!(last, Err(ClientError::QueryDropped { query }) if *query == id),
+        "{last:?}"
+    );
+    assert!(before.iter().all(Result::is_ok), "{before:?}");
+    let end = client.link().ended().await;
+    assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
+}
+
 /// A shutdown ends a client's stream, and the stream carries the terminal
 /// `SessionClosing` first. The order of the sink's drop and the connection's
 /// close inside the drain is checked by the daemon's unit tests.

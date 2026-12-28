@@ -246,11 +246,11 @@ pub enum Push {
     /// of its `hello` reply; any other line says the same.
     #[non_exhaustive]
     Beat {},
-    /// A query has ended. `outcome` is the [`Refusal`] if it ended on an error,
-    /// such as a failed fetch, a failed cache read, or the provider being
-    /// disabled when an uncached stretch came due, and [`Ok`] otherwise, as for
-    /// a query cancelled before it reached the error; whether the range was
-    /// delivered whole is told on the query's data service, by its terminal
+    /// A query has ended. `outcome` is the [`Refusal`] if it ended on an error
+    /// (see [`ClientError::Refused`](crate::ClientError::Refused)), and [`Ok`]
+    /// otherwise, as for a query cancelled before it reached the error; whether
+    /// the range was delivered whole is told on the query's data service, by its
+    /// terminal
     /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing). Sent
     /// once for a query whose [`open-query`](Request::OpenQuery) reply was
     /// written, a cancelled one too, and never before that reply. Not sent for a
@@ -282,7 +282,8 @@ impl Push {
         Self::Beat {}
     }
 
-    /// The push that says that `query` ended, and whether on an error.
+    /// The push that says that `query` ended, and whether on an error (see
+    /// [`ClientError::Refused`](crate::ClientError::Refused)).
     ///
     /// # Arguments
     ///
