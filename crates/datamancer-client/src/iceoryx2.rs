@@ -641,7 +641,8 @@ impl ControlConn {
             match ServerLine::parse(&line) {
                 Ok(ServerLine::Reply(reply)) => return Ok(*reply),
                 Ok(ServerLine::Push(Push::Closing { .. })) => self.closing = true,
-                Ok(ServerLine::Push(Push::Beat { .. } | Push::Unknown)) => {}
+                Ok(ServerLine::Push(Push::Beat { .. } | Push::QueryEnd { .. } | Push::Unknown)) => {
+                }
                 Err(unreadable) => return Err(ClientError::Transport(unreadable.source.into())),
             }
         }
@@ -966,7 +967,9 @@ impl ControlState {
                 self.closing = true;
                 return;
             }
-            Ok(ServerLine::Push(Push::Beat { .. } | Push::Unknown)) => return,
+            Ok(ServerLine::Push(Push::Beat { .. } | Push::QueryEnd { .. } | Push::Unknown)) => {
+                return;
+            }
             // A reply that does not decode still says whose it is.
             Err(unreadable) => {
                 if unreadable.id.is_none() {
