@@ -199,6 +199,70 @@ pub struct ProviderHealth {
     pub notices: Vec<ProviderNotice>,
 }
 
+impl ProviderHealth {
+    /// Whether nothing but times differs between this health and `other`.
+    ///
+    /// Every field is compared, the notices in their order, except the times
+    /// a repeat moves: when each surface's last attempt concluded
+    /// ([`SurfaceOutcome`](crate::SurfaceOutcome)'s `at`) and when each notice
+    /// was last reported ([`ProviderNotice::at`]). An attempt that ends as the
+    /// one before it did, or a repeat of the newest error, moves only such a
+    /// time, so the two healths are the same here though not by `==`. A repeat
+    /// of an older error also moves its notice behind the others, which is a
+    /// difference, and so is the first outcome on a surface.
+    ///
+    /// # Arguments
+    ///
+    /// - `other`: the health to compare with, usually the same provider's in
+    ///   another view.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use datamancer_core::{
+    ///     CacheSnapshot, ConnectionState, HealthView, ProviderId, ProviderSnapshot, SurfaceOutcome,
+    ///     SystemSnapshot, Timestamp,
+    /// };
+    ///
+    /// let id = ProviderId::from_static("scripted");
+    /// let provider =
+    ///     ProviderSnapshot::new(id, ConnectionState::Connected, 0, 0, 0, 0, 0, 0, 0, 0, None);
+    /// let cache = CacheSnapshot::new(vec![], None);
+    /// let snapshot = SystemSnapshot::new(Timestamp(0), vec![provider], cache, vec![], vec![]);
+    /// let view = HealthView::from_snapshot(&snapshot, HealthView::DEFAULT_QUIET_AFTER_NS);
+    ///
+    /// let mut first = view.providers[0].clone();
+    /// first.surfaces.history = SurfaceOutcome::ok(Timestamp(1));
+    /// let mut again = first.clone();
+    /// again.surfaces.history = SurfaceOutcome::ok(Timestamp(2));
+    /// assert_ne!(first, again);
+    /// assert!(first.same_but_for_times(&again));
+    ///
+    /// again.surfaces.history = SurfaceOutcome::failing(Timestamp(2), "refused");
+    /// assert!(!first.same_but_for_times(&again));
+    /// ```
+    #[must_use]
+    pub fn same_but_for_times(&self, other: &Self) -> bool {
+        // No `..`: a new field must be a compile error here.
+        let Self {
+            provider,
+            state,
+            detail,
+            surfaces,
+            notices,
+        } = self;
+        *provider == other.provider
+            && *state == other.state
+            && *detail == other.detail
+            && surfaces.same_but_for_times(&other.surfaces)
+            && notices.len() == other.notices.len()
+            && notices
+                .iter()
+                .zip(&other.notices)
+                .all(|(notice, other)| notice.same_but_for_time(other))
+    }
+}
+
 /// Provider connection state, app-facing.
 ///
 /// `CompanionUnreachable` is **reserved** (spec appendix: IBKR attaches to a
@@ -1429,5 +1493,141 @@ mod tests {
         // required too.
         without_since.as_object_mut().unwrap().remove("state_since");
         assert!(serde_json::from_value::<AuthoritativeSessionSnapshot>(without_since).is_err());
+    }
+
+    mod same_but_for_times {
+        use super::{failing, ok, surfaces};
+        use crate::{
+            ProviderHealth, ProviderId, ProviderNotice, ProviderState, ProviderSurfaces,
+            SurfaceOutcome, Timestamp,
+        };
+
+        /// A connected provider with one notice and no concluded attempt.
+        fn provider() -> ProviderHealth {
+            ProviderHealth {
+                provider: ProviderId::from_static("scripted"),
+                state: ProviderState::Connected,
+                detail: None,
+                surfaces: ProviderSurfaces::default(),
+                notices: vec![ProviderNotice::new(Timestamp(1), "HTTP 403")],
+            }
+        }
+
+        /// Whether `a` and `b` are the same but for times, asked both ways.
+        fn same(a: &ProviderHealth, b: &ProviderHealth) -> bool {
+            let same = a.same_but_for_times(b);
+            assert_eq!(same, b.same_but_for_times(a), "{a:?} and {b:?}");
+            same
+        }
+
+        /// Whether a provider with `next` on one surface is the same as one
+        /// with `given` on both, whichever surface it is.
+        fn same_outcome(given: &SurfaceOutcome, next: &SurfaceOutcome) -> bool {
+            let with = |history: &SurfaceOutcome, live: &SurfaceOutcome| ProviderHealth {
+                surfaces: surfaces(history.clone(), live.clone()),
+                ..provider()
+            };
+            let both = with(given, given);
+            let [history, live] =
+                [with(next, given), with(given, next)].map(|other| same(&both, &other));
+            assert_eq!(history, live, "the surfaces are judged differently");
+            history
+        }
+
+        /// A provider whose notices are `errors`, oldest first, the first at
+        /// `from`.
+        fn with_errors(from: i64, errors: &[&str]) -> ProviderHealth {
+            ProviderHealth {
+                notices: (from..)
+                    .zip(errors)
+                    .map(|(at, error)| ProviderNotice::new(Timestamp(at), *error))
+                    .collect(),
+                ..provider()
+            }
+        }
+
+        #[test]
+        fn another_provider_state_or_detail_differs() {
+            assert!(same(&provider(), &provider()));
+            for other in [
+                ProviderHealth {
+                    provider: ProviderId::from_static("other"),
+                    ..provider()
+                },
+                ProviderHealth {
+                    state: ProviderState::Disabled,
+                    ..provider()
+                },
+                ProviderHealth {
+                    detail: Some("refused".to_owned()),
+                    ..provider()
+                },
+            ] {
+                assert!(!same(&provider(), &other), "{other:?}");
+            }
+        }
+
+        #[test]
+        fn a_repeated_success_is_the_same() {
+            let [first, later] = [1, 2].map(ok);
+            assert!(same_outcome(&first, &later));
+        }
+
+        #[test]
+        fn a_repeated_failure_with_the_same_error_is_the_same() {
+            // As a failed fetch leaves it: its notice carries the time too.
+            let [first, later] = [1, 2].map(|at| ProviderHealth {
+                surfaces: surfaces(failing(at, "refused"), SurfaceOutcome::Unknown),
+                notices: vec![ProviderNotice::new(Timestamp(at), "refused")],
+                ..provider()
+            });
+            assert!(same(&first, &later));
+        }
+
+        #[test]
+        fn a_success_and_a_failure_differ() {
+            let failure = failing(1, "refused");
+            let success = ok(1);
+            assert!(!same_outcome(&failure, &success));
+            assert!(!same_outcome(&success, &failure), "the other way round");
+        }
+
+        #[test]
+        fn a_failure_with_another_error_differs() {
+            let [refused, timed_out] = ["refused", "timed out"].map(|error| failing(1, error));
+            assert!(!same_outcome(&refused, &timed_out));
+        }
+
+        #[test]
+        fn a_first_outcome_on_a_surface_differs_from_none() {
+            let none = SurfaceOutcome::Unknown;
+            // The epoch, so that no time stands for "no outcome".
+            for first in [ok(0), failing(0, "refused")] {
+                assert!(!same_outcome(&none, &first), "{first:?}");
+                assert!(!same_outcome(&first, &none), "{first:?} lost");
+            }
+        }
+
+        /// A repeat of the newest error moves its notice's time and nothing
+        /// else.
+        #[test]
+        fn a_repeated_error_is_the_same() {
+            let errors = ["refused", "timed out"];
+            assert!(same(&with_errors(1, &errors), &with_errors(5, &errors)));
+        }
+
+        #[test]
+        fn another_set_or_order_of_errors_differs() {
+            let given = with_errors(1, &["refused", "timed out"]);
+            for errors in [
+                &["refused", "timed out", "HTTP 403"][..],
+                &["refused", "HTTP 403"],
+                &["timed out"],
+                // "refused" again, which puts it behind the other.
+                &["timed out", "refused"],
+            ] {
+                assert!(!same(&given, &with_errors(1, errors)), "{errors:?}");
+            }
+        }
     }
 }

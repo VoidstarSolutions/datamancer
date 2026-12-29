@@ -192,6 +192,14 @@ impl ProviderNotice {
             text: text.into(),
         }
     }
+
+    /// This type's part of [`ProviderHealth::same_but_for_times`].
+    ///
+    /// [`ProviderHealth::same_but_for_times`]: crate::ProviderHealth::same_but_for_times
+    pub(crate) fn same_but_for_time(&self, other: &Self) -> bool {
+        let Self { at: _, text } = self;
+        *text == other.text
+    }
 }
 
 /// Old-frame default for [`ProviderSnapshot::enabled`]: pre-cycle-4 frames
@@ -254,6 +262,14 @@ impl ProviderSurfaces {
         self.live = live;
         self
     }
+
+    /// This type's part of [`ProviderHealth::same_but_for_times`].
+    ///
+    /// [`ProviderHealth::same_but_for_times`]: crate::ProviderHealth::same_but_for_times
+    pub(crate) fn same_but_for_times(&self, other: &Self) -> bool {
+        let Self { history, live } = self;
+        history.same_but_for_time(&other.history) && live.same_but_for_time(&other.live)
+    }
 }
 
 /// The newest concluded attempt on one surface. Timestamps are wall-clock
@@ -296,6 +312,19 @@ impl SurfaceOutcome {
         Self::Failing {
             at,
             error: error.into(),
+        }
+    }
+
+    /// This type's part of [`ProviderHealth::same_but_for_times`].
+    ///
+    /// [`ProviderHealth::same_but_for_times`]: crate::ProviderHealth::same_but_for_times
+    pub(crate) fn same_but_for_time(&self, other: &Self) -> bool {
+        match self {
+            Self::Ok { at: _ } => matches!(other, Self::Ok { .. }),
+            Self::Failing { at: _, error } => {
+                matches!(other, Self::Failing { error: other, .. } if error == other)
+            }
+            Self::Unknown => matches!(other, Self::Unknown),
         }
     }
 }
