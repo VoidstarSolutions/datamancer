@@ -114,17 +114,22 @@ most 1 MiB is a read error.
 
 ### Hosted start (`--hosted`)
 
-`--hosted` is the signal a launcher will use to start the daemon as hosted,
-with the launcher rather than the daemon's own store providing the
-credentials and the live/paper mode. It is **not available yet**: the daemon
-prints `hosted start is not available yet` to stderr, whatever `[log]` or
-`RUST_LOG` say, and exits with a failure status before it sets up logging,
-takes the single-instance lock or reads or writes any file, so a refused
-hosted start never stands in the way of a standalone daemon. A command line
-that asks for `--help`, or that does not parse (`--hosted` given twice, say),
-is answered by the argument parser as for any start, before this check.
-Without the flag (a bare start, or `--config` alone) the daemon starts
-standalone, as it always has.
+With `--hosted` a launcher, not the daemon's owner at a terminal, gives the
+daemon its live/paper mode and its provider keys, over the control socket with
+[`provision`](#provisioning-a-hosted-daemon). The daemon binds its socket and
+answers at once, with `switch` `hosted_waiting` until the first `provision` and
+`hosted` after it. In a hosted run the daemon:
+
+- never opens the credential store, so no keychain prompt can appear, and
+  `credential_backend` reads `none`;
+- never reads or writes `mode.toml`;
+- runs no provider that takes a brokerage's key until a `provision` lists its
+  brokerage. A `[provider.*]` section for such a provider in the config file is
+  ignored, and an `always_on` startup session naming one is skipped;
+- keeps what it is given in memory only: a restarted daemon waits again.
+
+Everything else, the single-instance lock and the config file included, is as
+in a standalone start, which is what a start without the flag is.
 
 ## Config (TOML)
 
@@ -563,7 +568,7 @@ not.
   the socket into place, so `admin_socket` must be at least 8 bytes under the
   platform's socket path limit; validation refuses one that is not. As a second check, the privileged ops (credential ops,
   `configure-provider`/`remove-provider`, `set-mode`, `check-credentials`,
-  `provider-status`, `shutdown`) are also gated per-request on the connection's
+  `provider-status`, `provision`, `shutdown`) are also gated per-request on the connection's
   kernel-reported peer uid (`SO_PEERCRED`) matching the daemon's own effective
   uid.
 
@@ -855,7 +860,9 @@ With or without a session (shown without, so with no `id`):
 {"op":"check-credentials","brokerage":"alpaca","mode":"live","credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"}}
   -> {"ok":true,"check":{"outcome":"accepted"}}
 {"op":"provider-status"}
-  -> {"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[ /* one per entry */ ]}]}
+  -> {"ok":true,"switch":{ /* as ping's */ },"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[ /* one per entry */ ]}]}
+{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{ /* as above */ },"options":{"data_plan":"basic"}}}}
+  -> {"ok":true,"switch":{"state":"hosted","mode":"paper"},"brokerages":[ /* as provider-status */ ]}
 ```
 
 The credential ops and `configure-provider`/`remove-provider` carry
@@ -1243,7 +1250,11 @@ due),
 `shutting_down`, `credential_backend_unavailable`,
 `permission_denied`, `integrity_rejected` (a Windows client not at Medium
 integrity), `unknown_config_field`, `key_unsendable`
-(`set-credentials` was given a key no check would send), `config_changed` (a web UI
+(`set-credentials` or `provision` was given a key no check would send),
+`not_hosted` (`provision` on a daemon started without `--hosted`),
+`mode_mismatch` (`provision` named another mode than the daemon runs in),
+`hosted` (the op is the launcher's to do on a hosted daemon; see
+[Provisioning a hosted daemon](#provisioning-a-hosted-daemon)), `config_changed` (a web UI
 config save not made from the config as it now stands: it names no current
 revision, or keeps a secret the file no longer holds; see the web UI's
 `PUT /api/config`), `unknown_query` (`cancel-query`
@@ -1267,8 +1278,8 @@ tagged by `state`:
 | `state` | Fields | Meaning |
 |---|---|---|
 | `standalone` | `mode`, `from` | The daemon's owner sets the mode. `from` is `chosen` (the owner chose it), `default` (nothing chosen yet: paper) or `unreadable` (a stored choice could not be read: paper until the owner chooses again). |
-| `hosted_waiting` | — | Reserved for a daemon started by a launcher that has not yet said which mode to run in. |
-| `hosted` | `mode` | Reserved for a daemon started by a launcher, which set the mode. |
+| `hosted_waiting` | — | Started with `--hosted`, and no `provision` has been taken yet: no mode, and no keyed provider runs. |
+| `hosted` | `mode` | Started with `--hosted`; the first `provision` set the mode, which holds until the daemon exits. |
 
 `mode` is the mode's wire name; read it as a string, since a later daemon may
 add a mode. A `state` or `from` name a reader does not know reads as
@@ -1354,17 +1365,21 @@ so no entry's state is merged into another's.
 
 ```text
 {"op":"provider-status"}
-  -> {"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[
+  -> {"ok":true,"switch":{"state":"standalone","mode":"paper","from":"chosen"},
+      "brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK…","entries":[
        {"entry":"alpaca","held":{"key_id":"AK…","environment":"paper"},"state":"connected","detail":null,"judged":true},
        {"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}
 ```
 
+- `switch` is the daemon's switch, as `ping` gives it, so one poll reads the
+  mode and every state.
 - `held` is the key the entry was last given, which is the key it uses, or
   `null` when it holds none. It is read from the running daemon, never from
   the credential store, and a key appears here once `set-credentials`
   answers. `key_id` is the key's public name; `environment` is its entry's
-  `account_type`, absent for an entry with no config section. It is the
-  key's, named apart from the daemon's own switch `mode`.
+  `account_type`, absent for an entry with no config section; on a hosted
+  daemon it is the provisioned mode. It is the key's, named apart from the
+  daemon's own switch `mode`.
 - `state` and `detail` are the entry's, as `health` reports them; an entry
   that is not running reads `disabled`.
 - `keys` says whether the brokerage's key was accepted, judged on the key
@@ -1409,7 +1424,71 @@ later-sent one was pushed out is not kept unless the book still holds its
 key and mode, so that key reads as before (`unchecked` if nothing else
 judged it) until it is checked again.
 
+## Provisioning a hosted daemon
+
+`provision` gives a daemon started with `--hosted` its mode, its keys and
+their options, as one whole. It is **UDS-only** and **gated** like the
+credential ops.
+
+```text
+{"op":"provision","mode":"paper","brokerages":{
+   "alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK…","secret":"…"},
+             "options":{"data_plan":"basic"}}}}
+  -> {"ok":true,"switch":{"state":"hosted","mode":"paper"},
+      "brokerages":[ /* the rows provider-status gives */ ]}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `mode` | yes | `paper` or `live`. The first `provision` sets it; each later one must repeat it. |
+| `brokerages` | yes | An object keyed by brokerage id. Those listed are the ones enabled; one not listed is disabled and its key dropped. `{}` is valid and sets only the mode. |
+| `brokerages.*.credentials` | yes | The key, in the shape `check-credentials` takes. One Alpaca pair feeds both `alpaca` and `alpaca-crypto`, on the account `mode` names. |
+| `brokerages.*.options` | no | An object; an absent option takes its default. |
+
+Options of `alpaca`:
+
+| Option | Values | Meaning |
+|---|---|---|
+| `data_plan` | `basic` (default), `algo_trader_plus` | The account's market-data plan. `basic` requests IEX only and never SIP, history included. `algo_trader_plus` requests stock **history** from SIP. The live stock stream is IEX on either plan. |
+
+- **Whole or not at all.** The request is checked in full before any of it
+  applies, and a refused one changes nothing.
+- **The same mode again replaces** every key and option in place, with no
+  restart and no resubscribe. A brokerage given the key and options it already
+  has keeps its stream, unless the provider refused that key: then the key is
+  tried again. So a launcher may repeat a `provision` whenever it is unsure
+  one arrived.
+- **Another mode is refused** (`mode_mismatch`): restart the daemon to change
+  mode.
+- **`ok` means applied, not connected.** The provider connects after the reply,
+  whose rows are a first look; poll `provider-status`. To know whether a key is
+  good before sending it, use `check-credentials`, which works while
+  `hosted_waiting` and for either mode.
+- **No secret comes back.** The reply names key ids only, and no log line,
+  error or refusal message quotes a secret.
+
+| Refusal `code` | Verdict | When |
+|---|---|---|
+| `permission_denied` | `refused` | The peer is not the daemon's user. |
+| `not_hosted` | `refused` | The daemon was started without `--hosted`. |
+| `mode_mismatch` | `refused` | The daemon already runs in the other mode. |
+| `unknown_provider` | `refused` | A brokerage the daemon does not have (an entry id such as `alpaca-crypto` included). |
+| `unknown_config_field` | `refused` | An option the brokerage does not have. |
+| `key_unsendable` | `refused` | A key `check-credentials` would answer `key_unsendable` for. |
+| `bad_request` | `refused` | Anything else malformed: a missing or unknown field, an option's value not listed above, a key given twice, credentials of a shape the brokerage does not take. |
+
+`internal` with the verdict `relink`, and `timed_out`, mean the same as for any
+op; sending the same `provision` again is safe after either.
+
+On a hosted daemon the launcher is the only source of mode and keys, so
+`set-mode`, `set-credentials`, `get-credentials`, `clear-credentials`,
+`configure-provider` and `remove-provider` are refused with `hosted` (verdict
+`refused`), and so is a web UI config save that changes a provider section.
+
 ## Credentials
+
+This section describes a standalone daemon; a [hosted](#hosted-start---hosted)
+one opens no store.
 
 The daemon is the **one holder** of provider credentials: a single
 daemon-owned credential store, provisioned and read over the control socket.
