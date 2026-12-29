@@ -83,6 +83,7 @@ use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
 #[cfg(not(windows))]
 use crate::health_push::HealthWatch;
+use crate::mode_file::{ModeSource, SwitchState};
 use crate::shutdown::{ConnectionHold, DrainClient, DrainRecorder, drain};
 
 #[cfg(not(windows))]
@@ -119,9 +120,14 @@ pub(crate) fn stamped_health_view(
 }
 
 /// The daemon's switch as `ping`, health and the `set-mode` reply give it.
-fn wire_switch(state: crate::mode_file::ModeState) -> datamancer_core::Switch {
+pub(crate) fn wire_switch(state: SwitchState) -> datamancer_core::Switch {
     use crate::mode_file::ModeState;
     use datamancer_core::{ModeFrom, Switch};
+    let state = match state {
+        SwitchState::Standalone(state) => state,
+        SwitchState::HostedWaiting => return Switch::HostedWaiting,
+        SwitchState::Hosted(mode) => return Switch::hosted(mode.as_str()),
+    };
     Switch::standalone(
         state.mode().as_str(),
         match state {
@@ -138,13 +144,13 @@ fn wire_switch(state: crate::mode_file::ModeState) -> datamancer_core::Switch {
 #[derive(Debug, Clone)]
 pub(crate) struct Stamp {
     credential_backend: &'static str,
-    switch: tokio::sync::watch::Receiver<crate::mode_file::ModeState>,
+    switch: tokio::sync::watch::Receiver<SwitchState>,
 }
 
 impl Stamp {
     pub(crate) fn new(
         credential_backend: &'static str,
-        switch: tokio::sync::watch::Receiver<crate::mode_file::ModeState>,
+        switch: tokio::sync::watch::Receiver<SwitchState>,
     ) -> Self {
         Self {
             credential_backend,
@@ -166,7 +172,9 @@ impl Stamp {
     /// default (the web module's tests only).
     #[cfg(all(test, feature = "web-ui"))]
     pub(crate) fn fixed(credential_backend: &'static str) -> Self {
-        let (_gone, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        let (_gone, switch) = tokio::sync::watch::channel(SwitchState::Standalone(
+            crate::mode_file::ModeState::Default,
+        ));
         Self::new(credential_backend, switch)
     }
 }
@@ -836,6 +844,11 @@ enum SettingsOp {
     },
     /// Names key ids.
     ProviderStatus,
+    /// Gives a hosted daemon its mode and keys.
+    Provision {
+        mode: datamancer_provider::Mode,
+        brokerages: crate::provision::Brokerages,
+    },
 }
 
 /// The owner gate, in a module of its own so that nothing else can take an
@@ -875,6 +888,7 @@ mod owner_gate {
                         "check-credentials requires the daemon owner's uid"
                     }
                     SettingsOp::ProviderStatus => "provider-status requires the daemon owner's uid",
+                    SettingsOp::Provision { .. } => "provision requires the daemon owner's uid",
                 },
                 OwnerOp::Shutdown => "shutdown requires the daemon owner's uid",
             };
@@ -1004,6 +1018,9 @@ impl From<Request> for Route {
                 credentials,
             }),
             Request::ProviderStatus => Self::from(SettingsOp::ProviderStatus),
+            Request::Provision { mode, brokerages } => {
+                Self::from(SettingsOp::Provision { mode, brokerages })
+            }
         }
     }
 }
@@ -1310,7 +1327,7 @@ async fn open_anchor(
                 %provider,
                 symbol = %startup.instrument.symbol(),
                 kind = ?startup.kind,
-                "skipping always_on startup session: its provider is disabled; restart after enabling it"
+                "skipping always_on startup session: its provider is disabled at start; only a start with it enabled opens it"
             );
             Ok(None)
         }
@@ -1332,7 +1349,7 @@ impl Server {
     pub async fn bootstrap(
         config: Config,
         config_path: std::path::PathBuf,
-        mode_file: crate::mode_file::ModeFile,
+        mode: ModeSource,
     ) -> Result<Self> {
         let admin_socket = config.server.admin_socket.clone();
         #[cfg(not(windows))]
@@ -1367,16 +1384,21 @@ impl Server {
             "diagnostics cadence (cache-catalog split deferred; single cadence in use)"
         );
 
-        // Open the credential store and seed watch channels for every
-        // compiled-in provider (so set-credentials works before a provider is
-        // enabled).
+        // Open the credential store (a hosted daemon opens none) and seed watch
+        // channels for every compiled-in provider (so set-credentials works
+        // before a provider is enabled).
         let configured = config.keyed_providers();
         let all_ids = crate::config::compiled_provider_ids();
-        let (hub, sources) = CredentialHub::bootstrap(&all_ids, &configured)?;
+        let (hub, sources) = CredentialHub::bootstrap(
+            matches!(mode, ModeSource::Launcher),
+            datamancer_credentials::CredentialStore::open_default,
+            &all_ids,
+            &configured,
+        )?;
         let hub_backend = hub.backend_name();
 
         let (config_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path, mode_file);
+            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path, mode);
 
         let built = config.build_runtime(&sources, seeds).await?;
         let dm = built.datamancer;
@@ -3374,7 +3396,7 @@ async fn dispatch_set_mode(
     config_hub: &Arc<crate::config_hub::ConfigHub>,
 ) -> Reply {
     match config_hub.set_mode(mode).await {
-        Ok(state) => Reply::switched(wire_switch(state)),
+        Ok(state) => Reply::switched(wire_switch(SwitchState::Standalone(state))),
         Err(not_kept) => not_kept.into_reply(),
     }
 }
@@ -4837,6 +4859,9 @@ async fn dispatch_settings_op(
             credentials,
         } => crate::key_check::check_credentials(brokerage, mode, credentials, hub).await,
         SettingsOp::ProviderStatus => crate::key_check::provider_status(hub, config_hub, dm).await,
+        SettingsOp::Provision { mode, brokerages } => {
+            crate::provision::provision(mode, &brokerages, hub, config_hub, dm).await
+        }
     }
 }
 
@@ -5141,7 +5166,7 @@ fn unix_terminate() -> Result<tokio::signal::unix::Signal> {
 mod tests {
     #[test]
     fn the_wire_switch_names_the_mode_and_where_it_came_from() {
-        use crate::mode_file::ModeState;
+        use crate::mode_file::{ModeState, SwitchState};
         use datamancer_core::{ModeFrom, Switch};
         use datamancer_provider::Mode;
         for (state, mode, from) in [
@@ -5149,8 +5174,19 @@ mod tests {
             (ModeState::Default, "paper", ModeFrom::Default),
             (ModeState::Unreadable, "paper", ModeFrom::Unreadable),
         ] {
-            assert_eq!(super::wire_switch(state), Switch::standalone(mode, from));
+            assert_eq!(
+                super::wire_switch(SwitchState::Standalone(state)),
+                Switch::standalone(mode, from)
+            );
         }
+        assert_eq!(
+            super::wire_switch(SwitchState::HostedWaiting),
+            Switch::HostedWaiting
+        );
+        assert_eq!(
+            super::wire_switch(SwitchState::Hosted(Mode::Live)),
+            Switch::hosted("live")
+        );
     }
 
     use super::*;
@@ -11912,7 +11948,7 @@ always_on = true
     }
 
     /// Each owner-only request, labelled for assertion messages.
-    fn owner_only_requests() -> [(&'static str, Request); 9] {
+    fn owner_only_requests() -> [(&'static str, Request); 10] {
         let provider = || datamancer::providers::alpaca::PROVIDER_ID;
         [
             (
@@ -11966,6 +12002,13 @@ always_on = true
                 },
             ),
             ("provider-status", Request::ProviderStatus),
+            (
+                "provision",
+                Request::Provision {
+                    mode: datamancer_provider::Mode::Paper,
+                    brokerages: std::collections::BTreeMap::new(),
+                },
+            ),
         ]
     }
 
@@ -12034,6 +12077,10 @@ always_on = true
     /// own handler (seen in a reply only that handler gives), and none goes
     /// to the actor.
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exchange, with an assertion for each owner op"
+    )]
     async fn serve_connection_answers_owner_ops_for_the_owner() {
         let [
             set,
@@ -12045,6 +12092,7 @@ always_on = true
             set_mode,
             check,
             status,
+            provision,
         ] = owner_only_requests().map(|(_, request)| request);
         let (replies, reached_actor) = exchange(
             Peer::owner(),
@@ -12060,6 +12108,7 @@ always_on = true
                 set_mode,
                 check,
                 status,
+                provision,
             ],
         )
         .await;
@@ -12075,10 +12124,16 @@ always_on = true
             switched,
             checked,
             statused,
+            provisioned,
         ] = &replies[..]
         else {
-            panic!("eleven replies expected: {replies:?}");
+            panic!("twelve replies expected: {replies:?}");
         };
+        assert_eq!(
+            provisioned["code"],
+            serde_json::json!("not_hosted"),
+            "provision is answered by its handler: {provisioned}"
+        );
         assert_eq!(
             statused["brokerages"][0]["brokerage"],
             serde_json::json!("alpaca"),

@@ -14,6 +14,7 @@
 
 use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 use super::SubscribedFields;
@@ -782,6 +783,71 @@ pub enum Request {
     /// names key ids. The reply's [`brokerages`](Reply::brokerages) carries
     /// the rows.
     ProviderStatus,
+    /// Give a daemon started with `--hosted` its mode and its keys, as one
+    /// whole: a refused request changes nothing. UDS-only, peer-cred gated.
+    ///
+    /// The first one sets the mode. Later ones must name the same mode, and
+    /// replace every key and option in place. The reply carries the daemon's
+    /// [`switch`](Reply::switch) and the [`brokerages`](Reply::brokerages)
+    /// rows; it says the keys were applied, not that a provider has connected.
+    Provision {
+        /// The mode to run in.
+        mode: datamancer_provider::Mode,
+        /// The brokerages to enable, by id. One not listed is disabled and its
+        /// key dropped; an empty map sets only the mode.
+        #[serde(deserialize_with = "read_brokerages")]
+        brokerages: BTreeMap<datamancer_core::ProviderId, BrokerageProvision>,
+    },
+}
+
+/// One brokerage's part of a [`Request::Provision`]: its key and its options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BrokerageProvision {
+    /// The brokerage's key.
+    pub credentials: datamancer_provider::ProviderCredentials,
+    /// The options chosen, by name; one left out takes its default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+impl BrokerageProvision {
+    /// `credentials` with `options`.
+    ///
+    /// # Arguments
+    ///
+    /// - `credentials`: the brokerage's key.
+    /// - `options`: the options chosen, by name; the daemon's README lists
+    ///   each brokerage's.
+    #[must_use]
+    pub fn new(
+        credentials: datamancer_provider::ProviderCredentials,
+        options: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            credentials,
+            options,
+        }
+    }
+}
+
+/// Read a `provision`'s brokerages. A value of the wrong type and a malformed
+/// brokerage name are quoted by their errors, and either may be a misplaced
+/// secret, so those errors are replaced.
+fn read_brokerages<'de, D: serde::Deserializer<'de>>(
+    brokerages: D,
+) -> Result<BTreeMap<datamancer_core::ProviderId, BrokerageProvision>, D::Error> {
+    BTreeMap::deserialize(brokerages).map_err(|e: D::Error| {
+        let text = e.to_string();
+        if text.starts_with("invalid type") {
+            serde::de::Error::custom("`brokerages` holds a value of the wrong type")
+        } else if text.starts_with("invalid provider id") {
+            serde::de::Error::custom("`brokerages` holds a malformed brokerage name")
+        } else {
+            e
+        }
+    })
 }
 
 /// What a `check-credentials` check came to.
@@ -1673,14 +1739,17 @@ impl Reply {
         }
     }
 
-    /// Success carrying the `provider-status` rows.
+    /// Success carrying the daemon's switch and the `provider-status` rows (on
+    /// `provider-status` and `provision`).
     ///
     /// # Arguments
     ///
+    /// - `switch`: the daemon's switch as it stands.
     /// - `brokerages`: one row per brokerage.
     #[must_use]
-    pub fn from_status(brokerages: Vec<BrokerageStatus>) -> Self {
+    pub fn from_status(switch: Switch, brokerages: Vec<BrokerageStatus>) -> Self {
         Self {
+            switch: Some(switch),
             brokerages: Some(brokerages),
             ..Self::ok()
         }
@@ -1801,8 +1870,9 @@ impl Reply {
         self.brokerages.as_deref()
     }
 
-    /// The daemon's live/paper [`Switch`] (on `ping` and `set-mode`); absent
-    /// from a daemon that predates it.
+    /// The daemon's live/paper [`Switch`] (on `ping`, `set-mode`,
+    /// `provider-status` and `provision`); absent from a daemon that predates
+    /// it.
     #[must_use]
     pub fn switch(&self) -> Option<&Switch> {
         self.switch.as_ref()
@@ -3025,8 +3095,35 @@ mod tests {
         }
 
         #[test]
+        fn provision_wire() {
+            let json = r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"},"options":{"data_plan":"basic"}}}}"#;
+            let request: Request = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), json);
+            assert!(!format!("{request:?}").contains("s3cret"));
+            let empty = r#"{"op":"provision","mode":"live","brokerages":{}}"#;
+            let request: Request = serde_json::from_str(empty).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), empty);
+        }
+
+        #[test]
+        fn a_malformed_provision_is_refused_without_quoting_a_value() {
+            for json in [
+                r#"{"op":"provision","mode":"paper"}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{}}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":"s3cret"}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"s3cret/+KEY":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"}}}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":"s3cret"}}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"},"options":"s3cret"}}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"},"bogus":"s3cret"}}}"#,
+            ] {
+                let e = serde_json::from_str::<Request>(json).expect_err(json);
+                assert!(!e.to_string().contains("s3cret"), "{e}");
+            }
+        }
+
+        #[test]
         fn provider_status_reply_wire() {
-            let json = r#"{"ok":true,"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[{"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},{"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}"#;
+            let json = r#"{"ok":true,"switch":{"state":"hosted","mode":"paper"},"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[{"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},{"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}"#;
             let status = vec![BrokerageStatus::judged(
                 alpaca(),
                 "AK1",
@@ -3051,7 +3148,11 @@ mod tests {
                 ],
             )];
             assert_eq!(
-                serde_json::to_string(&Reply::from_status(status.clone())).unwrap(),
+                serde_json::to_string(&Reply::from_status(
+                    datamancer_core::Switch::hosted("paper"),
+                    status.clone()
+                ))
+                .unwrap(),
                 json
             );
             let back: Reply = serde_json::from_str(json).unwrap();

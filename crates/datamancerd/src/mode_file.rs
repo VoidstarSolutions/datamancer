@@ -82,7 +82,34 @@ fn path_with_lookup(
     }
 }
 
-/// The daemon's own live/paper switch, by where its mode came from: the
+/// Who sets the daemon's mode, chosen at start.
+#[derive(Debug)]
+pub(crate) enum ModeSource {
+    /// A standalone daemon: its owner, who keeps the choice in this file.
+    Owner(ModeFile),
+    /// A daemon started with `--hosted`: its launcher, with `provision`. No
+    /// mode file is read or written.
+    Launcher,
+}
+
+impl From<ModeFile> for ModeSource {
+    fn from(file: ModeFile) -> Self {
+        Self::Owner(file)
+    }
+}
+
+/// The daemon's live/paper switch as it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchState {
+    /// The owner's, on a standalone daemon.
+    Standalone(ModeState),
+    /// A hosted daemon not yet given a mode.
+    HostedWaiting,
+    /// A hosted daemon in the mode its launcher gave it.
+    Hosted(Mode),
+}
+
+/// A standalone daemon's live/paper switch, by where its mode came from: the
 /// owner's choice, or paper when there is no mode file or it could not be
 /// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

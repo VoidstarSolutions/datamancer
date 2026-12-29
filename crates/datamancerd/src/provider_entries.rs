@@ -30,7 +30,7 @@ pub(crate) trait DaemonProvider: 'static {
     /// for an entry that takes no brokerage's key.
     const BROKERAGE: Option<ProviderId> = None;
     /// The provider's `[provider.*]` config section.
-    type Section: serde::de::DeserializeOwned + serde::Serialize;
+    type Section: Clone + serde::de::DeserializeOwned + serde::Serialize;
     /// The runtime settings the provider is built from.
     type Settings: Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static;
 
@@ -95,6 +95,9 @@ pub(crate) trait ProviderEntry: Send + Sync {
     ) -> std::result::Result<(), serde_json::Error>;
     /// Remove the provider's section.
     fn clear(&self, p: &mut ProviderConfig);
+    /// Make the provider's section in `to` what it is in `from`, absent
+    /// included.
+    fn copy(&self, from: &ProviderConfig, to: &mut ProviderConfig);
     /// Create the provider's settings watch, seeded from `p`: the slot the
     /// hub keeps and the seed the runtime builds the provider from.
     fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>);
@@ -267,6 +270,10 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
 
     fn clear(&self, p: &mut ProviderConfig) {
         *P::section_mut(p) = None;
+    }
+
+    fn copy(&self, from: &ProviderConfig, to: &mut ProviderConfig) {
+        *P::section_mut(to) = P::section(from).cloned();
     }
 
     fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {

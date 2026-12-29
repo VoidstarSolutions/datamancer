@@ -174,6 +174,9 @@ pub(crate) async fn put_config(
     match hub.replace(config, precondition).await {
         Ok(saved) => saved_view(&hub, saved),
         Err(NotReplaced::Stale(stale)) => changed(&stale),
+        Err(e @ NotReplaced::Hosted) => {
+            error_reply(StatusCode::CONFLICT, Code::Hosted, e.to_string())
+        }
         Err(NotReplaced::Failed(e)) => daemon_error_response(&e),
     }
 }
