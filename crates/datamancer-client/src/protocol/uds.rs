@@ -832,14 +832,18 @@ impl BrokerageProvision {
     }
 }
 
-/// Read a `provision`'s brokerages. serde quotes a value of the wrong type,
-/// which may be a misplaced secret, so such an error is replaced.
+/// Read a `provision`'s brokerages. A value of the wrong type and a malformed
+/// brokerage name are quoted by their errors, and either may be a misplaced
+/// secret, so those errors are replaced.
 fn read_brokerages<'de, D: serde::Deserializer<'de>>(
     brokerages: D,
 ) -> Result<BTreeMap<datamancer_core::ProviderId, BrokerageProvision>, D::Error> {
     BTreeMap::deserialize(brokerages).map_err(|e: D::Error| {
-        if e.to_string().starts_with("invalid type") {
+        let text = e.to_string();
+        if text.starts_with("invalid type") {
             serde::de::Error::custom("`brokerages` holds a value of the wrong type")
+        } else if text.starts_with("invalid provider id") {
+            serde::de::Error::custom("`brokerages` holds a malformed brokerage name")
         } else {
             e
         }
@@ -3107,6 +3111,7 @@ mod tests {
                 r#"{"op":"provision","mode":"paper"}"#,
                 r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{}}}"#,
                 r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":"s3cret"}}"#,
+                r#"{"op":"provision","mode":"paper","brokerages":{"s3cret/+KEY":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"}}}}"#,
                 r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":"s3cret"}}}"#,
                 r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"},"options":"s3cret"}}}"#,
                 r#"{"op":"provision","mode":"paper","brokerages":{"alpaca":{"credentials":{"type":"api_key_pair","key_id":"AK1","secret":"s3cret"},"bogus":"s3cret"}}}"#,
