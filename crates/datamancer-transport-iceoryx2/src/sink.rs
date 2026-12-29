@@ -127,8 +127,8 @@ impl Iceoryx2DataSink {
     /// publishers. A [`DataServiceName`] only exists for a validated
     /// [`ServicePrefix`](crate::ServicePrefix), so daemons with different
     /// prefixes never share a service and no name is re-checked here. `node`
-    /// is the one process-wide iceoryx2 node (Phase 5 owns its lifetime); the
-    /// caller keeps it alive for the sink's lifetime.
+    /// is the one process-wide iceoryx2 node; the caller keeps it alive for the
+    /// sink's lifetime.
     ///
     /// # Errors
     ///

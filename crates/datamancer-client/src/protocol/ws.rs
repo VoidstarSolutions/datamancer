@@ -57,10 +57,11 @@ pub enum WsRequest {
         #[serde(default)]
         instruments: Vec<datamancer_core::Instrument>,
     },
-    /// Subscribe to the daemon's periodic `HealthView` push (the Windows
-    /// same-host health plane — the iceoryx2 health service is not available on
-    /// Windows). The daemon acks with `ok` then pushes `Health` frames on its
-    /// diagnostics cadence until the connection closes.
+    /// Subscribe to the daemon's periodic
+    /// [`HealthView`](datamancer_core::HealthView) push, which feeds
+    /// [`watch_health`](crate::Client::watch_health) on the WebSocket client on
+    /// every platform. The daemon acks with `ok` then pushes [`WsHealthPush`]
+    /// frames on its diagnostics cadence until the connection closes.
     WatchHealth { id: u64 },
 }
 
@@ -109,14 +110,16 @@ pub struct WsReply {
     pub(crate) subscribed: SubscribedFields,
 }
 
-/// A server-initiated health push (the Windows same-host health plane — the
-/// iceoryx2 health service is unavailable on Windows). Sent unsolicited after a
-/// [`WsRequest::WatchHealth`] subscribe, on the daemon's diagnostics cadence,
-/// until the connection closes. Its shape (`{"view": …}`) is disjoint from
-/// [`WsReply`] (no `id`/`ok`) and the transport crate's `EventFrame` (no
-/// `"type"` tag), so the client's inbound demux is unambiguous — it is **not**
-/// an `EventFrame` (a health push is not a `MarketEvent`, and `transport-ws`
-/// requires all `EventFrame`s to route through `to_wire`/`from_wire`).
+/// A server-initiated health push: the daemon's
+/// [`HealthView`](datamancer_core::HealthView), for a WebSocket client
+/// [watching health](crate::Client::watch_health), on every platform. Sent
+/// unsolicited after a [`WsRequest::WatchHealth`] subscribe, on the daemon's
+/// diagnostics cadence, until the connection closes. Its shape
+/// (`{"view": …}`) is disjoint from [`WsReply`] (no `id`/`ok`) and the
+/// transport crate's `EventFrame` (no `"type"` tag), so the client's inbound
+/// demux is unambiguous — it is **not** an `EventFrame` (a health push is not a
+/// `MarketEvent`, and `transport-ws` requires all `EventFrame`s to route through
+/// `to_wire`/`from_wire`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WsHealthPush {
     pub view: datamancer_core::HealthView,

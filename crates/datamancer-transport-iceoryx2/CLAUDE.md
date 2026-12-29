@@ -15,7 +15,7 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
   `Instrument::from_key`; a failure is a `SymbolDecodeError`, surfaced by
   `DataSubscriber::poll` as `TransportError::Announcement`.
 - **Diagnostics plane** — a single byte-slice service publishing the serialized
-  Phase-3 `SystemSnapshot` (not the zero-copy hot path).
+  `SystemSnapshot` (not the zero-copy hot path).
 
 ## Invariants / stance
 
@@ -44,7 +44,7 @@ Same-host, zero-copy iceoryx2 transport for datamancer. Two planes:
 - **Wire format may version.** `DataPayload`/`SymbolAnnouncement` are `pub` so
   external consumers can decode, but the layout is transport-internal and may
   change. The subscriber helper (`DataSubscriber`/`HoldBuffer`) is the supported
-  decode path; Phase 5's fan-out reuses it.
+  decode path.
 - **Timestamp triple preserved.** The POD payload carries a data event's
   `source_ts`, `rx_ts`, and `seq` end-to-end; `rx_ts` stays
   observability-only and is **never** synthesized by the subscriber. A

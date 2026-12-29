@@ -264,6 +264,34 @@ pub enum Push {
         #[serde(with = "fetch_outcome")]
         outcome: Result<(), Refusal>,
     },
+    /// The daemon's health, to a session that has asked to
+    /// [`watch-health`](Request::WatchHealth): the whole view, sent when its
+    /// providers or the daemon's live/paper switch have changed from what the
+    /// session was last given. The view's `captured_at` and `streams` are not
+    /// compared, so a view shows its streams as they were when it was sent: one
+    /// that has since gone stale or quiet is not told until a provider or the
+    /// switch changes. [`health`](Request::Health) always gives the current
+    /// streams.
+    ///
+    /// A provider has changed when it is not the
+    /// [same but for times](datamancer_core::ProviderHealth::same_but_for_times).
+    /// The view carries the times as they are when it is sent;
+    /// [`health`](Request::Health) always gives the current ones.
+    ///
+    /// The daemon compares every `[diagnostics].publish_interval_ms`, so a
+    /// session is sent at most one per interval, and a change that is undone
+    /// within one is not sent. A session that is not reading is given only the
+    /// newest view.
+    ///
+    /// Once the daemon has taken a `watch-health`, it starts none before that
+    /// reply is written. When a session asks again, one already being written
+    /// goes out ahead of the new reply, and a view whose push has not started
+    /// is dropped. None is sent once the daemon is shutting down.
+    #[non_exhaustive]
+    Health {
+        /// The view, as [`health`](Request::Health) answers it.
+        view: HealthView,
+    },
     /// A push this build does not know.
     #[serde(other)]
     Unknown,
@@ -294,6 +322,16 @@ impl Push {
     #[must_use]
     pub fn query_end(query: QueryId, outcome: Result<(), Refusal>) -> Self {
         Self::QueryEnd { query, outcome }
+    }
+
+    /// The push that carries the daemon's health `view`.
+    ///
+    /// # Arguments
+    ///
+    /// - `view`: the view, as [`health`](Request::Health) answers it.
+    #[must_use]
+    pub fn health(view: HealthView) -> Self {
+        Self::Health { view }
     }
 }
 
@@ -520,6 +558,24 @@ pub enum Request {
     ///   has no `id`;
     /// - [`Code::ShuttingDown`]: the daemon is shutting down.
     Close,
+    /// Watch the daemon's health on this connection's session. Needs
+    /// [`hello`](Self::Hello) first. The reply carries the health view as
+    /// [`health`](Self::Health) answers it, and once that reply is written the
+    /// session is sent [`Push::Health`] for each change from its view. Asking
+    /// again once the peer has that reply is answered the same way: once the
+    /// daemon has taken the request it starts no push before the reply is
+    /// written, one already being written goes out ahead of the reply, and a
+    /// view whose push has not started is dropped.
+    ///
+    /// Refused:
+    ///
+    /// - [`Code::BadRequest`]: the connection has no session, or the request
+    ///   has no `id`;
+    /// - [`Code::SessionBusy`]: the daemon has yet to begin writing the reply
+    ///   to the session's last `watch-health`; retry later;
+    /// - [`Code::SessionClosed`]: the session is closing;
+    /// - [`Code::ShuttingDown`]: the daemon is shutting down.
+    WatchHealth,
     /// Add a subscription to this connection's session. Needs
     /// [`hello`](Self::Hello) first.
     ///
@@ -3236,6 +3292,32 @@ mod tests {
         let line = r#"{"push":"query-end","outcome":{"ok":true}}"#;
         let err = ServerLine::parse(line).expect_err(line);
         assert_eq!(err.id, None);
+    }
+
+    #[test]
+    fn watch_health_is_spelled_watch_health() {
+        let line = r#"{"id":3,"op":"watch-health"}"#;
+        let frame: RequestFrame = serde_json::from_str(line).expect("de");
+        assert_eq!(frame.id, Some(RequestId::new(3)));
+        assert_eq!(frame.request, Request::WatchHealth);
+        assert_eq!(serde_json::to_string(&frame).expect("ser"), line);
+    }
+
+    /// A health push carries the whole view, and reads back whatever keys a
+    /// later daemon adds.
+    #[test]
+    fn a_health_push_carries_the_view() {
+        let push = Push::health(crate::health::tests::view(1));
+        let line = serde_json::to_string(&push).expect("ser");
+        assert!(line.starts_with(r#"{"push":"health","view":{"#), "{line}");
+        let with_more_keys = line.replacen('{', r#"{"later":1,"#, 1);
+        for line in [line, with_more_keys] {
+            assert_eq!(
+                ServerLine::parse(&line).expect("push"),
+                ServerLine::Push(push.clone()),
+                "{line}"
+            );
+        }
     }
 
     /// A line that does not decode says whose request it answers, where it

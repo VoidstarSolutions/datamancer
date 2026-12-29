@@ -1,5 +1,5 @@
 //! Cycle-4 health/observability e2e: spawn the real daemon, assert the
-//! health op, disabled-provider enrichment, hot enable, and the push plane.
+//! health op, disabled-provider enrichment, hot enable, and the health watch.
 //! Needs a live iceoryx2 runtime:
 //! `cargo test -p datamancerd --test health_observability_e2e -- --ignored --test-threads=1`
 //!
@@ -28,11 +28,10 @@ const SCRIPTED_PROVIDER_ID: &str = "scripted";
 #[cfg(feature = "scripted-provider")]
 const FAILING_SYMBOL: &str = "FAIL";
 
-/// Write a daemon config with **no** provider sections and return the
-/// config/socket paths. Same shape as `config_service_e2e.rs`'s
-/// `write_config_no_providers`, with the service prefix/publish interval
-/// this suite's brief calls for.
-fn write_config_no_providers(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+/// Write a daemon config with **no** provider sections and `service_prefix`,
+/// and return the config/socket paths. Same shape as `config_service_e2e.rs`'s
+/// `write_config_no_providers`.
+fn write_config_no_providers(dir: &std::path::Path, service_prefix: &str) -> (PathBuf, PathBuf) {
     let socket = dir.join("control.sock");
     let config = dir.join("config.toml");
     std::fs::write(
@@ -41,7 +40,7 @@ fn write_config_no_providers(dir: &std::path::Path) -> (PathBuf, PathBuf) {
             r#"
 [server]
 admin_socket = "{}"
-service_prefix = "health-e2e"
+service_prefix = "{service_prefix}"
 
 [diagnostics]
 publish_interval_ms = 200
@@ -79,25 +78,16 @@ impl Drop for DaemonGuard {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs a live iceoryx2 runtime and spawns the daemon binary"]
-#[allow(clippy::too_many_lines)] // one sequential e2e narrative; splitting hides the story
-async fn health_reflects_disabled_enabled_and_pushes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (config, socket) = write_config_no_providers(dir.path());
-
-    // 1. Spawn with zero [provider.*] sections. Spawn directly (not through
-    // the facade's spawner) with all four ALPACA_* env vars scrubbed and
-    // DATAMANCER_CREDENTIALS_FILE pinned to the tempdir — same env hygiene
-    // as `credential_broker_e2e.rs`/`config_service_e2e.rs`. Wrapped in
-    // `DaemonGuard` so a panic in any assertion below still kills/reaps the
-    // process instead of leaking it.
-    let mut child = DaemonGuard(
-        common::daemon_command(&config)
+/// Spawn the daemon from `config` and wait for it to bind `socket`. Spawned
+/// directly (not through the facade's spawner), with all four `ALPACA_*` env
+/// vars scrubbed and `DATAMANCER_CREDENTIALS_FILE` pinned beside the config.
+/// The guard kills and reaps the process if an assertion panics.
+fn spawn_bound(config: &std::path::Path, socket: &std::path::Path) -> DaemonGuard {
+    let child = DaemonGuard(
+        common::daemon_command(config)
             .spawn()
             .expect("spawn datamancerd"),
     );
-
     let bind_deadline = Instant::now() + Duration::from_secs(10);
     while !socket.exists() {
         assert!(
@@ -106,6 +96,18 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    child
+}
+
+#[tokio::test]
+#[ignore = "needs a live iceoryx2 runtime and spawns the daemon binary"]
+#[allow(clippy::too_many_lines)] // one sequential e2e narrative; splitting hides the story
+async fn health_reflects_disabled_enabled_and_pushes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (config, socket) = write_config_no_providers(dir.path(), "health-e2e");
+
+    // 1. Spawn with zero [provider.*] sections.
+    let mut child = spawn_bound(&config, &socket);
 
     let cfg = ensure_cfg(dir.path(), "health-e2e", socket.clone(), config.clone());
     let (handle, events) = AppHandle::ensure(cfg)
@@ -145,7 +147,23 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         health.providers
     );
 
-    // 3. configure-provider alpaca_crypto {account_type: "paper"} ->
+    // 3. watch_health(): the first view is there at once, ahead of any change,
+    // with every provider Disabled.
+    let mut stream = handle.watch_health().await.expect("watch_health");
+    let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("a health watch must yield the current view at once")
+        .expect("the health stream must not end while the daemon is alive");
+    assert!(
+        first
+            .providers
+            .iter()
+            .all(|p| p.state == ProviderState::Disabled),
+        "nothing is configured yet: {:?}",
+        first.providers
+    );
+
+    // 4. configure-provider alpaca_crypto {account_type: "paper"} ->
     // health(): alpaca_crypto no longer Disabled, alpaca (untouched) still
     // Disabled.
     handle
@@ -184,18 +202,13 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         "alpaca must remain Disabled — only alpaca-crypto was configured"
     );
 
-    // 4. watch_health(): a view arrives within 3s (publish cadence 200ms)
-    // and carries the same schema_version and provider states. The service
-    // is history_size(1), so a late joiner's FIRST sample can predate the
-    // hot-apply above — loop under one deadline until a view shows
-    // alpaca-crypto off Disabled rather than asserting on the first sample.
-    let mut stream = handle.watch_health();
+    // 5. The change is pushed: a later view names alpaca-crypto's new state.
     let pushed = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let view = stream
                 .next()
                 .await
-                .expect("the push stream must not end while the daemon is alive");
+                .expect("the health stream must not end while the daemon is alive");
             let alpaca_crypto = view
                 .providers
                 .iter()
@@ -209,7 +222,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     .await
     .expect(
         "no pushed health view showed alpaca-crypto off Disabled within 3s \
-         (publish cadence 200ms) — push plane stale or hot-apply not reflected",
+         (publish cadence 200ms): no push, or the hot-apply is not reflected",
     );
     assert_eq!(pushed.schema_version, 5, "pushed view must carry schema 5");
     assert_eq!(pushed.schema_version, health_after_configure.schema_version);
@@ -226,7 +239,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     );
     drop(stream);
 
-    // 5. shutdown_daemon; drop.
+    // 6. shutdown_daemon; drop.
     drop(events);
     handle.shutdown_daemon().await.expect("shutdown_daemon");
 
@@ -343,10 +356,10 @@ async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
     );
 }
 
-/// Per-surface health over the daemon's `health` op and push plane: the
+/// Per-surface health over the daemon's `health` op and health watch: the
 /// scripted provider's history surface fails on the `FAILING_SYMBOL` query and
 /// recovers on the next ordinary query while its live surface stays `Unknown`,
-/// a view from the push plane carries the same surfaces, and a live subscribe
+/// the view a health watch yields carries the same surfaces, and a live subscribe
 /// reads `Ok` on the live surface though the provider emits no connect
 /// controls.
 #[cfg(feature = "scripted-provider")]
@@ -360,19 +373,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (config, socket) = write_config_scripted(dir.path());
 
-    let mut child = DaemonGuard(
-        common::daemon_command(&config)
-            .spawn()
-            .expect("spawn datamancerd"),
-    );
-    let bind_deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
-        assert!(
-            Instant::now() < bind_deadline,
-            "daemon socket never appeared"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let mut child = spawn_bound(&config, &socket);
 
     let cfg = ensure_cfg(
         dir.path(),
@@ -427,27 +428,18 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     );
     assert_eq!(s.live, SurfaceOutcome::Unknown);
 
-    // 4. The push plane carries the same surfaces (history_size(1): wait for
-    // a sample published after the success rather than the first one).
-    let mut stream = handle.watch_health();
-    let pushed = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let view = stream
-                .next()
-                .await
-                .expect("the push stream must not end while the daemon is alive");
-            if matches!(scripted_surfaces(&view).history, SurfaceOutcome::Ok { .. }) {
-                return view;
-            }
-        }
-    })
-    .await
-    .expect("no pushed view showed the history surface Ok within 3s");
-    assert_eq!(pushed.schema_version, 5);
+    // 4. A health watch's first view, the daemon's answer to `watch-health`,
+    // carries the same surfaces.
+    let mut stream = handle.watch_health().await.expect("watch_health");
+    let watched = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("a health watch must yield the current view at once")
+        .expect("the health stream must not end while the daemon is alive");
+    assert_eq!(watched.schema_version, 5);
     assert_eq!(
-        scripted_surfaces(&pushed),
+        scripted_surfaces(&watched),
         s,
-        "push plane and health op agree"
+        "health watch and health op agree"
     );
     drop(stream);
 
@@ -469,4 +461,34 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         .wait()
         .expect("daemon process must exit after shutdown");
     assert!(status.success(), "daemon must exit 0 on graceful shutdown");
+}
+
+#[tokio::test]
+#[ignore = "needs a live iceoryx2 runtime and spawns the daemon binary"]
+async fn a_health_stream_ends_when_the_daemon_is_killed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A killed daemon leaves its iceoryx2 services behind, so it takes a
+    // service prefix of its own.
+    let prefix = format!("health-e2e-killed-{}", std::process::id());
+    let (config, socket) = write_config_no_providers(dir.path(), &prefix);
+    let mut child = spawn_bound(&config, &socket);
+
+    let cfg = ensure_cfg(dir.path(), "health-e2e-killed", socket, config);
+    let (handle, _events) = AppHandle::ensure(cfg)
+        .await
+        .expect("ensure must find the already-running daemon");
+    let mut stream = handle.watch_health().await.expect("watch_health");
+    tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("a health watch must yield the current view at once")
+        .expect("the health stream must not end while the daemon is alive");
+
+    child.0.kill().expect("kill the daemon");
+    child.0.wait().expect("reap the daemon");
+
+    // No provider is configured, so there is no push to read ahead of the end.
+    let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the health stream must end within 5s of the daemon's death");
+    assert_eq!(end, None);
 }
