@@ -405,8 +405,24 @@ impl<T> InFlight<T> {
         };
         match answer {
             Ok(answer) => answered(answer),
-            Err(e) => refused(&e),
+            Err(e) => refusal_of(&e, &self.closed, refused),
         }
+    }
+}
+
+/// The refusal of a command that failed with `e`: `session_closed` if its
+/// session is torn down by now. The teardown may be what failed it, by
+/// dropping the subscribe it was queued behind, and that failure can come
+/// after the command's asker last looked at `closed`.
+fn refusal_of(
+    e: &datamancer::Error,
+    closed: &watch::Receiver<bool>,
+    refused: impl FnOnce(&datamancer::Error) -> Reply,
+) -> Reply {
+    if *closed.borrow() {
+        session_closing()
+    } else {
+        refused(e)
     }
 }
 
@@ -7007,6 +7023,26 @@ mod tests {
             first_flush < Duration::from_millis(500),
             "the first tap-log flush waited {first_flush:?} for a client taken back from its teardown"
         );
+    }
+
+    /// A command that fails as its session is torn down answers
+    /// `session_closed`, whatever it failed with; on a live session it answers
+    /// its own refusal.
+    #[test]
+    fn a_command_failed_by_its_sessions_teardown_answers_session_closed() {
+        let (closing, closed) = watch::channel(false);
+        let e = datamancer::Error::NotSubscribed {
+            instrument: "scripted:AAPL".parse().expect("instrument"),
+            kind: datamancer::EventKind::Trade,
+        };
+        let refused = |e: &datamancer::Error| Reply::refused(unsubscribe_refusal(e));
+
+        let live = refusal_of(&e, &closed, refused);
+        assert_eq!(live.code(), Some(Code::NotSubscribed), "{live:?}");
+
+        closing.send_replace(true);
+        let torn_down = refusal_of(&e, &closed, refused);
+        assert_eq!(torn_down.code(), Some(Code::SessionClosed), "{torn_down:?}");
     }
 
     /// A teardown that finished has dropped its entry, and has none to hand
