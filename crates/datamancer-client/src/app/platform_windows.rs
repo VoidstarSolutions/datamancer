@@ -41,36 +41,28 @@ impl ControlEndpoint for TokioEndpoint {
             // daemon's hello.
             let stream = crate::win_pipe::connect_verified(socket)
                 .await
-                .map_err(|e| PingFailure(format!("connect: {e}")))?;
+                .map_err(|e| PingFailure::Unanswered(format!("connect: {e}")))?;
             let (read, mut write) = tokio::io::split(stream);
             let mut line = serde_json::to_vec(&Request::Ping)
-                .map_err(|e| PingFailure(format!("encode: {e}")))?;
+                .map_err(|e| PingFailure::Unanswered(format!("encode: {e}")))?;
             line.push(b'\n');
             write
                 .write_all(&line)
                 .await
-                .map_err(|e| PingFailure(format!("write: {e}")))?;
+                .map_err(|e| PingFailure::Unanswered(format!("write: {e}")))?;
             let reply_line = BufReader::new(read)
                 .lines()
                 .next_line()
                 .await
-                .map_err(|e| PingFailure(format!("read: {e}")))?
-                .ok_or_else(|| PingFailure("eof before reply".to_string()))?;
+                .map_err(|e| PingFailure::Unanswered(format!("read: {e}")))?
+                .ok_or_else(|| PingFailure::Unanswered("eof before reply".to_string()))?;
             let reply: Reply = serde_json::from_str(&reply_line)
-                .map_err(|e| PingFailure(format!("decode: {e}")))?;
-            match (reply.ok, reply.version) {
-                (true, Some(version)) => Ok(DaemonHello { version }),
-                (true, None) => Err(PingFailure("ping reply missing version".to_string())),
-                (false, _) => Err(PingFailure(format!(
-                    "daemon rejected ping: {}: {}",
-                    reply.code.unwrap_or(crate::codes::Code::Unknown),
-                    reply.message.unwrap_or_default()
-                ))),
-            }
+                .map_err(|e| PingFailure::Unanswered(format!("decode: {e}")))?;
+            PingFailure::read(reply)
         };
         tokio::time::timeout(timeout, attempt)
             .await
-            .map_err(|_| PingFailure("probe timed out".to_string()))?
+            .map_err(|_| PingFailure::Unanswered("probe timed out".to_string()))?
     }
 }
 

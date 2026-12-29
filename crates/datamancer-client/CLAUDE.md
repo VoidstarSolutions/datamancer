@@ -117,7 +117,10 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   a binary that is there and whose spawn answers "not found" (a fatal
   `Transport`, decided where the spawner knows the path: `SpawnError::start`),
   nor a version skew; a spawn that failed otherwise with the binary there, a
-  daemon not ready in time and a failed connection are. The `ping` reply
+  daemon not ready in time and a failed connection are. A `ping` answered
+  with a refusal (`PingFailure::Refused`, told apart at the `ControlEndpoint`
+  seam from one not answered) spawns nothing, ends a wait for a spawned
+  daemon, and is `ConnectError::refused` of that refusal. The `ping` reply
   (`{"ok":true,"version":"…","credential_backend":"…","switch":{…}}`) is the
   daemon's control protocol, documented in `datamancerd/README.md`; this crate
   only consumes it.

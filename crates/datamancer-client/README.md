@@ -519,7 +519,9 @@ What `Ensure` does on each `connect`:
   daemon's log file cannot be opened (`NotReady`), no binary
   at `cfg.daemon_binary` (`DaemonMissing`), a binary that is there and whose spawn answers "not found"
   because its interpreter or loader is missing (`Transport`), a version skew,
-  and a refusal whose verdict is not `later` or `relink`. Retried: a spawn that
+  and a refusal whose verdict is not `later` or `relink` (`Refused`: the
+  daemon's refusal of the session, or of a `ping`, which starts no daemon and
+  ends the wait for a spawned one). Retried: a spawn that
   fails otherwise with the binary there and a failed connection (`Transport`), and a daemon not ready in time (`NotReady`, with what was seen
   of it). `retry: true` says another attempt may succeed, not that it will, so
   bound or space the attempts.

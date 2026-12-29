@@ -38,8 +38,9 @@ use crate::ws::{WsClient, WsConfig};
 ///   socket path can be, or when the daemon's log file cannot be opened (no
 ///   daemon is started in any of these); retried when the spawned daemon is
 ///   not ready within [`EnsureConfig::ready_timeout`].
-/// - [`ConnectCause::Refused`]: the daemon refused the session. Retried as
-///   [`ConnectError::refused`] says.
+/// - [`ConnectCause::Refused`]: the daemon refused the session, or answered
+///   a `ping` with a refusal (no daemon is started because of it, and a wait
+///   for a spawned one ends). Retried as [`ConnectError::refused`] says.
 /// - [`ConnectCause::Transport`]: not retried when the binary is there and
 ///   its spawn answers "not found" (its interpreter or loader is missing);
 ///   retried when the spawn fails otherwise with the binary there, and when
@@ -304,6 +305,54 @@ mod tests {
             "{err:?}"
         );
         assert!(!marker.exists(), "a daemon was spawned");
+    }
+
+    /// An endpoint that answers `ping` with a refusal is a running daemon:
+    /// its refusal is the error, and no second daemon is started.
+    #[tokio::test]
+    async fn a_refused_ping_ends_the_connect_with_the_refusal_and_spawns_nothing() {
+        use crate::codes::{Code, Refusal, Verdict};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {
+                        let refusal = concat!(
+                            r#"{"ok":false,"code":"integrity_rejected","#,
+                            r#""message":"this client may not use the daemon"}"#,
+                            "\n"
+                        );
+                        if write.write_all(refusal.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let marker = dir.path().join("spawned");
+        let script = format!("#!/bin/sh\necho x >> {}\nexit 1\n", marker.display());
+        let binary = executable(dir.path(), &script);
+        let mut cfg = EnsureConfig::new(&binary, "refused-ping");
+        cfg.control_socket = Some(socket);
+        cfg.log_path = Some(dir.path().join("daemon.log"));
+        cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+        let err = Ensure::new(cfg).connect(1).await.expect_err("a refusal");
+
+        assert!(!marker.exists(), "a daemon was spawned: {err:?}");
+        let refusal = Refusal::new(
+            Code::IntegrityRejected,
+            Verdict::Refused,
+            "this client may not use the daemon",
+        );
+        assert_eq!(err, ConnectError::refused(refusal));
+        assert!(matches!(err.cause, ConnectCause::Refused(_)), "{err:?}");
     }
 
     #[tokio::test]

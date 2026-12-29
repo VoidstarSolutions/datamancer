@@ -11,17 +11,38 @@ use tokio::time::Instant;
 
 use crate::app::EnsureConfig;
 use crate::app::error::{EnsureFailure, Unready};
+use crate::codes::Refusal;
+use crate::protocol::uds::Reply;
 
 /// Interval between readiness probes while awaiting a spawned daemon.
 const READY_POLL: Duration = Duration::from_millis(100);
 /// Per-probe bound (connect + ping round-trip).
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A failed readiness probe (absent socket, refused, stale socket, no/bad
-/// reply). The reason is diagnostic only: every failure means "not ready".
-/// Kept as `Unready::Unresponsive::last_ping_failure`.
+/// A readiness probe that found no ready daemon.
 #[derive(Debug, Clone)]
-pub(crate) struct PingFailure(pub String);
+pub(crate) enum PingFailure {
+    /// The endpoint answered the `ping` with a refusal: a daemon is running
+    /// there and will not serve this client.
+    Refused(Refusal),
+    /// Nothing answered, or the answer cannot be read (absent socket,
+    /// connection refused, stale socket, no or bad reply). The reason is
+    /// diagnostic only: every one means "not ready". Kept as
+    /// `Unready::Unresponsive::last_ping_failure`.
+    Unanswered(String),
+}
+
+impl PingFailure {
+    /// What a decoded `ping` reply says: the daemon's hello, or the refusal
+    /// it carries.
+    pub(crate) fn read(reply: Reply) -> Result<DaemonHello, Self> {
+        let pong = reply.into_result().map_err(Self::Refused)?;
+        match pong.version {
+            Some(version) => Ok(DaemonHello { version }),
+            None => Err(Self::Unanswered("ping reply missing version".to_string())),
+        }
+    }
+}
 
 /// A `ping` handshake result: the daemon's version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +51,9 @@ pub(crate) struct DaemonHello {
 }
 
 /// One control-surface probe: ping the socket, return the daemon's hello.
+/// A `ping` the endpoint answers with a refusal is
+/// [`PingFailure::Refused`], and every other failure
+/// [`PingFailure::Unanswered`].
 pub(crate) trait ControlEndpoint {
     async fn ping(&self, socket: &Path, timeout: Duration) -> Result<DaemonHello, PingFailure>;
 }
@@ -123,14 +147,20 @@ pub(crate) trait DaemonSpawner {
 /// losing the single-instance race to another app's daemon that then answers
 /// is success. The exit is only reported as the diagnosis if no daemon ever
 /// answers.
+///
+/// A `ping` answered with a refusal ends it at once with
+/// [`EnsureFailure::Refused`], at the first probe (nothing is spawned) or at
+/// one made while waiting for a spawned daemon.
 pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     endpoint: &E,
     spawner: &S,
     cfg: &EnsureConfig,
     socket: &Path,
 ) -> Result<DaemonHello, EnsureFailure> {
-    if let Ok(hello) = endpoint.ping(socket, PROBE_TIMEOUT).await {
-        return Ok(hello);
+    match endpoint.ping(socket, PROBE_TIMEOUT).await {
+        Ok(hello) => return Ok(hello),
+        Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
+        Err(PingFailure::Unanswered(_)) => {}
     }
     let mut proc_ = spawner
         .spawn(&cfg.daemon_binary, cfg.config_path.as_deref())
@@ -146,11 +176,12 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         })?;
     let deadline = Instant::now() + cfg.ready_timeout;
     let mut observed_exit: Option<ExitInfo> = None;
-    let mut last_failure: Option<PingFailure>;
+    let mut last_failure: Option<String>;
     loop {
         match endpoint.ping(socket, PROBE_TIMEOUT).await {
             Ok(hello) => return Ok(hello),
-            Err(f) => last_failure = Some(f),
+            Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
+            Err(PingFailure::Unanswered(reason)) => last_failure = Some(reason),
         }
         if observed_exit.is_none() {
             observed_exit = proc_.poll_exit();
@@ -165,7 +196,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
                     stderr_tail,
                 },
                 None => Unready::Unresponsive {
-                    last_ping_failure: last_failure.take().map(|f| f.0),
+                    last_ping_failure: last_failure.take(),
                 },
             };
             return Err(EnsureFailure::ReadyTimeout {
@@ -181,6 +212,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
 mod tests {
     use super::*;
     use crate::app::EnsureConfig;
+    use crate::codes::{Code, Verdict};
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -269,7 +301,7 @@ mod tests {
     }
 
     fn fail() -> Result<DaemonHello, PingFailure> {
-        Err(PingFailure("connection refused".to_string()))
+        Err(PingFailure::Unanswered("connection refused".to_string()))
     }
     fn cfg() -> EnsureConfig {
         let mut c = EnsureConfig::new("/bundle/datamancerd", "test-app");
@@ -286,6 +318,38 @@ mod tests {
             .unwrap();
         assert_eq!(v.version, "0.1.0");
         assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    fn refused() -> Refusal {
+        Refusal::new(Code::IntegrityRejected, Verdict::Refused, "not this client")
+    }
+
+    #[tokio::test]
+    async fn a_refused_first_ping_is_the_failure_and_spawns_nothing() {
+        let ep = ScriptedEndpoint::new(vec![Err(PingFailure::Refused(refused()))]);
+        let sp = ScriptedSpawner::unreachable();
+        match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
+            Err(EnsureFailure::Refused(refusal)) => assert_eq!(refusal, refused()),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_while_waiting_for_a_spawned_daemon_ends_the_wait() {
+        let ep = ScriptedEndpoint::new(vec![fail(), fail(), Err(PingFailure::Refused(refused()))]);
+        let sp = ScriptedSpawner::ok(ScriptedProc {
+            alive_polls: usize::MAX,
+            exit: None,
+        });
+        let mut cfg = cfg();
+        cfg.ready_timeout = Duration::from_mins(1);
+        match ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock")).await {
+            Err(EnsureFailure::Refused(refusal)) => assert_eq!(refusal, refused()),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(ep.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -363,7 +427,9 @@ mod tests {
     async fn unresponsive_diagnosis_carries_last_ping_failure() {
         // Endpoint never answers; spawned proc never exits → Unresponsive,
         // and the last probe's reason must surface.
-        let ep = ScriptedEndpoint::new(vec![Err(PingFailure("connect refused (test)".into()))]);
+        let ep = ScriptedEndpoint::new(vec![Err(PingFailure::Unanswered(
+            "connect refused (test)".into(),
+        ))]);
         let sp = ScriptedSpawner::ok(ScriptedProc {
             alive_polls: usize::MAX,
             exit: None,

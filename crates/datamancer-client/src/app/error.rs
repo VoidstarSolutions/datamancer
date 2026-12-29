@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::ClientError;
+use crate::codes::Refusal;
 use crate::connect::{ConnectCause, ConnectError};
 #[cfg(not(windows))]
 use crate::iceoryx2::Iceoryx2ClientError;
@@ -85,6 +86,9 @@ pub(super) enum EnsureFailure {
         #[source]
         source: std::io::Error,
     },
+    /// The daemon at the control socket answered a `ping` with a refusal.
+    #[error("the daemon refused the ping: {0}")]
+    Refused(Refusal),
     #[error("daemon not ready within {timeout:?}: {diagnosis}")]
     ReadyTimeout {
         timeout: Duration,
@@ -157,6 +161,7 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::ReadyTimeout { timeout, diagnosis } => Self::retryable(
                 ConnectCause::NotReady(format!("{diagnosis}, waited {timeout:?}")),
             ),
+            EnsureFailure::Refused(refusal) => Self::refused(refusal),
             EnsureFailure::VersionSkew { daemon, client } => {
                 Self::fatal(ConnectCause::VersionSkew { daemon, client })
             }
@@ -263,6 +268,15 @@ mod tests {
             (Verdict::Relink, true),
             (Verdict::Refused, false),
         ] {
+            let (_, refusal) = refused(verdict);
+            assert_eq!(
+                ConnectError::from(EnsureFailure::Refused(refusal.clone())),
+                ConnectError {
+                    retry,
+                    cause: ConnectCause::Refused(refusal),
+                },
+                "a refused ping, {verdict:?}"
+            );
             let (err, refusal) = refused(verdict);
             assert_eq!(
                 ConnectError::from(err),
