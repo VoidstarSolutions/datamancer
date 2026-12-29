@@ -62,9 +62,12 @@ codes! {
     UnknownProvider => "unknown_provider",
     /// The underlying session has shut down.
     SessionClosed => "session_closed",
-    /// The client's session has no room for the request, which was not
-    /// taken; retry later. [`datamancer_core::Error::SessionBusy`] gives the
-    /// causes and when each clears.
+    /// The client's session has no room for the request, or is still
+    /// answering its last
+    /// [`Request::WatchHealth`](crate::protocol::uds::Request::WatchHealth).
+    /// The request was not taken; retry later.
+    /// [`datamancer_core::Error::SessionBusy`] gives the causes of a session
+    /// without room and when each clears.
     SessionBusy => "session_busy",
     /// The event stream is already held.
     EventsAlreadyTaken => "events_already_taken",

@@ -34,6 +34,8 @@ mod config_hub;
 mod control;
 mod credentials;
 mod error;
+#[cfg(not(windows))]
+mod health_push;
 mod key_check;
 mod mode_file;
 mod paths;

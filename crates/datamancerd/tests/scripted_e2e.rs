@@ -1,6 +1,7 @@
 //! End-to-end tests against the scripted provider: the backfill seam over
 //! the control socket and iceoryx2, the latest-value seed, the refusals for
-//! an unowned and a disabled provider, health while trades flow, a removed
+//! an unowned and a disabled provider, health while trades flow, a provider's
+//! change pushed to a session watching health, a removed
 //! and a reconfigured provider reaching open sessions, shutdown with a
 //! stalled consumer, a third client backfill waiting under
 //! `max_concurrent_backfills`, a stalled query's slot and the daemon
@@ -35,7 +36,7 @@ use datamancer::transport::{DataServiceName, DataSubscriber, Polled};
 use datamancer::{ControlKind, MarketEvent};
 use datamancer_client::codes::{Code, Refusal, Verdict};
 use datamancer_client::protocol::uds::{Push, RequestId};
-use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
+use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
 /// Spawn a hermetic daemon whose only provider is the scripted one, with the
 /// given `[provider.scripted]` knobs and further config sections.
@@ -1176,6 +1177,11 @@ fn subscribe_aapl(conn: &mut Conn) {
 fn scripted_health(conn: &mut Conn) -> serde_json::Value {
     let reply = conn.request(r#"{"op":"health"}"#);
     assert_eq!(reply["ok"], true, "health rejected: {reply}");
+    scripted_entry(&reply)
+}
+
+/// The scripted provider's entry in the health view `reply` carries.
+fn scripted_entry(reply: &serde_json::Value) -> serde_json::Value {
     reply["health"]["providers"]
         .as_array()
         .expect("providers")
@@ -1228,6 +1234,173 @@ fn health_reads_connected_while_scripted_trades_flow() {
         session_connection(&mut conn).get("up").is_some(),
         "the session is not up"
     );
+}
+
+/// How long apart two `health` replies are asked for to tell whether the
+/// provider has settled.
+const HEALTH_POLL: Duration = Duration::from_millis(100);
+
+/// The scripted provider's entry once it reads `state` and two consecutive
+/// `health` replies agree on it.
+fn settled_scripted_health(conn: &mut Conn, state: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last = scripted_health(conn);
+    loop {
+        std::thread::sleep(HEALTH_POLL);
+        let next = scripted_health(conn);
+        if next == last && next["state"] == state {
+            return next;
+        }
+        assert!(Instant::now() < deadline, "health never settled: {next}");
+        last = next;
+    }
+}
+
+/// The scripted provider's entry in each health view `conn` has been pushed,
+/// in order.
+fn pushed_scripted_entries(conn: &Conn) -> Vec<serde_json::Value> {
+    let views = conn.pushes.iter().filter_map(|push| match push {
+        Push::Health { view, .. } => Some(view),
+        _ => None,
+    });
+    views
+        .map(|view| {
+            let scripted = view.providers.iter();
+            let mut scripted = scripted.filter(|p| p.provider.as_str() == "scripted");
+            let entry = scripted.next().expect("scripted is enumerated");
+            serde_json::to_value(entry).expect("encodes")
+        })
+        .collect()
+}
+
+/// A session watching health is pushed the view when a provider changes, and
+/// nothing while trades flow and only the clock moves.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_provider_change_is_pushed_and_a_clock_tick_is_not() {
+    const QUIET: Duration = Duration::from_millis(500);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 20\n", "");
+    let mut conn = session_as(&daemon, "watcher");
+    subscribe_aapl(&mut conn);
+    // The subscribe's own changes come first.
+    let connected = settled_scripted_health(&mut conn, "connected");
+
+    let reply = conn.request(r#"{"op":"watch-health"}"#);
+    assert_eq!(reply["ok"], true, "watch-health rejected: {reply}");
+    assert_eq!(scripted_entry(&reply), connected);
+    std::thread::sleep(QUIET);
+    conn.request(r#"{"op":"ping"}"#);
+    let none: [serde_json::Value; 0] = [];
+    assert_eq!(
+        pushed_scripted_entries(&conn),
+        none,
+        "pushed with no change"
+    );
+
+    let mut admin = Conn::connect(daemon.socket());
+    let reply = admin.request(r#"{"op":"remove-provider","provider":"scripted"}"#);
+    assert_eq!(reply["ok"], true, "remove-provider rejected: {reply}");
+    // A tick partway through the removal may push a view before the last one.
+    let disabled = settled_scripted_health(&mut conn, "disabled");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pushed_scripted_entries(&conn).last() != Some(&disabled) {
+        assert!(Instant::now() < deadline, "the change was never pushed");
+        std::thread::sleep(HEALTH_POLL);
+        conn.request(r#"{"op":"ping"}"#);
+    }
+    let pushed = pushed_scripted_entries(&conn);
+    std::thread::sleep(QUIET);
+    conn.request(r#"{"op":"ping"}"#);
+    assert_eq!(pushed_scripted_entries(&conn), pushed, "pushed again");
+}
+
+/// Run a query of scripted `AAPL` trades to its end: one successful history
+/// fetch.
+fn fetch_aapl(daemon: &Daemon, conn: &mut Conn, node: &Node<ipc_threadsafe::Service>) {
+    let (id, service) = open_trade_query(conn, "AAPL");
+    let mut subscriber = DataSubscriber::open(node, &service).expect("subscriber");
+    assert_eq!(drain_trade_query(&mut subscriber), [1.0, 2.0, 3.0]);
+    wait_until_reaped(daemon, id);
+}
+
+/// A session watching health is pushed nothing for a history fetch that
+/// succeeds as the last one did, though `health` shows the later time.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_healthy_fetch_sends_no_health_push() {
+    // More than two of the daemon's 200 ms publish intervals.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon =
+        spawn_scripted_daemon(dir.path(), "history_delay_ms = 0\nhistory_prints = 3\n", "");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("node");
+    let mut conn = session_as(&daemon, "watcher");
+    // The first outcome on the surface is a change, so it comes first.
+    fetch_aapl(&daemon, &mut conn, &node);
+    let mut last = scripted_health(&mut conn)["surfaces"]["history"].clone();
+    assert_eq!(last["state"], "ok", "{last}");
+    let reply = conn.request(r#"{"op":"watch-health"}"#);
+    assert_eq!(reply["ok"], true, "watch-health rejected: {reply}");
+
+    for _ in 0..2 {
+        fetch_aapl(&daemon, &mut conn, &node);
+        std::thread::sleep(QUIET);
+        let next = scripted_health(&mut conn)["surfaces"]["history"].clone();
+        assert_eq!(next["state"], "ok", "{next}");
+        assert!(
+            next["at"].as_i64() > last["at"].as_i64(),
+            "the fetch did not conclude: {next} after {last}"
+        );
+        last = next;
+    }
+    let pushed = pushed_scripted_entries(&conn);
+    assert!(pushed.is_empty(), "a fetch was pushed: {pushed:?}");
+}
+
+/// A session watching health is pushed nothing for a history fetch that fails
+/// as the last one did, though `health` shows the later times.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_fetch_failing_as_before_sends_no_health_push() {
+    // More than two of the daemon's 200 ms publish intervals.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(
+        dir.path(),
+        "history_delay_ms = 0\nhistory_prints = 3\nfailing_symbol = \"FAIL\"\n",
+        "",
+    );
+    let mut conn = session_as(&daemon, "watcher");
+    let fail = |conn: &mut Conn| {
+        let (id, _service) = open_trade_query(conn, "FAIL");
+        wait_until_reaped(&daemon, id);
+    };
+    // The first outcome on the surface is a change, so it comes first.
+    fail(&mut conn);
+    let mut last = scripted_health(&mut conn);
+    assert_eq!(last["surfaces"]["history"]["state"], "failing", "{last}");
+    let reply = conn.request(r#"{"op":"watch-health"}"#);
+    assert_eq!(reply["ok"], true, "watch-health rejected: {reply}");
+
+    for _ in 0..2 {
+        fail(&mut conn);
+        std::thread::sleep(QUIET);
+        let next = scripted_health(&mut conn);
+        for at in ["/surfaces/history/at", "/notices/0/at"] {
+            let time = |entry: &serde_json::Value| entry.pointer(at)?.as_i64();
+            let [before, after] = [&last, &next].map(time);
+            assert!(after > before, "{at} did not move: {next} after {last}");
+        }
+        last = next;
+    }
+    let pushed = pushed_scripted_entries(&conn);
+    assert!(pushed.is_empty(), "a repeat was pushed: {pushed:?}");
 }
 
 /// `remove-provider scripted` stops an open session's trades, with the

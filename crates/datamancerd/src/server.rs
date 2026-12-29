@@ -81,6 +81,8 @@ use crate::control::{
 };
 use crate::credentials::{CredentialHub, Peer};
 use crate::error::{DaemonError, Result};
+#[cfg(not(windows))]
+use crate::health_push::HealthWatch;
 use crate::shutdown::{ConnectionHold, DrainClient, DrainRecorder, drain};
 
 #[cfg(not(windows))]
@@ -214,10 +216,42 @@ struct SessionEntry {
     reclaimed: bool,
     /// Where the session is told what it did not ask for.
     pushes: PushQueue,
+    /// The session's watch on the daemon's health, once it has asked for one.
+    #[cfg(not(windows))]
+    health: Option<Watching>,
     /// Keeps the session's connection open. Whoever ends the session takes it
     /// and drops it after the entry, so the connection closes only once the
     /// sink is flushed and dropped.
     connection: Option<Hold>,
+}
+
+/// A session's watch on the daemon's health, from the `watch-health` that asked
+/// for it.
+#[cfg(not(windows))]
+struct Watching {
+    last_given: HealthWatch,
+    /// Holds the session's health pushes until the `watch-health` reply is
+    /// written, so none precedes it. A reply given up on holds them for good:
+    /// only a connection that is ending drops the reply of an ask it was
+    /// answered, so the session ends with it. Nothing waits on this: a tick
+    /// looks at it, and it goes with the session's entry.
+    replied: AwaitReplyWritten,
+}
+
+#[cfg(not(windows))]
+impl Watching {
+    /// Whether the connection has yet to begin writing the `watch-health`
+    /// reply. A peer that has read that reply never finds it so, where it may
+    /// find the reply not yet reported written.
+    fn is_unanswered(&self) -> bool {
+        !self.replied.is_begun()
+    }
+
+    /// Whether the session is to be given `view`: its `watch-health` reply is
+    /// written, and the view [is due](HealthWatch::due).
+    fn due(&mut self, view: &HealthView) -> bool {
+        self.replied.is_reported() && self.last_given.due(view)
+    }
 }
 
 impl SessionEntry {
@@ -389,9 +423,10 @@ impl From<Reply> for Answered {
 #[derive(Debug)]
 enum Answer {
     Now(Box<Reply>),
-    /// A query was opened. Its pump waits on `written`.
+    /// What the actor started waits on `written`: an opened query's pump, or
+    /// the health pushes of a session that asked to watch it.
     #[cfg(not(windows))]
-    Opened {
+    Awaited {
         reply: Box<Reply>,
         written: ReplyWritten,
     },
@@ -412,7 +447,7 @@ impl Answer {
         match self {
             Self::Now(reply) => Answered::from(*reply),
             #[cfg(not(windows))]
-            Self::Opened { reply, written } => Answered {
+            Self::Awaited { reply, written } => Answered {
                 reply: *reply,
                 written: Some(written),
             },
@@ -719,6 +754,10 @@ enum ServerCommand {
     /// its connection ended, which sends this behind every command it handed
     /// over.
     EndSession(SessionId),
+    /// Compare the daemon's health with what each session watching it was last
+    /// given, then tell `compared` (see [`health_ticks`]).
+    #[cfg(not(windows))]
+    HealthDue { compared: oneshot::Sender<()> },
 }
 
 impl ServerCommand {
@@ -732,6 +771,8 @@ impl ServerCommand {
             #[cfg(not(windows))]
             Self::QueryFinished { .. } => false,
             Self::EndSession(_) => false,
+            #[cfg(not(windows))]
+            Self::HealthDue { .. } => false,
         }
     }
 }
@@ -866,6 +907,7 @@ enum SessionOp {
     OpenQuery { spec: QuerySpec },
     CancelQuery { query: QueryId },
     Close,
+    WatchHealth,
 }
 
 impl SessionOp {
@@ -877,6 +919,7 @@ impl SessionOp {
             Self::OpenQuery { .. } => "open-query",
             Self::CancelQuery { .. } => "cancel-query",
             Self::Close => "close",
+            Self::WatchHealth => "watch-health",
         }
     }
 }
@@ -917,6 +960,7 @@ impl From<Request> for Route {
             Request::OpenQuery { spec } => Self::Session(SessionOp::OpenQuery { spec }),
             Request::CancelQuery { query } => Self::Session(SessionOp::CancelQuery { query }),
             Request::Close => Self::Session(SessionOp::Close),
+            Request::WatchHealth => Self::Session(SessionOp::WatchHealth),
             Request::Instruments { provider } => Self::Instruments { provider },
             Request::Capabilities { instruments } => Self::Capabilities { instruments },
             Request::GetConfig => Self::GetConfig,
@@ -964,43 +1008,75 @@ impl From<Request> for Route {
 }
 
 /// The handshake that tells whoever waits on a reply that it is out: `run`
-/// before the drain, a query's pump before it starts.
+/// before the drain, a query's pump before it starts. It tells too when the
+/// writing of the reply begins, from which point its peer may have it.
 mod reply_written {
-    use tokio::sync::oneshot;
+    use tokio::sync::watch;
 
-    /// The report that a reply is written: a writer's to its connection or to
-    /// a query's pump, or a connection's to `run` for its shutdown. Dropping
-    /// it reports that the reply was given up on, which ends
-    /// [`AwaitReplyWritten`]'s wait just the same.
+    /// How far the writing of a reply has come.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Waiting,
+        /// The peer may have any part of the line, the whole of it included.
+        Begun,
+        Written,
+    }
+
+    /// The report that a reply is written: a writer's to its connection, to a
+    /// query's pump or to a session's `Watching`, or a connection's to `run`
+    /// for its shutdown. Dropping it reports that the reply was given up on,
+    /// which ends [`AwaitReplyWritten`]'s wait just the same.
     #[derive(Debug)]
-    pub(super) struct ReplyWritten(oneshot::Sender<()>);
+    pub(super) struct ReplyWritten(watch::Sender<Stage>);
 
     impl ReplyWritten {
+        /// Say that the reply line is about to be written, before the peer can
+        /// have any of it.
+        pub(super) fn begin(&self) {
+            self.0.send_replace(Stage::Begun);
+        }
+
         /// Report that the whole reply line is out.
         pub(super) fn report(self) {
-            let _ = self.0.send(());
+            self.0.send_replace(Stage::Written);
         }
     }
 
     /// The waiting side of a [`ReplyWritten`].
-    pub(super) struct AwaitReplyWritten(oneshot::Receiver<()>);
+    pub(super) struct AwaitReplyWritten(watch::Receiver<Stage>);
 
     impl AwaitReplyWritten {
         pub(super) fn pair() -> (ReplyWritten, Self) {
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = watch::channel(Stage::Waiting);
             (ReplyWritten(tx), Self(rx))
         }
 
+        /// Whether the writing of the reply has [begun](ReplyWritten::begin),
+        /// without waiting.
+        #[cfg(not(windows))]
+        pub(super) fn is_begun(&self) -> bool {
+            *self.0.borrow() != Stage::Waiting
+        }
+
+        /// Whether the report has been made, without waiting.
+        #[cfg(not(windows))]
+        pub(super) fn is_reported(&self) -> bool {
+            *self.0.borrow() == Stage::Written
+        }
+
         /// Whether the report was made, once it is made or given up on.
-        pub(super) async fn reported(self) -> bool {
-            self.0.await.is_ok()
+        pub(super) async fn reported(mut self) -> bool {
+            self.0
+                .wait_for(|stage| *stage == Stage::Written)
+                .await
+                .is_ok()
         }
 
         /// Wait until the report is made or given up on, or `deadline` passes.
         pub(super) async fn until(self, deadline: tokio::time::Instant) -> ReplyWrite {
-            match tokio::time::timeout_at(deadline, self.0).await {
-                Ok(Ok(())) => ReplyWrite::Written,
-                Ok(Err(_)) => ReplyWrite::GivenUp,
+            match tokio::time::timeout_at(deadline, self.reported()).await {
+                Ok(true) => ReplyWrite::Written,
+                Ok(false) => ReplyWrite::GivenUp,
                 Err(_) => ReplyWrite::TimedOut,
             }
         }
@@ -1430,6 +1506,8 @@ impl Server {
                 self.diag_interval,
             )
         };
+        #[cfg(not(windows))]
+        let health_ticker = tokio::spawn(health_ticks(cmd_tx.clone(), self.diag_interval));
 
         // Windows has no iceoryx2 data plane; warn if there is also no WS data
         // plane serving (admin-only). Not a hard error — the control-transport
@@ -1485,6 +1563,10 @@ impl Server {
         let (shutdown_reply_written, asker) = shutdown.unzip();
 
         self.draining = true;
+        // Nothing reads the actor's queue until the drain, so a tick would
+        // only take a place from a request.
+        #[cfg(not(windows))]
+        health_ticker.abort();
         self.tell_sessions_closing();
         let deadlines =
             ExitDeadlines::after_shutdown_reply(self.shutdown_timeout, shutdown_reply_written)
@@ -1824,9 +1906,11 @@ impl Server {
     /// Tell every open session that the daemon is closing, before its stream
     /// is drained, so a client that sees its connection end knows why. A
     /// session whose connection has no room for the line is not waited for:
-    /// it reads the connection's end alone.
+    /// it reads the connection's end alone. A health view its writer has yet
+    /// to take is taken back, so none follows the line.
     fn tell_sessions_closing(&self) {
         for entry in self.sessions.values() {
+            entry.pushes.take_back_health();
             if entry.pushes.push(&Push::closing()) != Pushed::Queued {
                 tracing::debug!(
                     client = %entry.name,
@@ -1880,6 +1964,11 @@ impl Server {
             #[cfg(not(windows))]
             ServerCommand::QueryFinished { query, outcome } => self.reap_query(query, &outcome),
             ServerCommand::EndSession(session) => self.teardown_session(session),
+            #[cfg(not(windows))]
+            ServerCommand::HealthDue { compared } => {
+                self.health_due();
+                let _ = compared.send(());
+            }
         }
         std::ops::ControlFlow::Continue(())
     }
@@ -1914,10 +2003,7 @@ impl Server {
                 self.stamp.switch(),
             ),
             ActorRequest::ListQueries => self.list_queries(),
-            ActorRequest::Health => {
-                let view = stamped_health_view(&self.dm.snapshot_live(), &self.stamp);
-                Reply::from_health(view)
-            }
+            ActorRequest::Health => Reply::from_health(self.health_view()),
         };
         let _ = reply.send(response.into());
     }
@@ -1946,8 +2032,86 @@ impl Server {
                 self.teardown_session(session);
                 Reply::ok()
             }
+            SessionOp::WatchHealth => return self.watch_health(session, reply),
         };
         let _ = reply.send(response.into());
+    }
+
+    /// The daemon's health view, stamped.
+    fn health_view(&self) -> HealthView {
+        stamped_health_view(&self.dm.snapshot_live(), &self.stamp)
+    }
+
+    /// Answer `session` the health view on `reply`, or its refusal once it is
+    /// closing or while the reply to its last `watch-health` has yet to begin
+    /// being written. From when the reply is written, the session is given each
+    /// change from its view (see [`Watching`]). A refusal, or an asker that has
+    /// given up, changes nothing: a watch the session had goes on.
+    #[cfg(not(windows))]
+    fn watch_health(&mut self, session: SessionId, reply: oneshot::Sender<Answer>) {
+        if let Err(refusal) = self.session_entry(session) {
+            let _ = reply.send(Answer::Now(refusal));
+            return;
+        }
+        let view = self.health_view();
+        let Some(entry) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        if entry.health.as_ref().is_some_and(Watching::is_unanswered) {
+            let refusal = refuse(
+                Code::SessionBusy,
+                "a watch-health is already being answered on this session",
+            );
+            let _ = reply.send(refusal.into());
+            return;
+        }
+        let last_given = HealthWatch::given(&view);
+        // One the writer has yet to take is older than this answer, and is
+        // taken back before the answer can be written.
+        let unwritten = entry.pushes.take_back_health();
+        let (written, replied) = AwaitReplyWritten::pair();
+        let answer = Answer::Awaited {
+            reply: Box::new(Reply::from_health(view)),
+            written,
+        };
+        if reply.send(answer).is_ok() {
+            entry.health = Some(Watching {
+                last_given,
+                replied,
+            });
+        } else if let Some(unwritten) = unwritten {
+            let _ = entry.pushes.health(unwritten);
+        }
+    }
+
+    /// Windows: `hello` opens no session there, so a connection refuses
+    /// `watch-health` for want of one and nothing reaches this. It gives that
+    /// same refusal.
+    #[cfg(windows)]
+    #[allow(clippy::unused_self)] // symmetric with the unix arm's `&mut self`
+    fn watch_health(&mut self, _session: SessionId, reply: oneshot::Sender<Answer>) {
+        let _ = reply.send(needs_session(&SessionOp::WatchHealth).into());
+    }
+
+    /// Give each session watching health the daemon's view, if a provider or
+    /// the switch [has changed](HealthWatch) from what that session was last
+    /// given and its `watch-health` reply is written. Nothing is given once the
+    /// daemon is shutting down.
+    #[cfg(not(windows))]
+    fn health_due(&mut self) {
+        if self.draining || self.sessions.values().all(|entry| entry.health.is_none()) {
+            return;
+        }
+        let view = self.health_view();
+        for entry in self.sessions.values_mut() {
+            let due = entry.health.as_mut().is_some_and(|w| w.due(&view));
+            if due && entry.pushes.health(view.clone()) == Pushed::Gone {
+                tracing::debug!(
+                    client = %entry.name,
+                    "session not given the health view: its connection has ended"
+                );
+            }
+        }
     }
 
     /// Windows: a session streams over the iceoryx2 data plane, which has no
@@ -2026,6 +2190,7 @@ impl Server {
                 commands: CommandCount::default(),
                 reclaimed: false,
                 pushes,
+                health: None,
                 connection: Some(hold),
             },
         );
@@ -2119,7 +2284,7 @@ impl Server {
     ) {
         let opened = answer.query();
         let answer = match written {
-            Some(written) => Answer::Opened {
+            Some(written) => Answer::Awaited {
                 reply: Box::new(answer),
                 written,
             },
@@ -2377,6 +2542,8 @@ impl Server {
         self.names.remove(&entry.name);
         tracing::info!(client = %entry.name, service = %entry.service, "tearing down session");
         entry.closing.send_replace(true);
+        // So that none follows the reply to a `close`.
+        entry.pushes.take_back_health();
         #[cfg(not(windows))]
         {
             self.queries.retain(|_, query| query.session != session);
@@ -3430,7 +3597,8 @@ const ADMIN_QUEUE: usize = 64;
 /// written, failed to be written, or still queued when the connection ends.
 struct OutLine {
     bytes: Zeroizing<Box<[u8]>>,
-    /// Told once the whole line is out; dropped if it is not.
+    /// Told as the line begins to be written and once the whole line is out;
+    /// dropped if it is not.
     written: Option<ReplyWritten>,
 }
 
@@ -3448,6 +3616,8 @@ impl OutLine {
 #[derive(Clone)]
 struct Outbound {
     tx: mpsc::Sender<OutLine>,
+    /// The writer's health slot; see [`PushQueue::health`].
+    health: watch::Sender<Option<HealthView>>,
 }
 
 impl Outbound {
@@ -3479,9 +3649,12 @@ impl Outbound {
         }
     }
 
-    /// The queue as a session's entry holds it.
+    /// The queue and the health slot as a session's entry holds them.
     fn pushes(&self) -> PushQueue {
-        PushQueue(self.tx.downgrade())
+        PushQueue {
+            lines: self.tx.downgrade(),
+            health: self.health.clone(),
+        }
     }
 
     /// Resolves once the writer has ended: nothing more reaches the peer.
@@ -3495,12 +3668,17 @@ impl Outbound {
     }
 }
 
-/// A connection's outbound queue, for the lines its peer did not ask for. It
-/// does not keep the writer running: a connection whose peer is gone does not
-/// wait for its session's teardown to let go of this.
-struct PushQueue(mpsc::WeakSender<OutLine>);
+/// A connection's outbound queue and health slot, for the lines its peer did
+/// not ask for. It does not keep the writer running: a connection whose peer
+/// is gone does not wait for its session's teardown to let go of this.
+struct PushQueue {
+    lines: mpsc::WeakSender<OutLine>,
+    /// The newest health view the writer has yet to take, which it does
+    /// between two lines, leaving the slot empty.
+    health: watch::Sender<Option<HealthView>>,
+}
 
-/// What became of a [`PushQueue::push`].
+/// What became of a [`PushQueue::push`] or a [`PushQueue::health`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pushed {
     Queued,
@@ -3514,7 +3692,7 @@ enum Pushed {
 impl PushQueue {
     /// Queue `push` if there is room, without waiting.
     fn push(&self, push: &Push) -> Pushed {
-        let Some(tx) = self.0.upgrade() else {
+        let Some(tx) = self.lines.upgrade() else {
             return Pushed::Gone;
         };
         let Some(line) = OutLine::new(push, None) else {
@@ -3524,6 +3702,58 @@ impl PushQueue {
             Ok(()) => Pushed::Queued,
             Err(mpsc::error::TrySendError::Full(_)) => Pushed::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => Pushed::Gone,
+        }
+    }
+
+    /// Have `view` written as a [`Push::Health`], without waiting: in place of
+    /// one the writer has yet to take, so a peer slow to read is sent only the
+    /// newest. Never [`Pushed::Full`].
+    #[cfg(not(windows))]
+    fn health(&self, view: HealthView) -> Pushed {
+        match self.health.send(Some(view)) {
+            Ok(()) => Pushed::Queued,
+            Err(_) => Pushed::Gone,
+        }
+    }
+
+    /// Empty the health slot: a view the writer has yet to take is given back
+    /// here and not written.
+    fn take_back_health(&self) -> Option<HealthView> {
+        take_health(&self.health)
+    }
+}
+
+/// Take the view out of a writer's health slot, leaving it empty and waking
+/// nobody.
+fn take_health(slot: &watch::Sender<Option<HealthView>>) -> Option<HealthView> {
+    let mut taken = None;
+    slot.send_if_modified(|view| {
+        taken = view.take();
+        false
+    });
+    taken
+}
+
+/// Ask the actor on `cmd_tx` every `interval` to compare the daemon's health
+/// with what its sessions were last given, until the actor is gone. A tick the
+/// actor has no room for is skipped: the next one compares the same. The actor
+/// is not asked again until an interval after it has compared, so two compares
+/// are never closer than that, however long it was busy.
+#[cfg(not(windows))]
+async fn health_ticks(cmd_tx: mpsc::Sender<ServerCommand>, interval: Duration) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        let (compared, done) = oneshot::channel();
+        match cmd_tx.try_send(ServerCommand::HealthDue { compared }) {
+            Ok(()) => {
+                // An error is an actor that is gone, which the next tick finds.
+                let _ = done.await;
+                ticks.reset();
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
     }
 }
@@ -3595,7 +3825,8 @@ mod taken_request {
 }
 
 /// Start the task that writes a connection's lines to `write`, in the order
-/// they were queued. It ends when every [`Outbound`] is dropped and the queue
+/// they were queued, and between two of them the health view in its slot, if
+/// one waits there. It ends when every [`Outbound`] is dropped and the queue
 /// is written out, when a write fails, or when one write is not taken within
 /// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT); it then shuts `write` down.
 fn spawn_writer<W>(write: W) -> (Outbound, JoinHandle<()>)
@@ -3603,15 +3834,40 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(CONNECTION_WINDOW);
-    (Outbound { tx }, tokio::spawn(write_lines(write, rx)))
+    let (health, given) = watch::channel(None);
+    let writer = tokio::spawn(write_lines(write, rx, health.clone(), given));
+    (Outbound { tx, health }, writer)
 }
 
-/// The body of the task [`spawn_writer`] starts.
-async fn write_lines<W>(mut write: W, mut rx: mpsc::Receiver<OutLine>)
-where
+/// The body of the task [`spawn_writer`] starts. It takes each health view out
+/// of `slot`, whose receiver `given` says when there is one: with `given`
+/// dropped at its end, a view sent to the slot is refused.
+async fn write_lines<W>(
+    mut write: W,
+    mut rx: mpsc::Receiver<OutLine>,
+    slot: watch::Sender<Option<HealthView>>,
+    mut given: watch::Receiver<Option<HealthView>>,
+) where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    while let Some(line) = rx.recv().await {
+    loop {
+        let line = tokio::select! {
+            line = rx.recv() => match line {
+                Some(line) => line,
+                None => break,
+            },
+            // Never fails: `slot` is a sender of it.
+            Ok(()) = given.changed() => {
+                let view = take_health(&slot);
+                match view.and_then(|view| OutLine::new(&Push::health(view), None)) {
+                    Some(line) => line,
+                    None => continue,
+                }
+            }
+        };
+        if let Some(written) = &line.written {
+            written.begin();
+        }
         let outcome =
             tokio::time::timeout(datamancer_core::STALL_LIMIT, write.write_all(&line.bytes)).await;
         match outcome {
@@ -4882,6 +5138,8 @@ fn answer_late(cmd: ServerCommand) {
         // The drain has every session, and `run` cancelled the queries before
         // it, so there is nothing to end.
         ServerCommand::EndSession(_) => {}
+        #[cfg(not(windows))]
+        ServerCommand::HealthDue { .. } => {}
     }
 }
 
@@ -5404,7 +5662,10 @@ mod tests {
 
     /// The push queue of a connection whose writer is gone.
     fn unread_pushes() -> PushQueue {
-        PushQueue(mpsc::channel(1).0.downgrade())
+        PushQueue {
+            lines: mpsc::channel(1).0.downgrade(),
+            health: watch::channel(None).0,
+        }
     }
 
     /// Say `hello` to `server` as `name`: its answer, and what the connection
@@ -5453,6 +5714,561 @@ mod tests {
         assert_eq!(server.names.get("c"), Some(&session));
         let listed = answer_of(&mut server, ActorRequest::ListClients).await;
         assert_eq!(listed.clients(), Some(&["c".to_string()][..]));
+    }
+
+    /// `watch-health` answers the daemon's view in its reply, and a session
+    /// that has ended is refused it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn watch_health_answers_the_view_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, _gone) = open_session_as(&mut server, "c").await;
+        let watch = || ActorRequest::Session {
+            session,
+            op: SessionOp::WatchHealth,
+        };
+
+        let reply = answer_of(&mut server, watch()).await;
+
+        assert!(reply.is_ok(), "{reply:?}");
+        let view = reply.health().expect("the view");
+        assert_eq!(
+            view.daemon.version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(view.daemon.switch, Some(server.stamp.switch()));
+
+        let close = ActorRequest::Session {
+            session,
+            op: SessionOp::Close,
+        };
+        assert!(answer_of(&mut server, close).await.is_ok());
+        let reply = answer_of(&mut server, watch()).await;
+        assert_eq!(reply.code(), Some(Code::SessionClosed), "{reply:?}");
+    }
+
+    /// A provider the daemon does not have, in `state`.
+    #[cfg(not(windows))]
+    fn other_provider(state: datamancer::ProviderState) -> datamancer_core::ProviderHealth {
+        serde_json::from_value(serde_json::json!({
+            "provider": "other",
+            "state": state,
+            "detail": null,
+            "notices": [],
+        }))
+        .expect("a provider's health")
+    }
+
+    /// The view `server` would answer, with a provider in `state` that it
+    /// does not have.
+    #[cfg(not(windows))]
+    fn view_with_other(server: &Server, state: datamancer::ProviderState) -> HealthView {
+        let mut view = server.health_view();
+        view.providers.push(other_provider(state));
+        view
+    }
+
+    /// Open a session on `server`, watching health if `watching`, and give
+    /// its health slot to read.
+    #[cfg(not(windows))]
+    async fn open_with_slot(
+        server: &mut Server,
+        watching: bool,
+    ) -> (SessionId, watch::Receiver<Option<HealthView>>, HoldEnd) {
+        let (session, gone) = open_session_as(server, "c").await;
+        let (health, slot) = watch::channel(None);
+        let entry = server.sessions.get_mut(&session).expect("just opened");
+        entry.pushes.health = health;
+        if watching {
+            let answer = ask_to_watch(server, session).await;
+            write_answer(answer).await;
+        }
+        (session, slot, gone)
+    }
+
+    /// Hand `server` a `watch-health` of `session`: where its answer comes.
+    #[cfg(not(windows))]
+    async fn ask_to_watch(server: &mut Server, session: SessionId) -> oneshot::Receiver<Answer> {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (reply, answer) = oneshot::channel();
+        let op = SessionOp::WatchHealth;
+        let request = ActorRequest::Session { session, op };
+        let _ = server
+            .handle(ServerCommand::Request { request, reply }, &cmd_tx)
+            .await;
+        answer
+    }
+
+    /// Queue what comes on `answer` on `outbound`, as its connection does.
+    #[cfg(not(windows))]
+    async fn queue_on(outbound: &Outbound, answer: oneshot::Receiver<Answer>) -> bool {
+        let deadline = Instant::now() + ANSWER_WITHIN;
+        let taken = TakenRequest::new(Some(RequestId::new(1)), deadline);
+        queue_answer(outbound, taken, reply_by(answer, deadline)).await
+    }
+
+    /// Write the health view that comes on `answer` whole to a peer.
+    #[cfg(not(windows))]
+    async fn write_answer(answer: oneshot::Receiver<Answer>) {
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        assert!(queue_on(&outbound, answer).await, "queued");
+        drop(outbound);
+        writer.await.expect("the writer ends");
+        let mut lines = BufReader::new(peer).lines();
+        let reply = next_reply(&mut lines).await.expect("a reply");
+        assert!(reply.health().is_some(), "{reply:?}");
+    }
+
+    /// Have `session`, which is watching health, last given a view that
+    /// `server`'s own differs from.
+    #[cfg(not(windows))]
+    fn give_a_stale_view(server: &mut Server, session: SessionId) {
+        let stale = view_with_other(server, datamancer::ProviderState::Idle);
+        let entry = server.sessions.get_mut(&session).expect("open");
+        let watching = entry.health.as_mut().expect("watching");
+        watching.last_given = HealthWatch::given(&stale);
+    }
+
+    /// Hand `server` a tick of the health compare.
+    #[cfg(not(windows))]
+    async fn tick_health(server: &mut Server) {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (compared, _done) = oneshot::channel();
+        let due = ServerCommand::HealthDue { compared };
+        let _ = server.handle(due, &cmd_tx).await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_health_tick_with_no_change_gives_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (_, slot, _gone) = open_with_slot(&mut server, true).await;
+
+        for _ in 0..3 {
+            tick_health(&mut server).await;
+        }
+
+        assert_eq!(*slot.borrow(), None);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_health_tick_after_a_change_gives_the_view_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, mut slot, _gone) = open_with_slot(&mut server, true).await;
+        give_a_stale_view(&mut server, session);
+
+        tick_health(&mut server).await;
+
+        let given = slot.borrow_and_update().clone().expect("a view is given");
+        assert_eq!(given.providers, server.health_view().providers);
+        assert_eq!(given.daemon.switch, Some(server.stamp.switch()));
+        tick_health(&mut server).await;
+        assert!(!slot.has_changed().expect("open"), "given twice");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_session_not_watching_is_given_no_health() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        server.max_clients = 2;
+        let (_, unwatched, _gone) = open_with_slot(&mut server, false).await;
+        // One that does watch, so the tick has a view to give.
+        let (watching, _other_gone) = open_session_as(&mut server, "watching").await;
+        let answer = ask_to_watch(&mut server, watching).await;
+        write_answer(answer).await;
+        give_a_stale_view(&mut server, watching);
+
+        tick_health(&mut server).await;
+
+        assert_eq!(*unwatched.borrow(), None);
+    }
+
+    /// Once the daemon is shutting down a session is given no view, and one
+    /// its connection has yet to write is taken back.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_draining_daemon_gives_no_health() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, true).await;
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        assert!(slot.borrow().is_some(), "a view waits to be written");
+
+        server.draining = true;
+        server.tell_sessions_closing();
+        assert_eq!(*slot.borrow(), None, "sent behind `closing`");
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+
+        assert_eq!(*slot.borrow(), None);
+    }
+
+    /// A `watch-health` answers the newest view, so an older one still
+    /// waiting to be written is not sent behind it, and a later view is
+    /// compared with the one answered.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn asking_for_health_again_takes_back_an_unwritten_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, true).await;
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        assert!(slot.borrow().is_some(), "a view waits to be written");
+        give_a_stale_view(&mut server, session);
+
+        let answer = ask_to_watch(&mut server, session).await;
+        write_answer(answer).await;
+
+        assert_eq!(*slot.borrow(), None);
+        tick_health(&mut server).await;
+        assert_eq!(*slot.borrow(), None, "given what the reply carried");
+    }
+
+    /// A change found while the `watch-health` reply is still to be written is
+    /// given by the first tick after it is.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_health_push_never_precedes_the_watch_health_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, false).await;
+        let answer = ask_to_watch(&mut server, session).await;
+        give_a_stale_view(&mut server, session);
+
+        tick_health(&mut server).await;
+        assert_eq!(*slot.borrow(), None, "given ahead of the reply");
+        write_answer(answer).await;
+        tick_health(&mut server).await;
+
+        assert!(slot.borrow().is_some(), "the change was lost");
+    }
+
+    /// Each ask holds the pushes until its own reply is written, though an
+    /// earlier one's has been.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_second_ask_holds_health_until_its_reply_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, true).await;
+        let answer = ask_to_watch(&mut server, session).await;
+        give_a_stale_view(&mut server, session);
+
+        tick_health(&mut server).await;
+        assert_eq!(*slot.borrow(), None, "given ahead of the second reply");
+        write_answer(answer).await;
+        tick_health(&mut server).await;
+
+        assert!(slot.borrow().is_some(), "the change was lost");
+    }
+
+    /// A `watch-health` asked before the connection has begun to write the last
+    /// one's reply is told to retry later and changes nothing: that reply
+    /// carries its view, the change found meanwhile is given behind it, and the
+    /// same request is then served.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_health_ask_before_the_last_is_answered_is_told_to_retry_later() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, false).await;
+        let first = ask_to_watch(&mut server, session).await;
+        give_a_stale_view(&mut server, session);
+
+        let second = ask_to_watch(&mut server, session).await;
+
+        let refusal = settled(second).await;
+        assert_eq!(refusal.code(), Some(Code::SessionBusy), "{refusal:?}");
+        assert_eq!(refusal.verdict(), Some(Verdict::Later), "{refusal:?}");
+        tick_health(&mut server).await;
+        assert_eq!(*slot.borrow(), None, "given ahead of the first reply");
+        write_answer(first).await;
+        tick_health(&mut server).await;
+        assert!(slot.borrow().is_some(), "the change was lost");
+        let third = ask_to_watch(&mut server, session).await;
+        write_answer(third).await;
+    }
+
+    /// A writer to `inner` whose peer has the bytes of a write before that
+    /// write returns: the first one returns only once `release` is told.
+    #[cfg(not(windows))]
+    struct ReturnsLate<W> {
+        inner: W,
+        /// What `inner` took of the write that has yet to return.
+        taken: Option<usize>,
+        release: Option<oneshot::Receiver<()>>,
+    }
+
+    #[cfg(not(windows))]
+    impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ReturnsLate<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let taken = match self.taken {
+                Some(taken) => taken,
+                None => std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?,
+            };
+            self.taken = Some(taken);
+            if let Some(release) = &mut self.release {
+                let _ = std::task::ready!(Pin::new(release).poll(cx));
+            }
+            self.release = None;
+            self.taken = None;
+            Poll::Ready(Ok(taken))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A peer that has read the whole `watch-health` reply may ask again at
+    /// once, though the daemon's write of it has not returned. The pushes are
+    /// then held until the second reply is written.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_read_the_reply_and_asks_again_is_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, _slot, _gone) = open_with_slot(&mut server, false).await;
+        let (peer, inner) = tokio::io::duplex(65536);
+        let (release, released) = oneshot::channel();
+        let (outbound, _writer) = spawn_writer(ReturnsLate {
+            inner,
+            taken: None,
+            release: Some(released),
+        });
+        let entry = server.sessions.get_mut(&session).expect("open");
+        entry.pushes = outbound.pushes();
+        let mut lines = BufReader::new(peer).lines();
+        let first = ask_to_watch(&mut server, session).await;
+        assert!(queue_on(&outbound, first).await, "queued");
+        let reply = next_reply(&mut lines).await.expect("the first reply");
+        assert!(reply.health().is_some(), "{reply:?}");
+
+        let second = ask_to_watch(&mut server, session).await;
+
+        let (reply, written) = match second.await.expect("an answer") {
+            Answer::Awaited { reply, written } => (*reply, written),
+            refused => panic!("the second ask was not served: {refused:?}"),
+        };
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        release.send(()).expect("the first write has yet to return");
+        run_clock(Duration::ZERO).await;
+        tick_health(&mut server).await;
+        let id = Some(RequestId::new(2));
+        assert!(outbound.queue(id, reply, Some(written)).await, "queued");
+        // `next_reply` would pass over a push that came first.
+        let line = lines.next_line().await.expect("read").expect("open");
+        let reply: Reply = serde_json::from_str(&line).expect("a reply, not a push");
+        assert!(reply.health().is_some(), "{reply:?}");
+        run_clock(Duration::ZERO).await;
+        tick_health(&mut server).await;
+        let change = next_health_push(&mut lines).await;
+        assert!(change.is_some(), "the change was lost");
+    }
+
+    /// Hand `server` a `watch-health` of `session` whose asker is gone as the
+    /// actor answers, past its look at whether it is.
+    #[cfg(not(windows))]
+    fn ask_and_give_up(server: &mut Server, session: SessionId) {
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        server.watch_health(session, reply);
+    }
+
+    /// An ask whose asker has given up leaves the watch the session had: a
+    /// view waiting to be written stays, and a later change is given.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_ask_given_up_on_leaves_the_watch_before_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, mut slot, _gone) = open_with_slot(&mut server, true).await;
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        let waiting = slot.borrow_and_update().clone();
+        assert!(waiting.is_some(), "a view waits to be written");
+
+        ask_and_give_up(&mut server, session);
+
+        assert_eq!(*slot.borrow_and_update(), waiting);
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        assert!(slot.has_changed().expect("open"), "the watch has ended");
+    }
+
+    /// The same of a view the connection has written: it is not put back, so
+    /// it is not sent twice, and a later change is.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_given_up_on_sends_no_written_view_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, _slot, _gone) = open_with_slot(&mut server, true).await;
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        let entry = server.sessions.get_mut(&session).expect("open");
+        entry.pushes = outbound.pushes();
+        let mut lines = BufReader::new(peer).lines();
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        next_health_push(&mut lines).await.expect("the change");
+
+        ask_and_give_up(&mut server, session);
+
+        assert_eq!(next_health_push(&mut lines).await, None, "sent twice");
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        let later = next_health_push(&mut lines).await;
+        assert!(later.is_some(), "the watch has ended");
+    }
+
+    /// A session that closes with a view waiting to be written is not sent it
+    /// behind the reply to its `close`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_closed_session_is_sent_no_health_after_its_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, slot, _gone) = open_with_slot(&mut server, true).await;
+        give_a_stale_view(&mut server, session);
+        tick_health(&mut server).await;
+        assert!(slot.borrow().is_some(), "a view waits to be written");
+
+        let op = SessionOp::Close;
+        let reply = answer_of(&mut server, ActorRequest::Session { session, op }).await;
+
+        assert!(reply.is_ok(), "{reply:?}");
+        assert_eq!(*slot.borrow(), None, "sent behind the reply");
+        tick_health(&mut server).await;
+        assert_eq!(*slot.borrow(), None);
+    }
+
+    /// A session whose `watch-health` reply cannot be written, its connection
+    /// ending, is given nothing: whether its writer has ended or the task that
+    /// was to queue the reply is gone.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_watch_health_reply_never_written_gives_no_health() {
+        for writer_ended in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let mut server = test_server(dm, dir.path());
+            let (session, slot, _gone) = open_with_slot(&mut server, false).await;
+            let answer = ask_to_watch(&mut server, session).await;
+            give_a_stale_view(&mut server, session);
+            if writer_ended {
+                let (peer, daemon_side) = tokio::io::duplex(1);
+                drop(peer);
+                let (outbound, _writer) = spawn_writer(daemon_side);
+                queue_on(&outbound, answer).await;
+                outbound.closed().await;
+            } else {
+                drop(answer);
+            }
+
+            for _ in 0..2 {
+                tick_health(&mut server).await;
+                assert_eq!(*slot.borrow(), None, "writer ended: {writer_ended}");
+            }
+        }
+    }
+
+    /// However long the actor was busy with something else, a session is sent
+    /// at most one view an interval.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn ticks_behind_a_busy_actor_send_one_view_per_interval() {
+        const INTERVAL: Duration = Duration::from_millis(100);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, _slot, _gone) = open_with_slot(&mut server, true).await;
+        let (peer, daemon_side) = tokio::io::duplex(65536);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        server.sessions.get_mut(&session).expect("open").pushes = outbound.pushes();
+        let mut lines = BufReader::new(peer).lines();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(256);
+        let ticking = tokio::spawn(health_ticks(cmd_tx.clone(), INTERVAL));
+
+        // The actor is busy until halfway between two ticks.
+        tokio::time::sleep(INTERVAL * 5 + INTERVAL / 2).await;
+        let until = Instant::now() + INTERVAL * 4;
+        let mut sent = Vec::new();
+        while let Ok(Some(command)) = tokio::time::timeout_at(until, cmd_rx.recv()).await {
+            // A provider changes between two compares.
+            give_a_stale_view(&mut server, session);
+            let _ = server.handle(command, &cmd_tx).await;
+            lines.next_line().await.expect("reads").expect("a push");
+            sent.push(Instant::now());
+        }
+        ticking.abort();
+
+        assert!(sent.len() > 1, "the compares stopped");
+        let apart: Vec<_> = sent.windows(2).map(|two| two[1] - two[0]).collect();
+        assert!(apart.iter().all(|gap| *gap >= INTERVAL), "{apart:?}");
+    }
+
+    /// The ticker asks for a compare each interval, skips one the actor has no
+    /// room for, asks for none while one waits, and ends with the actor.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn the_health_ticker_skips_a_full_actor_and_ends_with_it() {
+        const INTERVAL: Duration = Duration::from_millis(100);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let place = cmd_tx.clone().try_reserve_owned().expect("room");
+        let ticking = tokio::spawn(health_ticks(cmd_tx, INTERVAL));
+
+        // Several ticks find the one place taken.
+        tokio::time::sleep(INTERVAL * 5).await;
+        assert!(cmd_rx.try_recv().is_err(), "a skipped tick was kept");
+        drop(place);
+        let asked = tokio::time::timeout(INTERVAL * 2, cmd_rx.recv()).await;
+        let Ok(Some(ServerCommand::HealthDue { compared })) = asked else {
+            panic!("no compare was asked for");
+        };
+        let more = tokio::time::timeout(INTERVAL * 5, cmd_rx.recv()).await;
+        assert!(more.is_err(), "asked again before it was compared");
+        compared.send(()).expect("the ticker waits");
+        let next = tokio::time::timeout(INTERVAL * 2, cmd_rx.recv()).await;
+        assert!(matches!(next, Ok(Some(ServerCommand::HealthDue { .. }))));
+
+        // The one still waiting goes with the actor.
+        drop((next, cmd_rx));
+        let ended = tokio::time::timeout(INTERVAL * 2, ticking).await;
+        ended.expect("it ends").expect("joins");
     }
 
     /// A name a live session has is refused `later`, and makes no session.
@@ -5747,7 +6563,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(!running.is_finished(), waited_for, "its pump");
             if let Some(answer) = answer {
-                let Ok(Answer::Opened { written, .. }) = answer.await else {
+                let Ok(Answer::Awaited { written, .. }) = answer.await else {
                     panic!("an opened query is answered with its report");
                 };
                 written.report();
@@ -5959,6 +6775,8 @@ mod tests {
             commands: CommandCount::default(),
             reclaimed: false,
             pushes: unread_pushes(),
+            #[cfg(not(windows))]
+            health: None,
             connection: None,
         }
     }
@@ -6118,6 +6936,8 @@ mod tests {
             commands: CommandCount::default(),
             reclaimed: false,
             pushes: unread_pushes(),
+            #[cfg(not(windows))]
+            health: None,
             connection: None,
         };
         let spec: SubscriptionSpec =
@@ -7337,6 +8157,136 @@ mod tests {
         assert_eq!(lines.next_line().await.expect("read"), None);
     }
 
+    /// A peer slow to read a reply is sent, of the views given meanwhile, only
+    /// the newest, behind that reply.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_health_reader_gets_the_latest_view_only() {
+        use datamancer::ProviderState::{Connected, Connecting, Disconnected};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let server = test_server(dm, dir.path());
+        let (peer, daemon_side) = tokio::io::duplex(64);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        let pushes = outbound.pushes();
+        let reply = Reply::from_clients(vec!["c".repeat(100)]);
+        assert!(outbound.queue(None, reply.clone(), None).await);
+        run_clock(Duration::ZERO).await; // the writer waits in the reply
+
+        for state in [Connecting, Connected, Disconnected] {
+            let view = view_with_other(&server, state);
+            assert_eq!(pushes.health(view), Pushed::Queued);
+            run_clock(Duration::ZERO).await;
+        }
+
+        let mut lines = BufReader::new(peer).lines();
+        let mut read = Vec::new();
+        while let Ok(line) = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await {
+            read.push(line.expect("read").expect("open"));
+        }
+        let [first, second] = &read[..] else {
+            panic!("not a reply and one push: {read:?}");
+        };
+        assert_eq!(*first, serde_json::to_string(&reply).expect("encodes"));
+        let ServerLine::Push(Push::Health { view, .. }) = ServerLine::parse(second).expect("parse")
+        else {
+            panic!("not a health push: {second}");
+        };
+        assert_eq!(view.providers, [other_provider(Disconnected)]);
+    }
+
+    /// The view of the next line, which is a health push, or `None` if no line
+    /// comes within a second.
+    #[cfg(not(windows))]
+    async fn next_health_push(
+        lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    ) -> Option<HealthView> {
+        let next = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await;
+        let line = next.ok()?.expect("read").expect("open");
+        match ServerLine::parse(&line).expect("parse") {
+            ServerLine::Push(Push::Health { view, .. }) => Some(view),
+            _ => panic!("not a health push: {line}"),
+        }
+    }
+
+    /// Once the writer has a view it cannot be taken back, and the view is
+    /// written once.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_written_health_view_leaves_the_slot_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let server = test_server(dm, dir.path());
+        let (peer, daemon_side) = tokio::io::duplex(8192);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        let pushes = outbound.pushes();
+        let mut lines = BufReader::new(peer).lines();
+        let view = server.health_view();
+
+        assert_eq!(pushes.health(view.clone()), Pushed::Queued);
+
+        assert_eq!(next_health_push(&mut lines).await, Some(view));
+        assert_eq!(pushes.take_back_health(), None, "still in the slot");
+        assert_eq!(next_health_push(&mut lines).await, None, "written twice");
+    }
+
+    /// A view for a connection whose writer has ended is not kept.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_view_for_an_ended_writer_is_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let server = test_server(dm, dir.path());
+        let (_peer, daemon_side) = tokio::io::duplex(64);
+        let (outbound, writer) = spawn_writer(daemon_side);
+        let pushes = outbound.pushes();
+        drop(outbound);
+        writer
+            .await
+            .expect("the writer ends though the slot is held");
+
+        assert_eq!(pushes.health(server.health_view()), Pushed::Gone);
+    }
+
+    /// With every other sender of the health slot gone the writer waits on its
+    /// queue alone: it is not woken by the slot, writes what is queued, and ends
+    /// with the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_whose_health_slot_is_gone_still_writes_its_queue() {
+        let (peer, daemon_side) = tokio::io::duplex(64);
+        let (tx, rx) = mpsc::channel(CONNECTION_WINDOW);
+        let (health, given) = watch::channel(None);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let writer = tokio::spawn({
+            let polls = Arc::clone(&polls);
+            let mut writing = Box::pin(write_lines(daemon_side, rx, health.clone(), given));
+            std::future::poll_fn(move |cx| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                writing.as_mut().poll(cx)
+            })
+        });
+        drop(health);
+        run_clock(Duration::ZERO).await;
+        let polled = polls.load(Ordering::SeqCst);
+        assert!(polled <= 3, "the idle writer was polled {polled} times");
+
+        for _ in 0..2 {
+            let line = OutLine::new(&Reply::ok(), None).expect("encodes");
+            assert!(tx.send(line).await.is_ok(), "the writer runs");
+        }
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("the writer ends")
+            .expect("joins");
+        let mut lines = BufReader::new(peer).lines();
+        for _ in 0..2 {
+            let line = lines.next_line().await.expect("read");
+            assert_eq!(line.as_deref(), Some(r#"{"ok":true}"#));
+        }
+        assert_eq!(lines.next_line().await.expect("read"), None);
+    }
+
     /// A session is told each second that the daemon is alive, from the
     /// `hello` reply on, and a connection without one is told nothing.
     #[cfg(not(windows))]
@@ -7595,7 +8545,7 @@ mod tests {
         // A line the pipe cannot hold, so its write ends only once it is read.
         let service = "s".repeat(2 * PIPE);
         reply
-            .send(Answer::Opened {
+            .send(Answer::Awaited {
                 reply: Box::new(Reply::from_query(3, service)),
                 written,
             })
@@ -8710,6 +9660,7 @@ always_on = true
             format!(r#"{{"op":"open-query",{pair},"from":1,"to":2}}"#),
             r#"{"op":"cancel-query","query":1}"#.to_string(),
             r#"{"op":"close"}"#.to_string(),
+            r#"{"op":"watch-health"}"#.to_string(),
         ]
         .map(|line| serde_json::from_str::<Request>(&line).expect(&line));
         let (replies, reached_actor) = exchange(Peer::owner(), &requests).await;
@@ -8719,6 +9670,7 @@ always_on = true
             "open-query",
             "cancel-query",
             "close",
+            "watch-health",
         ]) {
             assert_eq!(reply["code"], "bad_request", "{reply}");
             let message = reply["message"].as_str().expect("a message");
@@ -10084,7 +11036,10 @@ always_on = true
         let dir = tempfile::tempdir().expect("tempdir");
         let (backends, release, _) = held_backends(dir.path());
         let (tx, unread) = mpsc::channel(1);
-        let outbound = Outbound { tx };
+        let outbound = Outbound {
+            tx,
+            health: watch::channel(None).0,
+        };
         assert!(outbound.queue(None, Reply::ok(), None).await, "has room");
         let (jobs_tx, jobs) = mpsc::channel(1);
         let job = set_key_job(Instant::now() + Duration::from_secs(1));
