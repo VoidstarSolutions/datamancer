@@ -48,8 +48,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 directories = "6"
-# `sync` alone, for `LinkWatch`; the client features add what they need. Not
-# inherited, since the workspace's entry names more features than that.
+# `sync` alone, for `LinkWatch` and `HealthStream`; the client features add what
+# they need. Not inherited, since the workspace's entry names more features than
+# that.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 # ws

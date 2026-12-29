@@ -8,6 +8,7 @@ use datamancer_core::{
 use futures::Stream;
 
 use crate::error::ClientError;
+use crate::health::HealthStream;
 use crate::link::LinkWatch;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
@@ -242,6 +243,52 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// them, and says why the connection ended.
     fn link(&self) -> LinkWatch;
 
+    /// Watch the daemon's health on this client's session. The stream yields
+    /// the newest [`HealthView`](datamancer_core::HealthView) the client was
+    /// told first, or waits for one, then each later view, and skips those it
+    /// is read too slowly for.
+    ///
+    /// When a view comes is the transport's. On iceoryx2 the first is there when
+    /// this returns, and another follows when a provider's part of it or the
+    /// live/paper switch changes. Over WebSocket the first comes at once and
+    /// later ones on the daemon's diagnostics interval, changed or not.
+    ///
+    /// The stream ends when the session has, for whatever
+    /// [`LinkEnd`](crate::LinkEnd), and never before [`link`](Client::link) says
+    /// why. Dropping every stream does not end the session's watch: the daemon
+    /// goes on sending views to the session until it ends.
+    ///
+    /// The session is watched once, for every clone. The first call asks the
+    /// daemon, a call made before the answer waits for that same answer, and
+    /// one made after it asks nothing. A call given up on once its request was
+    /// sent leaves the session watched. After a refusal or an answer that
+    /// cannot be used, the next call asks again. Where the answer could not be
+    /// read, or over WebSocket the request not be written, so do the calls that
+    /// waited for it, one asking for all of them.
+    ///
+    /// A request the daemon has not answered stands until it does or the
+    /// connection ends, however long that is. An answer that does not say which
+    /// request it is to counts as none. Every call made meanwhile waits for that
+    /// one request: on iceoryx2 each may fail with [`ClientError::TimedOut`] and
+    /// leave the request standing, and over WebSocket each waits on.
+    ///
+    /// # Errors
+    ///
+    /// The failures [common to every call](Client#failures-common-to-every-call):
+    /// [`ClientError::Ended`], on a client that has watched health before too,
+    /// [`ClientError::TimedOut`], [`ClientError::Refused`] and
+    /// [`ClientError::Transport`]. A refusal is told to every call that waited
+    /// for the request. An answer that could not be read, or over WebSocket a
+    /// request that could not be written, is told only to the call that asked.
+    ///
+    /// On iceoryx2 a client not yet watching is refused
+    /// [`Code::SessionClosed`](crate::codes::Code::SessionClosed) too, once the
+    /// session is closing. One already watching is answered from the view it
+    /// holds, with a stream about to end.
+    fn watch_health(
+        &self,
+    ) -> impl Future<Output = Result<HealthStream, ClientError<Self::Error>>> + Send;
+
     /// Ask the daemon to end the session, and return once it has answered, or
     /// once the connection has ended or the answer is overdue. Every clone's
     /// session is this one. Calling it again changes nothing more.
@@ -357,6 +404,7 @@ mod tests {
     use super::Client;
     use crate::codes::{Code, Refusal, Verdict};
     use crate::error::ClientError;
+    use crate::health::HealthStream;
     use crate::link::LinkWatch;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
     use datamancer_core::{
@@ -421,6 +469,9 @@ mod tests {
         }
         fn link(&self) -> LinkWatch {
             self.link.clone()
+        }
+        async fn watch_health(&self) -> Result<HealthStream, ClientError<Self::Error>> {
+            Ok(HealthStream::channel(&self.link).1)
         }
         async fn close(&self) {}
 

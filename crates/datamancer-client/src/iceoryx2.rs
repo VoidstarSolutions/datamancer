@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 use crate::client::Client;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
+use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::uds::{
@@ -707,6 +708,8 @@ enum Leaves {
     Nothing,
     Pair(Pair),
     Query,
+    /// The session watched, which it stays.
+    Health,
 }
 
 impl Leaves {
@@ -715,6 +718,7 @@ impl Leaves {
         match request {
             Request::Subscribe { spec } => Self::Pair((spec.instrument.clone(), spec.kind)),
             Request::OpenQuery { .. } => Self::Query,
+            Request::WatchHealth => Self::Health,
             _ => Self::Nothing,
         }
     }
@@ -754,6 +758,8 @@ enum ControlCmd {
 /// A request sent and not yet answered.
 struct Waiter {
     reply: ReplySender,
+    /// Later callers of a `watch-health`, who wait for its one answer.
+    joined: Vec<ReplySender>,
     leaves: Leaves,
     /// The pair an unsubscribe is to let go of.
     lets_go: Option<Pair>,
@@ -769,6 +775,9 @@ struct ControlState {
     pairs: Pairs,
     /// The queries opened, and what was told of their ends.
     queries: Queries,
+    /// Tells the health streams. It has a view once a `watch-health` was
+    /// answered.
+    health: HealthReporter,
     /// Requests that take back what unclaimed answers left held, to be sent
     /// before any command queued since.
     undo: VecDeque<Request>,
@@ -784,12 +793,13 @@ struct ControlState {
 }
 
 impl ControlState {
-    fn new(closing: bool) -> Self {
+    fn new(closing: bool, health: HealthReporter) -> Self {
         Self {
             next_id: RequestId::new(1),
             pending: HashMap::new(),
             pairs: Pairs::default(),
             queries: Queries::default(),
+            health,
             undo: VecDeque::new(),
             queued: VecDeque::new(),
             unsent: Cursor::default(),
@@ -860,6 +870,10 @@ impl ControlState {
         match cmd {
             ControlCmd::Request { request, reply }
                 if reply.is_closed() && request != Request::Close => {}
+            ControlCmd::Request {
+                request: Request::WatchHealth,
+                reply,
+            } => self.watch_health(reply),
             ControlCmd::Request { request, reply } => self.send(request, Some(reply)),
             ControlCmd::Fire(request) => self.send(request, None),
             ControlCmd::Unread { id, leaves, query } => match leaves {
@@ -869,10 +883,27 @@ impl ControlState {
                     }
                 }
                 Leaves::Query => self.cancel(query),
-                Leaves::Nothing => {}
+                Leaves::Health | Leaves::Nothing => {}
             },
             ControlCmd::Watch { query, told } => self.queries.watch(query, told),
             ControlCmd::Forget(query) => self.queries.forget(query),
+        }
+    }
+
+    /// Have `reply` told of the session's health. One `watch-health` is sent
+    /// for every caller, whether or not the first still waits, and none once it
+    /// was answered with a view: the daemon may refuse one that comes before the
+    /// last is answered. One that failed is sent again. One never answered, a
+    /// reply that names no request being none, is joined until the link ends.
+    fn watch_health(&mut self, reply: ReplySender) {
+        let mut waiters = self.pending.values_mut();
+        if let Some(view) = self.health.latest() {
+            let _ = reply.send(Ok(Reply::from_health(view)));
+        } else if let Some(asked) = waiters.find(|waiter| waiter.leaves == Leaves::Health) {
+            asked.joined.retain(|joined| !joined.is_closed());
+            asked.joined.push(reply);
+        } else {
+            self.send(Request::WatchHealth, Some(reply));
         }
     }
 
@@ -903,6 +934,7 @@ impl ControlState {
                     }
                     let waiter = Waiter {
                         reply,
+                        joined: Vec::new(),
                         leaves,
                         lets_go,
                     };
@@ -938,7 +970,11 @@ impl ControlState {
     /// Deliver `answer` to the caller of request `id`, and take back what it
     /// left held if that caller has gone. The answer to an unsubscribe says
     /// whether its pair was let go. A query opened has a place for its end from
-    /// here on: the daemon can tell the end right behind this answer.
+    /// here on: the daemon can tell the end right behind this answer. The view
+    /// that answers a `watch-health` goes to the health streams, whoever still
+    /// waits for it, and ahead of them. A reply is for those that joined the
+    /// request too. An unreadable one cannot be cloned, so it is the asker's, and
+    /// they ask for themselves.
     fn deliver(&mut self, id: RequestId, waiter: Waiter, answer: Answer) {
         if let Some(pair) = waiter.lets_go {
             let gone = answer
@@ -967,6 +1003,23 @@ impl ControlState {
         {
             self.queries.opened(query);
         }
+        if waiter.leaves == Leaves::Health
+            && let Ok(reply) = &answer
+            && reply.is_ok()
+            && let Some(view) = reply.health()
+        {
+            self.health.tell(view.clone());
+        }
+        for joined in waiter.joined {
+            if let Ok(reply) = &answer {
+                let _ = joined.send(Ok(reply.clone()));
+            } else {
+                self.queued.push_back(ControlCmd::Request {
+                    request: Request::WatchHealth,
+                    reply: joined,
+                });
+            }
+        }
         let met = match waiter.reply.send(answer) {
             Ok(()) => Met::Claimed,
             Err(_) => Met::Unclaimed,
@@ -978,16 +1031,17 @@ impl ControlState {
                 }
             }
             Leaves::Query if met == Met::Unclaimed => self.cancel(query),
-            Leaves::Query | Leaves::Nothing => {}
+            Leaves::Query | Leaves::Health | Leaves::Nothing => {}
         }
     }
 
     /// Hand one line from the daemon to whoever waits for it, a query's end to
-    /// its stream, or record that the daemon is closing if it says so. A reply
-    /// nobody waits for is dropped, once what it left held is
-    /// [queued to be undone](Self::deliver), and so is a push of a kind this
-    /// build does not know. A line that says no id, which may be the refusal a
-    /// caller waits for, is dropped with a warning that quotes none of it.
+    /// its stream, a health view to every health stream, or record that the
+    /// daemon is closing if it says so. A reply nobody waits for is dropped,
+    /// once what it left held is [queued to be undone](Self::deliver), and so is
+    /// a push of a kind this build does not know. A line that says no id, which
+    /// may be the refusal a caller waits for, is dropped with a warning that
+    /// quotes none of it.
     fn route(&mut self, line: &str) {
         let (id, reply) = match ServerLine::parse(line) {
             Ok(ServerLine::Reply(reply)) => {
@@ -1008,7 +1062,11 @@ impl ControlState {
                 self.queries.ended(query, outcome);
                 return;
             }
-            Ok(ServerLine::Push(Push::Beat { .. } | Push::Health { .. } | Push::Unknown)) => return,
+            Ok(ServerLine::Push(Push::Health { view })) => {
+                self.health.tell(view);
+                return;
+            }
+            Ok(ServerLine::Push(Push::Beat { .. } | Push::Unknown)) => return,
             // A reply that does not decode still says whose it is.
             Err(unreadable) => {
                 if unreadable.id.is_none() {
@@ -1040,11 +1098,12 @@ impl ControlState {
 /// it is waiting, whose answer then decides. Of the lines the
 /// daemon sends unasked, the one that says it is closing is recorded, one that
 /// says how a query's fetch ended goes to that query's [stream](QueryStream),
-/// or is kept until the stream [asks](Self::watch_query), and the rest are
-/// dropped; each of them, a beat above all, says the daemon is alive. The end
-/// of a query is kept from its `open-query` reply on, until its stream has it
-/// or the query is [forgotten](Self::forget_query), as it is when cancelled
-/// with no stream waiting.
+/// or is kept until the stream [asks](Self::watch_query), one that carries a
+/// health view goes to every [`HealthStream`], and the rest are dropped; each
+/// of them, a beat above all, says the daemon is alive. The end of a query is
+/// kept from its `open-query` reply on, until its stream has it or the query is
+/// [forgotten](Self::forget_query), as it is when cancelled with no stream
+/// waiting.
 /// The task reads on until the daemon closes the connection, after a `close`
 /// and after the last handle is dropped too: an event stream may still be
 /// reading the session's tail, and learns from that close that it is whole. A
@@ -1055,9 +1114,9 @@ impl ControlState {
 /// The connection's end, a failed read or write, or a failed receive on the
 /// session's [event stream](forward_live) ends the task: it reports the
 /// [end](LinkEnd), and every caller still waiting then gets
-/// [`ClientError::Ended`] with it. After a failed write the task sends nothing
-/// more, but first [reads out](ControlLines::read_out) what the daemon had
-/// already sent.
+/// [`ClientError::Ended`] with it, and the health streams end. After a failed
+/// write the task sends nothing more, but first
+/// [reads out](ControlLines::read_out) what the daemon had already sent.
 ///
 /// The channel is **unbounded**: that makes [`ControlHandle::fire`] synchronous
 /// and infallible while the task lives, which is what makes drop-cancellation
@@ -1071,6 +1130,8 @@ struct ControlHandle {
     closed: Arc<AtomicBool>,
     /// The connection's status, which only the control task reports.
     link: LinkWatch,
+    /// What a client's health streams are cloned from.
+    health: HealthStream,
     figures: Figures,
 }
 
@@ -1110,20 +1171,23 @@ impl ControlHandle {
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel::<ControlCmd>();
         let (reporter, link) = LinkWatch::channel(Some(figures.heartbeat));
+        let (health_reporter, health) = HealthStream::channel(&link);
         tokio::spawn(run_control(
-            conn,
-            rx,
-            receive_failed,
             EndReport {
                 link: reporter,
                 closed: SetOnDrop(Arc::clone(&closed)),
             },
+            conn,
+            rx,
+            receive_failed,
+            health_reporter,
             figures,
         ));
         Self {
             tx,
             closed,
             link,
+            health,
             figures,
         }
     }
@@ -1231,13 +1295,15 @@ struct EndReport {
 }
 
 /// Drive the control connection `conn` until it ends, telling `report` of its
-/// status; [`ControlHandle`] states the rules. An error on `receive_failed`
-/// says that the session's events can be received no more.
+/// status and `health` of the daemon's health; [`ControlHandle`] states the
+/// rules. An error on `receive_failed` says that the session's events can be
+/// received no more.
 async fn run_control(
+    report: EndReport,
     conn: ControlConn,
     mut commands: mpsc::UnboundedReceiver<ControlCmd>,
     receive_failed: oneshot::Receiver<TransportError>,
-    report: EndReport,
+    health: HealthReporter,
     figures: Figures,
 ) {
     let ControlConn {
@@ -1245,7 +1311,7 @@ async fn run_control(
         mut write,
         closing,
     } = conn;
-    let mut state = ControlState::new(closing);
+    let mut state = ControlState::new(closing, health);
     // Pending for good once its sender is dropped.
     let mut receive_failed = receive_failed.fuse();
     let mut heard = tokio::time::Instant::now();
@@ -1340,7 +1406,7 @@ async fn run_control(
         }
     }
     drop(closed);
-    // With it go the callers still waiting, and the query streams not told.
+    // With it go the callers still waiting and the query streams not told.
     drop(state);
 }
 
@@ -1900,6 +1966,17 @@ impl Client for Iceoryx2Client {
         self.0.control.link.clone()
     }
 
+    async fn watch_health(&self) -> Result<HealthStream, ClientError<Self::Error>> {
+        // The control task hands the view itself to the streams.
+        let reply = self.control_request(&Request::WatchHealth).await?;
+        if reply.health().is_none() {
+            return Err(ClientError::Transport(Iceoryx2ClientError::Protocol(
+                "ok watch-health reply missing health payload".to_string(),
+            )));
+        }
+        Ok(self.0.control.health.clone())
+    }
+
     type Query = QueryStream;
 
     /// Open a bounded historical query and attach to its data service.
@@ -2025,9 +2102,15 @@ mod tests {
         abandon_attach, attach_error, forward_events, forward_live,
     };
     #[cfg(unix)]
+    use crate::client::Client as _;
+    #[cfg(unix)]
     use crate::codes::{Code, Refusal, Verdict};
     #[cfg(unix)]
     use crate::error::ClientError;
+    #[cfg(unix)]
+    use crate::health::HealthStream;
+    #[cfg(unix)]
+    use crate::health::tests::{assert_waits, view};
     #[cfg(unix)]
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
     #[cfg(unix)]
@@ -2037,7 +2120,7 @@ mod tests {
     #[cfg(unix)]
     use datamancer_transport_iceoryx2::{Polled, SymbolDecodeError, TransportError};
     #[cfg(unix)]
-    use futures::FutureExt as _;
+    use futures::{FutureExt as _, StreamExt as _};
     #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
@@ -3530,7 +3613,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_query_end_line_is_routed_to_its_query() {
-        let mut state = super::ControlState::new(false);
+        let mut state = unwatched_state();
         let mut watching = [41, 42].map(|query| {
             let (told, end) = tokio::sync::oneshot::channel();
             state.queries.opened(query);
@@ -3969,6 +4052,13 @@ mod tests {
         let (ours, daemon) = super::UnixStream::pair().unwrap();
         let (read, write) = ours.into_split();
         (ControlConn::over(read, write), daemon)
+    }
+
+    /// A control task's state at its start, with nobody watching health.
+    #[cfg(unix)]
+    fn unwatched_state() -> super::ControlState {
+        let (_, link) = LinkWatch::channel(None);
+        super::ControlState::new(false, HealthStream::channel(&link).0)
     }
 
     /// The daemon's end of a control connection: reads a request at a time and
@@ -4557,6 +4647,328 @@ mod tests {
         assert!(!held.is_finished(), "the first call was answered");
         daemon.refuse(first, Code::Internal, Verdict::Later).await;
         assert!(held.await.unwrap().is_err());
+    }
+
+    /// The next request of `daemon`, which is a `watch-health`.
+    #[cfg(unix)]
+    async fn asked_for_health(daemon: &mut Daemon) -> RequestId {
+        let (id, asked) = daemon.next().await;
+        assert_eq!(asked, Request::WatchHealth);
+        id
+    }
+
+    /// Have `client` watch health, `daemon` answering `view(1)`.
+    #[cfg(unix)]
+    async fn watched(client: &super::Iceoryx2Client, daemon: &mut Daemon) -> HealthStream {
+        let (stream, ()) = tokio::join!(client.watch_health(), async {
+            let id = asked_for_health(daemon).await;
+            daemon.answer(id, Reply::from_health(view(1))).await;
+        });
+        stream.expect("a stream")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_health_reads_the_replied_view_first() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let mut stream = watched(&client, &mut daemon).await;
+        assert_eq!(stream.next().await, Some(view(1)));
+        assert_waits(&mut stream);
+        daemon.push(&Push::health(view(2))).await;
+        daemon.ping_is_next(&handle).await;
+        assert_eq!(stream.next().await, Some(view(2)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_view_reaches_every_health_stream() {
+        let (client, _handle, mut daemon) = client_and_daemon();
+        let first = watched(&client, &mut daemon).await;
+        let second = client.watch_health().await.expect("a stream");
+        let mut streams = [first.clone(), first, second];
+        for stream in &mut streams {
+            assert_eq!(stream.next().await, Some(view(1)));
+        }
+        daemon.push(&Push::health(view(2))).await;
+        for stream in &mut streams {
+            assert_eq!(stream.next().await, Some(view(2)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_health_reader_reads_the_latest_view_only() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let mut stream = watched(&client, &mut daemon).await;
+        for pushed in 2..5 {
+            daemon.push(&Push::health(view(pushed))).await;
+        }
+        daemon.ping_is_next(&handle).await;
+        assert_eq!(stream.next().await, Some(view(4)));
+        assert_waits(&mut stream);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_second_watch_health_asks_the_daemon_nothing() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        drop(watched(&client, &mut daemon).await);
+        daemon.push(&Push::health(view(2))).await;
+        daemon.ping_is_next(&handle).await;
+        let mut again = client.clone().watch_health().await.expect("a stream");
+        assert_eq!(again.next().await, Some(view(2)));
+        daemon.ping_is_next(&handle).await;
+    }
+
+    /// The daemon may refuse a `watch-health` that comes before the last one is
+    /// answered.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_health_whose_caller_gave_up_is_joined_not_asked_again() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let id = tokio::select! {
+            biased;
+            _ = client.watch_health() => panic!("answered"),
+            id = asked_for_health(&mut daemon) => id,
+        };
+        let mut again = Box::pin(client.watch_health());
+        assert!(futures::poll!(&mut again).is_pending());
+        // Nothing was asked in between.
+        daemon.ping_is_next(&handle).await;
+        assert!(futures::poll!(&mut again).is_pending());
+        daemon.answer(id, Reply::from_health(view(1))).await;
+        let mut stream = again.await.expect("a stream");
+        assert_eq!(stream.next().await, Some(view(1)));
+        daemon.ping_is_next(&handle).await;
+    }
+
+    /// The answer to a call that has timed out makes the next one ask nothing.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_health_answered_late_is_not_asked_again() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let (late, id) = tokio::join!(client.watch_health(), asked_for_health(&mut daemon));
+        assert!(matches!(late, Err(ClientError::TimedOut)), "{late:?}");
+        daemon.answer(id, Reply::from_health(view(1))).await;
+        daemon.ping_is_next(&handle).await;
+        let mut stream = client.watch_health().await.expect("a stream");
+        assert_eq!(stream.next().await, Some(view(1)));
+        daemon.ping_is_next(&handle).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn two_watch_health_calls_at_once_ask_the_daemon_once() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let clone = client.clone();
+        let (first, second, ()) =
+            tokio::join!(client.watch_health(), clone.watch_health(), async {
+                let id = asked_for_health(&mut daemon).await;
+                daemon.ping_is_next(&handle).await;
+                daemon.answer(id, Reply::from_health(view(1))).await;
+            });
+        for stream in [first, second] {
+            assert_eq!(stream.expect("a stream").next().await, Some(view(1)));
+        }
+        daemon.ping_is_next(&handle).await;
+    }
+
+    /// A call can be made before the answer to another is read, and reach the
+    /// control task behind that answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_watch_health_taken_behind_the_answer_is_not_sent() {
+        let (_link_reporter, link) = LinkWatch::channel(None);
+        let (reporter, _stream) = HealthStream::channel(&link);
+        let mut state = super::ControlState::new(false, reporter);
+        let ask = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let request = Request::WatchHealth;
+            (super::ControlCmd::Request { request, reply }, answer)
+        };
+        let (first, mut answered) = ask();
+        state.receive(first);
+        state.take_queued();
+        let id = id_of(std::str::from_utf8(state.unsent.get_ref()).unwrap());
+        state.unsent = std::io::Cursor::default();
+        let (second, mut behind) = ask();
+        state.receive(second);
+
+        let reply = Reply::from_health(view(1)).with_id(id);
+        state.route(&serde_json::to_string(&reply).unwrap());
+        state.take_queued();
+
+        assert!(state.all_sent(), "it was asked again");
+        for answer in [&mut answered, &mut behind] {
+            assert!(answer.try_recv().unwrap().unwrap().is_ok());
+        }
+    }
+
+    /// Every caller waiting for the one request is told of its failure, and
+    /// the next asks again: after a refusal, and a reply that lacks the view.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_watch_health_is_the_refusal_and_may_be_asked_again() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        for refused in [true, false] {
+            let (first, second, ()) =
+                tokio::join!(client.watch_health(), client.watch_health(), async {
+                    let id = asked_for_health(&mut daemon).await;
+                    daemon.ping_is_next(&handle).await;
+                    if refused {
+                        let (code, verdict) = (Code::ShuttingDown, Verdict::Relink);
+                        daemon.refuse(id, code, verdict).await;
+                    } else {
+                        daemon.answer(id, Reply::ok()).await;
+                    }
+                });
+            for outcome in [first, second] {
+                let error = outcome.expect_err("no stream");
+                let told = match &error {
+                    ClientError::Refused(refusal) => refused && refusal.code == Code::ShuttingDown,
+                    ClientError::Transport(_) => !refused,
+                    _ => false,
+                };
+                assert!(told, "refused: {refused}: {error:?}");
+            }
+        }
+        let mut stream = watched(&client, &mut daemon).await;
+        assert_eq!(stream.next().await, Some(view(1)));
+    }
+
+    /// A reply that cannot be read fails the call that asked, if it still waits.
+    /// The calls that joined it ask again, once for all of them and only then,
+    /// and are told what came of that.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_call_joined_to_a_failed_ask_asks_for_itself() {
+        for (asker_waits, link_ends) in [(true, false), (true, true), (false, false)] {
+            let (client, handle, mut daemon) = client_and_daemon();
+            let mut asker = Some(Box::pin(client.watch_health()));
+            assert!(futures::poll!(asker.as_mut().unwrap()).is_pending());
+            let id = asked_for_health(&mut daemon).await;
+            if !asker_waits {
+                asker = None;
+            }
+
+            let (told, second, third, ()) = tokio::join!(
+                futures::future::OptionFuture::from(asker),
+                client.watch_health(),
+                client.watch_health(),
+                async {
+                    // Neither asked.
+                    daemon.ping_is_next(&handle).await;
+                    let line = format!("{{\"ok\":true,\"id\":{},\"health\":7}}\n", id.get());
+                    daemon.write.write_all(line.as_bytes()).await.unwrap();
+                    let id = asked_for_health(&mut daemon).await;
+                    daemon.ping_is_next(&handle).await;
+                    if link_ends {
+                        drop(daemon);
+                    } else {
+                        daemon.answer(id, Reply::from_health(view(1))).await;
+                    }
+                }
+            );
+
+            if let Some(told) = told {
+                let error = told.expect_err("no stream");
+                assert!(
+                    matches!(error, ClientError::Transport(Iceoryx2ClientError::Codec(_))),
+                    "{error:?}"
+                );
+            }
+            for outcome in [second, third] {
+                if link_ends {
+                    assert_lost(outcome.expect_err("no stream"));
+                } else {
+                    let mut stream = outcome.expect("a stream");
+                    assert_eq!(stream.next().await, Some(view(1)));
+                }
+            }
+        }
+    }
+
+    /// A refusal that names no request answers none, so the ask stands: a call
+    /// that times out leaves it, later ones join it, and the link's end is
+    /// what they are told.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_never_answered_is_joined_until_the_link_ends() {
+        let (client, handle, mut daemon) = client_and_daemon();
+        let (late, ()) = tokio::join!(client.watch_health(), async {
+            asked_for_health(&mut daemon).await;
+            let line = b"{\"ok\":false,\"code\":\"bad_request\",\"error\":\"x\"}\n";
+            daemon.write.write_all(line).await.unwrap();
+        });
+        assert!(matches!(late, Err(ClientError::TimedOut)), "{late:?}");
+
+        let (second, third, ()) =
+            tokio::join!(client.watch_health(), client.watch_health(), async {
+                // Neither asked.
+                daemon.ping_is_next(&handle).await;
+                drop(daemon);
+            });
+        for outcome in [second, third] {
+            assert_lost(outcome.expect_err("no stream"));
+        }
+    }
+
+    /// However the session ends, a health stream ends with it, and finds the
+    /// link ended.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_health_stream_ends_with_its_session() {
+        for expected in ["closed", "shutdown", "lost"] {
+            let (client, _handle, mut daemon) = client_and_daemon();
+            let mut stream = watched(&client, &mut daemon).await;
+            assert_eq!(stream.next().await, Some(view(1)));
+            match expected {
+                "closed" => {
+                    let answer = async {
+                        let (id, asked) = daemon.next().await;
+                        assert_eq!(asked, Request::Close);
+                        daemon.answer(id, Reply::ok()).await;
+                    };
+                    tokio::join!(client.close(), answer);
+                }
+                "shutdown" => daemon.push(&Push::closing()).await,
+                _ => {}
+            }
+            assert_waits(&mut stream);
+            drop(daemon);
+
+            let next = tokio::time::timeout(Duration::from_mins(1), stream.next()).await;
+            assert_eq!(next.expect("the stream ends"), None, "{expected}");
+            let named = match client.link().status() {
+                LinkStatus::Ended(LinkEnd::Closed) => "closed",
+                LinkStatus::Ended(LinkEnd::Shutdown) => "shutdown",
+                LinkStatus::Ended(LinkEnd::Lost { .. }) => "lost",
+                other => panic!("{expected}: the stream ended first: {other:?}"),
+            };
+            assert_eq!(named, expected);
+        }
+    }
+
+    /// Whether the call waited when the link ended, or came after it, on a
+    /// client that had watched health before too.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn watch_health_on_an_ended_link_is_ended() {
+        for had_watched in [false, true] {
+            let (client, _handle, mut daemon) = client_and_daemon();
+            if had_watched {
+                watched(&client, &mut daemon).await;
+                drop(daemon);
+                client.link().ended().await;
+            } else {
+                let (waiting, ()) = tokio::join!(client.watch_health(), async {
+                    asked_for_health(&mut daemon).await;
+                    drop(daemon);
+                });
+                assert_lost(waiting.expect_err("no stream"));
+            }
+            assert_lost(client.watch_health().await.expect_err("no stream"));
+        }
     }
 
     /// Two clones subscribe one pair at once, and one of them drops its call.
@@ -5166,6 +5578,89 @@ mod tests {
         ));
     }
 
+    /// Notes, when it is woken, what `link` reads by then.
+    #[cfg(unix)]
+    struct StatusAtWake {
+        link: LinkWatch,
+        seen: Mutex<Option<LinkStatus>>,
+    }
+
+    #[cfg(unix)]
+    impl std::task::Wake for StatusAtWake {
+        fn wake(self: Arc<Self>) {
+            *self.seen.lock().unwrap() = Some(self.link.status());
+        }
+    }
+
+    /// What `link` reads when `stream`, which has nothing to read, is woken by
+    /// `end`.
+    #[cfg(unix)]
+    fn link_at_the_end_of(
+        stream: &mut HealthStream,
+        link: LinkWatch,
+        end: impl FnOnce(),
+    ) -> Option<LinkStatus> {
+        let noted = Arc::new(StatusAtWake {
+            link,
+            seen: Mutex::default(),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&noted));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(stream.poll_next_unpin(&mut cx).is_pending());
+        end();
+        noted.seen.lock().unwrap().take()
+    }
+
+    /// A runtime dropped with the control task on it ends the link before the
+    /// health streams, whose readers may be on another.
+    #[cfg(unix)]
+    #[test]
+    fn a_health_stream_ends_after_the_link_when_the_runtime_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client, _daemon, mut stream) = runtime.block_on(async {
+            let (client, _, mut daemon) = client_and_daemon();
+            let mut stream = watched(&client, &mut daemon).await;
+            assert_eq!(stream.next().await, Some(view(1)));
+            (client, daemon, stream)
+        });
+
+        let at_wake = link_at_the_end_of(&mut stream, client.link(), || drop(runtime));
+
+        assert!(
+            matches!(at_wake, Some(LinkStatus::Ended(LinkEnd::Lost { .. }))),
+            "the health stream ended first: {at_wake:?}"
+        );
+        assert_eq!(futures::executor::block_on(stream.next()), None);
+    }
+
+    /// Nor does a control task dropped before its first poll, as by a runtime
+    /// that shuts down behind the spawn, end the health streams first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_control_task_never_polled_ends_the_link_before_its_health_streams() {
+        let (conn, _daemon) = conn_and_daemon();
+        let (_commands, queued) = tokio::sync::mpsc::unbounded_channel();
+        let (_fail, receive_failed) = tokio::sync::oneshot::channel();
+        let (reporter, link) = LinkWatch::channel(None);
+        let (health, mut stream) = HealthStream::channel(&link);
+        let closed = super::SetOnDrop(Arc::default());
+        let report = super::EndReport {
+            link: reporter,
+            closed,
+        };
+        let task = super::run_control(report, conn, queued, receive_failed, health, SHORT_CALLS);
+
+        let at_wake = link_at_the_end_of(&mut stream, link, || drop(task));
+
+        assert!(
+            matches!(at_wake, Some(LinkStatus::Ended(LinkEnd::Lost { .. }))),
+            "the health stream ended first: {at_wake:?}"
+        );
+    }
+
     /// Whether `handle`'s control connection is seen closed within a second.
     #[cfg(unix)]
     async fn seen_closed(handle: &ControlHandle) -> bool {
@@ -5433,7 +5928,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_line_that_names_no_request_is_warned_of_without_its_contents() {
-        let mut state = super::ControlState::new(false);
+        let mut state = unwatched_state();
         let (reply, mut waiting) = tokio::sync::oneshot::channel();
         state.take(super::ControlCmd::Request {
             request: Request::ListQueries,
@@ -6084,11 +6579,12 @@ mod tests {
         let (ours, mut daemon) = std::os::unix::net::UnixStream::pair().unwrap();
         ours.shutdown(std::net::Shutdown::Write).unwrap();
         let lines = conn_over(ours).lines;
-        let mut state = super::ControlState::new(false);
+        let mut state = unwatched_state();
         let (whole, mut answered) = tokio::sync::oneshot::channel();
         let (part, mut unanswered) = tokio::sync::oneshot::channel();
         for (id, reply) in [(1, whole), (2, part)] {
             let waiter = super::Waiter {
+                joined: Vec::new(),
                 reply,
                 leaves: super::Leaves::Nothing,
                 lets_go: None,

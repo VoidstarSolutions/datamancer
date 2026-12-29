@@ -5,9 +5,8 @@
 //! ops a hand-rolled client could issue. Spawn is detached and unsupervised:
 //! the daemon is a shared host service that outlives the app that spawned it;
 //! if it dies, the event stream ends and the app calls [`AppHandle::ensure`]
-//! again (reconnect-by-recreate). On Unix the health stream is a host-wide
-//! service and does not end with the daemon: it goes quiet. On Windows it
-//! rides the daemon's socket and ends with it.
+//! again (reconnect-by-recreate). A health stream rides the same session and
+//! ends with it too.
 
 mod error;
 mod lifecycle;
@@ -42,6 +41,7 @@ use crate::Client as _;
 use crate::ProviderCredentials;
 use crate::codes::Code;
 use crate::error::ClientError;
+use crate::health::HealthStream;
 #[cfg(not(windows))]
 use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError, Iceoryx2Config};
 use crate::link::{LinkEnd, LinkWatch};
@@ -201,11 +201,6 @@ pub struct AppHandle {
     /// Locked for one round trip: the pipe answers one request at a time.
     admin: tokio::sync::Mutex<PipeControlClient<NamedPipeClient>>,
     data: WsClient,
-    /// The WS health-push stream, subscribed eagerly at [`AppHandle::ensure`]
-    /// and handed out (once) by [`AppHandle::watch_health`]. `None` if the
-    /// eager subscribe failed (health degrades silently, matching the unix
-    /// contract). Behind a `Mutex` so `watch_health` keeps its `&self` signature.
-    health: std::sync::Mutex<Option<HealthStream>>,
     daemon_hello: lifecycle::DaemonHello,
 }
 
@@ -302,16 +297,10 @@ impl AppHandle {
             let mut ws = WsConfig::new(url);
             ws.event_buffer = cfg.event_buffer;
             let (data, events) = WsClient::connect(ws).await?;
-            // Eagerly subscribe to the health push so `watch_health` keeps its
-            // `&self`, infallible signature. A subscribe failure degrades to no
-            // health (unix contract: a setup failure just ends the stream), it
-            // does not fail `ensure` — the data/admin planes are already up.
-            let health = std::sync::Mutex::new(data.watch_health().await.ok());
             Ok((
                 Self {
                     admin,
                     data,
-                    health,
                     daemon_hello,
                 },
                 events,
@@ -752,6 +741,16 @@ impl AppHandle {
         self.data().snapshot().await
     }
 
+    /// Watch the daemon's health, stamped as [`Self::health`] is, on the
+    /// connection the events arrive on. See [`crate::Client::watch_health`].
+    ///
+    /// # Errors
+    ///
+    /// See [`crate::Client::watch_health`].
+    pub async fn watch_health(&self) -> Result<HealthStream, ClientError<DataError>> {
+        self.data().watch_health().await
+    }
+
     /// Graceful close of this client (the daemon keeps running — see
     /// [`Self::shutdown_daemon`] to stop it deliberately), as
     /// [`crate::Client::close`] says. Every later call on the handle that asks
@@ -770,103 +769,7 @@ impl AppHandle {
     pub async fn close(&self) {
         self.data().close().await;
     }
-
-    /// Subscribe to pushed health views on the `datamancer/health` plane (the
-    /// daemon publishes on its diagnostics cadence, daemon-stamped the same
-    /// way as [`Self::health`]). Late joiners immediately receive the most
-    /// recent view (`history_size(1)`).
-    ///
-    /// This is a same-host shared-memory subscription independent of the
-    /// control connection: it does not consume `self.client` and cannot fail
-    /// synchronously — a setup failure (node/service open) ends the returned
-    /// stream immediately instead. Drop the stream to stop the poll task.
-    ///
-    /// On Unix the stream does not end when the daemon dies; it stops
-    /// yielding. A watcher learns the daemon is gone from the event stream
-    /// ending, or from views that stop arriving on the daemon's diagnostics
-    /// cadence.
-    #[cfg(not(windows))]
-    #[must_use]
-    pub fn watch_health(&self) -> HealthStream {
-        let (tx, rx) = tokio::sync::mpsc::channel::<HealthView>(4);
-        tokio::task::spawn_blocking(move || {
-            let Ok(node) = ::iceoryx2::prelude::NodeBuilder::new()
-                .create::<::iceoryx2::prelude::ipc_threadsafe::Service>()
-            else {
-                return; // stream ends; caller observes termination
-            };
-            let Ok(subscriber) =
-                datamancer_transport_iceoryx2::Iceoryx2HealthSubscriber::open(&node)
-            else {
-                return;
-            };
-            while !tx.is_closed() {
-                match subscriber.receive() {
-                    Ok(Some(view)) => {
-                        if tx.blocking_send(view).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => std::thread::sleep(HEALTH_POLL_INTERVAL),
-                    Err(_) => return,
-                }
-            }
-        });
-        tokio_stream::wrappers::ReceiverStream::new(rx)
-    }
-
-    /// Windows hybrid health push (WS-loopback, not iceoryx2 shm).
-    /// The subscription is established **eagerly at [`Self::ensure`]** (a
-    /// `watch-health` op over the WS data socket): the daemon then pushes
-    /// daemon-stamped [`HealthView`]s on its diagnostics cadence, demuxed onto
-    /// a dedicated channel by the WS reader task. This method hands out that
-    /// stream.
-    ///
-    /// Two Windows-only nuances vs. the unix iceoryx2 arm, both consequences of
-    /// the push riding the single WS socket (subscribed once) rather than an
-    /// independent shm plane:
-    /// - **Single-shot:** the first call returns the live stream; later calls
-    ///   return an already-ended stream (the unix arm can be called repeatedly,
-    ///   each opening a fresh shm subscriber).
-    /// - **Silent degradation preserved:** if the eager subscribe failed at
-    ///   `ensure` (it does not fail `ensure`), this returns an immediately-ended
-    ///   stream — matching the unix contract that a setup failure just ends the
-    ///   stream. The `&self`, infallible signature is identical across platforms.
-    #[cfg(windows)]
-    #[must_use]
-    pub fn watch_health(&self) -> HealthStream {
-        // A poisoned lock (impossible here — the guard is never held across a
-        // panic-prone section) degrades to an ended stream rather than
-        // panicking, keeping this truly infallible like the unix arm.
-        self.health
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-            .unwrap_or_else(ended_health_stream)
-    }
 }
-
-/// An immediately-ended [`HealthStream`] (sender dropped): the Windows
-/// `watch_health` fallback when no live health subscription is available.
-#[cfg(windows)]
-fn ended_health_stream() -> HealthStream {
-    let (_tx, rx) = tokio::sync::mpsc::channel::<HealthView>(1);
-    tokio_stream::wrappers::ReceiverStream::new(rx)
-}
-
-/// Push stream of daemon-stamped [`HealthView`]s (the `datamancer/health`
-/// plane; the daemon publishes on its diagnostics cadence). The stream ends
-/// if the subscription fails; drop the stream to stop the poll task.
-pub type HealthStream = tokio_stream::wrappers::ReceiverStream<HealthView>;
-
-/// Idle-poll sleep for [`AppHandle::watch_health`] (unix iceoryx2 arm only —
-/// the Windows arm consumes a pushed WS channel, no polling). Not derived from
-/// [`EnsureConfig::poll_interval`]: that value lives on the one-shot `ensure`
-/// config and isn't retained on `AppHandle`, and this loop's cadence is
-/// bounded above by the daemon's independent diagnostics publish interval
-/// regardless, so a fixed short poll is simplest.
-#[cfg(not(windows))]
-const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Construct an admin-plane transport `Protocol` error (a malformed ok reply
 /// from the control plane). The concrete transport type is [`AdminError`],

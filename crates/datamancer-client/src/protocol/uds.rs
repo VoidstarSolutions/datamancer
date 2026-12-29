@@ -3307,17 +3307,7 @@ mod tests {
     /// later daemon adds.
     #[test]
     fn a_health_push_carries_the_view() {
-        use datamancer_core::{CacheSnapshot, HealthView, Timestamp};
-
-        let snap = SystemSnapshot::new(
-            Timestamp(1),
-            vec![],
-            CacheSnapshot::new(vec![], None),
-            vec![],
-            vec![],
-        );
-        let view = HealthView::from_snapshot(&snap, HealthView::DEFAULT_QUIET_AFTER_NS);
-        let push = Push::health(view);
+        let push = Push::health(crate::health::tests::view(1));
         let line = serde_json::to_string(&push).expect("ser");
         assert!(line.starts_with(r#"{"push":"health","view":{"#), "{line}");
         let with_more_keys = line.replacen('{', r#"{"later":1,"#, 1);

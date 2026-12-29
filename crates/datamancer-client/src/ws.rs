@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datamancer_core::{
-    HealthView, Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId,
-    Subscribed, SystemSnapshot,
+    Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
+    SystemSnapshot,
 };
 use datamancer_transport_ws::{Decoded, EventFrame, WS_SUBPROTOCOL, from_wire};
 use futures::future::{Either, select};
@@ -30,6 +30,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::client::Client;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
+use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::uds::RequestId;
@@ -125,6 +126,7 @@ struct PendingTable {
     last: Option<u64>,
     /// Whether `last` was answered, or its write failed.
     last_answered: watch::Sender<bool>,
+    health: HealthAsk,
 }
 
 impl PendingTable {
@@ -188,6 +190,58 @@ impl PendingTable {
     }
 }
 
+/// Where a caller of [`Client::watch_health`] waits to hear how it went. One let
+/// go of untold [asks again](WsClient::ask_health), which finds whether the
+/// connection has ended.
+type HealthCaller = oneshot::Sender<Result<(), ClientError<WsClientError>>>;
+
+/// Whether the daemon was asked to send its health, which it is once for every
+/// caller. A request made is not in the table's map, so it stands though its
+/// callers have gone.
+#[derive(Default)]
+enum HealthAsk {
+    /// Not asked, or the request failed.
+    #[default]
+    NotAsked,
+    /// Request `id` has no answer yet, for which its `asker` and those that
+    /// `joined` it wait.
+    Asked {
+        id: u64,
+        asker: HealthCaller,
+        joined: Vec<HealthCaller>,
+    },
+    /// The daemon sends its health.
+    Watching,
+}
+
+impl HealthAsk {
+    /// Whether `id` is the request with no answer yet.
+    fn is_asked_as(&self, id: u64) -> bool {
+        matches!(self, Self::Asked { id: asked, .. } if *asked == id)
+    }
+
+    /// The request has `outcome`: tell every caller. A failure that is no
+    /// refusal cannot be cloned, so it is the asker's, and those that joined are
+    /// let go to ask for themselves.
+    fn settle(&mut self, outcome: Result<(), ClientError<WsClientError>>) {
+        let next = match outcome {
+            Ok(()) => Self::Watching,
+            Err(_) => Self::NotAsked,
+        };
+        let Self::Asked { asker, joined, .. } = std::mem::replace(self, next) else {
+            return;
+        };
+        for caller in joined {
+            let _ = caller.send(match &outcome {
+                Ok(()) => Ok(()),
+                Err(ClientError::Refused(refusal)) => Err(ClientError::Refused(refusal.clone())),
+                Err(_) => break,
+            });
+        }
+        let _ = asker.send(outcome);
+    }
+}
+
 /// The id of a request whose answer nobody waits for. A call's is above it.
 const NOBODY: u64 = 0;
 
@@ -218,18 +272,15 @@ enum Outgoing {
     /// Write the request registered under `id`.
     Request {
         id: u64,
-        /// The request's text, if nothing was ahead of it: its write then
-        /// counts as begun, and it is sent though its caller has gone.
+        /// The request's text, if nothing was ahead of it or it is to stand
+        /// whatever is: its write then counts as begun, and it is sent though
+        /// its caller has gone.
         begun: Option<String>,
         is_close: bool,
     },
     /// Close the connection, which sent what cannot be read.
     CloseConnection,
 }
-
-/// Bound on locally buffered health pushes. Small: health is a periodic
-/// snapshot and only the latest matters, so overrun drops the stale push.
-const HEALTH_CHANNEL_DEPTH: usize = 8;
 
 /// A connected WebSocket client. See [`Client`] for the transport-agnostic
 /// contract.
@@ -250,6 +301,11 @@ const HEALTH_CHANNEL_DEPTH: usize = 8;
 /// is answered or the connection ends, which a consumer that does not read its
 /// events can [hold up](WsConfig::event_buffer).
 ///
+/// The daemon's health comes on that socket too, so such a consumer also holds up
+/// the views of a [health stream](Client::watch_health). The stream ends when the
+/// link does, though events are unread, and does not yield a view still behind
+/// them.
+///
 /// A task on the runtime [`connect`](Client::connect) was called on writes the
 /// requests, one at a time and in the order the calls were first polled, so a
 /// call that is not polled holds up no other.
@@ -269,9 +325,8 @@ struct Shared {
     pending: Pending,
     /// The id the next request is sent with.
     next_id: AtomicU64,
-    /// The health-push receiver, created at connect and handed out once by
-    /// [`WsClient::watch_health`]. `None` after it has been taken.
-    health_rx: Mutex<Option<mpsc::Receiver<HealthView>>>,
+    /// What this client's health streams are cloned from.
+    health: HealthStream,
     link: LinkWatch,
 }
 
@@ -317,6 +372,7 @@ struct Readers {
     /// `None` once the consumer has dropped the stream.
     events: Option<mpsc::Sender<MarketEvent>>,
     reporter: LinkReporter,
+    health: HealthReporter,
     /// Whether the write of a [`close`](Client::close) request has begun: the
     /// connection's end is then this client's own.
     closing: Arc<AtomicBool>,
@@ -347,6 +403,7 @@ impl Readers {
         table.closed = true;
         self.reporter.end(end);
         table.map.clear();
+        table.health = HealthAsk::NotAsked;
     }
 
     /// Hand `answer` to the caller of request `id`, if it still waits. What it
@@ -354,6 +411,10 @@ impl Readers {
     /// next request.
     fn deliver(&self, id: u64, answer: Answer, outgoing: &mpsc::UnboundedSender<Outgoing>) {
         let mut table = self.pending.lock().expect("pending poisoned");
+        if table.health.is_asked_as(id) {
+            table.health.settle(answer.map(|_| ()));
+            return;
+        }
         let waiting = table.map.remove(&id);
         table.settle(id, Some(&answer), waiting.is_some(), outgoing);
         if table.last == Some(id) {
@@ -366,8 +427,8 @@ impl Readers {
 
     /// Hand `event` to the stream, waiting until it has room. The socket is not
     /// read meanwhile, which holds the server back, so its hang-up is looked
-    /// for on `socket`. It ends the link at once, and the event, with those
-    /// still to be read behind it, waits on for the stream.
+    /// for on `socket`. It ends the link at once, and the event, with those still
+    /// to be read behind it, waits on for the stream.
     async fn forward(&mut self, event: MarketEvent, socket: Option<&TcpStream>) {
         let Some(tx) = &self.events else { return };
         // Lets other tasks run once this one has used up its turn, which the
@@ -496,11 +557,15 @@ async fn run_writer(
         if is_close && failed.is_some() {
             table.last_answered.send_replace(true);
         }
-        // None if the connection has ended meanwhile, which its caller is told.
-        if let Some(e) = failed
-            && let Some(waiting) = table.map.remove(&id)
-        {
-            let _ = waiting.answer.send(Err(ClientError::Transport(e.into())));
+        if let Some(e) = failed {
+            let error = ClientError::Transport(e.into());
+            if table.health.is_asked_as(id) {
+                table.health.settle(Err(error));
+            } else if let Some(waiting) = table.map.remove(&id) {
+                let _ = waiting.answer.send(Err(error));
+            }
+            // Neither if the connection has ended meanwhile, which the callers
+            // are told.
         }
     }
 }
@@ -515,7 +580,6 @@ async fn run_reader(
     socket: Option<TcpStream>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
     mut readers: Readers,
-    health: mpsc::Sender<HealthView>,
 ) {
     // Dropping the event stream must not poison the control plane: the
     // socket is still healthy and replies still need demuxing (the iceoryx2
@@ -559,13 +623,9 @@ async fn run_reader(
                 let answer = reply.into_result().map_err(ClientError::Refused);
                 readers.deliver(id, answer, &outgoing);
             }
-            Ok(Inbound::Health(push)) => {
-                // Best-effort: a full/closed health channel just drops the
-                // push. Health is a periodic snapshot (the next tick refreshes),
-                // and it must never apply backpressure to the socket reader the
-                // way the event stream deliberately does.
-                let _ = health.try_send(push.view);
-            }
+            // Only the newest view is kept, so a slow health reader never holds
+            // up the socket, as one of events deliberately does.
+            Ok(Inbound::Health(push)) => readers.health.tell(push.view),
             // Another unknown frame shape: skipped, so old clients stay
             // readable, unless it is the reply a request is waiting on.
             Err(_) => fail_unreadable_reply(&text, &readers, &outgoing),
@@ -717,31 +777,42 @@ impl WsClient {
         self.0.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Subscribe to the daemon's periodic health push and return the stream of
-    /// pushed [`HealthView`]s (the Windows same-host health plane). Sends
-    /// `WatchHealth`, awaits the ack, then hands out the health receiver (once
-    /// per client). Consumed by the Windows `AppHandle`, which subscribes
-    /// eagerly at `ensure` so its `watch_health` keeps a `&self`, infallible
-    /// signature. Dead only in builds that never reach that caller
-    /// (non-Windows, or Windows without the `app` facade).
-    #[cfg_attr(not(all(windows, feature = "app")), allow(dead_code))]
-    pub(crate) async fn watch_health(
-        &self,
-    ) -> Result<ReceiverStream<HealthView>, ClientError<WsClientError>> {
-        // Taken first, so that a second call asks the daemon nothing.
-        let slot = &self.0.health_rx;
-        let taken = slot.lock().expect("health slot poisoned").take();
-        let rx = taken.ok_or_else(|| {
-            ClientError::Transport(WsClientError::Protocol(
-                "watch_health already subscribed on this client".to_string(),
-            ))
-        })?;
-        let req = WsRequest::WatchHealth { id: self.next_id() };
-        if let Err(e) = self.request(&req).await {
-            *slot.lock().expect("health slot poisoned") = Some(rx);
-            return Err(e);
+    /// Ask the daemon to send its health, unless it was asked already, and have
+    /// `caller` told how that went. False, with neither done, once the
+    /// connection has ended.
+    fn ask_health(&self, caller: HealthCaller) -> Result<bool, ClientError<WsClientError>> {
+        let mut table = self.0.pending.lock().expect("pending poisoned");
+        if table.closed {
+            return Ok(false);
         }
-        Ok(ReceiverStream::new(rx))
+        match &mut table.health {
+            HealthAsk::Watching => {
+                let _ = caller.send(Ok(()));
+            }
+            HealthAsk::Asked { joined, .. } => {
+                joined.retain(|caller| !caller.is_closed());
+                joined.push(caller);
+            }
+            HealthAsk::NotAsked => {
+                let id = self.next_id();
+                let json = serde_json::to_string(&WsRequest::WatchHealth { id })
+                    .map_err(WsClientError::from)?;
+                table.health = HealthAsk::Asked {
+                    id,
+                    asker: caller,
+                    joined: Vec::new(),
+                };
+                table.unwritten += 1;
+                // As `hand_over` sends its own: it fails only with the runtime
+                // gone, which lets the callers go.
+                let _ = self.0.outgoing.send(Outgoing::Request {
+                    id,
+                    begun: Some(json),
+                    is_close: false,
+                });
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -787,9 +858,9 @@ impl Client for WsClient {
         let socket = second_handle(&ws);
         let (write, read) = ws.split();
         let (ev_tx, ev_rx) = mpsc::channel(cfg.event_buffer.max(1));
-        let (health_tx, health_rx) = mpsc::channel(HEALTH_CHANNEL_DEPTH);
         let pending: Pending = Arc::new(Mutex::new(PendingTable::default()));
         let (reporter, link) = LinkWatch::channel(None);
+        let (health_reporter, health) = HealthStream::channel(&link);
         let closing = Arc::new(AtomicBool::new(false));
         let (outgoing, to_write) = mpsc::unbounded_channel();
         tokio::spawn(run_writer(
@@ -807,16 +878,16 @@ impl Client for WsClient {
                 pending: Arc::clone(&pending),
                 events: Some(ev_tx),
                 reporter,
+                health: health_reporter,
                 closing,
             },
-            health_tx,
         ));
         Ok((
             WsClient(Arc::new(Shared {
                 outgoing,
                 pending,
                 next_id: AtomicU64::new(1),
-                health_rx: Mutex::new(Some(health_rx)),
+                health,
                 link,
             })),
             ReceiverStream::new(ev_rx),
@@ -932,6 +1003,20 @@ impl Client for WsClient {
         self.0.link.clone()
     }
 
+    async fn watch_health(&self) -> Result<HealthStream, ClientError<Self::Error>> {
+        loop {
+            let (caller, told) = oneshot::channel();
+            if !self.ask_health(caller)? {
+                return Err(self.ended().await);
+            }
+            // Let go of untold, it goes round: the request it joined failed, or
+            // the connection has ended.
+            if let Ok(outcome) = told.await {
+                return outcome.map(|()| self.0.health.clone());
+            }
+        }
+    }
+
     /// WS carries events on the same socket as control replies and its
     /// `EventFrame` has no query id, so queries need a disjoint envelope frame
     /// that does not exist yet. Until then, queries are iceoryx2-only.
@@ -973,8 +1058,10 @@ mod tests {
     use super::{WsClient, WsClientError, WsConfig};
     use crate::client::Client;
     use crate::error::ClientError;
+    use crate::health::HealthStream;
+    use crate::health::tests::{assert_waits, view};
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
-    use crate::protocol::ws::{WsReply, WsRequest};
+    use crate::protocol::ws::{WsHealthPush, WsReply, WsRequest};
     use crate::spec::SubscriptionSpec;
     use datamancer_core::{LiveScope, MarketEvent, Price, Seq, Subscribed, Timestamp};
     use datamancer_transport_ws::to_wire;
@@ -1613,6 +1700,36 @@ mod tests {
         );
     }
 
+    /// A `watch-health` that could not be written fails with what the write met,
+    /// and is not taken for one that waits for its answer: a call that joined it
+    /// makes another, as the next call does.
+    #[tokio::test]
+    async fn a_ws_watch_health_that_cannot_be_written_may_be_asked_again() {
+        let url = fake_server(|mut ws| async move {
+            let _ = ws.next().await;
+        })
+        .await;
+        let (ws, _resp) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .unwrap();
+        let (mut write, _read) = ws.split();
+        write.close().await.unwrap();
+        let (_reporter, link) = LinkWatch::channel(None);
+        let client = client_of(write, super::Pending::default(), link);
+        for _ in 0..2 {
+            let (first, second) =
+                answered(async { tokio::join!(client.watch_health(), client.watch_health()) })
+                    .await;
+            for outcome in [first, second] {
+                let error = outcome.expect_err("fails");
+                assert!(
+                    matches!(error, ClientError::Transport(WsClientError::Socket(_))),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
     /// A call dropped while its request waits behind another to be written was
     /// never sent, so no reply would clear what it registered.
     #[tokio::test]
@@ -1682,7 +1799,7 @@ mod tests {
             outgoing,
             pending,
             next_id: std::sync::atomic::AtomicU64::new(1),
-            health_rx: std::sync::Mutex::new(None),
+            health: HealthStream::channel(&link).1,
             link,
         }))
     }
@@ -2105,41 +2222,231 @@ mod tests {
         }
     }
 
-    /// The health stream is handed out once; asking again fails without a
-    /// request, and a request that fails leaves the stream to be asked for.
+    /// The id of the client's next request, which is a `watch-health`.
+    async fn asked_for_health(ws: &mut ServerSocket) -> u64 {
+        let req = next_request(ws).await;
+        assert!(matches!(req, WsRequest::WatchHealth { .. }), "{req:?}");
+        req.id()
+    }
+
+    async fn push_health(ws: &mut ServerSocket, captured_at: i64) {
+        let view = view(captured_at);
+        let push = serde_json::to_string(&WsHealthPush { view }).unwrap();
+        ws.send(Message::Text(push.into())).await.unwrap();
+    }
+
+    /// Answer the `snapshot` that is the client's next request with a refusal.
+    /// The caller then knows that what was sent before has been read.
+    async fn refuse_snapshot(ws: &mut ServerSocket) {
+        let req = next_request(ws).await;
+        assert!(matches!(req, WsRequest::Snapshot { .. }), "{req:?}");
+        let refusal = Refusal::new(Code::Storage, Verdict::Later, "no");
+        send_reply(ws, &WsReply::refused(req.id(), refusal)).await;
+    }
+
+    /// Calls at once and calls after the answer share one request, and each
+    /// stream reads the newest view.
     #[tokio::test]
-    async fn the_health_stream_is_handed_out_once() {
+    async fn ws_watch_health_asks_once_and_every_stream_reads_the_latest() {
         let url = fake_server(|mut ws| async move {
-            for refuse in [true, false] {
-                let req = next_request(&mut ws).await;
-                assert!(matches!(req, WsRequest::WatchHealth { .. }), "{req:?}");
-                let reply = if refuse {
-                    WsReply::refused(req.id(), Refusal::new(Code::Internal, Verdict::Later, "no"))
-                } else {
-                    WsReply::ok(req.id())
-                };
-                send_reply(&mut ws, &reply).await;
+            let id = asked_for_health(&mut ws).await;
+            send_reply(&mut ws, &WsReply::ok(id)).await;
+            for pushed in 1..4 {
+                push_health(&mut ws, pushed).await;
             }
-            // Never answers a third.
+            refuse_snapshot(&mut ws).await;
+            refuse_snapshot(&mut ws).await;
             let _ = ws.next().await;
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
-        assert!(matches!(
-            client.watch_health().await,
-            Err(ClientError::Refused(_))
-        ));
-        client.watch_health().await.expect("the stream");
-        let again = tokio::time::timeout(Duration::from_secs(5), client.watch_health())
-            .await
-            .expect("fails without asking");
-        assert!(
-            matches!(
-                again,
-                Err(ClientError::Transport(WsClientError::Protocol(_)))
-            ),
-            "handed out twice"
-        );
+        let clone = client.clone();
+        let (first, second) =
+            answered(async { tokio::join!(client.watch_health(), clone.watch_health()) }).await;
+        answered(client.snapshot()).await.expect_err("refused");
+        let third = answered(client.watch_health()).await;
+        answered(client.snapshot()).await.expect_err("refused");
+        for stream in [first, second, third] {
+            let mut stream = stream.expect("a stream");
+            assert_eq!(answered(stream.next()).await, Some(view(3)));
+            assert_waits(&mut stream);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ws_watch_health_whose_caller_gave_up_is_joined_not_asked_again() {
+        let (asked_tx, asked) = tokio::sync::oneshot::channel::<()>();
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            asked_tx.send(()).unwrap();
+            // The next request is not another `watch-health`.
+            refuse_snapshot(&mut ws).await;
+            send_reply(&mut ws, &WsReply::ok(id)).await;
+            push_health(&mut ws, 1).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+        tokio::select! {
+            biased;
+            _ = client.watch_health() => panic!("answered"),
+            asked = answered(asked) => asked.unwrap(),
+        }
+        let mut again = Box::pin(client.watch_health());
+        assert!(futures::poll!(&mut again).is_pending());
+        answered(client.snapshot()).await.expect_err("refused");
+        let mut stream = answered(again).await.expect("a stream");
+        assert_eq!(answered(stream.next()).await, Some(view(1)));
+    }
+
+    /// Every caller waiting for the one request is told of its refusal, and
+    /// the next asks again.
+    #[tokio::test]
+    async fn a_refused_ws_watch_health_is_the_refusal_and_may_be_asked_again() {
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            let refusal = Refusal::new(Code::Internal, Verdict::Later, "no");
+            send_reply(&mut ws, &WsReply::refused(id, refusal)).await;
+            let id = asked_for_health(&mut ws).await;
+            send_reply(&mut ws, &WsReply::ok(id)).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let (first, second) =
+            answered(async { tokio::join!(client.watch_health(), client.watch_health()) }).await;
+        for outcome in [first, second] {
+            let error = outcome.expect_err("no stream");
+            assert!(
+                matches!(&error, ClientError::Refused(refusal) if refusal.code == Code::Internal),
+                "{error:?}"
+            );
+        }
+        answered(client.watch_health()).await.expect("a stream");
+    }
+
+    /// A reply that cannot be read fails the call that asked, if it still waits.
+    /// The calls that joined it ask again, once for all of them and only then,
+    /// and are told what came of that.
+    #[tokio::test]
+    async fn a_ws_call_joined_to_a_failed_ask_asks_for_itself() {
+        for (asker_waits, link_ends) in [(true, false), (true, true), (false, false)] {
+            let (asked_tx, asked_again) = tokio::sync::oneshot::channel();
+            let url = fake_server(move |mut ws| async move {
+                let id = asked_for_health(&mut ws).await;
+                refuse_snapshot(&mut ws).await;
+                let unreadable = format!(r#"{{"id":{id},"ok":true,"scope":7}}"#);
+                ws.send(Message::Text(unreadable.into())).await.unwrap();
+                let id = asked_for_health(&mut ws).await;
+                asked_tx.send(()).unwrap();
+                refuse_snapshot(&mut ws).await;
+                if link_ends {
+                    ws.close(None).await.unwrap();
+                } else {
+                    send_reply(&mut ws, &WsReply::ok(id)).await;
+                    let _ = ws.next().await;
+                }
+            })
+            .await;
+            let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+            let mut asker = Some(Box::pin(client.watch_health()));
+            assert!(futures::poll!(asker.as_mut().unwrap()).is_pending());
+            if !asker_waits {
+                asker = None;
+            }
+            // The next request of each is not another `watch-health`.
+            let only_snapshots = async {
+                client.snapshot().await.expect_err("refused");
+                asked_again.await.unwrap();
+                client.snapshot().await.expect_err("refused");
+            };
+            let (told, second, third, ()) = answered(async {
+                tokio::join!(
+                    futures::future::OptionFuture::from(asker),
+                    client.watch_health(),
+                    client.watch_health(),
+                    only_snapshots,
+                )
+            })
+            .await;
+
+            if let Some(told) = told {
+                let error = told.expect_err("no stream");
+                assert!(
+                    matches!(error, ClientError::Transport(WsClientError::Protocol(_))),
+                    "{error:?}"
+                );
+            }
+            for outcome in [second, third] {
+                match outcome {
+                    Ok(_) => assert!(!link_ends, "a stream of an ended link"),
+                    Err(ClientError::Ended(_)) => assert!(link_ends, "the link is up"),
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        }
+    }
+
+    /// A refusal that names no request answers none, so the ask stands: a later
+    /// call joins it, and the link's end is what both are told.
+    #[tokio::test]
+    async fn a_ws_ask_never_answered_is_joined_until_the_link_ends() {
+        let url = fake_server(|mut ws| async move {
+            asked_for_health(&mut ws).await;
+            let unnamed = r#"{"ok":false,"code":"bad_request","error":"x"}"#;
+            ws.send(Message::Text(unnamed.into())).await.unwrap();
+            refuse_snapshot(&mut ws).await;
+            // The next request is not another `watch-health`.
+            refuse_snapshot(&mut ws).await;
+            ws.close(None).await.unwrap();
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let (first, second) = answered(async {
+            tokio::join!(client.watch_health(), async {
+                client.snapshot().await.expect_err("refused");
+                let (second, refused) = tokio::join!(client.watch_health(), client.snapshot());
+                let error = refused.expect_err("refused");
+                assert!(matches!(error, ClientError::Refused(_)), "{error:?}");
+                second
+            })
+        })
+        .await;
+        for outcome in [first, second] {
+            let error = outcome.expect_err("no stream");
+            assert!(matches!(error, ClientError::Ended(_)), "{error:?}");
+        }
+    }
+
+    /// The stream finds the link ended. A call that waits then, and any later
+    /// one, fails with that end.
+    #[tokio::test]
+    async fn a_ws_health_stream_ends_with_its_connection() {
+        for is_answered in [true, false] {
+            let url = fake_server(move |mut ws| async move {
+                let id = asked_for_health(&mut ws).await;
+                if is_answered {
+                    send_reply(&mut ws, &WsReply::ok(id)).await;
+                    push_health(&mut ws, 1).await;
+                }
+                ws.close(None).await.unwrap();
+            })
+            .await;
+            let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+            let outcome = answered(client.watch_health()).await;
+            if is_answered {
+                let mut stream = outcome.expect("a stream");
+                let views: Vec<_> = answered(stream.by_ref().collect()).await;
+                assert_eq!(views, [view(1)]);
+            } else {
+                let error = outcome.expect_err("no stream");
+                assert!(matches!(error, ClientError::Ended(_)), "{error:?}");
+            }
+            let status = client.link().status();
+            assert!(matches!(status, LinkStatus::Ended(_)), "{status:?}");
+            let later = answered(client.watch_health()).await;
+            assert!(matches!(later, Err(ClientError::Ended(_))), "{later:?}");
+        }
     }
 
     /// The reader can exit while the socket still takes writes: here the
@@ -2591,6 +2898,43 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
             .await
             .expect("the stream ends");
+        assert_eq!(received, vec![trade(); UNREAD]);
+    }
+
+    /// Nor does it hold a health stream open: that yields the view it was told
+    /// and ends, the link's end reported by then. The event stream still yields
+    /// every event sent before the hang-up.
+    #[tokio::test]
+    async fn a_ws_health_stream_ends_with_its_link_though_events_are_unread() {
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            send_reply(&mut ws, &WsReply::ok(id)).await;
+            push_health(&mut ws, 1).await;
+            let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
+            for _ in 0..UNREAD {
+                let frame = Message::Text(frame.clone().into());
+                ws.send(frame).await.unwrap();
+            }
+            ws.close(None).await.unwrap();
+        })
+        .await;
+        let mut config = cfg(url);
+        config.event_buffer = 1;
+        let (client, events) = WsClient::connect(config).await.expect("connect");
+        let mut stream = answered(client.watch_health()).await.expect("a stream");
+        assert_eq!(answered(stream.next()).await, Some(view(1)));
+
+        let end = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the health stream does not wait for the events to be read");
+
+        assert_eq!(end, None);
+        let status = client.link().status();
+        assert!(
+            matches!(status, LinkStatus::Ended(LinkEnd::Lost { .. })),
+            "{status:?}"
+        );
+        let received = answered(events.collect::<Vec<_>>()).await;
         assert_eq!(received, vec![trade(); UNREAD]);
     }
 
