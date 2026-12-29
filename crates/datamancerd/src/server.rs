@@ -63,6 +63,8 @@ use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(not(windows))]
+use tokio::sync::Notify;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -365,11 +367,34 @@ impl<T> InFlight<T> {
     }
 }
 
-/// What the actor gives for a request: its reply, or a session command the
-/// asker settles itself, since it waits on a provider.
+/// What a request's asker queues: the reply, and who is told once it is out.
+#[derive(Debug)]
+struct Answered {
+    reply: Reply,
+    written: Option<ReplyWritten>,
+}
+
+impl From<Reply> for Answered {
+    fn from(reply: Reply) -> Self {
+        Self {
+            reply,
+            written: None,
+        }
+    }
+}
+
+/// What the actor gives for a request: its reply, a reply whose writing
+/// someone waits on, or a session command the asker settles itself, since it
+/// waits on a provider.
 #[derive(Debug)]
 enum Answer {
     Now(Box<Reply>),
+    /// A query was opened. Its pump waits on `written`.
+    #[cfg(not(windows))]
+    Opened {
+        reply: Box<Reply>,
+        written: ReplyWritten,
+    },
     Subscribe(InFlight<datamancer::Subscribed>),
     Unsubscribe(InFlight<()>),
 }
@@ -381,18 +406,24 @@ impl From<Reply> for Answer {
 }
 
 impl Answer {
-    /// The reply, `timed_out` if a command has not settled by `deadline`.
-    async fn reply_by(self, deadline: Instant) -> Reply {
+    /// The reply, `timed_out` if a command has not settled by `deadline`, and
+    /// who waits for it to be written.
+    async fn reply_by(self, deadline: Instant) -> Answered {
         match self {
-            Self::Now(reply) => *reply,
-            Self::Subscribe(command) => {
-                command
-                    .reply_by(deadline, Reply::from_subscribed, subscribe_refused)
-                    .await
-            }
+            Self::Now(reply) => Answered::from(*reply),
+            #[cfg(not(windows))]
+            Self::Opened { reply, written } => Answered {
+                reply: *reply,
+                written: Some(written),
+            },
+            Self::Subscribe(command) => command
+                .reply_by(deadline, Reply::from_subscribed, subscribe_refused)
+                .await
+                .into(),
             Self::Unsubscribe(command) => {
                 let refused = |e: &datamancer::Error| Reply::refused(unsubscribe_refusal(e));
-                command.reply_by(deadline, |()| Reply::ok(), refused).await
+                let reply = command.reply_by(deadline, |()| Reply::ok(), refused);
+                reply.await.into()
             }
         }
     }
@@ -521,30 +552,61 @@ struct QueryEntry {
     session: SessionId,
     #[allow(dead_code)] // held to keep the service alive for the pump's lifetime
     sink: Arc<dyn EventSink>,
-    pump: JoinHandle<()>,
+    pump: QueryPump,
     service: String,
 }
 
+/// A query its session cancelled, whose pump has yet to report its end.
+/// Dropping it stops that task, and nothing is then told of the query.
 #[cfg(not(windows))]
-impl Drop for QueryEntry {
-    fn drop(&mut self) {
-        self.pump.abort();
+struct CancelledQuery {
+    /// The session to tell of the query's end.
+    session: SessionId,
+    /// Held so that dropping this stops the task.
+    _pump: QueryPump,
+}
+
+/// A query's pump task (see [`spawn_once_replied`]). Dropping it aborts the
+/// task, which then reports nothing.
+#[cfg(not(windows))]
+struct QueryPump {
+    task: JoinHandle<()>,
+    /// Told to have the pump end as [`QueryOutcome::Cancelled`].
+    cancel: Arc<Notify>,
+}
+
+#[cfg(not(windows))]
+impl QueryPump {
+    /// Have the pump stop, and report its end once the query's `open-query`
+    /// reply is written.
+    fn cancel(&self) {
+        self.cancel.notify_one();
     }
 }
 
-/// How long a query waits for its client to attach before it is reaped.
+#[cfg(not(windows))]
+impl Drop for QueryPump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// How long a query waits for its client to attach, from its `open-query`
+/// reply being written, before it is reaped.
 #[cfg(not(windows))]
 const QUERY_ATTACH_GRACE: Duration = Duration::from_secs(5);
 
 /// How a query's pump ended.
 #[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum QueryOutcome {
+    /// Its `open-query` reply was not written; nothing was published.
+    Unanswered,
     /// The whole range was published, then a `SessionClosing`.
     Completed,
-    /// The query yielded an error. What came before it was published, and no
-    /// `SessionClosing`.
-    FetchFailed,
+    /// The query yielded an error, held here as the refusal its session is
+    /// told. What came before it was published, and no `SessionClosing`.
+    FetchFailed(Refusal),
     /// No client attached within [`QUERY_ATTACH_GRACE`]; nothing was published.
     Expired,
     /// The sink refused an event part-way through.
@@ -555,6 +617,29 @@ enum QueryOutcome {
     Panicked,
     /// A publish was not taken within [`STALL_LIMIT`](datamancer_core::STALL_LIMIT).
     Stalled,
+    /// Its session cancelled it.
+    Cancelled,
+}
+
+#[cfg(not(windows))]
+impl QueryOutcome {
+    /// What the query's session is told of its fetch: the refusal if the pump
+    /// ended on its failure, and `Ok` for any other end, a fetch whose failure
+    /// the pump had not reached included. `None` for a query whose id the
+    /// session never learned.
+    fn told(&self) -> Option<std::result::Result<(), Refusal>> {
+        match self {
+            Self::Unanswered => None,
+            Self::FetchFailed(refusal) => Some(Err(refusal.clone())),
+            Self::Completed
+            | Self::Expired
+            | Self::Rejected
+            | Self::Failed
+            | Self::Panicked
+            | Self::Stalled
+            | Self::Cancelled => Some(Ok(())),
+        }
+    }
 }
 
 /// Names one session for as long as the daemon runs. Minted by the actor
@@ -621,7 +706,9 @@ enum ServerCommand {
         /// (see [`Connection::shutdown_hold`]).
         asker: Hold,
     },
-    /// A query's pump ended on its own; reap the entry.
+    /// A query's pump ended, on its own or cancelled: reap the query, and tell
+    /// its session how the fetch ended. Nothing is told of a query that is
+    /// gone already, with its session or in the shutdown.
     #[cfg(not(windows))]
     QueryFinished {
         query: QueryId,
@@ -876,14 +963,16 @@ impl From<Request> for Route {
     }
 }
 
-/// The handshake by which a connection tells `run` its shutdown reply is out.
+/// The handshake that tells whoever waits on a reply that it is out: `run`
+/// before the drain, a query's pump before it starts.
 mod reply_written {
     use tokio::sync::oneshot;
 
-    /// The report that a reply is written: a writer's to its connection, or
-    /// a connection's to `run` for its shutdown. Dropping it reports that the
-    /// reply was given up on, which ends [`AwaitReplyWritten`]'s wait just
-    /// the same.
+    /// The report that a reply is written: a writer's to its connection or to
+    /// a query's pump, or a connection's to `run` for its shutdown. Dropping
+    /// it reports that the reply was given up on, which ends
+    /// [`AwaitReplyWritten`]'s wait just the same.
+    #[derive(Debug)]
     pub(super) struct ReplyWritten(oneshot::Sender<()>);
 
     impl ReplyWritten {
@@ -982,6 +1071,10 @@ pub struct Server {
     /// collide with a session's.
     #[cfg(not(windows))]
     queries: HashMap<QueryId, QueryEntry>,
+    /// Cancelled queries whose pumps have yet to report their end. They hold
+    /// no `max_queries` slot.
+    #[cfg(not(windows))]
+    cancelled: HashMap<QueryId, CancelledQuery>,
     /// Bounds concurrent queries (see `[iceoryx2] max_queries`). Unix/macOS
     /// only — read by `open_query`, which has no Windows arm to read it.
     #[cfg(not(windows))]
@@ -1251,6 +1344,8 @@ impl Server {
             snapshot_waiters: SnapshotWaiters::default(),
             #[cfg(not(windows))]
             queries: HashMap::new(),
+            #[cfg(not(windows))]
+            cancelled: HashMap::new(),
             #[cfg(not(windows))]
             max_queries,
             #[cfg(not(windows))]
@@ -1783,11 +1878,7 @@ impl Server {
                 return std::ops::ControlFlow::Break((written, asker));
             }
             #[cfg(not(windows))]
-            ServerCommand::QueryFinished { query, outcome } => {
-                if let Some(entry) = self.queries.remove(&query) {
-                    tracing::debug!(query, service = %entry.service, ?outcome, "query finished");
-                }
-            }
+            ServerCommand::QueryFinished { query, outcome } => self.reap_query(query, &outcome),
             ServerCommand::EndSession(session) => self.teardown_session(session),
         }
         std::ops::ControlFlow::Continue(())
@@ -1847,8 +1938,8 @@ impl Server {
             SessionOp::Subscribe { spec } => return self.subscribe(session, &spec, reply),
             SessionOp::Unsubscribe { spec } => return self.unsubscribe(session, spec, reply),
             SessionOp::OpenQuery { spec } => {
-                let answer = self.open_query(spec, session, cmd_tx).await;
-                return self.answer_open_query(reply, answer);
+                let (answer, written) = self.open_query(spec, session, cmd_tx).await;
+                return self.answer_open_query(reply, answer, written);
             }
             SessionOp::CancelQuery { query } => self.cancel_query(query, session),
             SessionOp::Close => {
@@ -1954,45 +2045,54 @@ impl Server {
     ///
     /// # Attach race
     ///
-    /// The pump publishes nothing until the client has attached to the named
-    /// service. A query no client attaches to within [`QUERY_ATTACH_GRACE`]
-    /// is reaped unpublished, and holds its `max_queries` slot until then. See
-    /// `Iceoryx2Client::query`'s "Attach race" for the client-side contract.
+    /// The pump does nothing until the connection's writer reports the reply
+    /// written on the [`ReplyWritten`] returned with it, and publishes nothing
+    /// until the client has then attached to the named service. A query no
+    /// client attaches to within [`QUERY_ATTACH_GRACE`] of the reply being
+    /// written is reaped unpublished. One whose reply cannot be written is
+    /// reaped as soon as that is known. A query holds its `max_queries` slot
+    /// from its opening until it is reaped, the wait for its reply to be
+    /// written included. See `Iceoryx2Client::query`'s "Attach race" for the
+    /// client-side contract.
     #[cfg(not(windows))]
     async fn open_query(
         &mut self,
         spec: QuerySpec,
         session: SessionId,
         cmd_tx: &mpsc::Sender<ServerCommand>,
-    ) -> Reply {
+    ) -> (Reply, Option<ReplyWritten>) {
         // Only a live session's teardown reaps its queries.
         if !self.sessions.contains_key(&session) {
-            return session_closing();
+            return (session_closing(), None);
         }
         // Validate and open the query BEFORE allocating the sink, so every
         // fail-fast path is reachable without an iceoryx2 node.
         if let Some(reply) =
             validate_query_open(spec.from, spec.to, self.queries.len(), self.max_queries)
         {
-            return reply;
+            return (reply, None);
         }
         let request = QueryRequest::new(spec.instrument, spec.kind, spec.from, spec.to)
             .with_persistence(self.query_persistence);
         // Returning on an error below drops the query, which stops its fetch.
         let query = match self.dm.query(request).await {
             Ok(query) => query,
-            Err(e) => return reply_from_library_error(&e),
+            Err(e) => return (reply_from_library_error(&e), None),
         };
 
         let id = self.next_client_id;
         let name = DataServiceName::new(&self.service_prefix, id);
         let sink = match Iceoryx2DataSink::new(&self.node, name) {
             Ok(sink) => sink,
-            Err(e) => return refuse(Code::Internal, format!("query data sink: {e:?}")),
+            Err(e) => {
+                let refusal = refuse(Code::Internal, format!("query data sink: {e:?}"));
+                return (refusal, None);
+            }
         };
         let service = sink.data_service_name().to_string();
         let sink = Arc::new(sink);
-        let pump = spawn_query_pump(query, sink.clone(), id, cmd_tx.clone());
+        let (written, replied) = AwaitReplyWritten::pair();
+        let pump = spawn_query_pump(query, sink.clone(), id, replied, cmd_tx.clone());
 
         self.next_client_id += 1;
         self.queries.insert(
@@ -2004,16 +2104,28 @@ impl Server {
                 service: service.clone(),
             },
         );
-        Reply::from_query(id, service)
+        (Reply::from_query(id, service), Some(written))
     }
 
-    /// Send `answer`, an `open-query`'s, on `reply`. With nobody there to learn
-    /// its id, the query it opened is dropped, which frees its `max_queries`
-    /// slot.
+    /// Send `answer`, an `open-query`'s, on `reply`, with the `written` its
+    /// pump waits on if it opened a query. With nobody there to learn its id,
+    /// that query is dropped, which frees its `max_queries` slot.
     #[cfg(not(windows))]
-    fn answer_open_query(&mut self, reply: oneshot::Sender<Answer>, answer: Reply) {
+    fn answer_open_query(
+        &mut self,
+        reply: oneshot::Sender<Answer>,
+        answer: Reply,
+        written: Option<ReplyWritten>,
+    ) {
         let opened = answer.query();
-        if reply.send(answer.into()).is_err()
+        let answer = match written {
+            Some(written) => Answer::Opened {
+                reply: Box::new(answer),
+                written,
+            },
+            None => answer.into(),
+        };
+        if reply.send(answer).is_err()
             && let Some(query) = opened
         {
             self.queries.remove(&query);
@@ -2024,7 +2136,12 @@ impl Server {
     /// Windows opens no query, so there is none to drop.
     #[cfg(windows)]
     #[allow(clippy::unused_self)] // symmetric with the unix arm's `&mut self`
-    fn answer_open_query(&mut self, reply: oneshot::Sender<Answer>, answer: Reply) {
+    fn answer_open_query(
+        &mut self,
+        reply: oneshot::Sender<Answer>,
+        answer: Reply,
+        _written: Option<ReplyWritten>,
+    ) {
         let _ = reply.send(answer.into());
     }
 
@@ -2038,21 +2155,31 @@ impl Server {
         spec: QuerySpec,
         _session: SessionId,
         _cmd_tx: &mpsc::Sender<ServerCommand>,
-    ) -> Reply {
-        needs_session(&SessionOp::OpenQuery { spec })
+    ) -> (Reply, Option<ReplyWritten>) {
+        (needs_session(&SessionOp::OpenQuery { spec }), None)
     }
 
-    /// Cancel an in-flight query of `session`, releasing its data service and
-    /// its `max_queries` slot at once, whether or not a subscriber is reading.
-    /// Another session's query is unknown to this one.
+    /// Cancel an in-flight query of `session`, releasing its `max_queries` slot
+    /// at once, and its data service as soon as its pump has stopped, whether
+    /// or not a subscriber is reading. The session is told the query's end when
+    /// the pump reports it, which is never before the query's `open-query`
+    /// reply is written: `Ok`, or the refusal if the pump had already ended on
+    /// a failed fetch. Another session's query is unknown to this one.
     #[cfg(not(windows))]
     fn cancel_query(&mut self, query: QueryId, session: SessionId) -> Reply {
         let owned = self
             .queries
             .get(&query)
             .is_some_and(|entry| entry.session == session);
-        if owned {
-            self.queries.remove(&query);
+        if owned && let Some(QueryEntry { pump, .. }) = self.queries.remove(&query) {
+            pump.cancel();
+            self.cancelled.insert(
+                query,
+                CancelledQuery {
+                    session,
+                    _pump: pump,
+                },
+            );
             tracing::debug!(query, "query cancelled");
             Reply::ok()
         } else {
@@ -2062,6 +2189,52 @@ impl Server {
                 Verdict::AlreadySo,
                 format!("no in-flight query {query} (already finished or cancelled)"),
             ))
+        }
+    }
+
+    /// Reap `query`, in flight or cancelled, whose pump reported `outcome`, and
+    /// tell its session. The one place a session is told of a query's end.
+    #[cfg(not(windows))]
+    fn reap_query(&mut self, query: QueryId, outcome: &QueryOutcome) {
+        let session = if let Some(entry) = self.queries.remove(&query) {
+            tracing::debug!(query, service = %entry.service, ?outcome, "query finished");
+            entry.session
+        } else if let Some(cancelled) = self.cancelled.remove(&query) {
+            tracing::debug!(query, ?outcome, "cancelled query finished");
+            cancelled.session
+        } else {
+            return;
+        };
+        if let Some(told) = outcome.told() {
+            self.tell_query_end(session, query, told);
+        }
+    }
+
+    /// Tell `session`, if it is live, that `query`'s fetch ended. A session
+    /// whose connection has no room for the line is not waited for.
+    #[cfg(not(windows))]
+    fn tell_query_end(
+        &self,
+        session: SessionId,
+        query: QueryId,
+        outcome: std::result::Result<(), Refusal>,
+    ) {
+        let Some(entry) = self.sessions.get(&session) else {
+            return;
+        };
+        match entry.pushes.push(&Push::query_end(query, outcome)) {
+            Pushed::Queued => {}
+            Pushed::Full => tracing::warn!(
+                client = %entry.name,
+                query,
+                "session not told its query ended: the push was not queued"
+            ),
+            // A client that hangs up as its query ends.
+            Pushed::Gone => tracing::debug!(
+                client = %entry.name,
+                query,
+                "session not told its query ended: its connection has ended"
+            ),
         }
     }
 
@@ -2092,12 +2265,13 @@ impl Server {
     /// not drained: a bounded fetch has no graceful finish worth waiting on,
     /// and blocking shutdown on a multi-year bar fetch would be unacceptable.
     /// Each pump ends at once, wherever it waits, and drops its sink and its
-    /// `cmd_tx` clone.
+    /// `cmd_tx` clone; so does a cancelled one yet to report its end.
     #[cfg(not(windows))]
     fn abort_all_queries(&mut self) {
         for (id, _) in self.queries.drain() {
             tracing::debug!(query = id, "aborted in-flight query for shutdown");
         }
+        self.cancelled.clear();
     }
 
     /// Windows has no iceoryx2 node, so there is nothing to abort.
@@ -2204,7 +2378,10 @@ impl Server {
         tracing::info!(client = %entry.name, service = %entry.service, "tearing down session");
         entry.closing.send_replace(true);
         #[cfg(not(windows))]
-        self.queries.retain(|_, query| query.session != session);
+        {
+            self.queries.retain(|_, query| query.session != session);
+            self.cancelled.retain(|_, query| query.session != session);
+        }
         self.closing.push(ClosingClient::start(entry));
     }
 }
@@ -2548,16 +2725,74 @@ async fn pump<S>(
 /// completed query has to release its data service without the consumer having
 /// to call `cancel-query`.
 ///
-/// Nothing is published before a subscriber attaches; see `open_query`'s
-/// "Attach race".
+/// Nothing happens before `replied` tells that the query's reply is written,
+/// and nothing is published before a subscriber then attaches; see
+/// `open_query`'s "Attach race".
 #[cfg(not(windows))]
 fn spawn_query_pump(
     stream: datamancer::Query,
     sink: Arc<Iceoryx2DataSink>,
     query: QueryId,
+    replied: AwaitReplyWritten,
     cmd_tx: mpsc::Sender<ServerCommand>,
-) -> JoinHandle<()> {
-    spawn_reporting(pump_query(stream, sink, query), query, cmd_tx)
+) -> QueryPump {
+    spawn_once_replied(pump_query(stream, sink, query), query, replied, cmd_tx)
+}
+
+/// Start `query`'s pump `pumped`: held until its `open-query` reply is written
+/// (see [`once_replied`]), its end then reported (see [`spawn_reporting`]). So
+/// the actor hears of no end before the reply is out, and what it tells the
+/// session of that end comes behind the reply.
+#[cfg(not(windows))]
+fn spawn_once_replied(
+    pumped: impl Future<Output = QueryOutcome> + Send + 'static,
+    query: QueryId,
+    replied: AwaitReplyWritten,
+    cmd_tx: mpsc::Sender<ServerCommand>,
+) -> QueryPump {
+    let cancel = Arc::new(Notify::new());
+    let pumped = once_replied(replied, Arc::clone(&cancel), pumped);
+    QueryPump {
+        task: spawn_reporting(pumped, query, cmd_tx),
+        cancel,
+    }
+}
+
+/// Run `pumped` once the query's `open-query` reply is written, until it ends
+/// or `cancel` is told. A reply that is not written leaves nobody who knows the
+/// query's id: nothing is published.
+///
+/// A cancel drops `pumped`, and all it holds, at once, but this still ends only
+/// once the reply is written or given up on. It comes before any end `pumped`
+/// has not yet returned: a fetch may have failed by then, and the outcome is
+/// [`QueryOutcome::Cancelled`] all the same.
+#[cfg(not(windows))]
+async fn once_replied(
+    replied: AwaitReplyWritten,
+    cancel: Arc<Notify>,
+    pumped: impl Future<Output = QueryOutcome>,
+) -> QueryOutcome {
+    let mut replied = std::pin::pin!(replied.reported());
+    let written = tokio::select! {
+        biased;
+        written = &mut replied => written,
+        () = cancel.notified() => {
+            drop(pumped);
+            return if replied.await {
+                QueryOutcome::Cancelled
+            } else {
+                QueryOutcome::Unanswered
+            };
+        }
+    };
+    if !written {
+        return QueryOutcome::Unanswered;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.notified() => QueryOutcome::Cancelled,
+        outcome = pumped => outcome,
+    }
 }
 
 /// Run `pumped` and report how it ended as [`ServerCommand::QueryFinished`], a
@@ -2574,9 +2809,17 @@ fn spawn_reporting(
             .catch_unwind()
             .await
             .unwrap_or(QueryOutcome::Panicked);
-        // A failed query was already warned of, with its error.
-        if !matches!(outcome, QueryOutcome::Completed | QueryOutcome::FetchFailed) {
-            tracing::warn!(query, ?outcome, "query ended early");
+        match &outcome {
+            // A failed query was already warned of, with its error.
+            QueryOutcome::Completed | QueryOutcome::FetchFailed(_) | QueryOutcome::Cancelled => {}
+            QueryOutcome::Unanswered => {
+                tracing::debug!(query, "query ended: its reply was not written");
+            }
+            QueryOutcome::Expired
+            | QueryOutcome::Rejected
+            | QueryOutcome::Failed
+            | QueryOutcome::Panicked
+            | QueryOutcome::Stalled => tracing::warn!(query, ?outcome, "query ended early"),
         }
         let _ = cmd_tx
             .send(ServerCommand::QueryFinished { query, outcome })
@@ -2584,7 +2827,9 @@ fn spawn_reporting(
     })
 }
 
-/// Publish a query's stream into `sink` once a subscriber has attached.
+/// Publish a query's stream into `sink` once a subscriber has attached, which
+/// it has [`QUERY_ATTACH_GRACE`] to do. Polled first once the query's reply is
+/// written (see [`once_replied`]), so the grace counts from then.
 #[cfg(not(windows))]
 async fn pump_query(
     stream: datamancer::Query,
@@ -2607,10 +2852,12 @@ async fn pump_query(
 /// delivered, so this pump publishes the terminal `SessionClosing` itself
 /// once it has read to `None`. A `SessionClosing` tells the consumer that it
 /// holds the whole range. A query that yields an error is sent none: its
-/// service closes without one, which the client reports as a dropped query,
-/// and the error is logged here. A fetch that ran and failed is also on the
-/// provider's history surface; the other errors (a disabled provider, a cache
-/// that could not be read, an interrupted query) are not.
+/// service closes without one, the error is logged here, and the query's
+/// session is told its refusal, which goes with the outcome (see
+/// [`QueryOutcome::told`]), unless a cancel comes before this returns. A
+/// fetch that ran and failed is also on the provider's history surface; the
+/// other errors (a disabled provider, a cache that could not be read, an
+/// interrupted query) are not.
 #[cfg(not(windows))]
 async fn publish_query<S>(mut stream: S, sink: &dyn EventSink, query: QueryId) -> QueryOutcome
 where
@@ -2627,7 +2874,7 @@ where
                     error = %refusal.message,
                     "query failed; ending it without SessionClosing"
                 );
-                break QueryOutcome::FetchFailed;
+                break QueryOutcome::FetchFailed(refusal);
             }
             None => {
                 let closing = Control {
@@ -3694,38 +3941,39 @@ fn all_replied(finished: std::result::Result<bool, tokio::task::JoinError>) -> b
     })
 }
 
-/// The reply `answer` gives, or `None` if it gives none or panics, which is
+/// What `answer` gives, or `None` if it gives nothing or panics, which is
 /// logged with the request's `id`.
-async fn answer_or_lost(
+async fn answer_or_lost<T>(
     id: Option<u64>,
-    answer: impl std::future::Future<Output = Option<Reply>>,
-) -> Option<Reply> {
+    answer: impl std::future::Future<Output = Option<T>>,
+) -> Option<T> {
     use futures::FutureExt as _;
 
     // What `answer` held is dropped with it, so nothing a panic left half
     // changed is used after it.
     let answer = std::panic::AssertUnwindSafe(answer).catch_unwind().await;
-    let reply = answer.ok().flatten();
-    if reply.is_none() {
+    let answer = answer.ok().flatten();
+    if answer.is_none() {
         tracing::error!(id, "a control request ended without an answer");
     }
-    reply
+    answer
 }
 
-/// Answer `taken` with the reply `answer` gives. An `answer` that gives none,
-/// or panics, has its request refused `internal`. Yields whether the
-/// connection goes on: `answer` gave a reply that knows the request's outcome
-/// (see [`is_outcome_unknown`]), and it was queued.
+/// Answer `taken` with the reply `answer` gives, which the writer reports
+/// written to whoever waits for that. An `answer` that gives none, or panics,
+/// has its request refused `internal`. Yields whether the connection goes on:
+/// `answer` gave a reply that knows the request's outcome (see
+/// [`is_outcome_unknown`]), and it was queued.
 async fn queue_answer(
     outbound: &Outbound,
     taken: TakenRequest,
-    answer: impl std::future::Future<Output = Option<Reply>>,
+    answer: impl std::future::Future<Output = Option<Answered>>,
 ) -> bool {
-    let reply = answer_or_lost(taken.log_id(), answer)
+    let Answered { reply, written } = answer_or_lost(taken.log_id(), answer)
         .await
-        .unwrap_or_else(unanswered);
+        .unwrap_or_else(|| unanswered().into());
     let known = !is_outcome_unknown(&reply);
-    taken.queue(outbound, reply, None).await && known
+    taken.queue(outbound, reply, written).await && known
 }
 
 /// The refusal of a request that got no answer. Its connection is ending, so
@@ -3915,10 +4163,11 @@ where
         let deadline = taken.deadline();
         let lookup = async move {
             let found = tokio::time::timeout_at(deadline, lookup).await;
-            Some(found.unwrap_or_else(|_elapsed| timed_out()))
+            Some(Answered::from(found.unwrap_or_else(|_elapsed| timed_out())))
         };
         if self.session.is_none() {
-            let reply = answer_or_lost(taken.log_id(), lookup).await;
+            let found = answer_or_lost(taken.log_id(), lookup).await;
+            let reply = found.map(|answered| answered.reply);
             return self.answer_or_end(taken, reply).await;
         }
         let outbound = self.outbound.clone();
@@ -4043,7 +4292,7 @@ where
         let reply = async move {
             match handed {
                 Ok(()) => reply_by(answer, deadline).await,
-                Err(why) => why.refusal(),
+                Err(why) => why.refusal().map(Answered::from),
             }
         };
         self.in_flight
@@ -4342,7 +4591,8 @@ async fn dispatch_settings_op(
 }
 
 /// Put `request` to the actor and wait for its reply, a refusal if none comes
-/// by `deadline`. `None` if the actor took it and its answer was lost.
+/// by `deadline`. `None` if the actor took it and its answer was lost. Nothing
+/// asked this way opens a query, so nobody waits for the reply to be written.
 async fn ask_actor(
     request: ActorRequest,
     cmd_tx: &mpsc::Sender<ServerCommand>,
@@ -4351,7 +4601,7 @@ async fn ask_actor(
     let (reply, answer) = oneshot::channel();
     let command = ServerCommand::Request { request, reply };
     match hand_to_actor(cmd_tx, command, deadline).await {
-        Ok(()) => reply_by(answer, deadline).await,
+        Ok(()) => Some(reply_by(answer, deadline).await?.reply),
         Err(why) => why.refusal(),
     }
 }
@@ -4397,10 +4647,10 @@ async fn receive_by<T>(
 
 /// The reply to a request handed to the actor, `timed_out` if none comes by
 /// `deadline`. `None` if it was lost.
-async fn reply_by(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Option<Reply> {
+async fn reply_by(answer: oneshot::Receiver<Answer>, deadline: Instant) -> Option<Answered> {
     match receive_by(answer, deadline).await {
         Ok(answer) => Some(answer.reply_by(deadline).await),
-        Err(why) => why.refusal(),
+        Err(why) => why.refusal().map(Answered::from),
     }
 }
 
@@ -5148,7 +5398,8 @@ mod tests {
     /// `answer`.
     async fn settled(answer: oneshot::Receiver<Answer>) -> Reply {
         let deadline = Instant::now() + Duration::from_secs(5);
-        reply_by(answer, deadline).await.expect("answered")
+        let answered = reply_by(answer, deadline).await;
+        answered.expect("answered").reply
     }
 
     /// The push queue of a connection whose writer is gone.
@@ -5348,15 +5599,8 @@ mod tests {
         let (owner, _gone) = open_ready_client(&mut server, "owner", "s-owner");
         let (other, _other_gone) = open_ready_client(&mut server, "other", "s-other");
         for query in [3, 4] {
-            server.queries.insert(
-                query,
-                QueryEntry {
-                    session: owner,
-                    sink: Arc::new(ReadySink),
-                    pump: tokio::spawn(std::future::pending()),
-                    service: "service".to_string(),
-                },
-            );
+            let pump = tokio::spawn(std::future::pending());
+            insert_query(&mut server, query, owner, uncancellable(pump));
         }
         let cancel = |session| ActorRequest::Session {
             session,
@@ -5491,24 +5735,24 @@ mod tests {
         for waited_for in [true, false] {
             let pump = tokio::spawn(std::future::pending());
             let running = pump.abort_handle();
-            server.queries.insert(
-                3,
-                QueryEntry {
-                    session,
-                    sink: Arc::new(ReadySink),
-                    pump,
-                    service: "service".to_string(),
-                },
-            );
+            insert_query(&mut server, 3, session, uncancellable(pump));
             let (reply, answer) = oneshot::channel();
             let answer = waited_for.then_some(answer);
+            let (written, replied) = AwaitReplyWritten::pair();
 
-            server.answer_open_query(reply, Reply::from_query(3, "service".to_string()));
+            let opened = Reply::from_query(3, "service".to_string());
+            server.answer_open_query(reply, opened, Some(written));
 
             assert_eq!(server.queries.contains_key(&3), waited_for);
             tokio::task::yield_now().await;
             assert_eq!(!running.is_finished(), waited_for, "its pump");
-            drop(answer);
+            if let Some(answer) = answer {
+                let Ok(Answer::Opened { written, .. }) = answer.await else {
+                    panic!("an opened query is answered with its report");
+                };
+                written.report();
+            }
+            assert_eq!(replied.reported().await, waited_for);
         }
     }
 
@@ -5619,11 +5863,16 @@ mod tests {
             provider: ProviderId::from_static("fake"),
             message: "HTTP 500".to_string(),
         };
+        let refusal = refusal_from_library_error(&failure);
+        assert_eq!(
+            (refusal.code, refusal.verdict),
+            (Code::Provider, Verdict::Later)
+        );
 
         let stream = futures::stream::iter([Ok(one_trade()), Err(failure)]);
         let outcome = publish_query(stream, &sink, 7).await;
 
-        assert_eq!(outcome, QueryOutcome::FetchFailed);
+        assert_eq!(outcome, QueryOutcome::FetchFailed(refusal));
         assert_eq!(*sink.0.lock().unwrap(), [one_trade()]);
     }
 
@@ -5812,7 +6061,7 @@ mod tests {
             assert_eq!(held.contains(&pair), waited_for, "{held:?}");
             if let Some(answer) = answer {
                 let answer = answer.await.expect("handed over");
-                let reply = answer.reply_by(Instant::now()).await;
+                let reply = answer.reply_by(Instant::now()).await.reply;
                 assert!(reply.is_ok(), "{reply:?}");
             }
             assert_eq!(entry.commands_in_flight(), 0);
@@ -5958,6 +6207,525 @@ mod tests {
             reported_end(async { panic!("pump failure") }).await,
             QueryOutcome::Panicked
         );
+    }
+
+    /// A query's pump is not polled while its `open-query` reply waits to be
+    /// written, however long that is, and runs once it is.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_pump_does_not_start_before_its_open_reply_is_written() {
+        let started = Arc::new(AtomicBool::new(false));
+        let (written, replied) = AwaitReplyWritten::pair();
+        let pump = tokio::spawn(once_replied(replied, Arc::default(), {
+            let started = Arc::clone(&started);
+            async move {
+                started.store(true, Ordering::Release);
+                QueryOutcome::Completed
+            }
+        }));
+
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert!(
+            !started.load(Ordering::Acquire),
+            "started before its reply was written"
+        );
+
+        written.report();
+        assert_eq!(pump.await.expect("no panic"), QueryOutcome::Completed);
+        assert!(started.load(Ordering::Acquire));
+    }
+
+    /// A query whose `open-query` reply is given up on ends without its pump
+    /// being polled.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_whose_open_reply_is_not_written_ends_unanswered() {
+        let (written, replied) = AwaitReplyWritten::pair();
+        drop(written);
+        let pumped = async { panic!("the pump was polled") };
+        let outcome = once_replied(replied, Arc::default(), pumped).await;
+        assert_eq!(outcome, QueryOutcome::Unanswered);
+    }
+
+    /// The refusal of a fetch its provider failed.
+    #[cfg(not(windows))]
+    fn failed_fetch() -> Refusal {
+        Refusal::new(Code::Provider, Verdict::Later, "HTTP 500")
+    }
+
+    /// A session is told the refusal of a failed fetch, `Ok` for every other
+    /// end, and nothing of a query whose id it never learned.
+    #[cfg(not(windows))]
+    #[test]
+    fn each_query_end_says_what_its_session_is_told() {
+        for (outcome, told) in [
+            (QueryOutcome::Unanswered, None),
+            (QueryOutcome::Completed, Some(Ok(()))),
+            (
+                QueryOutcome::FetchFailed(failed_fetch()),
+                Some(Err(failed_fetch())),
+            ),
+            (QueryOutcome::Expired, Some(Ok(()))),
+            (QueryOutcome::Rejected, Some(Ok(()))),
+            (QueryOutcome::Failed, Some(Ok(()))),
+            (QueryOutcome::Panicked, Some(Ok(()))),
+            (QueryOutcome::Stalled, Some(Ok(()))),
+            (QueryOutcome::Cancelled, Some(Ok(()))),
+        ] {
+            assert_eq!(outcome.told(), told, "{outcome:?}");
+        }
+    }
+
+    /// The connection of a session of [`open_client_with_pushes`].
+    #[cfg(not(windows))]
+    struct PeerEnd {
+        outbound: Outbound,
+        peer: tokio::io::DuplexStream,
+        _gone: HoldEnd,
+    }
+
+    #[cfg(not(windows))]
+    impl PeerEnd {
+        /// Every line written to the peer, read once nothing more can be
+        /// queued.
+        async fn all_lines(self) -> Vec<String> {
+            drop(self.outbound);
+            let mut lines = BufReader::new(self.peer).lines();
+            let mut read = Vec::new();
+            while let Some(line) = lines.next_line().await.expect("read") {
+                read.push(line);
+            }
+            read
+        }
+    }
+
+    /// [`open_ready_client`] whose pushes are written to a connection that
+    /// holds `room` unread bytes.
+    #[cfg(not(windows))]
+    fn open_client_with_pushes(
+        server: &mut Server,
+        name: &str,
+        room: usize,
+    ) -> (SessionId, PeerEnd) {
+        let (session, gone) = open_ready_client(server, name, &format!("s-{name}"));
+        let (peer, daemon_side) = tokio::io::duplex(room);
+        let (outbound, _writer) = spawn_writer(daemon_side);
+        let entry = server.sessions.get_mut(&session).expect("just opened");
+        entry.pushes = outbound.pushes();
+        let end = PeerEnd {
+            outbound,
+            peer,
+            _gone: gone,
+        };
+        (session, end)
+    }
+
+    /// Give `session` an in-flight query `query` that `pump` runs.
+    #[cfg(not(windows))]
+    fn insert_query(server: &mut Server, query: QueryId, session: SessionId, pump: QueryPump) {
+        let entry = QueryEntry {
+            session,
+            sink: Arc::new(ReadySink),
+            pump,
+            service: "service".to_string(),
+        };
+        server.queries.insert(query, entry);
+    }
+
+    /// `task` as a query's pump that takes no heed of a cancel.
+    #[cfg(not(windows))]
+    fn uncancellable(task: JoinHandle<()>) -> QueryPump {
+        QueryPump {
+            task,
+            cancel: Arc::default(),
+        }
+    }
+
+    /// Give `session` a query 3 that runs `pumped` as the daemon runs a pump:
+    /// what reports its `open-query` reply written, and where the actor hears
+    /// of its end.
+    #[cfg(not(windows))]
+    fn start_query(
+        server: &mut Server,
+        session: SessionId,
+        pumped: impl Future<Output = QueryOutcome> + Send + 'static,
+    ) -> (ReplyWritten, mpsc::Receiver<ServerCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (written, replied) = AwaitReplyWritten::pair();
+        let pump = spawn_once_replied(pumped, 3, replied, cmd_tx);
+        insert_query(server, 3, session, pump);
+        (written, cmd_rx)
+    }
+
+    /// What a pump reports next, or `None` once its task has ended without.
+    /// Fails if neither comes within a minute.
+    #[cfg(not(windows))]
+    async fn next_report(cmd_rx: &mut mpsc::Receiver<ServerCommand>) -> Option<ServerCommand> {
+        tokio::time::timeout(Duration::from_mins(1), cmd_rx.recv())
+            .await
+            .expect("the pump's task still runs")
+    }
+
+    /// Have `server` act on the end query 3's pump reports next, and yield it.
+    #[cfg(not(windows))]
+    async fn act_on_end(
+        server: &mut Server,
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) -> QueryOutcome {
+        let Some(ServerCommand::QueryFinished { query: 3, outcome }) = next_report(cmd_rx).await
+        else {
+            panic!("the pump reports query 3's end");
+        };
+        finish_query(server, 3, outcome.clone()).await;
+        outcome
+    }
+
+    /// `session`'s cancel of query 3.
+    #[cfg(not(windows))]
+    fn cancel_by(session: SessionId) -> ActorRequest {
+        ActorRequest::Session {
+            session,
+            op: SessionOp::CancelQuery { query: 3 },
+        }
+    }
+
+    /// Answer query 3's `open-query`, request 9, on `outbound`, as its
+    /// connection does.
+    #[cfg(not(windows))]
+    async fn queue_open_reply(server: &mut Server, outbound: &Outbound, written: ReplyWritten) {
+        let deadline = Instant::now() + ANSWER_WITHIN;
+        let taken = TakenRequest::new(Some(RequestId::new(9)), deadline);
+        let (reply, answer) = oneshot::channel();
+        let opened = Reply::from_query(3, "service".to_string());
+        server.answer_open_query(reply, opened, Some(written));
+        assert!(queue_answer(outbound, taken, reply_by(answer, deadline)).await);
+    }
+
+    /// Have the peer read, `server` acting on query 3's end meanwhile: it
+    /// reads request 9's reply, then one end with no refusal, then no more.
+    #[cfg(not(windows))]
+    async fn assert_told_behind_the_reply(
+        server: &mut Server,
+        end: PeerEnd,
+        cmd_rx: &mut mpsc::Receiver<ServerCommand>,
+    ) {
+        let outbound = end.outbound.clone();
+        let acting = async {
+            act_on_end(server, cmd_rx).await;
+            drop(outbound);
+        };
+        let ((), lines) = tokio::join!(acting, end.all_lines());
+
+        let [reply, told] = lines.as_slice() else {
+            panic!("the reply, then the end: {lines:?}");
+        };
+        let reply: serde_json::Value = serde_json::from_str(reply).expect("json");
+        assert_eq!(
+            (&reply["id"], &reply["ok"], &reply["query"]),
+            (&9.into(), &true.into(), &3.into()),
+            "{reply}"
+        );
+        assert_eq!(
+            told,
+            r#"{"push":"query-end","query":3,"outcome":{"ok":true}}"#
+        );
+    }
+
+    /// Have `server` act on `query`'s pump reporting `outcome`.
+    #[cfg(not(windows))]
+    async fn finish_query(server: &mut Server, query: QueryId, outcome: QueryOutcome) {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let finished = ServerCommand::QueryFinished { query, outcome };
+        assert!(server.handle(finished, &cmd_tx).await.is_continue());
+    }
+
+    /// Only the session that opened a query is told how its fetch ended, with
+    /// the refusal of a failed one, and only once.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_finished_query_is_told_to_its_session_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (owner, owner_end) = open_client_with_pushes(&mut server, "owner", 1024);
+        let (_other, other_end) = open_client_with_pushes(&mut server, "other", 1024);
+        insert_query(&mut server, 3, owner, uncancellable(tokio::spawn(async {})));
+
+        for _ in 0..2 {
+            let failed = QueryOutcome::FetchFailed(failed_fetch());
+            finish_query(&mut server, 3, failed).await;
+            assert!(server.queries.is_empty());
+        }
+
+        assert_eq!(
+            owner_end.all_lines().await,
+            [
+                r#"{"push":"query-end","query":3,"outcome":{"ok":false,"code":"provider","verdict":"later","message":"HTTP 500"}}"#
+            ]
+        );
+        assert_eq!(other_end.all_lines().await, [""; 0], "another session");
+    }
+
+    /// A cancelled query's session is told that its fetch ended, once, and the
+    /// query is gone at once. A cancel that is refused tells nobody.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_is_told_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (owner, owner_end) = open_client_with_pushes(&mut server, "owner", 1024);
+        let (other, other_end) = open_client_with_pushes(&mut server, "other", 1024);
+        let (written, mut cmd_rx) = start_query(&mut server, owner, std::future::pending());
+        written.report();
+        // The pump is past its wait for the reply once nothing else can run.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let refused = answer_of(&mut server, cancel_by(other)).await;
+        assert_eq!(refused.code(), Some(Code::UnknownQuery), "{refused:?}");
+        assert!(answer_of(&mut server, cancel_by(owner)).await.is_ok());
+        assert!(server.queries.is_empty(), "it still holds its slot");
+        let again = answer_of(&mut server, cancel_by(owner)).await;
+        assert_eq!(again.code(), Some(Code::UnknownQuery), "{again:?}");
+
+        let outcome = act_on_end(&mut server, &mut cmd_rx).await;
+        assert_eq!(outcome, QueryOutcome::Cancelled);
+        assert!(server.cancelled.is_empty());
+        finish_query(&mut server, 3, QueryOutcome::Cancelled).await;
+
+        assert_eq!(
+            owner_end.all_lines().await,
+            [r#"{"push":"query-end","query":3,"outcome":{"ok":true}}"#]
+        );
+        assert_eq!(other_end.all_lines().await, [""; 0], "another session");
+    }
+
+    /// A query cancelled before its `open-query` reply is out stops at once,
+    /// and its session is told so behind that reply, once.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_cancelled_before_its_open_reply_is_told_behind_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        // Less room than the reply takes.
+        let (session, end) = open_client_with_pushes(&mut server, "c", 16);
+        let held = Arc::new(());
+        let released = Arc::downgrade(&held);
+        let (written, mut cmd_rx) = start_query(&mut server, session, async move {
+            std::future::pending::<()>().await;
+            drop(held);
+            QueryOutcome::Completed
+        });
+
+        assert!(answer_of(&mut server, cancel_by(session)).await.is_ok());
+        assert!(server.queries.is_empty(), "it still holds its slot");
+        queue_open_reply(&mut server, &end.outbound, written).await;
+
+        let early = tokio::time::timeout(Duration::from_secs(10), cmd_rx.recv()).await;
+        assert!(early.is_err(), "ended before its reply was read");
+        assert!(released.upgrade().is_none(), "the pump was not dropped");
+
+        assert_told_behind_the_reply(&mut server, end, &mut cmd_rx).await;
+        assert!(server.cancelled.is_empty());
+    }
+
+    /// A cancelled query whose `open-query` reply cannot be written ends
+    /// untold, and the actor keeps nothing of it.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_whose_open_reply_is_not_written_is_forgotten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, end) = open_client_with_pushes(&mut server, "c", 16);
+        let (written, mut cmd_rx) = start_query(&mut server, session, std::future::pending());
+        queue_open_reply(&mut server, &end.outbound, written).await;
+        assert!(answer_of(&mut server, cancel_by(session)).await.is_ok());
+
+        drop(end.peer);
+        let outcome = act_on_end(&mut server, &mut cmd_rx).await;
+
+        assert_eq!(outcome, QueryOutcome::Unanswered);
+        assert_eq!(outcome.told(), None);
+        assert!(server.cancelled.is_empty());
+        assert!(next_report(&mut cmd_rx).await.is_none(), "a second end");
+    }
+
+    /// A query cancelled before its `open-query` reply is out, whose session
+    /// or daemon then ends, is not told of, and its task ends.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_that_ends_with_its_session_is_not_told() {
+        for shutdown in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let mut server = test_server(dm, dir.path());
+            let (session, end) = open_client_with_pushes(&mut server, "c", 1024);
+            let (_written, mut cmd_rx) = start_query(&mut server, session, std::future::pending());
+            assert!(answer_of(&mut server, cancel_by(session)).await.is_ok());
+
+            if shutdown {
+                server.abort_all_queries();
+            } else {
+                server.teardown_session(session);
+            }
+
+            assert!(server.cancelled.is_empty(), "shutdown: {shutdown}");
+            let report = next_report(&mut cmd_rx).await;
+            assert!(report.is_none(), "shutdown: {shutdown}");
+            assert_eq!(end.all_lines().await, [""; 0], "shutdown: {shutdown}");
+        }
+    }
+
+    /// A query that had ended on a failed fetch when its cancel came is told that
+    /// refusal.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_that_failed_before_its_cancel_is_told_its_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, end) = open_client_with_pushes(&mut server, "c", 1024);
+        let failing = async { QueryOutcome::FetchFailed(failed_fetch()) };
+        let (written, mut cmd_rx) = start_query(&mut server, session, failing);
+        written.report();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert!(answer_of(&mut server, cancel_by(session)).await.is_ok());
+        act_on_end(&mut server, &mut cmd_rx).await;
+
+        assert_eq!(
+            end.all_lines().await,
+            [
+                r#"{"push":"query-end","query":3,"outcome":{"ok":false,"code":"provider","verdict":"later","message":"HTTP 500"}}"#
+            ]
+        );
+    }
+
+    /// A query is reaped, and the actor waits for nothing, though its session's
+    /// connection has no room for the push or is gone.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn a_query_end_that_cannot_be_queued_still_reaps_the_query() {
+        for expected in [Pushed::Full, Pushed::Gone] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let mut server = test_server(dm, dir.path());
+            let (session, end) = open_client_with_pushes(&mut server, "c", 1);
+            let line = || OutLine {
+                bytes: Zeroizing::new(Box::from(*b"xx")),
+                written: None,
+            };
+            // The writer holds one line in its stalled write; the queue takes
+            // the rest.
+            while end.outbound.tx.try_send(line()).is_ok() {
+                tokio::task::yield_now().await;
+            }
+            let peer = (expected == Pushed::Full).then_some(end.peer);
+            if peer.is_none() {
+                end.outbound.closed().await;
+            }
+            let push = Push::query_end(3, Ok(()));
+            assert_eq!(server.sessions[&session].pushes.push(&push), expected);
+            insert_query(
+                &mut server,
+                3,
+                session,
+                uncancellable(tokio::spawn(async {})),
+            );
+
+            let started = Instant::now();
+            finish_query(&mut server, 3, QueryOutcome::Completed).await;
+
+            assert_eq!(started.elapsed(), Duration::ZERO, "{expected:?}: it waited");
+            assert!(server.queries.is_empty(), "{expected:?}");
+        }
+    }
+
+    /// A query that its session's end or the shutdown stops is not told of,
+    /// even if its pump had reported an end the actor had yet to read.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_that_ends_with_its_session_is_not_told() {
+        for shutdown in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let mut server = test_server(dm, dir.path());
+            let (session, end) = open_client_with_pushes(&mut server, "c", 1024);
+            insert_query(
+                &mut server,
+                3,
+                session,
+                uncancellable(tokio::spawn(std::future::pending())),
+            );
+
+            if shutdown {
+                server.abort_all_queries();
+            } else {
+                server.teardown_session(session);
+            }
+            assert!(server.queries.is_empty(), "shutdown: {shutdown}");
+            finish_query(&mut server, 3, QueryOutcome::Completed).await;
+
+            assert_eq!(end.all_lines().await, [""; 0], "shutdown: {shutdown}");
+        }
+    }
+
+    /// A query whose `open-query` reply did not reach its session, unwritten
+    /// or given up on, ends without a word.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_query_nobody_was_told_of_is_not_told_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        let (session, end) = open_client_with_pushes(&mut server, "c", 1024);
+
+        insert_query(
+            &mut server,
+            3,
+            session,
+            uncancellable(tokio::spawn(async {})),
+        );
+        finish_query(&mut server, 3, QueryOutcome::Unanswered).await;
+        assert!(server.queries.is_empty(), "reply not written");
+
+        insert_query(
+            &mut server,
+            4,
+            session,
+            uncancellable(tokio::spawn(std::future::pending())),
+        );
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let (written, _replied) = AwaitReplyWritten::pair();
+        let opened = Reply::from_query(4, "service".to_string());
+        server.answer_open_query(reply, opened, Some(written));
+        assert!(server.queries.is_empty(), "asker gone");
+
+        assert_eq!(end.all_lines().await, [""; 0]);
+    }
+
+    /// A query that ends at once is still told of behind its `open-query`
+    /// reply, however slowly the peer reads: its pump, started as the daemon
+    /// starts one, does not run until the whole reply is out.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn query_end_never_precedes_the_open_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let mut server = test_server(dm, dir.path());
+        // Less room than the reply takes.
+        let (session, end) = open_client_with_pushes(&mut server, "c", 16);
+        let ends_at_once = async { QueryOutcome::Completed };
+        let (written, mut cmd_rx) = start_query(&mut server, session, ends_at_once);
+        queue_open_reply(&mut server, &end.outbound, written).await;
+
+        let early = tokio::time::timeout(Duration::from_secs(10), cmd_rx.recv()).await;
+        assert!(early.is_err(), "ended before its reply was read");
+
+        assert_told_behind_the_reply(&mut server, end, &mut cmd_rx).await;
     }
 
     /// The web and WS steps, which share one deadline, leave the drain at
@@ -6280,6 +7048,8 @@ mod tests {
             snapshot_waiters: SnapshotWaiters::default(),
             #[cfg(not(windows))]
             queries: HashMap::new(),
+            #[cfg(not(windows))]
+            cancelled: HashMap::new(),
             #[cfg(not(windows))]
             max_queries: 1,
             #[cfg(not(windows))]
@@ -6798,6 +7568,50 @@ mod tests {
         assert_eq!(report.await, ReplyWrite::Written);
         drop(outbound);
         writer.await.expect("the writer ends");
+    }
+
+    /// The `open-query` reply of a session tells the query's pump that it is
+    /// written once the peer has taken the whole line, and not before.
+    #[cfg(not(windows))]
+    #[tokio::test(start_paused = true)]
+    async fn an_open_query_reply_reports_itself_written() {
+        const PIPE: usize = 256;
+        let dm = Datamancer::builder().build().expect("build");
+        let mut conn = spawn_connection_over(tokio::io::duplex(PIPE), dm, Peer::owner());
+        let _entry_holds = conn.say_hello().await;
+        conn.send(
+            r#"{"op":"open-query","id":2,"provider":"scripted","symbol":"AAPL","kind":"trade","from":1,"to":2}"#,
+        )
+        .await;
+        let (request, reply) = next_request(&mut conn.cmd_rx).await;
+        assert!(matches!(
+            request,
+            ActorRequest::Session {
+                session: SessionId(7),
+                op: SessionOp::OpenQuery { .. }
+            }
+        ));
+        let (written, replied) = AwaitReplyWritten::pair();
+        // A line the pipe cannot hold, so its write ends only once it is read.
+        let service = "s".repeat(2 * PIPE);
+        reply
+            .send(Answer::Opened {
+                reply: Box::new(Reply::from_query(3, service)),
+                written,
+            })
+            .expect("the connection waits");
+
+        let mut reported = Box::pin(replied.reported());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), &mut reported)
+                .await
+                .is_err(),
+            "reported before the line was read"
+        );
+        let answer = next_reply(&mut conn.replies).await.expect("a reply");
+        assert_eq!(answer.id(), Some(RequestId::new(2)));
+        assert_eq!(answer.query(), Some(3));
+        assert!(reported.await, "the line is out");
     }
 
     /// A peer that reads nothing is given up on once a line has waited the

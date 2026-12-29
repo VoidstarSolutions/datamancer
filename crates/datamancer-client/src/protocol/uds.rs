@@ -246,6 +246,24 @@ pub enum Push {
     /// of its `hello` reply; any other line says the same.
     #[non_exhaustive]
     Beat {},
+    /// A query has ended. `outcome` is the [`Refusal`] if it ended on an error
+    /// (see [`ClientError::Refused`](crate::ClientError::Refused)), and [`Ok`]
+    /// otherwise, as for a query cancelled before it reached the error; whether
+    /// the range was delivered whole is told on the query's data service, by its
+    /// terminal
+    /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing). Sent
+    /// once for a query whose [`open-query`](Request::OpenQuery) reply was
+    /// written, a cancelled one too, and never before that reply. Not sent for a
+    /// query that ends with its session or in a shutdown, nor to a session whose
+    /// connection has no room for it.
+    #[non_exhaustive]
+    QueryEnd {
+        /// The query, by the id its `open-query` reply gave.
+        query: QueryId,
+        /// The refusal of the error that ended the query, or `Ok`.
+        #[serde(with = "fetch_outcome")]
+        outcome: Result<(), Refusal>,
+    },
     /// A push this build does not know.
     #[serde(other)]
     Unknown,
@@ -262,6 +280,69 @@ impl Push {
     #[must_use]
     pub fn beat() -> Self {
         Self::Beat {}
+    }
+
+    /// The push that says that `query` ended, and whether on an error (see
+    /// [`ClientError::Refused`](crate::ClientError::Refused)).
+    ///
+    /// # Arguments
+    ///
+    /// - `query`: the query, by the id its [`open-query`](Request::OpenQuery)
+    ///   reply gave.
+    /// - `outcome`: the [`Refusal`] of the error that ended the query, or
+    ///   [`Ok`].
+    #[must_use]
+    pub fn query_end(query: QueryId, outcome: Result<(), Refusal>) -> Self {
+        Self::QueryEnd { query, outcome }
+    }
+}
+
+/// The wire form of how a query's fetch ended: an object with a reply's own
+/// `ok` and, for a failed fetch, its refusal fields.
+mod fetch_outcome {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::codes::{Code, Refusal, Verdict};
+
+    #[derive(Serialize, Deserialize)]
+    struct Outcome {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<Code>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<Verdict>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        outcome: &Result<(), Refusal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let refusal = outcome.as_ref().err();
+        Outcome {
+            ok: refusal.is_none(),
+            code: refusal.map(|r| r.code),
+            verdict: refusal.map(|r| r.verdict),
+            message: refusal.map(|r| r.message.clone()),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Result<(), Refusal>, D::Error> {
+        let Outcome {
+            ok,
+            code,
+            verdict,
+            message,
+        } = Outcome::deserialize(deserializer)?;
+        Ok(if ok {
+            Ok(())
+        } else {
+            Err(crate::protocol::refusal_read(code, verdict, message))
+        })
     }
 }
 
@@ -3107,6 +3188,54 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    /// How a fetch ended is one object on the wire, with a reply's own
+    /// refusal fields, and reads back whatever keys a later daemon adds.
+    #[test]
+    fn a_query_end_says_how_the_fetch_ended() {
+        let failed = Refusal::new(Code::Provider, Verdict::Later, "m");
+        for (outcome, line, with_more_keys) in [
+            (
+                Ok(()),
+                r#"{"push":"query-end","query":7,"outcome":{"ok":true}}"#,
+                r#"{"push":"query-end","query":7,"later":1,"outcome":{"ok":true,"later":1}}"#,
+            ),
+            (
+                Err(failed),
+                r#"{"push":"query-end","query":7,"outcome":{"ok":false,"code":"provider","verdict":"later","message":"m"}}"#,
+                r#"{"push":"query-end","query":7,"later":1,"outcome":{"ok":false,"code":"provider","verdict":"later","message":"m","later":1}}"#,
+            ),
+        ] {
+            let push = Push::query_end(7, outcome);
+            assert_eq!(serde_json::to_string(&push).expect("ser"), line);
+            for line in [line, with_more_keys] {
+                assert_eq!(
+                    ServerLine::parse(line).expect("push"),
+                    ServerLine::Push(push.clone()),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_end_with_a_code_this_build_does_not_know_still_reads() {
+        let line = r#"{"push":"query-end","query":7,"outcome":{"ok":false,"code":"later_code"}}"#;
+        assert_eq!(
+            ServerLine::parse(line).expect("push"),
+            ServerLine::Push(Push::query_end(
+                7,
+                Err(Refusal::new(Code::Unknown, Verdict::Refused, ""))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_query_end_that_names_no_query_does_not_read() {
+        let line = r#"{"push":"query-end","outcome":{"ok":true}}"#;
+        let err = ServerLine::parse(line).expect_err(line);
+        assert_eq!(err.id, None);
     }
 
     /// A line that does not decode says whose request it answers, where it

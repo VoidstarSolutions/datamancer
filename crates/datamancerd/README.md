@@ -647,6 +647,10 @@ its request:
   -> {"ok":true,"id":1,"scope":"live"}
 // once a second the daemon says, unasked, that it is alive:
   -> {"push":"beat"}
+{"id":2,"op":"open-query","provider":"alpaca","symbol":"AAPL","kind":"bar1d","from":1704067200000000000,"to":1704672000000000000}
+  -> {"ok":true,"id":2,"service":"datamancerd/1729600000123456789-4321/v6/data/1","query":1}
+// the query's fetch fails, and the daemon says why:
+  -> {"push":"query-end","query":1,"outcome":{"ok":false,"code":"provider","verdict":"later","message":"…"}}
 // the daemon is told to stop, and says so:
   -> {"push":"closing"}
 // it sends the rest of the stream on the data service, then closes the connection
@@ -664,13 +668,26 @@ its request:
   not decode is refused with the `id` it carried where that can be read, and
   with none otherwise. A line that is not UTF-8 ends the connection unanswered.
 - **`push`.** A line with a `push` key is one the daemon sends unasked; it has
-  no `id` and no `ok`. There are two:
+  no `id` and no `ok`. There are three:
   - `{"push":"beat"}`, sent to a session every `heartbeat_ms` from its `hello`
     reply until its connection closes, through a `close` and a shutdown's drain
     too. It says the daemon is alive, and any other line from the daemon says
     the same.
   - `{"push":"closing"}`, sent to every live session when the daemon starts to
     shut down, before it drains.
+  - `{"push":"query-end","query":1,"outcome":{"ok":true}}`, sent when a query of
+    the session has ended, a cancelled one too. For a query that ended on an
+    error (its fetch failed or panicked; its provider was disabled when an
+    uncached stretch came due, or refused the fetch as disabled; a read of its
+    cache failed; or the query was interrupted), `outcome` has a refused reply's
+    fields, for example
+    `{"ok":false,"code":"provider","verdict":"later","message":"…"}`, the message
+    being the error's own text. `{"ok":true}` is any other end, and does not say
+    that the range was delivered whole: the terminal `SessionClosing` on the
+    query's data service does. It is sent once, and never ahead of the query's
+    `open-query` reply. It is not sent for a query that ends with its
+    session or in a shutdown, nor for one whose `open-query` reply was not
+    written.
 
   A push that finds no room on its connection is not sent. A client skips a
   `push` it does not know.
@@ -934,23 +951,31 @@ subscription: the daemon runs its own query (`Datamancer::query`), allocates its
 own short-lived data service
 (`{service_prefix}/{boot_id}/v{WIRE_VERSION}/data/{id}`, the same id space
 and name shape as the sessions' own services, advertised verbatim in
-the reply's `service`), and pumps the query's stream into it once a
-subscriber has attached. A query nobody attaches to within a few seconds is
-reaped without publishing anything, holding its `max_queries` slot until then.
+the reply's `service`), and pumps the query's stream into it once the reply is
+written and a subscriber has attached. A query nobody attaches to within a few
+seconds of its reply being written is reaped without publishing anything,
+holding its `max_queries` slot from its opening until then.
 A query that delivers its whole range ends with a terminal `SessionClosing`
 control on its data stream; an empty range (`from == to`) is that control alone,
-and asks nothing of the provider. A query whose fetch fails ends with no
-`SessionClosing` after the events it had, which the `datamancer-client` library
-reports as `ClientError::QueryDropped`; so does one that cannot read its cache,
-or whose provider is disabled when an uncached stretch comes due. Delivered or
-not, the daemon reaps the entry (and the service) on its own — no `cancel-query`
-needed.
-The data plane does not carry the error: the daemon log has it, and a failed
-fetch's is also on the provider's history surface and in its `notices` in the
-health view. A failure is never a control-socket
-error after the reply. `cancel-query` stops an in-flight query's fetch, ends
-its data stream and frees its service and `max_queries` slot at once, even
-while its subscriber has stopped reading. It reaches only the session's own
+and asks nothing of the provider. A query whose fetch fails or panics ends with
+no `SessionClosing` after the events it had; so does one whose provider is
+disabled when an uncached stretch comes due, or refuses the fetch as disabled,
+one that cannot read its cache, and one that is interrupted. Once a query
+has ended so, the session is told the refusal on its control connection, by a
+`query-end` [push](#sessions), and the `datamancer-client` library yields it as
+the query stream's last item, `ClientError::Refused`. The daemon log has the error too, and
+a failed fetch's is also on the provider's history surface and in its `notices`
+in the health view. For a query cut short for any other cause the push says
+`{"ok":true}`, and the library reports `ClientError::QueryDropped`.
+Delivered or not, the daemon reaps the entry (and the service) on its own — no
+`cancel-query` needed.
+`cancel-query` stops an in-flight query's fetch and frees its `max_queries` slot
+at once, and ends its data stream and frees its service as soon as its pump has
+stopped, even while its subscriber has stopped reading. The session is then told
+the query's end by a `query-end`: `{"ok":true}`, or the refusal if the query had
+already ended on an error when the cancel came. An error that arises while the
+query still waits for its subscriber, or to publish an earlier event, has not
+ended it. A cancel reaches only the session's own
 queries: a stale, finished or unknown id, or another session's, answers
 `unknown_query`. Two things implicitly cancel a query:
 **dropping the `datamancer-client` `QueryStream`** (its `Drop` sends
@@ -1179,7 +1204,9 @@ pair's previous session was still tearing down), `not_subscribed`,
 (the provider refused for good, such as a symbol it does not list),
 `unknown_provider`, `provider_disabled` (from `subscribe`, creating or joining,
 `open-query` under a policy that does not read the
-cache, `instruments` filtered to that provider, and `capabilities`),
+cache, `instruments` filtered to that provider, `capabilities`, and the
+`query-end` of a query whose provider was disabled when an uncached stretch came
+due),
 `provider` (a provider or I/O fault), `storage`, `config`, `internal`,
 `duplicate_client` (a live session has the name), `timed_out` (no answer within
 `answer_within_ms`; see [Sessions](#sessions)), `service_cap_exceeded`
