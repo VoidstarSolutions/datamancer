@@ -7,9 +7,9 @@ use crate::connect::{ConnectCause, ConnectError};
 use crate::iceoryx2::Iceoryx2ClientError;
 
 /// Why a spawned daemon never became ready (inside
-/// [`EnsureError::ReadyTimeout`]).
+/// [`EnsureFailure::ReadyTimeout`]).
 #[derive(Debug)]
-pub enum ReadyDiagnosis {
+pub(super) enum Unready {
     /// The spawned process exited before the socket answered — and a
     /// subsequent connect never succeeded either (a lost spawn race whose
     /// winner answers is success, not this).
@@ -26,7 +26,7 @@ pub enum ReadyDiagnosis {
     },
 }
 
-impl std::fmt::Display for ReadyDiagnosis {
+impl std::fmt::Display for Unready {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DaemonExited {
@@ -51,26 +51,44 @@ impl std::fmt::Display for ReadyDiagnosis {
 
 /// Failure to find-or-spawn-and-connect a daemon.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum EnsureError {
-    /// Also returned when the daemon-log path can't be resolved
-    /// (`EnsureConfig::log_path` unset and `paths::default_daemon_log`
-    /// fails) — both stem from the same no-home-dir condition.
+pub(super) enum EnsureFailure {
+    /// Neither set nor derivable: the control socket's path, or the daemon
+    /// log's. Both stem from the same no-home-dir condition.
     #[error(
         "no control-socket (or daemon-log) path: no platform default derivable \
          (no home/runtime dir); set EnsureConfig::control_socket/log_path explicitly"
     )]
-    NoSocketPath,
-    #[error("failed to spawn datamancerd at {binary}: {source}", binary = binary.display())]
+    NoDefaultPath,
+    /// The control socket's path is longer than a unix socket path can be,
+    /// so no daemon can bind it and none was started.
+    #[cfg(unix)]
+    #[error(
+        "the control socket path {path} is longer than the {limit} bytes a socket path can be",
+        path = path.display()
+    )]
+    SocketPathTooLong { path: PathBuf, limit: usize },
+    /// The binary's path names no file.
+    #[error("no daemon binary at {binary}", binary = binary.display())]
+    BinaryMissing { binary: PathBuf },
+    /// The binary is there and did not start.
+    #[error("the binary at {binary} cannot be run: {source}", binary = binary.display())]
     SpawnFailed {
         binary: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The log file the spawned daemon's output goes to cannot be prepared,
+    /// so no daemon was started.
+    #[error("cannot open the daemon log at {path}: {source}", path = path.display())]
+    LogUnusable {
+        path: PathBuf,
         #[source]
         source: std::io::Error,
     },
     #[error("daemon not ready within {timeout:?}: {diagnosis}")]
     ReadyTimeout {
         timeout: Duration,
-        diagnosis: ReadyDiagnosis,
+        diagnosis: Unready,
     },
     /// The daemon is of a version this client does not talk to, as its
     /// `ping` reports it or, off Windows, as the connection that follows
@@ -101,7 +119,7 @@ pub enum EnsureError {
 }
 
 #[cfg(not(windows))]
-impl From<ClientError<Iceoryx2ClientError>> for EnsureError {
+impl From<ClientError<Iceoryx2ClientError>> for EnsureFailure {
     fn from(err: ClientError<Iceoryx2ClientError>) -> Self {
         match err {
             ClientError::Transport(Iceoryx2ClientError::VersionSkew { daemon, client }) => {
@@ -112,31 +130,39 @@ impl From<ClientError<Iceoryx2ClientError>> for EnsureError {
     }
 }
 
-/// How a failed find-or-spawn reads to a [`Connect`](crate::Connect)'s caller.
-/// Retried: a spawn that failed with the binary there, a daemon not ready in
-/// time, and a connect that failed, unless the daemon refused it for good.
-/// Not retried: no path to look at, no binary, and a version skew.
-impl From<EnsureError> for ConnectError {
-    fn from(err: EnsureError) -> Self {
+/// A failed find-or-spawn, retried as [`Ensure`](super::Ensure#failures) lists.
+impl From<EnsureFailure> for ConnectError {
+    fn from(err: EnsureFailure) -> Self {
         match err {
-            EnsureError::NoSocketPath => Self::fatal(ConnectCause::NotReady(err.to_string())),
-            EnsureError::SpawnFailed { binary, source }
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
+            EnsureFailure::NoDefaultPath | EnsureFailure::LogUnusable { .. } => {
+                Self::fatal(ConnectCause::NotReady(err.to_string()))
+            }
+            #[cfg(unix)]
+            EnsureFailure::SocketPathTooLong { .. } => {
+                Self::fatal(ConnectCause::NotReady(err.to_string()))
+            }
+            EnsureFailure::BinaryMissing { binary } => {
                 Self::fatal(ConnectCause::DaemonMissing { binary })
             }
-            EnsureError::SpawnFailed { .. } => {
+            // "Not found" with the binary there: what it needs to start (its
+            // interpreter, its loader) is missing, and stays so on a retry.
+            EnsureFailure::SpawnFailed { ref source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Self::fatal(ConnectCause::Transport(err.to_string()))
+            }
+            EnsureFailure::SpawnFailed { .. } => {
                 Self::retryable(ConnectCause::Transport(err.to_string()))
             }
-            EnsureError::ReadyTimeout { timeout, diagnosis } => Self::retryable(
+            EnsureFailure::ReadyTimeout { timeout, diagnosis } => Self::retryable(
                 ConnectCause::NotReady(format!("{diagnosis}, waited {timeout:?}")),
             ),
-            EnsureError::VersionSkew { daemon, client } => {
+            EnsureFailure::VersionSkew { daemon, client } => {
                 Self::fatal(ConnectCause::VersionSkew { daemon, client })
             }
-            EnsureError::Connect(err) => err.into(),
+            EnsureFailure::Connect(err) => err.into(),
             #[cfg(windows)]
-            EnsureError::AdminConnect(_) => {
+            EnsureFailure::AdminConnect(_) => {
                 Self::retryable(ConnectCause::Transport(err.to_string()))
             }
         }
@@ -150,33 +176,56 @@ mod tests {
     use super::*;
     use crate::codes::{Code, Refusal, Verdict};
 
-    fn spawn_failed(kind: io::ErrorKind) -> EnsureError {
-        EnsureError::SpawnFailed {
+    fn spawn_failed(kind: io::ErrorKind) -> EnsureFailure {
+        EnsureFailure::SpawnFailed {
             binary: PathBuf::from("/bundle/datamancerd"),
             source: io::Error::from(kind),
         }
     }
 
-    fn refused(verdict: Verdict) -> (EnsureError, Refusal) {
+    fn refused(verdict: Verdict) -> (EnsureFailure, Refusal) {
         let refusal = Refusal::new(Code::DuplicateClient, verdict, "refused");
         (
-            EnsureError::Connect(ClientError::Refused(refusal.clone())),
+            EnsureFailure::Connect(ClientError::Refused(refusal.clone())),
             refusal,
         )
     }
 
     #[test]
     fn each_ensure_failure_maps_to_its_cause_and_retry() {
-        let no_path = ConnectError::from(EnsureError::NoSocketPath);
+        let no_path = ConnectError::from(EnsureFailure::NoDefaultPath);
         assert!(!no_path.retry);
         assert!(matches!(no_path.cause, ConnectCause::NotReady(_)));
 
         assert_eq!(
-            ConnectError::from(spawn_failed(io::ErrorKind::NotFound)),
+            ConnectError::from(EnsureFailure::BinaryMissing {
+                binary: PathBuf::from("/bundle/datamancerd"),
+            }),
             ConnectError::fatal(ConnectCause::DaemonMissing {
                 binary: PathBuf::from("/bundle/datamancerd"),
             })
         );
+
+        let cannot_run = ConnectError::from(spawn_failed(io::ErrorKind::NotFound));
+        assert!(!cannot_run.retry);
+        assert!(
+            matches!(&cannot_run.cause, ConnectCause::Transport(text)
+                if text.contains("/bundle/datamancerd") && text.contains("cannot be run")),
+            "{cannot_run:?}"
+        );
+
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let no_log = ConnectError::from(EnsureFailure::LogUnusable {
+                path: PathBuf::from("/logs/daemon.log"),
+                source: io::Error::from(kind),
+            });
+            assert!(!no_log.retry, "{no_log:?}");
+            assert!(
+                matches!(&no_log.cause, ConnectCause::NotReady(text)
+                    if text.contains("/logs/daemon.log") && text.contains(&io::Error::from(kind).to_string())),
+                "{no_log:?}"
+            );
+        }
 
         let denied = ConnectError::from(spawn_failed(io::ErrorKind::PermissionDenied));
         assert!(denied.retry);
@@ -185,9 +234,9 @@ mod tests {
             "{denied:?}"
         );
 
-        let slow = ConnectError::from(EnsureError::ReadyTimeout {
+        let slow = ConnectError::from(EnsureFailure::ReadyTimeout {
             timeout: Duration::from_secs(10),
-            diagnosis: ReadyDiagnosis::Unresponsive {
+            diagnosis: Unready::Unresponsive {
                 last_ping_failure: Some("connect refused".into()),
             },
         });
@@ -199,7 +248,7 @@ mod tests {
         );
 
         assert_eq!(
-            ConnectError::from(EnsureError::VersionSkew {
+            ConnectError::from(EnsureFailure::VersionSkew {
                 daemon: "9.0.0".into(),
                 client: "1.0.0".into(),
             }),
@@ -225,7 +274,7 @@ mod tests {
             );
         }
 
-        let timed_out = ConnectError::from(EnsureError::Connect(ClientError::TimedOut));
+        let timed_out = ConnectError::from(EnsureFailure::Connect(ClientError::TimedOut));
         assert!(timed_out.retry);
         assert!(matches!(timed_out.cause, ConnectCause::Transport(_)));
     }
@@ -241,7 +290,7 @@ mod tests {
         });
 
         assert_eq!(
-            ConnectError::from(EnsureError::Connect(skew)),
+            ConnectError::from(EnsureFailure::Connect(skew)),
             ConnectError::fatal(ConnectCause::VersionSkew {
                 daemon: "9.0.0".into(),
                 client: "1.0.0".into(),
@@ -252,7 +301,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failed_pipe_connect_is_retried_as_transport() {
-        let err = ConnectError::from(EnsureError::AdminConnect(
+        let err = ConnectError::from(EnsureFailure::AdminConnect(
             crate::pipe_control::PipeControlError::Protocol("no pipe".into()),
         ));
 

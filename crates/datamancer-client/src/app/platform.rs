@@ -3,7 +3,6 @@
 //! port replaces this module (named pipe + `CreateProcess`) without touching
 //! the state machine.
 
-use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,7 +12,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use crate::app::lifecycle::{
-    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnedDaemon,
+    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnError, SpawnedDaemon,
+    open_log,
 };
 use crate::protocol::uds::{Reply, Request};
 
@@ -45,10 +45,7 @@ impl ControlEndpoint for TokioEndpoint {
             let reply: Reply = serde_json::from_str(&reply_line)
                 .map_err(|e| PingFailure(format!("decode: {e}")))?;
             match (reply.ok, reply.version) {
-                (true, Some(version)) => Ok(DaemonHello {
-                    version,
-                    credential_backend: reply.credential_backend,
-                }),
+                (true, Some(version)) => Ok(DaemonHello { version }),
                 (true, None) => Err(PingFailure("ping reply missing version".to_string())),
                 (false, _) => Err(PingFailure(format!(
                     "daemon rejected ping: {}: {}",
@@ -85,27 +82,21 @@ pub(crate) struct UnixDaemonProcess {
 impl DaemonSpawner for ProcessSpawner {
     type Proc = UnixDaemonProcess;
 
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> std::io::Result<UnixDaemonProcess> {
-        if let Some(parent) = self.log_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
+    fn spawn(&self, binary: &Path, config: Option<&Path>) -> Result<UnixDaemonProcess, SpawnError> {
+        let (stdout, stderr) = open_log(&self.log_path)?;
         let mut cmd = Command::new(binary);
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
-        cmd.stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
+        cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd.spawn()?;
+        let child = cmd
+            .spawn()
+            .map_err(|source| SpawnError::start(binary, source))?;
         Ok(UnixDaemonProcess {
             child,
             log_path: self.log_path.clone(),
@@ -175,18 +166,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hello.version, "9.9.9");
-        assert!(hello.credential_backend.is_none());
-    }
-
-    #[tokio::test]
-    async fn ping_extracts_credential_backend_when_reported() {
-        let path = fake_daemon(r#"{"ok":true,"version":"9.9.9","credential_backend":"file"}"#);
-        let hello = TokioEndpoint
-            .ping(&path, Duration::from_secs(1))
-            .await
-            .unwrap();
-        assert_eq!(hello.version, "9.9.9");
-        assert_eq!(hello.credential_backend.as_deref(), Some("file"));
     }
 
     #[tokio::test]

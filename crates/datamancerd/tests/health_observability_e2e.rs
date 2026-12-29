@@ -19,7 +19,8 @@ mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use datamancer_client::app::{AppHandle, EnsureConfig};
+use datamancer_client::app::{Ensure, EnsureConfig};
+use datamancer_client::{Client as _, Connect as _, Link};
 use datamancer_core::ProviderState;
 use tokio_stream::StreamExt;
 
@@ -65,7 +66,7 @@ fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBu
 /// assertion panics before the end-of-test `shutdown_daemon`/`wait()`
 /// sequence runs, `Drop` kills and reaps the child rather than leaking it
 /// and its hold on the host-global single-instance lock. Not the primary
-/// shutdown path — the graceful `AppHandle::shutdown_daemon` + `child.wait()`
+/// shutdown path — the graceful `AdminHandle::shutdown_daemon` + `child.wait()`
 /// flow is unchanged; `kill`/`wait` on an already-exited (reaped) process
 /// simply errors, which is ignored, so the guard is a harmless no-op on the
 /// success path.
@@ -110,13 +111,18 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     let mut child = spawn_bound(&config, &socket);
 
     let cfg = ensure_cfg(dir.path(), "health-e2e", socket.clone(), config.clone());
-    let (handle, events) = AppHandle::ensure(cfg)
+    let Link {
+        client,
+        admin,
+        events,
+    } = Ensure::new(cfg)
+        .connect(1)
         .await
         .expect("ensure must find the already-running daemon");
 
     // 2. health(): schema_version == 5, daemon.version == daemon crate
     // version, credential_backend set, every provider Disabled.
-    let health = handle.health().await.expect("health");
+    let health = admin.health().await.expect("health");
     assert_eq!(
         health.schema_version, 5,
         "schema_version must be pinned to 5"
@@ -149,7 +155,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
 
     // 3. watch_health(): the first view is there at once, ahead of any change,
     // with every provider Disabled.
-    let mut stream = handle.watch_health().await.expect("watch_health");
+    let mut stream = client.watch_health().await.expect("watch_health");
     let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("a health watch must yield the current view at once")
@@ -166,7 +172,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
     // 4. configure-provider alpaca_crypto {account_type: "paper"} ->
     // health(): alpaca_crypto no longer Disabled, alpaca (untouched) still
     // Disabled.
-    handle
+    admin
         .configure_provider(
             &datamancer_core::ProviderId::from_static("alpaca-crypto"),
             serde_json::json!({"account_type": "paper"}),
@@ -174,7 +180,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
         .await
         .expect("configure_provider alpaca-crypto");
 
-    let health_after_configure = handle
+    let health_after_configure = admin
         .health()
         .await
         .expect("health after configure-provider");
@@ -241,7 +247,7 @@ async fn health_reflects_disabled_enabled_and_pushes() {
 
     // 6. shutdown_daemon; drop.
     drop(events);
-    handle.shutdown_daemon().await.expect("shutdown_daemon");
+    admin.shutdown_daemon().await.expect("shutdown_daemon");
 
     let status = child
         .0
@@ -303,7 +309,7 @@ fn scripted_instrument(symbol: &str) -> datamancer_core::Instrument {
 /// must carry the terminal `SessionClosing`, and return how many data events
 /// it delivered.
 #[cfg(feature = "scripted-provider")]
-async fn drain_query(handle: &AppHandle, symbol: &str) -> usize {
+async fn drain_query(client: &datamancer_client::app::AppClient, symbol: &str) -> usize {
     use datamancer_client::spec::QuerySpec;
     use datamancer_core::{ControlKind, EventKind, MarketEvent, Timestamp};
 
@@ -313,7 +319,7 @@ async fn drain_query(handle: &AppHandle, symbol: &str) -> usize {
         Timestamp(1_000_000_000),
         Timestamp(2_000_000_000),
     );
-    let (_id, mut stream) = handle.query(&spec).await.expect("query accepted");
+    let (_id, mut stream) = client.query(&spec).await.expect("query accepted");
     let mut data = 0;
     let mut closing = false;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -334,7 +340,7 @@ async fn drain_query(handle: &AppHandle, symbol: &str) -> usize {
 /// Run one history query whose fetch fails through the facade: its stream
 /// must yield the daemon's refusal and nothing else, then end.
 #[cfg(feature = "scripted-provider")]
-async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
+async fn drain_failed_query(client: &datamancer_client::app::AppClient, symbol: &str) {
     use datamancer_client::ClientError;
     use datamancer_client::codes::Code;
     use datamancer_client::spec::QuerySpec;
@@ -346,7 +352,7 @@ async fn drain_failed_query(handle: &AppHandle, symbol: &str) {
         Timestamp(1_000_000_000),
         Timestamp(2_000_000_000),
     );
-    let (_id, stream) = handle.query(&spec).await.expect("query accepted");
+    let (_id, stream) = client.query(&spec).await.expect("query accepted");
     let items: Vec<_> = tokio::time::timeout(Duration::from_secs(10), stream.collect())
         .await
         .expect("the query stream must end within 10s");
@@ -381,13 +387,18 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         socket.clone(),
         config.clone(),
     );
-    let (handle, events) = AppHandle::ensure(cfg)
+    let Link {
+        client,
+        admin,
+        events,
+    } = Ensure::new(cfg)
+        .connect(1)
         .await
         .expect("ensure must find the already-running daemon");
 
     // 1. Nothing used yet: both surfaces Unknown; the provider itself is Idle
     // (enabled, nothing requested).
-    let health = handle.health().await.expect("health");
+    let health = admin.health().await.expect("health");
     assert_eq!(health.schema_version, 5);
     let s = scripted_surfaces(&health);
     assert_eq!(s.history, SurfaceOutcome::Unknown);
@@ -402,8 +413,8 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
 
     // 2. A failing history fetch: the query is dropped with no data, and the
     // history surface alone reads Failing with the provider's message.
-    drain_failed_query(&handle, FAILING_SYMBOL).await;
-    let health = handle.health().await.expect("health after the failure");
+    drain_failed_query(&client, FAILING_SYMBOL).await;
+    let health = admin.health().await.expect("health after the failure");
     let s = scripted_surfaces(&health);
     let SurfaceOutcome::Failing {
         at: failed_at,
@@ -419,8 +430,8 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
     let failed_at = *failed_at;
 
     // 3. The next ordinary query succeeds: Ok, error cleared.
-    assert_eq!(drain_query(&handle, "AAPL").await, 3);
-    let health = handle.health().await.expect("health after the success");
+    assert_eq!(drain_query(&client, "AAPL").await, 3);
+    let health = admin.health().await.expect("health after the success");
     let s = scripted_surfaces(&health);
     assert!(
         matches!(s.history, SurfaceOutcome::Ok { at, .. } if at >= failed_at),
@@ -430,7 +441,7 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
 
     // 4. A health watch's first view, the daemon's answer to `watch-health`,
     // carries the same surfaces.
-    let mut stream = handle.watch_health().await.expect("watch_health");
+    let mut stream = client.watch_health().await.expect("watch_health");
     let watched = tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("a health watch must yield the current view at once")
@@ -449,13 +460,13 @@ async fn health_reports_the_history_and_live_surfaces_apart() {
         scripted_instrument("AAPL"),
         datamancer_core::EventKind::Trade,
     );
-    handle.subscribe(&spec).await.expect("subscribe accepted");
-    let health = handle.health().await.expect("health after the subscribe");
+    client.subscribe(&spec).await.expect("subscribe accepted");
+    let health = admin.health().await.expect("health after the subscribe");
     let s = scripted_surfaces(&health);
     assert!(matches!(s.live, SurfaceOutcome::Ok { .. }), "{s:?}");
 
     drop(events);
-    handle.shutdown_daemon().await.expect("shutdown_daemon");
+    admin.shutdown_daemon().await.expect("shutdown_daemon");
     let status = child
         .0
         .wait()
@@ -474,10 +485,15 @@ async fn a_health_stream_ends_when_the_daemon_is_killed() {
     let mut child = spawn_bound(&config, &socket);
 
     let cfg = ensure_cfg(dir.path(), "health-e2e-killed", socket, config);
-    let (handle, _events) = AppHandle::ensure(cfg)
+    let Link {
+        client,
+        admin: _admin,
+        events: _events,
+    } = Ensure::new(cfg)
+        .connect(1)
         .await
         .expect("ensure must find the already-running daemon");
-    let mut stream = handle.watch_health().await.expect("watch_health");
+    let mut stream = client.watch_health().await.expect("watch_health");
     tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("a health watch must yield the current view at once")

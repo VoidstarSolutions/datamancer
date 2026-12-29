@@ -3,13 +3,14 @@
 //! [`ControlEndpoint`] (UDS today, named pipe later) and a [`DaemonSpawner`]
 //! (detached unix spawn today, `CreateProcess` later).
 
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::app::EnsureConfig;
-use crate::app::error::{EnsureError, ReadyDiagnosis};
+use crate::app::error::{EnsureFailure, Unready};
 
 /// Interval between readiness probes while awaiting a spawned daemon.
 const READY_POLL: Duration = Duration::from_millis(100);
@@ -18,18 +19,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A failed readiness probe (absent socket, refused, stale socket, no/bad
 /// reply). The reason is diagnostic only: every failure means "not ready".
-/// Surfaced to callers via `ReadyDiagnosis::Unresponsive::last_ping_failure`.
+/// Kept as `Unready::Unresponsive::last_ping_failure`.
 #[derive(Debug, Clone)]
 pub(crate) struct PingFailure(pub String);
 
-/// A `ping` handshake result: the daemon's version and (if reported) its
-/// active credential backend. `credential_backend` is `Option` because an
-/// older daemon's pong predates the field — the probe stays compatible with
-/// it rather than treating the absence as a protocol error.
+/// A `ping` handshake result: the daemon's version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonHello {
     pub version: String,
-    pub credential_backend: Option<String>,
 }
 
 /// One control-surface probe: ping the socket, return the daemon's hello.
@@ -52,10 +49,71 @@ pub(crate) trait SpawnedDaemon: Send {
     fn poll_exit(&mut self) -> Option<ExitInfo>;
 }
 
+/// Why a [`DaemonSpawner`] started no daemon.
+#[derive(Debug)]
+pub(crate) enum SpawnError {
+    /// The log file the daemon's output goes to cannot be prepared. The
+    /// binary has not been touched.
+    Log {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The binary's path names no file.
+    Missing,
+    /// The binary is there and cannot be started.
+    Start(std::io::Error),
+}
+
+impl SpawnError {
+    /// Why `binary` did not start, from the fault its spawn gave and a look
+    /// at its path, symlinks followed.
+    ///
+    /// [`Self::Missing`] when the path names no file: something other than a
+    /// regular file is there (a directory, say), whatever the fault, or
+    /// nothing is there and the fault says so too ("not found" or "not a
+    /// directory", the second for a path under a regular file). A dangling
+    /// symlink has nothing there.
+    ///
+    /// [`Self::Start`] otherwise: the file is there (a spawn also answers
+    /// "not found" for one whose interpreter or loader is not), the path
+    /// cannot be looked at (a parent that cannot be searched does not show
+    /// the file missing), or nothing is there and the fault is of another
+    /// kind.
+    pub(crate) fn start(binary: &Path, source: std::io::Error) -> Self {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
+        let absent = |kind| matches!(kind, NotFound | NotADirectory);
+        let names_no_file = match std::fs::metadata(binary) {
+            Ok(found) => !found.is_file(),
+            Err(look) => absent(look.kind()) && absent(source.kind()),
+        };
+        if names_no_file {
+            Self::Missing
+        } else {
+            Self::Start(source)
+        }
+    }
+}
+
+/// Open the log file at `path` for appending, creating it and its directory.
+pub(crate) fn open_log(path: &Path) -> Result<(File, File), SpawnError> {
+    let open = || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let log = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok((log.try_clone()?, log))
+    };
+    open().map_err(|source| SpawnError::Log {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// Spawns the daemon binary, detached, stdio to a log file.
 pub(crate) trait DaemonSpawner {
     type Proc: SpawnedDaemon;
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> std::io::Result<Self::Proc>;
+    fn spawn(&self, binary: &Path, config: Option<&Path>) -> Result<Self::Proc, SpawnError>;
 }
 
 /// Find a ready daemon on `socket` or spawn one and await readiness.
@@ -70,15 +128,21 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     spawner: &S,
     cfg: &EnsureConfig,
     socket: &Path,
-) -> Result<DaemonHello, EnsureError> {
+) -> Result<DaemonHello, EnsureFailure> {
     if let Ok(hello) = endpoint.ping(socket, PROBE_TIMEOUT).await {
         return Ok(hello);
     }
     let mut proc_ = spawner
         .spawn(&cfg.daemon_binary, cfg.config_path.as_deref())
-        .map_err(|source| EnsureError::SpawnFailed {
-            binary: cfg.daemon_binary.clone(),
-            source,
+        .map_err(|err| match err {
+            SpawnError::Log { path, source } => EnsureFailure::LogUnusable { path, source },
+            SpawnError::Missing => EnsureFailure::BinaryMissing {
+                binary: cfg.daemon_binary.clone(),
+            },
+            SpawnError::Start(source) => EnsureFailure::SpawnFailed {
+                binary: cfg.daemon_binary.clone(),
+                source,
+            },
         })?;
     let deadline = Instant::now() + cfg.ready_timeout;
     let mut observed_exit: Option<ExitInfo> = None;
@@ -96,15 +160,15 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
                 Some(ExitInfo {
                     status,
                     stderr_tail,
-                }) => ReadyDiagnosis::DaemonExited {
+                }) => Unready::DaemonExited {
                     status,
                     stderr_tail,
                 },
-                None => ReadyDiagnosis::Unresponsive {
+                None => Unready::Unresponsive {
                     last_ping_failure: last_failure.take().map(|f| f.0),
                 },
             };
-            return Err(EnsureError::ReadyTimeout {
+            return Err(EnsureFailure::ReadyTimeout {
                 timeout: cfg.ready_timeout,
                 diagnosis,
             });
@@ -116,7 +180,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{EnsureConfig, EnsureError, ReadyDiagnosis};
+    use crate::app::EnsureConfig;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,12 +206,9 @@ mod tests {
         }
     }
 
-    /// Build a scripted `DaemonHello` with no reported credential backend
-    /// (the common case in these tests, which don't exercise that field).
     fn hello(version: &str) -> DaemonHello {
         DaemonHello {
             version: version.to_string(),
-            credential_backend: None,
         }
     }
 
@@ -167,35 +228,37 @@ mod tests {
     }
 
     struct ScriptedSpawner {
-        result: Mutex<Option<std::io::Result<ScriptedProc>>>,
+        result: Mutex<Option<Result<ScriptedProc, SpawnError>>>,
         spawned: AtomicUsize,
     }
     impl ScriptedSpawner {
-        fn ok(proc_: ScriptedProc) -> Self {
+        fn answering(result: Option<Result<ScriptedProc, SpawnError>>) -> Self {
             Self {
-                result: Mutex::new(Some(Ok(proc_))),
+                result: Mutex::new(result),
                 spawned: AtomicUsize::new(0),
             }
         }
+        fn ok(proc_: ScriptedProc) -> Self {
+            Self::answering(Some(Ok(proc_)))
+        }
         fn fails() -> Self {
-            Self {
-                result: Mutex::new(Some(Err(std::io::Error::from(
-                    std::io::ErrorKind::NotFound,
-                )))),
-                spawned: AtomicUsize::new(0),
-            }
+            let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+            Self::answering(Some(Err(SpawnError::Start(not_found))))
+        }
+        fn has_no_log() -> Self {
+            Self::answering(Some(Err(SpawnError::Log {
+                path: "/logs/daemon.log".into(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            })))
         }
         /// A spawner the test expects never to be called.
         fn unreachable() -> Self {
-            Self {
-                result: Mutex::new(None),
-                spawned: AtomicUsize::new(0),
-            }
+            Self::answering(None)
         }
     }
     impl DaemonSpawner for ScriptedSpawner {
         type Proc = ScriptedProc;
-        fn spawn(&self, _: &Path, _: Option<&Path>) -> std::io::Result<ScriptedProc> {
+        fn spawn(&self, _: &Path, _: Option<&Path>) -> Result<ScriptedProc, SpawnError> {
             self.spawned.fetch_add(1, Ordering::SeqCst);
             self.result
                 .lock()
@@ -268,9 +331,9 @@ mod tests {
             }),
         });
         match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
-            Err(EnsureError::ReadyTimeout {
+            Err(EnsureFailure::ReadyTimeout {
                 diagnosis:
-                    ReadyDiagnosis::DaemonExited {
+                    Unready::DaemonExited {
                         status: Some(2),
                         stderr_tail,
                     },
@@ -288,8 +351,8 @@ mod tests {
             exit: None,
         });
         match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
-            Err(EnsureError::ReadyTimeout {
-                diagnosis: ReadyDiagnosis::Unresponsive { .. },
+            Err(EnsureFailure::ReadyTimeout {
+                diagnosis: Unready::Unresponsive { .. },
                 ..
             }) => {}
             other => panic!("expected Unresponsive diagnosis, got {other:?}"),
@@ -315,8 +378,8 @@ mod tests {
             "rendered error should carry the ping-failure reason: {err}"
         );
         match err {
-            EnsureError::ReadyTimeout {
-                diagnosis: ReadyDiagnosis::Unresponsive { last_ping_failure },
+            EnsureFailure::ReadyTimeout {
+                diagnosis: Unready::Unresponsive { last_ping_failure },
                 ..
             } => assert_eq!(last_ping_failure.as_deref(), Some("connect refused (test)")),
             other => panic!("expected Unresponsive with reason, got {other:?}"),
@@ -328,10 +391,57 @@ mod tests {
         let ep = ScriptedEndpoint::new(vec![fail()]);
         let sp = ScriptedSpawner::fails();
         match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
-            Err(EnsureError::SpawnFailed { binary, .. }) => {
+            Err(EnsureFailure::SpawnFailed { binary, .. }) => {
                 assert_eq!(binary, Path::new("/bundle/datamancerd"));
             }
             other => panic!("expected SpawnFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_the_spawner_finds_missing_is_binary_missing() {
+        let ep = ScriptedEndpoint::new(vec![fail()]);
+        let sp = ScriptedSpawner::answering(Some(Err(SpawnError::Missing)));
+        match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
+            Err(EnsureFailure::BinaryMissing { binary }) => {
+                assert_eq!(binary, Path::new("/bundle/datamancerd"));
+            }
+            other => panic!("expected BinaryMissing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_start_fault_is_missing_only_when_the_path_names_no_file() {
+        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("datamancerd");
+        std::fs::write(&there, "").unwrap();
+
+        assert!(matches!(
+            SpawnError::start(&dir.path().join("absent"), not_found()),
+            SpawnError::Missing
+        ));
+        assert!(matches!(
+            SpawnError::start(&there, not_found()),
+            SpawnError::Start(_)
+        ));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            SpawnError::start(&dir.path().join("absent"), denied),
+            SpawnError::Start(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_log_that_cannot_be_prepared_is_not_a_failed_spawn() {
+        let ep = ScriptedEndpoint::new(vec![fail()]);
+        let sp = ScriptedSpawner::has_no_log();
+        match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
+            Err(EnsureFailure::LogUnusable { path, source }) => {
+                assert_eq!(path, Path::new("/logs/daemon.log"));
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected LogUnusable, got {other:?}"),
         }
     }
 }

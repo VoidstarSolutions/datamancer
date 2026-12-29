@@ -3326,7 +3326,8 @@ fn a_catalog_request_naming_a_disabled_provider_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exits_cleanly() {
-    use datamancer_client::app::{AppHandle, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig};
+    use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3335,11 +3336,15 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
     let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "self-stopped");
     cfg.control_socket = Some(daemon.socket().to_path_buf());
     cfg.log_path = Some(dir.path().join("ensure.log"));
-    let (handle, mut events) = AppHandle::ensure(cfg).await.expect("ensure");
+    let Link {
+        client,
+        admin,
+        mut events,
+    } = Ensure::new(cfg).connect(1).await.expect("ensure");
     let spec: datamancer_client::spec::SubscriptionSpec =
         serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
             .expect("spec");
-    handle.subscribe(&spec).await.expect("subscribe");
+    client.subscribe(&spec).await.expect("subscribe");
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.next())
             .await
@@ -3350,7 +3355,7 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
         }
     }
 
-    let reply = tokio::time::timeout(Duration::from_secs(15), handle.shutdown_daemon())
+    let reply = tokio::time::timeout(Duration::from_secs(15), admin.shutdown_daemon())
         .await
         .expect("the shutdown is answered");
     reply.expect("the shutdown is accepted");
@@ -3368,7 +3373,7 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
     daemon
         .exits_cleanly_within(common::GRACEFUL_STOP)
         .expect("the daemon exits cleanly after a shutdown its client asked for");
-    let mut link = handle.link();
+    let mut link = client.link();
     let mut end = None;
     while let Some(status) = tokio::time::timeout(Duration::from_secs(10), link.changed())
         .await
@@ -3586,8 +3591,9 @@ fn no_request_across_a_shutdown_is_answered_internal() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs() {
     use datamancer_client::ClientError;
-    use datamancer_client::app::{AppHandle, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig};
     use datamancer_client::codes::Code;
+    use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3606,16 +3612,20 @@ async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs
     let mut config = EnsureConfig::new("/nonexistent", "hung");
     config.control_socket = Some(daemon.socket().to_owned());
     config.log_path = Some(dir.path().join("log"));
-    let (app, mut events) = AppHandle::ensure(config).await.expect("ensure");
-    let link = app.link();
+    let Link {
+        client,
+        admin,
+        mut events,
+    } = Ensure::new(config).connect(1).await.expect("ensure");
+    let link = client.link();
     let alpaca = datamancer::ProviderId::from_static("alpaca");
-    let hung = app.get_credentials(&alpaca);
+    let hung = admin.get_credentials(&alpaca);
     let ending = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // A request line past its bound: the daemon ends the session.
         let scripted = datamancer::ProviderId::from_static("scripted");
         let many = vec![datamancer::Instrument::from_static(scripted, "AAPL"); 40_000];
-        app.capabilities(&many).await.expect_err("refused");
+        client.capabilities(&many).await.expect_err("refused");
         while tokio::time::timeout(Duration::from_secs(10), events.next())
             .await
             .expect("the stream ends")

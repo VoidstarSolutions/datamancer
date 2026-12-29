@@ -192,7 +192,7 @@ is not an error for most callers.
 | WebSocket (any platform) | ❌ fails locally with `unsupported_transport` — the WS protocol has no query ops, so no wire traffic is generated and the daemon never sees the request |
 | iceoryx2 against a Windows daemon | ❌ `connect` fails: the daemon answers `hello` with `unsupported_on_windows` — it has no iceoryx2 node to carry a stream or a query's results |
 
-Because the `app` facade uses WS for its data plane on Windows, an `AppHandle`
+Because `Ensure` uses WS for its data plane on Windows, a link it yields
 on Windows cannot run historical queries at all. Consumers that need history on
 Windows must currently go through an in-process `datamancer` query
 (`Datamancer::query`) rather than the daemon.
@@ -432,35 +432,66 @@ for info in client.instruments(None).await?.instruments {
 # }
 ```
 
-## App facade (feature `app`)
+## Obtaining a link (features `feed` and `app`)
 
-Behind feature `app` (implies `iceoryx2` and `ws`, off by default; `ws` carries
-the data plane on Windows), `AppHandle` is a higher-level entry point for
-consumer apps that don't want to hand-roll discovery: find a running
-`datamancerd` on the (default or configured) control socket, or spawn one, wait
-for it to become ready, and connect — returning a handle and an event stream, as
-`Iceoryx2Client::connect` does. It adds no protocol semantics.
+A link to the daemon is obtained through the `Connect` trait (feature `feed`,
+which implies neither transport). `Connect::connect(attempt)` yields a `Link`:
+the session's `client`, its `events` stream, and `admin`, what that way of
+connecting adds. A failure is a `ConnectError`: its `cause` (`ConnectCause`:
+`DaemonMissing`, `VersionSkew`, `NotReady`, `Refused`, `Transport`) says what
+went wrong, and its `retry` says whether another attempt can succeed with
+nothing changed. The crate provides two:
 
-Every `AppHandle` method takes `&self`, `close` and `shutdown_daemon` included.
-The handle is not `Clone`; tasks share one in an `Arc`, and their calls run at
-once. `link()` watches the connection the events arrive on, and a call without an
-answer fails with `ClientError::Ended` or `ClientError::TimedOut`, as
-[The link](#the-link) says. On Windows the admin calls ride a control pipe of
-their own: they take turns, have no limit but the daemon's own `timed_out`, fail
-with `ClientError::Transport` when the pipe has closed, and go on working after
-`close`. `link()` says nothing of that pipe.
+- **`Attach<C>`** connects to a daemon that is already running and starts none.
+  Its link carries no admin calls (`admin` is `()`). `Attach::new(config)` uses
+  one config for every attempt; `Attach::with(|attempt| config)` builds one per
+  attempt. A client's own error decides its `retry` through
+  `Into<ConnectError>`: for `Iceoryx2Client` a version skew is not retried, for
+  `WsClient` a config that cannot be made into a request (a URL that does not
+  parse or cannot be used for a WebSocket, an auth token that is not a valid
+  header value) is not, nor is a daemon of another event-frame wire version,
+  which refuses the handshake with status 400 or answers it with no
+  subprotocol or with another than the client speaks
+  (`WsClientError::WireVersion`, a `VersionSkew` cause), nor one that refuses
+  the bearer token with status 401 (`WsClientError::Unauthorized`), and every
+  other failure is.
+- **`Ensure`** (feature `app`, which implies `feed`, `iceoryx2` and `ws`, off by
+  default; `ws` carries the data plane on Windows) is for consumer apps that
+  don't want to hand-roll discovery: it finds a running `datamancerd` on the
+  (default or configured) control socket, or spawns one, waits for it to become
+  ready, and connects. Its link's client is `AppClient` (`Iceoryx2Client`, and
+  on Windows `WsClient`), and its `admin` is an `AdminHandle`. It adds no
+  protocol semantics.
+
+The data calls, `link()`, `watch_health()`, `daemon_version()` and `close()` are
+the client's own, as [the `Client` trait](#the-client-trait-contract) says.
+`AdminHandle` holds the owner's calls: `health`, `set_mode`, the credential
+calls, the key checks, the config calls and `shutdown_daemon`. It is `Clone`,
+every call takes `&self`, and it lasts as long as its link. Off Windows it
+shares the client's connection, so its calls fail with `ClientError::Ended` or
+`ClientError::TimedOut` as [The link](#the-link) says, and a held `AdminHandle`
+keeps the session open until `close` or until every clone is dropped. On Windows
+the admin calls ride a control pipe of their own: they take turns, have no limit
+but the daemon's own `timed_out`, fail with `ClientError::Transport` when the
+pipe has closed. An `AdminHandle` is valid while its link's client is open:
+drop it with the link, since what it does after `close` is unspecified and
+differs by platform. `link()` says nothing of that
+pipe, and the WebSocket client's `daemon_version()` is `"unknown"`:
+`AdminHandle::health` gives the daemon's version there.
 
 ```rust,no_run
-use datamancer_client::app::{AppHandle, EnsureConfig};
+use datamancer_client::app::{Ensure, EnsureConfig};
+use datamancer_client::{Connect as _, Link};
 use futures::StreamExt as _;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 let cfg = EnsureConfig::new("/opt/myapp/bin/datamancerd", "my-app");
-let (handle, mut events) = AppHandle::ensure(cfg).await?;
+let Link { client, mut events, admin } = Ensure::new(cfg).connect(1).await?;
 
-let view = handle.health().await?;
+let view = admin.health().await?;
 println!("daemon {:?}, {} streams", view.daemon.version, view.streams.len());
 
+# let _ = client;
 while let Some(event) = events.next().await {
     println!("{event:?}");
 }
@@ -468,7 +499,7 @@ while let Some(event) = events.next().await {
 # }
 ```
 
-`ensure` semantics:
+What `Ensure` does on each `connect`:
 
 - **Connect-or-spawn.** It pings the control socket first; only on failure
   does it spawn `cfg.daemon_binary` (detached, stdio to
@@ -476,21 +507,30 @@ while let Some(event) = events.next().await {
   `cfg.ready_timeout` elapses.
 - **A lost spawn race is success.** If another process wins the
   single-instance daemon and this app's spawned child exits first, that's
-  fine as long as a subsequent `ping` on the socket answers — `ensure`
-  returns `Ok` either way.
+  fine as long as a subsequent `ping` on the socket answers: the connect
+  succeeds either way.
 - **Spawn-don't-supervise.** Once connected, the daemon is not monitored;
   when the event stream ends (daemon died, connection dropped), the app's
-  recovery is to call `ensure` again, not to restart a handle in place.
-  Deliberately stopping a daemon this app spawned is out of scope for this
-  cycle (`AppHandle::close` closes this client only, not the daemon).
-- **Version-gated.** `ensure` rejects with `EnsureError::VersionSkew` unless
+  recovery is to call `connect` again, which looks for the daemon again and
+  starts one if none answers. `close` on the client closes this session only,
+  not the daemon; `AdminHandle::shutdown_daemon` stops the daemon.
+- **What is retried.** Not retried (`retry: false`): no socket or log path can
+  be derived, a control socket path too long for a unix socket, or the
+  daemon's log file cannot be opened (`NotReady`), no binary
+  at `cfg.daemon_binary` (`DaemonMissing`), a binary that is there and whose spawn answers "not found"
+  because its interpreter or loader is missing (`Transport`), a version skew,
+  and a refusal whose verdict is not `later` or `relink`. Retried: a spawn that
+  fails otherwise with the binary there and a failed connection (`Transport`), and a daemon not ready in time (`NotReady`, with what was seen
+  of it). `retry: true` says another attempt may succeed, not that it will, so
+  bound or space the attempts.
+- **Version-gated.** A connect fails with `ConnectCause::VersionSkew` unless
   the daemon's version is compatible with this crate's own
   (`CARGO_PKG_VERSION`): equal major version, and — while major is `0` —
   equal minor too (pre-1.0 minor bumps are breaking by convention). The
   `ping` reports that version, and off Windows the connection that follows
-  checks it again; a skew found by either is this one error.
+  checks it again; a skew found by either is this one cause.
 
-`AppHandle::health()` returns a [`HealthView`] (from `datamancer-core`,
+`AdminHandle::health()` returns a [`HealthView`] (from `datamancer-core`,
 re-exported via the orchestrator too): a versioned, per-`(instrument, kind)`
 reduction of the daemon's snapshot for app rendering. Stream health is per
 pair — there is no aggregate of it across pairs, though each provider's state
@@ -537,8 +577,7 @@ README's [control protocol](../datamancerd/README.md#control-protocol-newline-js
 states what each surface records.
 
 `Client::watch_health()` watches the daemon's health on the client's session,
-and returns a `HealthStream` of `HealthView`s. `AppHandle::watch_health()` is
-that call on the connection the events arrive on. It is async, and fails as any
+and returns a `HealthStream` of `HealthView`s. It is async, and fails as any
 call does. The stream yields the newest view first, then each later view,
 skipping those it is read too slowly for, and ends when the session does. The
 client asks the daemon once, however many callers there are; after a refusal or
@@ -548,27 +587,27 @@ wait for that same one.
 
 On iceoryx2 the first view is there when the call returns, and another follows
 when a provider's part of it or the live/paper switch changes. Over WebSocket,
-which `AppHandle` uses on Windows, the first view comes at once and later ones
+which `Ensure` uses on Windows, the first view comes at once and later ones
 on the daemon's diagnostics interval, changed or not. Views arrive on the socket the
 events do, so a consumer that does not read its events holds them up, and a view
 still behind unread events when the link ends is not yielded.
 
 ### Credential and mode methods
 
-`AppHandle` also exposes the credential-broker control ops, the live/paper
+`AdminHandle` exposes the credential-broker control ops, the live/paper
 switch and the key checks directly (no new protocol semantics — they map to
 `set-credentials`/`get-credentials`/`clear-credentials`, `set-mode`,
 `check-credentials` and `provider-status`, documented in
 `datamancerd/README.md`):
 
 ```rust,no_run
-# use datamancer_client::app::AppHandle;
+# use datamancer_client::app::AdminHandle;
 use datamancer_client::{ProviderCredentials, Secret};
 use datamancer_core::ProviderId;
 
-# async fn run(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+# async fn run(admin: &AdminHandle) -> Result<(), Box<dyn std::error::Error>> {
 let alpaca = ProviderId::from_static("alpaca");
-handle
+admin
     .set_credentials(
         &alpaca,
         ProviderCredentials::ApiKeyPair {
@@ -577,8 +616,8 @@ handle
         },
     )
     .await?;
-let creds = handle.get_credentials(&alpaca).await?;
-handle.clear_credentials(&alpaca).await?;
+let creds = admin.get_credentials(&alpaca).await?;
+admin.clear_credentials(&alpaca).await?;
 # let _ = creds;
 # Ok(())
 # }
@@ -630,7 +669,7 @@ handle.clear_credentials(&alpaca).await?;
   ops are a facade/app-level concept, and the WS client must not grow them.
 - Rejections surface as `ClientError::Refused` with the stable codes above
   (plus `unknown_provider`, `bad_request`, `credential_backend_unavailable`)
-  — the same two-layer error model as every other `AppHandle` method.
+  — the same two-layer error model as every `Client` call.
 
 [`HealthView`]: ../datamancer-core/src/health.rs
 

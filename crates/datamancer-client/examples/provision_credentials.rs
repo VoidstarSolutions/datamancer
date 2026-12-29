@@ -28,10 +28,12 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use datamancer_client::app::{AppHandle, EnsureConfig, EnsureError};
+use datamancer_client::app::{AdminHandle, Ensure, EnsureConfig};
 use datamancer_client::codes::Code;
 use datamancer_client::protocol::uds::CheckKind;
-use datamancer_client::{ClientError, Mode, ProviderCredentials, Secret};
+use datamancer_client::{
+    Client as _, ClientError, Connect as _, ConnectCause, Mode, ProviderCredentials, Secret,
+};
 use datamancer_core::ProviderId;
 
 const USAGE: &str = "usage: provision_credentials <provider> <paper|live> [--socket <path>]";
@@ -86,7 +88,7 @@ fn not_accepted(check: CheckKind<'_>) -> Option<&'static str> {
 /// Check the pair for the mode and, when it is accepted, store it. The inner
 /// result is the daemon's answer, its error code when it refused.
 async fn check_and_store(
-    daemon: &AppHandle,
+    daemon: &AdminHandle,
     args: &Args,
     credentials: ProviderCredentials,
 ) -> Result<Result<(), String>, Box<dyn Error>> {
@@ -125,7 +127,7 @@ async fn provision(
     args: &Args,
     credentials: ProviderCredentials,
 ) -> Result<Result<(), String>, Box<dyn Error>> {
-    // The facade spawns a daemon when none answers, after opening its log:
+    // `Ensure` spawns a daemon when none answers, after opening its log:
     // an empty path spawns nothing, and the null device keeps no log.
     let mut config = EnsureConfig::new(
         PathBuf::new(),
@@ -137,28 +139,28 @@ async fn provision(
     } else {
         "/dev/null"
     }));
-    let (daemon, _) = match AppHandle::ensure(config).await {
-        Ok(connected) => connected,
-        Err(EnsureError::SpawnFailed { .. }) => {
-            // Also reached by a daemon that is up but missed the ping's
-            // timeout, so name only what was seen.
-            let at = args
-                .socket
-                .clone()
-                .or_else(datamancer_client::default_control_socket)
-                .map_or_else(
-                    || "its control socket".to_owned(),
-                    |p| p.display().to_string(),
-                );
-            return Err(format!("no daemon answered at {at}").into());
-        }
-        Err(EnsureError::Connect(ClientError::Refused(refusal))) => {
-            return Ok(Err(refusal.code.to_string()));
-        }
-        Err(e) => return Err(e.into()),
+    let link = match Ensure::new(config).connect(1).await {
+        Ok(link) => link,
+        Err(err) => match err.cause {
+            ConnectCause::DaemonMissing { .. } => {
+                // Also reached by a daemon that is up but missed the ping's
+                // timeout, so name only what was seen.
+                let at = args
+                    .socket
+                    .clone()
+                    .or_else(datamancer_client::default_control_socket)
+                    .map_or_else(
+                        || "its control socket".to_owned(),
+                        |p| p.display().to_string(),
+                    );
+                return Err(format!("no daemon answered at {at}").into());
+            }
+            ConnectCause::Refused(refusal) => return Ok(Err(refusal.code.to_string())),
+            _ => return Err(err.into()),
+        },
     };
-    let answer = check_and_store(&daemon, args, credentials).await;
-    daemon.close().await;
+    let answer = check_and_store(&link.admin, args, credentials).await;
+    link.client.close().await;
     answer
 }
 

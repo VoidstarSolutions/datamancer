@@ -4,7 +4,6 @@
 //! machine in [`super::lifecycle`] is untouched — it selects between the two
 //! at the single wiring point in [`super::mod`].
 
-use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::app::lifecycle::{
-    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnedDaemon,
+    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnError, SpawnedDaemon,
+    open_log,
 };
 use crate::protocol::uds::{Reply, Request};
 
@@ -59,10 +59,7 @@ impl ControlEndpoint for TokioEndpoint {
             let reply: Reply = serde_json::from_str(&reply_line)
                 .map_err(|e| PingFailure(format!("decode: {e}")))?;
             match (reply.ok, reply.version) {
-                (true, Some(version)) => Ok(DaemonHello {
-                    version,
-                    credential_backend: reply.credential_backend,
-                }),
+                (true, Some(version)) => Ok(DaemonHello { version }),
                 (true, None) => Err(PingFailure("ping reply missing version".to_string())),
                 (false, _) => Err(PingFailure(format!(
                     "daemon rejected ping: {}: {}",
@@ -99,23 +96,23 @@ pub(crate) struct WindowsDaemonProcess {
 impl DaemonSpawner for ProcessSpawner {
     type Proc = WindowsDaemonProcess;
 
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> std::io::Result<WindowsDaemonProcess> {
-        if let Some(parent) = self.log_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
+    fn spawn(
+        &self,
+        binary: &Path,
+        config: Option<&Path>,
+    ) -> Result<WindowsDaemonProcess, SpawnError> {
+        let (stdout, stderr) = open_log(&self.log_path)?;
         let mut cmd = Command::new(binary);
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
         cmd.stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
+            .stdout(stdout)
+            .stderr(stderr)
             .creation_flags(DETACHED_PROCESS);
-        let child = cmd.spawn()?;
+        let child = cmd
+            .spawn()
+            .map_err(|source| SpawnError::start(binary, source))?;
         Ok(WindowsDaemonProcess {
             child,
             log_path: self.log_path.clone(),

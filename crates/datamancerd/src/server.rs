@@ -12378,7 +12378,7 @@ always_on = true
         assert!(reject_unknown_keys(bogus, &frame).is_err());
     }
 
-    /// `AppHandle::ensure`'s version gate (`datamancer-client`'s
+    /// The version gate of the client's `Ensure` (`datamancer-client`'s
     /// `app::check_version`) requires the daemon's `ping` version
     /// (`env!("CARGO_PKG_VERSION")`, stamped above in `ActorRequest::Ping`) to be
     /// major.minor-compatible with the client's own `CARGO_PKG_VERSION` —
@@ -12392,7 +12392,7 @@ always_on = true
             env!("CARGO_PKG_VERSION"),
             datamancer_client::VERSION,
             "datamancerd and datamancer-client must be version-bumped together — \
-             the ping version gate in AppHandle::ensure compares them"
+             the ping version gate of the client's Ensure compares them"
         );
     }
 

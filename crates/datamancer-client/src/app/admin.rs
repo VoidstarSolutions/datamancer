@@ -1,5 +1,6 @@
 //! The admin calls of a link that [`Ensure`](super::Ensure) made.
 
+use std::fmt;
 #[cfg(windows)]
 use std::sync::Arc;
 
@@ -12,19 +13,24 @@ use crate::ProviderCredentials;
 use crate::codes::Code;
 use crate::error::ClientError;
 #[cfg(not(windows))]
-use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError};
+use crate::iceoryx2::Iceoryx2Client;
 use crate::link::LinkEnd;
 #[cfg(windows)]
-use crate::pipe_control::{PipeControlClient, PipeControlError};
+use crate::pipe_control::PipeControlClient;
 use crate::protocol::uds::{BrokerageStatus, Check, Reply, Request};
 
 /// The admin calls of one link: the daemon's health, its live/paper mode, its
 /// credentials, its providers and config, and its shutdown.
 ///
-/// It is a clone of the link's client and makes no connection of its own: its
-/// calls share the client's session, run beside the client's calls, and fail
-/// once that session has ended. While a handle is held the session stays open,
-/// as it does for any clone of the client, until it is closed.
+/// A handle is valid while its link's client is open: drop it with the
+/// [`Link`](crate::Link). What it does once the client is
+/// [closed](crate::Client::close) is unspecified and differs by platform.
+///
+/// Off Windows it is a clone of the link's client and makes no connection of
+/// its own: its calls share the client's session, run beside the client's
+/// calls, and fail once that session has ended. While a handle is held the
+/// session stays open, as it does for any clone of the client, until it is
+/// closed.
 ///
 /// Every method takes `&self`, and clones share the one session.
 #[cfg(not(windows))]
@@ -36,8 +42,13 @@ pub struct AdminHandle {
 /// The admin calls of one link: the daemon's health, its live/paper mode, its
 /// credentials, its providers and config, and its shutdown.
 ///
-/// Its calls go over a control pipe that the link's client does not use, and
-/// that closes when the last clone is dropped. They take turns on the pipe,
+/// A handle is valid while its link's client is open: drop it with the
+/// [`Link`](crate::Link). What it does once the client is
+/// [closed](crate::Client::close) is unspecified and differs by platform.
+///
+/// On Windows its calls go over a control pipe that the link's client does
+/// not use, and that closes when the last clone is dropped, not when the
+/// client is closed. They take turns on the pipe,
 /// one round trip each, and
 /// [fail in their own way](Self#failures-common-to-every-admin-call). A call
 /// may be dropped: its answer goes to no other call. One dropped while its
@@ -52,6 +63,12 @@ pub struct AdminHandle {
 pub struct AdminHandle {
     /// Locked for one round trip: the pipe answers one request at a time.
     pipe: Arc<tokio::sync::Mutex<PipeControlClient<NamedPipeClient>>>,
+}
+
+impl fmt::Debug for AdminHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminHandle").finish_non_exhaustive()
+    }
 }
 
 /// # Failures common to every admin call
@@ -432,13 +449,8 @@ impl AdminHandle {
 
 /// An ok reply that lacks what was asked for, as the platform's
 /// [`AdminError`].
-#[cfg(not(windows))]
 fn admin_protocol_error(msg: &str) -> ClientError<AdminError> {
-    ClientError::Transport(Iceoryx2ClientError::Protocol(msg.to_string()))
-}
-#[cfg(windows)]
-fn admin_protocol_error(msg: &str) -> ClientError<AdminError> {
-    ClientError::Transport(PipeControlError::Protocol(msg.to_string()))
+    ClientError::Transport(AdminError::Protocol(msg.to_string()))
 }
 
 /// Map an ok `get-config` reply to [`DaemonConfig`], or a transport error if

@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use datamancer_client::app::{AdminHandle, AppHandle, Ensure, EnsureConfig};
+use datamancer_client::app::{AdminHandle, Ensure, EnsureConfig};
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 use datamancer_client::{Attach, Client as _, ClientError, Connect as _, ConnectCause, LinkEnd};
 
@@ -76,23 +76,15 @@ fn ensure_cfg(dir: &Path, name: &str) -> EnsureConfig {
     cfg
 }
 
-/// Stop the daemon the facade spawned: the `shutdown` op over that test's own
+/// Stop the daemon a connect spawned: the `shutdown` op over that test's own
 /// control socket, then wait until the instance lock is free, so the next
 /// test never starts beside a dying daemon. A free lock means the daemon has
 /// exited; its socket closes a few milliseconds before that, so a closed
 /// socket proves nothing. It never reads the lock's pid, which may be another
 /// daemon's.
-async fn stop_daemon(handle: AppHandle) {
+async fn stop_daemon(admin: &AdminHandle) {
     // A transport error can mean the daemon finished stopping before it
     // answered; the wait below tells. Only a refusal fails the test.
-    if let Err(e @ ClientError::Refused(_)) = handle.shutdown_daemon().await {
-        panic!("shutdown_daemon refused: {e}");
-    }
-    wait_until_no_daemon().await;
-}
-
-/// [`stop_daemon`], asked through a link's admin handle.
-async fn stop_daemon_of(admin: &AdminHandle) {
     if let Err(e @ ClientError::Refused(_)) = admin.shutdown_daemon().await {
         panic!("shutdown_daemon refused: {e}");
     }
@@ -133,21 +125,22 @@ async fn wait_until_no_daemon() {
 #[ignore = "needs live iceoryx2 runtime and host-global single-instance lock"]
 async fn ensure_spawns_daemon_and_health_reports_version() {
     let dir = tempfile::tempdir().unwrap();
-    let (handle, _events) = AppHandle::ensure(ensure_cfg(dir.path(), "e2e-a"))
+    let link = Ensure::new(ensure_cfg(dir.path(), "e2e-a"))
+        .connect(1)
         .await
         .expect("ensure must spawn and connect");
-    assert!(!handle.daemon_version().is_empty());
-    let health = handle.health().await.expect("health");
+    assert!(!link.client.daemon_version().is_empty());
+    let health = link.admin.health().await.expect("health");
     assert_eq!(
         health.daemon.version.as_deref(),
-        Some(handle.daemon_version())
+        Some(link.client.daemon_version())
     );
     assert_eq!(health.daemon.credential_backend.as_deref(), Some("file"));
     assert!(
         !health.providers.is_empty(),
         "configured provider must appear"
     );
-    stop_daemon(handle).await;
+    stop_daemon(&link.admin).await;
 }
 
 #[tokio::test]
@@ -157,15 +150,16 @@ async fn concurrent_ensures_share_one_daemon() {
     // Same socket + config: both race to spawn; the lock arbitrates.
     let cfg_a = ensure_cfg(dir.path(), "e2e-race-a");
     let cfg_b = ensure_cfg(dir.path(), "e2e-race-b");
-    let (ra, rb) = tokio::join!(AppHandle::ensure(cfg_a), AppHandle::ensure(cfg_b));
-    let (a, _ea) = ra.expect("racer A must succeed (spawn or lost-race connect)");
-    let (b, _eb) = rb.expect("racer B must succeed (spawn or lost-race connect)");
-    assert_eq!(a.daemon_version(), b.daemon_version());
+    let (mut ensure_a, mut ensure_b) = (Ensure::new(cfg_a), Ensure::new(cfg_b));
+    let (ra, rb) = tokio::join!(ensure_a.connect(1), ensure_b.connect(1));
+    let a = ra.expect("racer A must succeed (spawn or lost-race connect)");
+    let b = rb.expect("racer B must succeed (spawn or lost-race connect)");
+    assert_eq!(a.client.daemon_version(), b.client.daemon_version());
     // Both clients registered on the one daemon.
-    let snapshot = a.snapshot().await.expect("snapshot");
+    let snapshot = a.client.snapshot().await.expect("snapshot");
     assert!(snapshot.client_sessions.len() >= 2);
-    b.close().await;
-    stop_daemon(a).await;
+    b.client.close().await;
+    stop_daemon(&a.admin).await;
 }
 
 /// With nothing at the socket, a connect spawns the daemon and its link's
@@ -190,7 +184,7 @@ async fn ensure_spawns_a_daemon_when_none_answers() {
     );
     let snapshot = link.client.snapshot().await.expect("snapshot");
     assert_eq!(snapshot.client_sessions.len(), 1);
-    stop_daemon_of(&link.admin).await;
+    stop_daemon(&link.admin).await;
 }
 
 /// `Attach` fails, to be retried, when no daemon answers, and starts none;
@@ -223,7 +217,7 @@ async fn attach_connects_to_a_running_daemon_and_spawns_none() {
     let snapshot = attached.client.snapshot().await.expect("snapshot");
     assert_eq!(snapshot.client_sessions.len(), 2);
     attached.client.close().await;
-    stop_daemon_of(&spawned.admin).await;
+    stop_daemon(&spawned.admin).await;
 }
 
 /// Once its link's session is closed an admin handle's calls fail, and open
@@ -265,5 +259,5 @@ async fn an_admin_handle_outlives_nothing_but_its_link() {
         );
     }
     assert_eq!(sessions().await, 1, "an admin call opened a session");
-    stop_daemon_of(&observer.admin).await;
+    stop_daemon(&observer.admin).await;
 }

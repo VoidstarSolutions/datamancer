@@ -2090,7 +2090,7 @@ impl Client for Iceoryx2Client {
 
 impl Iceoryx2Client {
     /// Control round-trip, with a refusal as the error. `pub(crate)` for the
-    /// `app` facade's admin methods too (see `crate::app::AppHandle`), whose
+    /// admin calls too (see `crate::app::AdminHandle`), whose
     /// ops are deliberately **not** part of the `Client` trait: they are
     /// same-host/UDS-only and must not appear on the transport-generic trait
     /// the WS client also implements.

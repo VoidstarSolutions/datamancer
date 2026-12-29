@@ -45,7 +45,7 @@ pub mod spec;
 mod win_pipe;
 // Standalone named-pipe control client for the Windows hybrid admin plane:
 // admin ops over the pipe, data over WS. `pub` so `PipeControlError`
-// (the admin-plane transport error surfaced by the Windows `AppHandle`) is a
+// (the transport error of the Windows `AdminHandle`) is a
 // publicly reachable type; `PipeControlClient` itself stays `pub(crate)`. Test
 // builds have it on every platform: only its `connect` needs a named pipe.
 #[cfg(all(any(windows, test), feature = "iceoryx2"))]

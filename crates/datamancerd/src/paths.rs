@@ -160,7 +160,7 @@ pub fn default_config_toml() -> String {
     const PLATFORM_DATA_PLANE: &str = r#"
 # Windows same-host data plane: WS over loopback (iceoryx2 shared memory is not
 # viable on Windows). Enabled by default because it is the only data transport
-# on Windows; the app's AppHandle dials ws://127.0.0.1:9001 by convention.
+# on Windows; an app's client dials ws://127.0.0.1:9001 by convention.
 [ws]
 enabled = true
 bind = "127.0.0.1"

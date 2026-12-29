@@ -35,11 +35,10 @@ iceoryx2 = [
 # How a link to the daemon is obtained (`Connect`, `Attach`); implies
 # neither transport.
 feed = []
-# App-facing find-or-spawn facade. Pulls in `ws` because the
-# Windows hybrid `AppHandle` carries its data plane over WS-loopback
-# (iceoryx2 shm is not viable on Windows). On unix `ws` is compiled
-# but unused by the facade (every WS reference is `#[cfg(windows)]`); the
-# iceoryx2 data path and all unix behavior are unchanged.
+# Find or spawn a same-host daemon (`Ensure`), with an `AdminHandle` in its
+# link. Pulls in `ws` because on Windows the link's data plane rides
+# WS-loopback (iceoryx2 shm is not viable on Windows). On unix `ws` is
+# compiled but unused by `app` (every WS reference is `#[cfg(windows)]`).
 app = ["feed", "iceoryx2", "ws"]
 
 [dependencies]
