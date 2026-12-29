@@ -51,7 +51,7 @@ Cargo workspace (resolver 3, edition 2024), nine crates.
 | [`datamancer`](crates/datamancer/README.md) | The session orchestrator. Re-exports core, adds `Datamancer`, `Query`, provider integrations, and storage backends behind features. |
 | [`datamancer-transport-iceoryx2`](crates/datamancer-transport-iceoryx2) | Optional same-host zero-copy iceoryx2 transport (data + diagnostics planes). |
 | [`datamancer-transport-ws`](crates/datamancer-transport-ws/README.md) | Optional remote WebSocket client transport (one connection = one client; JSON frames, no interning). |
-| [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait (a cloneable client, and a `LinkWatch` on its connection), and the `app` facade (`AppHandle::ensure`). |
+| [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait (a cloneable client, and a `LinkWatch` on its connection), and the `app` facade (`Ensure`). |
 | [`datamancer-credentials`](crates/datamancer-credentials/README.md) | Credential storage — OS keychain / secret-service with a locked-down file fallback. Synchronous by design. |
 | [`datamancer-provider`](crates/datamancer-provider/README.md) | The credential wire a launcher and the daemon share: core's `ProviderId`, `Mode`, `Secret` and `ProviderCredentials`, datamancer's one credential type. No I/O. |
 | [`datamancer-winsec`](crates/datamancer-winsec) | Shared Windows security primitives: token/handle identity and process integrity level. The workspace's single audited `unsafe` surface for these. |
@@ -229,7 +229,7 @@ on macOS/Linux, an owner-only-DACL named pipe on Windows. The op set covers stre
 
 Rather than hand-rolling the wire protocol, depend on
 [`datamancer-client`](crates/datamancer-client/README.md) — its `app` feature's
-`AppHandle::ensure` does find-or-spawn-and-connect with a version gate, typed `HealthView`
+`Ensure` does find-or-spawn-and-connect with a version gate, typed `HealthView`
 health, and credential provisioning.
 
 See the [control protocol](crates/datamancerd/README.md#control-protocol-newline-json) for
@@ -262,7 +262,8 @@ Windows builds need LLVM and the MSVC toolchain — see
 | `datamancer` | `transport-ws` | — | Remote WebSocket transport |
 | `datamancer` | `client-ws` / `client-iceoryx2` | — | Re-export `datamancer-client` as `datamancer::client` |
 | `datamancer-client` | `ws` / `iceoryx2` | — | The two `Client` implementations |
-| `datamancer-client` | `app` | — | `AppHandle::ensure` find-or-spawn facade (implies both) |
+| `datamancer-client` | `feed` | — | `Connect`, `Link` and `Attach`: how a link to the daemon is obtained (implies neither transport) |
+| `datamancer-client` | `app` | — | `Ensure` find-or-spawn `Connect` with an `AdminHandle` (implies `feed` and both transports) |
 | `datamancerd` | `web-ui` | ✅ | Embedded read-only introspection UI + JSON API |
 | `datamancerd` | `ws` | — | Remote WebSocket client surface |
 | `datamancerd` | `metrics` | — | Prometheus `/metrics` endpoint |
