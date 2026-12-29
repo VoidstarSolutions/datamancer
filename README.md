@@ -224,7 +224,7 @@ Clients speak newline-delimited JSON over a platform-native local endpoint — a
 on macOS/Linux, an owner-only-DACL named pipe on Windows. The op set covers streaming
 (`hello` → `subscribe`/`unsubscribe` → `close`), bounded historical queries
 (`open-query` / `cancel-query` / `list-queries`), discovery (`instruments`,
-`capabilities`), credentials, config, and `health`. Privileged ops are same-uid gated
+`capabilities`), credentials, config, and health (`health`, `watch-health`). Privileged ops are same-uid gated
 (peer-cred on Unix, pipe owner SID plus an integrity floor on Windows).
 
 Rather than hand-rolling the wire protocol, depend on

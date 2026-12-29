@@ -372,7 +372,7 @@ daemon ended the session:
 
 | Call | Answer |
 |---|---|
-| `subscribe`, `unsubscribe`, `open-query` | `session_closed` (verdict `relink`) |
+| `subscribe`, `unsubscribe`, `open-query`, `watch-health` | `session_closed` (verdict `relink`) |
 | `cancel-query` | `unknown_query` (verdict `already_so`): the session's queries ended with it |
 | `close` | `ok`: the session has ended already |
 
@@ -668,7 +668,7 @@ its request:
   not decode is refused with the `id` it carried where that can be read, and
   with none otherwise. A line that is not UTF-8 ends the connection unanswered.
 - **`push`.** A line with a `push` key is one the daemon sends unasked; it has
-  no `id` and no `ok`. There are three:
+  no `id` and no `ok`. There are four:
   - `{"push":"beat"}`, sent to a session every `heartbeat_ms` from its `hello`
     reply until its connection closes, through a `close` and a shutdown's drain
     too. It says the daemon is alive, and any other line from the daemon says
@@ -688,12 +688,16 @@ its request:
     `open-query` reply. It is not sent for a query that ends with its
     session or in a shutdown, nor for one whose `open-query` reply was not
     written.
+  - `{"push":"health","view":{ /* HealthView */ }}`, sent to a session that has
+    sent `watch-health` when a provider's part of its health view or the
+    live/paper switch changes (see [The `health` push](#the-health-push)).
 
-  A push that finds no room on its connection is not sent. A client skips a
-  `push` it does not know.
-- **Session calls.** `subscribe`, `unsubscribe`, `open-query`, `cancel-query` and
-  `close` act on the session of the connection that sends them and name no
-  client. Without a session each is `bad_request`.
+  A `beat`, `closing` or `query-end` push that finds no room on its connection
+  is not sent; a `health` view waits its turn, and a newer one takes its place.
+  A client skips a `push` it does not know.
+- **Session calls.** `subscribe`, `unsubscribe`, `open-query`, `cancel-query`,
+  `watch-health` and `close` act on the session of the connection that sends them
+  and name no client. Without a session each is `bad_request`.
 - **Every other call but `hello`** is served with or without a session.
 - **`close`** ends the session. The daemon closes the connection once the
   session's stream is flushed.
@@ -733,6 +737,7 @@ clock running. What becomes of the request:
 | `hello`, `open-query` | leaves no session and no query open |
 | `instruments`, `capabilities` | dropped |
 | `ping`, `health`, `snapshot`, the lists | nothing: they change nothing |
+| `watch-health` | nothing: a watch the session already had goes on |
 | `shutdown` | not carried out: the daemon goes on |
 | `unsubscribe`, `cancel-query`, `close` | may still take effect |
 | a credential, config or mode call under way | runs to its end, so a write may still take effect, and the calls behind it wait for it |
@@ -809,6 +814,8 @@ On a session (`<t>` is a start within `[session] max_backfill_days`):
   -> {"ok":true,"id":5,"service":"datamancerd/1729600000123456789-4321/v6/data/2","query":2}
 {"id":6,"op":"cancel-query","query":2}
   -> {"ok":true,"id":6}
+{"id":8,"op":"watch-health"}
+  -> {"ok":true,"id":8,"health":{ /* HealthView; `health` pushes follow on change */ }}
 {"id":7,"op":"close"}
   -> {"ok":true,"id":7}
 ```
@@ -881,10 +888,10 @@ the catalog gets that read's answer rather than reading again.
 - A session's `subscribe` and `unsubscribe` requests for one pair take effect
   in the order sent: an `unsubscribe` of a pair still being opened answers
   after that open, and one of any other pair does not wait for it.
-- The daemon answers no request `session_busy`. It is the library's refusal of a
-  command a session has no room for: 1024 commands queued, 1024 subscribes being
-  opened, or 1024 commands waiting behind its opens. The 256 requests a
-  connection may have in flight stay under each.
+- The daemon answers no `subscribe` or `unsubscribe` `session_busy`. For those it
+  is the library's refusal of a command a session has no room for: 1024 commands
+  queued, 1024 subscribes being opened, or 1024 commands waiting behind its
+  opens. The 256 requests a connection may have in flight stay under each.
 - A `close` sent while a subscribe waits answers at once; the subscribe answers
   `session_closed`, and the session's stream ends with `SessionClosing`
   without waiting for the provider. Until the provider's connect for a
@@ -1125,23 +1132,43 @@ is one notice.
 }]
 ```
 
-### `datamancer/health` push plane (iceoryx2)
+### The `health` push
 
-Alongside the pull-style `health` op, the daemon periodically **publishes**
-the same daemon-stamped `HealthView` on a dedicated iceoryx2 service,
-`datamancer/health` — a single byte-slice pub-sub service, sibling to (and
-sharing its wire cap with) `datamancer/diagnostics`. Cadence is
-`[diagnostics] publish_interval_ms` (default 1000ms; the health/observability
-e2e uses 200ms). Like the diagnostics service, it is capped at 1 MiB per
-sample and built with `history_size(1)`, so a late-joining subscriber
-receives the most recent view immediately rather than waiting a full cadence
-tick. The service name is **host-global**, not scoped by `service_prefix` —
-the same one-`datamancerd`-per-host constraint noted above for the
-diagnostics service applies here too. `AppHandle::watch_health()` is the
-supported subscriber: a same-host shared-memory subscription independent of
-the control connection, returning an infallible `HealthStream`
-(`tokio_stream::wrappers::ReceiverStream<HealthView>`) that never errors —
-a setup failure ends the stream immediately instead.
+`watch-health` watches the daemon's health on a session. It needs `hello` first
+and an `id`, and its reply carries the view as `health` answers it. From when
+that reply is written, the daemon sends the session
+`{"push":"health","view":{ /* HealthView */ }}`, the whole daemon-stamped view,
+when one of its `providers` or `daemon.switch` has changed from what the session
+was last given. It is refused `bad_request` without a session or an `id`,
+`session_busy` (verdict `later`) before the daemon has begun to write the reply
+to the session's last one, `session_closed` once the session is closing, and
+`shutting_down` in a shutdown.
+
+- **When.** The daemon compares once every `[diagnostics] publish_interval_ms`
+  (default 1000 ms), so a session is sent at most one push per interval, and a
+  change undone within one is not sent. A clock tick alone sends nothing:
+  `daemon.captured_at` and `streams`, whose liveness, latency and age move with
+  the clock, are not compared. Nor are the times (`at`) in a provider's
+  `surfaces` and `notices`, so a history fetch that succeeds again sends nothing.
+  A pushed view carries the times as they are when it is sent, so between two
+  pushes the `at` of a surface or a notice may be behind, and so may `streams`:
+  a stream that goes stale or quiet while its provider is unchanged is not
+  pushed. The `health` op always gives the current view.
+- **Order.** Once the daemon has taken a `watch-health`, it starts no `health`
+  push before that reply is written. Asking again once the peer has that reply
+  is answered the same way: a push already being written goes out ahead of the
+  new reply, and a view whose push has not started is dropped. None is sent once
+  a shutdown has started, nor behind the reply to `close`. No op stops the
+  pushes; they end with the session.
+- **A slow reader** is owed only the newest view. The connection holds one view,
+  apart from its line queue, and writes it between queued lines.
+- **Size.** A view is one line, with no length limit. A view of many streams is
+  a long line.
+
+On Windows the local control surface has no sessions, so `watch-health` is
+`bad_request` there. The [WebSocket surface](#websocket-client-surface-feature-ws)
+has a `watch-health` of its own, which sends the view every
+`publish_interval_ms`, changed or not.
 
 ### Recovering from a crashed predecessor (iceoryx2)
 
@@ -1161,9 +1188,9 @@ stale.)
   process's boot id, so a restart re-creates none of its predecessor's names
   and a stale one is simply left behind (one static service file plus its
   dynamic storage under iceoryx2's root, bounded by the number of crashes).
-- **The host-global `datamancer/diagnostics` and `datamancer/health` names
-  can.** Clients find them by fixed name, so they cannot be boot-scoped. If
-  one is marked for destruction, the daemon refuses to boot with
+- **The host-global `datamancer/diagnostics` name can.** Clients find it by
+  fixed name, so it cannot be boot-scoped. If it is marked for destruction,
+  the daemon refuses to boot with
   `iceoryx2 service … is marked for destruction: a predecessor is removing it
   or crashed while doing so`, naming the service and this recovery. A
   predecessor still removing it is done within moments, so try the start
@@ -1210,7 +1237,8 @@ due),
 `provider` (a provider or I/O fault), `storage`, `config`, `internal`,
 `duplicate_client` (a live session has the name), `timed_out` (no answer within
 `answer_within_ms`; see [Sessions](#sessions)), `service_cap_exceeded`
-(`max_clients` on `hello`, `max_queries` on `open-query`), `session_busy`,
+(`max_clients` on `hello`, `max_queries` on `open-query`), `session_busy` (a
+`watch-health` sent before the reply to the session's last one is begun),
 `session_closed`, `events_already_taken`, `bad_request`,
 `shutting_down`, `credential_backend_unavailable`,
 `permission_denied`, `integrity_rejected` (a Windows client not at Medium

@@ -82,20 +82,18 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   `capabilities`, `snapshot`, `close`, `set-credentials`/
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
   `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,
-  `shutdown`, `health`) — it composes, it does not extend,
+  `shutdown`, `health`, `watch-health`) — it composes, it does not extend,
   the vocabulary this crate already owns. Every method takes `&self`; the handle
   is not `Clone`, so tasks share one in an `Arc`. On Windows `close` ends the data
-  plane alone, and the pipe serves one admin call at a time. Three methods map to
-  no op: `daemon_version()` and `link()` read what the handle holds, and
-  `watch_health()` is a read-only health-push subscription. It makes no call on
-  the **control** connection and cannot fail synchronously (a setup failure
-  just ends the returned `HealthStream` immediately). Its carrier is
-  cfg-split: **unix** subscribes lazily to the daemon's `datamancer/health`
-  iceoryx2 push plane on each call; **Windows** rides the WS data socket —
-  the `watch-health` op is sent **eagerly at `ensure`** (so the method keeps
-  its `&self`, infallible signature), which makes the Windows arm single-shot
-  (the first call hands out the live stream; later calls return an ended one)
-  and, on eager-subscribe failure, degrades silently to an ended stream.
+  plane alone, and the pipe serves one admin call at a time. Two methods map to
+  no op: `daemon_version()` and `link()` read what the handle holds.
+  `watch_health()` is the data client's `Client::watch_health`: async and
+  fallible on every platform, asked of the daemon once per client, and returning
+  a `HealthStream` that yields the newest view first, skips those it is read too
+  slowly for, and ends with the session. Its carrier is cfg-split: **unix** is
+  the iceoryx2 client's session, pushed when a provider's part of the view or
+  the switch changes; **Windows** is the WebSocket client, pushed every
+  diagnostics interval, changed or not.
 - **Platform seams are internal traits, not a public abstraction.**
   `ControlEndpoint` and `DaemonSpawner` (`app::lifecycle`) isolate the
   find-or-spawn state machine from the unix-specific `TokioEndpoint` /

@@ -536,13 +536,22 @@ the history surface says whether the fetch failed and with what. The daemon
 README's [control protocol](../datamancerd/README.md#control-protocol-newline-json)
 states what each surface records.
 
-`AppHandle::watch_health()` is a read-only subscription onto the daemon's
-`datamancer/health` push plane, distinct from the request/reply `health()`
-call above: it makes no call on the control connection and is infallible — a
-setup failure just ends the returned stream immediately rather than surfacing an
-error.
-On Unix the stream does not end with the daemon: it goes quiet. On Windows
-it rides the daemon's socket and ends with it.
+`Client::watch_health()` watches the daemon's health on the client's session,
+and returns a `HealthStream` of `HealthView`s. `AppHandle::watch_health()` is
+that call on the connection the events arrive on. It is async, and fails as any
+call does. The stream yields the newest view first, then each later view,
+skipping those it is read too slowly for, and ends when the session does. The
+client asks the daemon once, however many callers there are; after a refusal or
+an answer that cannot be used, the next call asks again. A request the daemon
+has not answered stands until it does or the connection ends, and later calls
+wait for that same one.
+
+On iceoryx2 the first view is there when the call returns, and another follows
+when a provider's part of it or the live/paper switch changes. Over WebSocket,
+which `AppHandle` uses on Windows, the first view comes at once and later ones
+on the daemon's diagnostics interval, changed or not. Views arrive on the socket the
+events do, so a consumer that does not read its events holds them up, and a view
+still behind unread events when the link ends is not yielded.
 
 ### Credential and mode methods
 
