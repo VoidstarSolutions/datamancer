@@ -68,6 +68,10 @@ pub(crate) enum NotReplaced {
     /// again and make the change on it.
     #[error(transparent)]
     Stale(#[from] Stale),
+    /// The daemon is hosted and the save changes a provider section of the
+    /// config file, which is its launcher's to set.
+    #[error("this daemon's launcher sets its providers; save without changing them")]
+    Hosted,
     /// The save failed: the stored config could not be read to restore an
     /// echoed secret, the config failed validation, or it could not be
     /// written.
@@ -146,7 +150,12 @@ impl ConfigHub {
     pub(crate) async fn read_file(self: &Arc<Self>) -> Result<ConfigView> {
         self.to_the_end(|hub, state| async move {
             let config = hub.read_stored().await?;
-            let restart_required = hub.takes_restart(&config) || config != state.current;
+            let mut running = state.current.clone();
+            if hub.is_hosted() {
+                // The file's providers never run here, so they are no edit.
+                running.provider = config.provider.clone();
+            }
+            let restart_required = hub.takes_restart(&config) || config != running;
             hub.web.record_restart(&state, restart_required);
             Ok(ConfigView {
                 config,
@@ -186,7 +195,8 @@ impl ConfigHub {
     ///
     /// # Errors
     ///
-    /// [`NotReplaced::Stale`]: [`Stale::Changed`] when the current revision
+    /// [`NotReplaced::Hosted`] on a hosted daemon when the save changes a
+    /// provider section. [`NotReplaced::Stale`]: [`Stale::Changed`] when the current revision
     /// is not one `precondition` admits, [`Stale::SecretGone`] when it echoes
     /// a secret the stored file no longer holds. [`NotReplaced::Failed`] with
     /// [`DaemonError::ConfigRead`](crate::error::DaemonError::ConfigRead) /
@@ -213,9 +223,12 @@ impl ConfigHub {
                     .with(hub.read_stored().await?)
                     .ok_or(Stale::SecretGone)?,
             };
-            let restart_required = hub.commit(&mut state, config).await?;
+            if hub.is_hosted() && config.provider != hub.read_stored().await?.provider {
+                return Err(NotReplaced::Hosted);
+            }
+            let restart_required = hub.commit(&mut state, config.clone()).await?;
             Ok(ConfigView {
-                config: state.current.clone(),
+                config,
                 restart_required,
                 revision: hub.web.revision(&state),
             })

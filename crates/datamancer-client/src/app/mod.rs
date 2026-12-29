@@ -1013,7 +1013,11 @@ mod tests {
     #[test]
     fn status_from_reads_the_brokerages() {
         assert_eq!(
-            status_from(Reply::from_status(Vec::new())).expect("brokerages present"),
+            status_from(Reply::from_status(
+                datamancer_core::Switch::HostedWaiting,
+                Vec::new()
+            ))
+            .expect("brokerages present"),
             Vec::new()
         );
     }

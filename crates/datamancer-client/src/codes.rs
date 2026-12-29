@@ -132,7 +132,8 @@ codes! {
     /// The connection's peer credentials failed the same-uid check.
     PermissionDenied => "permission_denied",
     /// A configure-provider payload carried a field the provider's config
-    /// section does not define.
+    /// section does not define, or a `provision` an option the brokerage does
+    /// not have.
     UnknownConfigField => "unknown_config_field",
     /// The connected process is not at Medium integrity, so the control channel
     /// refuses it (Windows only).
@@ -172,11 +173,22 @@ codes! {
     /// on the control socket, so a [`Client`](crate::Client) does not receive
     /// it.
     ConfigChanged => "config_changed",
-    /// `set-credentials` was given a key `check-credentials` would answer
+    /// `set-credentials` or `provision` was given a key `check-credentials`
+    /// would answer
     /// [`key_unsendable`](crate::protocol::uds::CheckCode::KeyUnsendable) for
     /// (the rule is stated in the daemon's control protocol). Nothing was
-    /// stored; pasting the key again may fix it.
+    /// stored or applied; pasting the key again may fix it.
     KeyUnsendable => "key_unsendable",
+    /// `provision` was sent to a daemon started without `--hosted`, whose owner
+    /// sets its mode and keys instead.
+    NotHosted => "not_hosted",
+    /// `provision` named another mode than the one the daemon already runs in.
+    /// Nothing changed; restart the daemon to change mode.
+    ModeMismatch => "mode_mismatch",
+    /// The daemon was started with `--hosted`, so its launcher alone sets its
+    /// mode, keys and providers, with `provision`. The daemon web UI refuses a
+    /// config save that changes a provider section with it too.
+    Hosted => "hosted",
     /// The request had no answer within the `answer_within_ms` the daemon
     /// states in its `hello` reply. One not started is not carried out, and a
     /// subscribe or a query is undone. An unsubscribe, a `cancel-query`, a
@@ -330,6 +342,9 @@ mod tests {
                 "provider_refused",
                 "config_changed",
                 "key_unsendable",
+                "not_hosted",
+                "mode_mismatch",
+                "hosted",
                 "timed_out",
             ]
         );

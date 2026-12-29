@@ -251,7 +251,8 @@ pub(crate) async fn provider_status(
 ) -> Reply {
     let config = config_hub.current().await;
     let health = HealthView::from_snapshot(&dm.snapshot_live(), HealthView::DEFAULT_QUIET_AFTER_NS);
-    Reply::from_status(status_rows(hub, &config, &health.providers))
+    let switch = crate::server::wire_switch(*config_hub.switch().borrow());
+    Reply::from_status(switch, status_rows(hub, &config, &health.providers))
 }
 
 /// The `provider-status` rows for the keys `hub` holds, `config`'s sections

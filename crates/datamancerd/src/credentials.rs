@@ -10,6 +10,7 @@ use datamancer_credentials::{CredentialError, CredentialStore};
 use datamancer_provider::ProviderCredentials;
 use tokio::sync::watch;
 
+use crate::config_hub::hosted;
 use crate::control::{Code, Reply, outcome_unknown, refuse};
 use crate::error::{DaemonError, Result};
 use crate::key_check::KeyChecks;
@@ -64,7 +65,9 @@ impl Peer {
 /// The broker: the daemon-owned [`CredentialStore`] plus one watch sender per
 /// configured provider (the hot-apply seam — providers hold the receivers).
 pub(crate) struct CredentialHub {
-    store: Arc<CredentialStore>,
+    /// `None` on a hosted daemon, which opens no store: its launcher gives it
+    /// its keys, kept on the watches alone.
+    store: Option<Arc<CredentialStore>>,
     senders: HashMap<ProviderId, watch::Sender<Option<AlpacaCredentials>>>,
     /// Per-provider op serialization (same keys as `senders`). `set` and
     /// `clear` hold the provider's lock across the store write **and** the
@@ -125,13 +128,22 @@ impl CredentialHub {
         store: CredentialStore,
         provider_ids: &[ProviderId],
     ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
+        Self::over(Some(store), provider_ids)
+    }
+
+    /// [`with_store`](Self::with_store), or with no store every watch seeded
+    /// `None`.
+    fn over(
+        store: Option<CredentialStore>,
+        provider_ids: &[ProviderId],
+    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
         let mut refusals = HashMap::new();
         for id in provider_ids {
             locks.insert(id.clone(), tokio::sync::Mutex::new(()));
-            let seed = match store.get(id.as_str()) {
+            let seed = match store.as_ref().map_or(Ok(None), |s| s.get(id.as_str())) {
                 Ok(stored) => stored
                     .as_ref()
                     .and_then(|stored| {
@@ -169,7 +181,7 @@ impl CredentialHub {
         }
         (
             Self {
-                store: Arc::new(store),
+                store: store.map(Arc::new),
                 senders,
                 locks,
                 checks: KeyChecks::default(),
@@ -185,14 +197,24 @@ impl CredentialHub {
     /// provider with no usable entry parks until `set-credentials`, and each
     /// of the `configured` ones says in the log which way it started.
     ///
+    /// `open` opens the store. A `hosted` daemon never calls it, and starts
+    /// every provider without a key.
+    ///
     /// # Errors
     ///
     /// [`DaemonError::CredentialStore`] when no backend is available.
     pub(crate) fn bootstrap(
+        hosted: bool,
+        open: impl FnOnce() -> std::result::Result<CredentialStore, CredentialError>,
         all_ids: &[ProviderId],
         configured: &[ProviderId],
     ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
-        let store = CredentialStore::open_default().map_err(DaemonError::CredentialStore)?;
+        if hosted {
+            tracing::info!("hosted start: waiting for the launcher's mode and keys");
+            let (hub, sources) = Self::over(None, all_ids);
+            return Ok((Arc::new(hub), sources));
+        }
+        let store = open().map_err(DaemonError::CredentialStore)?;
         tracing::info!(backend = store.backend_name(), "credential store opened");
         let (hub, sources) = Self::with_store(store, all_ids);
         hub.log_start(configured);
@@ -247,14 +269,44 @@ impl CredentialHub {
     }
 
     /// The active store backend's name (threaded into the actor for `ping`).
+    /// `none` on a hosted daemon.
     pub(crate) fn backend_name(&self) -> &'static str {
-        self.store.backend_name()
+        self.store.as_ref().map_or("none", |s| s.backend_name())
+    }
+
+    /// Put `key` on `provider`'s watch, stored nowhere. The key it already
+    /// holds is given again only when the provider's stream refused it, so
+    /// repeating a key never drops a working stream.
+    pub(crate) fn give(&self, provider: &ProviderId, key: &AlpacaCredentials) {
+        let identity = KeyIdentity::of(key);
+        let refused = self
+            .refusals(provider)
+            .is_some_and(|refusals| refusals.refused_at(&identity).is_some());
+        if let Some(sender) = self.senders.get(provider) {
+            sender.send_if_modified(|held| {
+                let same = held.as_ref().map(KeyIdentity::of) == Some(identity);
+                if !same {
+                    *held = Some(key.clone());
+                }
+                !same || refused
+            });
+        }
+    }
+
+    /// Take the key off `provider`'s watch, if it holds one.
+    pub(crate) fn withdraw(&self, provider: &ProviderId) {
+        if let Some(sender) = self.senders.get(provider) {
+            sender.send_if_modified(|held| held.take().is_some());
+        }
     }
 
     /// Store (create or rotate) credentials for `provider`, then hot-apply
     /// them on the provider's watch. Persist-then-apply: a store failure
     /// leaves the running provider untouched.
     pub(crate) async fn set(&self, provider: &ProviderId, creds: ProviderCredentials) -> Reply {
+        let Some(store) = &self.store else {
+            return hosted("set-credentials");
+        };
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
@@ -272,6 +324,7 @@ impl CredentialHub {
         }
         self.persist_then_apply(
             provider,
+            store,
             sender,
             move |store, id| store.set(id, &creds),
             Some(alpaca),
@@ -285,10 +338,13 @@ impl CredentialHub {
     /// (see `locks`): a single store read is atomic enough, and a get racing
     /// a set legitimately observes either side of it.
     pub(crate) async fn get(&self, provider: &ProviderId) -> Reply {
+        let Some(store) = &self.store else {
+            return hosted("get-credentials");
+        };
         if !self.senders.contains_key(provider) {
             return unknown_provider(provider);
         }
-        let store = Arc::clone(&self.store);
+        let store = Arc::clone(store);
         let id = provider.clone();
         match tokio::task::spawn_blocking(move || store.get(id.as_str())).await {
             Ok(Ok(Some(creds))) => Reply::from_credentials(creds),
@@ -304,11 +360,15 @@ impl CredentialHub {
     /// Persist-then-apply, as `set`: a store failure leaves the running
     /// provider untouched.
     pub(crate) async fn clear(&self, provider: &ProviderId) -> Reply {
+        let Some(store) = &self.store else {
+            return hosted("clear-credentials");
+        };
         let Some(sender) = self.senders.get(provider) else {
             return unknown_provider(provider);
         };
         self.persist_then_apply(
             provider,
+            store,
             sender,
             CredentialStore::clear,
             None,
@@ -327,6 +387,7 @@ impl CredentialHub {
     async fn persist_then_apply(
         &self,
         provider: &ProviderId,
+        store: &Arc<CredentialStore>,
         sender: &watch::Sender<Option<AlpacaCredentials>>,
         persist: impl FnOnce(&CredentialStore, &str) -> std::result::Result<(), CredentialError>
         + Send
@@ -335,7 +396,7 @@ impl CredentialHub {
         applied: &'static str,
     ) -> Reply {
         let _op_guard = self.locks[provider].lock().await;
-        let store = Arc::clone(&self.store);
+        let store = Arc::clone(store);
         let id = provider.clone();
         match tokio::task::spawn_blocking(move || persist(&store, id.as_str())).await {
             Ok(Ok(())) => {

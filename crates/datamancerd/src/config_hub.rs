@@ -17,12 +17,12 @@ use datamancer::ProviderId;
 use datamancer_provider::Mode;
 use tokio::sync::watch;
 
-use crate::config::{Config, REDACTED_SECRET, holds_placeholder};
+use crate::config::{Config, ProviderConfig, REDACTED_SECRET, holds_placeholder};
 use crate::config_class::restart_divergence;
-use crate::control::{Code, Reply, outcome_unknown, refuse};
+use crate::control::{Code, Refusal, Reply, Verdict, outcome_unknown, refuse};
 use crate::error::Result;
 use crate::mode_file;
-use crate::provider_entries::{ProviderSeeds, SettingsSlot, find, start};
+use crate::provider_entries::{ProviderSeeds, SettingsSlot, entries, find, start};
 
 #[cfg(feature = "web-ui")]
 mod web;
@@ -53,16 +53,34 @@ pub(crate) struct ConfigHub {
     switch: locked::SwitchKeeper,
 }
 
+/// The keys a [`provision`](ConfigHub::provision) step applies beside the
+/// provider sections, so both change under one hold of the hub's lock.
+pub(crate) trait ProvisionKeys: Send + 'static {
+    /// Give the listed brokerages' entries their keys.
+    fn give(&self);
+    /// Withdraw the keys of every other brokerage's entries.
+    fn withdraw_the_rest(&self);
+}
+
 impl ConfigHub {
     /// Seed one settings watch per compiled-in provider from the boot
     /// config (section present => enabled, absent => disabled), read the
-    /// switch from `mode_file` (paper by default when there is none), and
-    /// return the seeds for `build_runtime`.
+    /// switch from an owner's mode file (paper by default when there is
+    /// none), and return the seeds for `build_runtime`.
+    ///
+    /// With a launcher for its mode the daemon is hosted: the config's
+    /// sections for providers that take a brokerage's key are left out of what
+    /// runs, until [`provision`](Self::provision) gives them. The file keeps
+    /// them.
     pub(crate) fn bootstrap(
-        config: Config,
+        mut config: Config,
         path: PathBuf,
-        mode_file: mode_file::ModeFile,
+        mode: impl Into<mode_file::ModeSource>,
     ) -> (Arc<Self>, ProviderSeeds) {
+        let switch = locked::SwitchKeeper::new(mode.into());
+        if switch.is_hosted() {
+            clear_keyed(&mut config.provider);
+        }
         let (slots, seeds) = start(&config.provider);
         let hub = Self {
             path,
@@ -75,15 +93,22 @@ impl ConfigHub {
                 writes: 0,
             }),
             slots,
-            switch: locked::SwitchKeeper::new(mode_file),
+            switch,
         };
         (Arc::new(hub), seeds)
     }
 
     /// Whether `config` takes a restart to take effect in full: a Cold field
     /// differs from the boot config, or an `always_on` startup session skipped
-    /// at boot has its provider enabled and stays unopened.
+    /// at boot has its provider enabled and stays unopened. A hosted daemon
+    /// is judged without the providers its launcher gives it, which no restart
+    /// keeps.
     fn takes_restart(&self, config: &Config) -> bool {
+        if self.switch.is_hosted() {
+            let mut config = config.clone();
+            config.provider = self.boot.provider.clone();
+            return !restart_divergence(&self.boot, &config).is_empty();
+        }
         !restart_divergence(&self.boot, config).is_empty()
     }
 
@@ -126,6 +151,9 @@ impl ConfigHub {
         provider: &ProviderId,
         settings: serde_json::Value,
     ) -> Reply {
+        if self.is_hosted() {
+            return hosted("configure-provider");
+        }
         let provider = provider.clone();
         self.to_the_end(|hub, mut state| async move {
             // An omitted/null settings payload means "defaults".
@@ -162,6 +190,9 @@ impl ConfigHub {
     /// Disable a provider (remove its section; stored credentials are
     /// untouched — re-enabling reuses them), run to the end once started.
     pub(crate) async fn remove_provider(self: &Arc<Self>, provider: &ProviderId) -> Reply {
+        if self.is_hosted() {
+            return hosted("remove-provider");
+        }
         let provider = provider.clone();
         self.to_the_end(|hub, mut state| async move {
             let mut candidate = state.current.clone();
@@ -180,11 +211,52 @@ impl ConfigHub {
     }
 
     /// The daemon's live/paper switch, as it stands and as it changes.
-    pub(crate) fn switch(&self) -> watch::Receiver<mode_file::ModeState> {
+    pub(crate) fn switch(&self) -> watch::Receiver<mode_file::SwitchState> {
         self.switch.subscribe()
     }
 
-    /// Set the live/paper mode the whole daemon runs in: keep it in the mode
+    /// Whether the daemon was started with `--hosted`.
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.switch.is_hosted()
+    }
+
+    /// Whether a [`provision`](Self::provision) for `mode` would be taken now.
+    ///
+    /// # Errors
+    ///
+    /// The refusal `provision` would give.
+    pub(crate) fn admits_provision(&self, mode: Mode) -> std::result::Result<(), Refusal> {
+        self.switch.admits(mode)
+    }
+
+    /// Run a hosted daemon in `mode` with `keyed`'s sections for the providers
+    /// that take a brokerage's key, and `keys` for them, replacing what an
+    /// earlier call gave. Nothing is written to a file.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, nothing changed: `not_hosted` on a standalone daemon,
+    /// `mode_mismatch` when the daemon already runs in another mode.
+    pub(crate) async fn provision(
+        self: &Arc<Self>,
+        mode: Mode,
+        keyed: ProviderConfig,
+        keys: impl ProvisionKeys,
+    ) -> std::result::Result<(), Refusal> {
+        self.to_the_end(move |hub, mut state| async move {
+            hub.apply_provision(&mut state, mode, &keyed, &keys)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(Refusal::new(
+                Code::Internal,
+                Verdict::Relink,
+                format!("provision failed: {e}"),
+            ))
+        })
+    }
+
+    /// Set the live/paper mode a standalone daemon runs in: keep it in the mode
     /// file, then publish it, and answer the state it published. Runs under
     /// the hub's lock, so two choices land in the file in the order they
     /// publish, but moves no revision: the config is untouched.
@@ -275,9 +347,13 @@ mod locked {
 
     use tokio::sync::watch;
 
-    use super::{Config, ConfigHub, HubState, ModeNotKept, NotKept, Result};
+    use super::{
+        Config, ConfigHub, HubState, ModeNotKept, NotKept, ProvisionKeys, Result, replace_keyed,
+    };
+    use crate::config::ProviderConfig;
+    use crate::control::{Code, Refusal, refusal};
     use crate::error::DaemonError;
-    use crate::mode_file::{ModeFile, ModeState};
+    use crate::mode_file::{ModeFile, ModeSource, ModeState, SwitchState};
     use datamancer_provider::Mode;
 
     /// The hub's lock. Only this module takes it: a write or the web's file
@@ -297,34 +373,77 @@ mod locked {
         }
     }
 
-    /// The daemon's live/paper switch and the mode file it is kept in. Only
-    /// a step holding the hub's lock changes either, through
-    /// [`keep`](Self::keep), so a change reaches the file and the watch in the
-    /// order of the lock.
+    /// The daemon's live/paper switch and, on a standalone daemon, the mode
+    /// file it is kept in. Only a step holding the hub's lock changes either,
+    /// through [`keep`](Self::keep) or [`host`](Self::host), so a change
+    /// reaches the file and the watch in the order of the lock.
     pub(super) struct SwitchKeeper {
-        file: Arc<ModeFile>,
-        watch: watch::Sender<ModeState>,
+        /// `None` on a hosted daemon.
+        file: Option<Arc<ModeFile>>,
+        watch: watch::Sender<SwitchState>,
     }
 
     impl SwitchKeeper {
-        /// The switch as `file` sets it.
-        pub(super) fn new(file: ModeFile) -> Self {
-            let state = file.read();
+        /// The switch as `source` sets it at start.
+        pub(super) fn new(source: ModeSource) -> Self {
+            let (file, state) = match source {
+                ModeSource::Owner(file) => {
+                    let state = SwitchState::Standalone(file.read());
+                    (Some(Arc::new(file)), state)
+                }
+                ModeSource::Launcher => (None, SwitchState::HostedWaiting),
+            };
             Self {
-                file: Arc::new(file),
+                file,
                 watch: watch::Sender::new(state),
             }
         }
 
-        pub(super) fn subscribe(&self) -> watch::Receiver<ModeState> {
+        pub(super) fn is_hosted(&self) -> bool {
+            self.file.is_none()
+        }
+
+        pub(super) fn subscribe(&self) -> watch::Receiver<SwitchState> {
             self.watch.subscribe()
+        }
+
+        /// Whether the launcher may run the daemon in `mode`: the refusal when
+        /// it is standalone or already runs in another.
+        pub(super) fn admits(&self, mode: Mode) -> std::result::Result<(), Refusal> {
+            match *self.watch.borrow() {
+                SwitchState::Standalone(_) => Err(refusal(
+                    Code::NotHosted,
+                    "this daemon was started without --hosted; its owner sets its mode and keys",
+                )),
+                SwitchState::Hosted(running) if running != mode => Err(refusal(
+                    Code::ModeMismatch,
+                    format!(
+                        "the daemon runs in {}; restart it to run in {}",
+                        running.as_str(),
+                        mode.as_str()
+                    ),
+                )),
+                SwitchState::HostedWaiting | SwitchState::Hosted(_) => Ok(()),
+            }
+        }
+
+        /// Publish the launcher's `mode`, under the lock `_locked` proves held;
+        /// the same mode again wakes no receiver.
+        fn host(&self, _locked: &Locked, mode: Mode) {
+            let next = SwitchState::Hosted(mode);
+            self.watch
+                .send_if_modified(|state| std::mem::replace(state, next) != next);
         }
 
         /// A failed keep, for `fault`, naming the file.
         pub(super) fn not_kept(&self, fault: NotKept) -> ModeNotKept {
             ModeNotKept {
                 fault,
-                file: self.file.display().to_string(),
+                file: self
+                    .file
+                    .as_ref()
+                    .map(|file| file.display().to_string())
+                    .unwrap_or_default(),
             }
         }
 
@@ -333,18 +452,20 @@ mod locked {
         ///
         /// # Errors
         ///
-        /// [`ModeNotKept`], naming the file, when the write failed; nothing is
-        /// published then.
+        /// [`ModeNotKept`], naming the file, when the write failed or the
+        /// daemon is hosted; nothing is published then.
         pub(super) async fn keep(
             &self,
             locked: &Locked,
             mode: Mode,
         ) -> std::result::Result<ModeState, ModeNotKept> {
-            let file = Arc::clone(&self.file);
+            let Some(file) = self.file.clone() else {
+                return Err(self.not_kept(NotKept::Hosted));
+            };
             match locked.write(move |turn| file.write(mode, turn)).await {
                 Ok(Ok(())) => {
                     let state = ModeState::Chosen(mode);
-                    self.watch.send_replace(state);
+                    self.watch.send_replace(SwitchState::Standalone(state));
                     Ok(state)
                 }
                 Ok(Err(e)) => Err(self.not_kept(NotKept::Io(e.kind()))),
@@ -454,8 +575,14 @@ mod locked {
         /// [`DaemonError::ConfigInvalid`] for a config that fails validation,
         /// [`DaemonError::ConfigWriteLost`] when the write ended without a
         /// result, else an I/O-shaped [`DaemonError`].
+        ///
+        /// On a hosted daemon the running providers are the launcher's, so they
+        /// stay as they are and `candidate`'s reach only the file.
         pub(super) async fn commit(&self, state: &mut Locked, candidate: Config) -> Result<bool> {
-            let candidate = self.save_to_disk(state, candidate).await?;
+            let mut candidate = self.save_to_disk(state, candidate).await?;
+            if self.is_hosted() {
+                candidate.provider = state.current.provider.clone();
+            }
             state.accept(candidate);
             self.apply(&state.current);
             Ok(self.record_takes_restart(state))
@@ -471,6 +598,26 @@ mod locked {
                 .write(move |turn| candidate.save(&path, turn).map(|()| candidate))
                 .await
                 .map_err(DaemonError::ConfigWriteLost)?
+        }
+
+        /// The body of [`provision`](ConfigHub::provision), in one step with no
+        /// wait in it. Keys go out before the sections that enable their
+        /// providers, and are withdrawn after the sections that disabled
+        /// theirs, so no enabled provider is seen without its key.
+        pub(super) fn apply_provision(
+            &self,
+            state: &mut Locked,
+            mode: Mode,
+            keyed: &ProviderConfig,
+            keys: &impl ProvisionKeys,
+        ) -> std::result::Result<(), Refusal> {
+            self.switch.admits(mode)?;
+            keys.give();
+            replace_keyed(&mut state.0.current.provider, keyed);
+            self.apply(&state.current);
+            keys.withdraw_the_rest();
+            self.switch.host(state, mode);
+            Ok(())
         }
 
         /// Push the current provider sections onto the settings watches; each
@@ -515,6 +662,8 @@ pub(crate) enum NotKept {
     /// The daemon's write task panicked or was cancelled: a fault of ours,
     /// not of the file, which may hold the mode all the same.
     TaskFailed,
+    /// The daemon is hosted: its launcher sets the mode.
+    Hosted,
 }
 
 impl ModeNotKept {
@@ -530,6 +679,7 @@ impl ModeNotKept {
             NotKept::TaskFailed => outcome_unknown(format!(
                 "mode persist failed: the write task failed ({file})"
             )),
+            NotKept::Hosted => hosted("set-mode"),
         }
     }
 }
@@ -538,6 +688,33 @@ impl ModeNotKept {
 /// made or not.
 fn write_failed(e: &tokio::task::JoinError) -> Reply {
     outcome_unknown(format!("config write failed: {e}"))
+}
+
+/// The refusal of `op` on a hosted daemon.
+pub(crate) fn hosted(op: &str) -> Reply {
+    refuse(
+        Code::Hosted,
+        format!("{op} is not available: this daemon's launcher sets its mode, keys and providers"),
+    )
+}
+
+/// Remove the sections of the providers that take a brokerage's key.
+fn clear_keyed(provider: &mut ProviderConfig) {
+    for entry in entries(provider) {
+        if entry.brokerage().is_some() {
+            entry.clear(provider);
+        }
+    }
+}
+
+/// Make `keyed`'s sections `running`'s, for the providers that take a
+/// brokerage's key; the others keep theirs.
+fn replace_keyed(running: &mut ProviderConfig, keyed: &ProviderConfig) {
+    for entry in entries(running) {
+        if entry.brokerage().is_some() {
+            entry.copy(keyed, running);
+        }
+    }
 }
 
 fn unknown_provider(provider: &ProviderId) -> Reply {
@@ -562,7 +739,7 @@ pub(crate) mod tests {
         use datamancer_provider::Mode;
 
         use super::{Code, Config, ConfigHub, WriteTurn};
-        use crate::mode_file::{ModeFile, ModeState};
+        use crate::mode_file::{ModeFile, ModeState, SwitchState};
 
         fn hub(mode_file: ModeFile) -> (std::sync::Arc<ConfigHub>, tempfile::TempDir) {
             let dir = tempfile::tempdir().unwrap();
@@ -578,14 +755,17 @@ pub(crate) mod tests {
             let mode_file = ModeFile::in_dir(dir.path());
             let (hub, _config_dir) = hub(ModeFile::in_dir(dir.path()));
             let mut watched = hub.switch();
-            assert_eq!(*watched.borrow_and_update(), ModeState::Default);
+            assert_eq!(
+                *watched.borrow_and_update(),
+                SwitchState::Standalone(ModeState::Default)
+            );
 
             let published = hub.set_mode(Mode::Live).await;
 
             let live = ModeState::Chosen(Mode::Live);
             assert_eq!(published, Ok(live));
             assert!(watched.has_changed().unwrap());
-            assert_eq!(*watched.borrow(), live);
+            assert_eq!(*watched.borrow(), SwitchState::Standalone(live));
             assert_eq!(mode_file.read(), live);
         }
 
@@ -660,7 +840,7 @@ pub(crate) mod tests {
                         failed += 1;
                     }
                 }
-                if mode_file.read() != *hub.switch().borrow() {
+                if SwitchState::Standalone(mode_file.read()) != *hub.switch().borrow() {
                     diverged += 1;
                 }
             }
@@ -702,7 +882,10 @@ pub(crate) mod tests {
             let mode_file = ModeFile::in_dir(dir.path());
             mode_file.write(Mode::Live, WriteTurn::for_test()).unwrap();
             let (hub, _config_dir) = hub(mode_file);
-            assert_eq!(*hub.switch().borrow(), ModeState::Chosen(Mode::Live));
+            assert_eq!(
+                *hub.switch().borrow(),
+                SwitchState::Standalone(ModeState::Chosen(Mode::Live))
+            );
         }
     }
 

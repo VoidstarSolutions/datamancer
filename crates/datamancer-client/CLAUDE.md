@@ -83,7 +83,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   `get-credentials`/`clear-credentials`, `get-config`/`configure-provider`/
   `remove-provider`, `set-mode`, `check-credentials`, `provider-status`,
   `shutdown`, `health`, `watch-health`) — it composes, it does not extend,
-  the vocabulary this crate already owns. Every method takes `&self`; the handle
+  the vocabulary this crate already owns. `provision` has no method: it is a
+  launcher's op, and a daemon the facade starts is standalone. Every method takes `&self`; the handle
   is not `Clone`, so tasks share one in an `Arc`. On Windows `close` ends the data
   plane alone, and the pipe serves one admin call at a time. Two methods map to
   no op: `daemon_version()` and `link()` read what the handle holds.

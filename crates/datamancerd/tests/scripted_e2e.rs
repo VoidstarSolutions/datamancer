@@ -3697,3 +3697,104 @@ async fn a_second_ws_close_costs_no_event() {
 async fn a_call_behind_a_ws_close_costs_no_event() {
     assert_costs_no_event_behind_a_close(19046, Behind::Snapshot).await;
 }
+
+/// The daemon command of a hosted start.
+fn hosted_command(config_path: &Path) -> std::process::Command {
+    let mut command = common::daemon_command(config_path);
+    command.arg("--hosted");
+    command
+}
+
+/// A hosted daemon answers before any `provision`, takes its mode from one,
+/// refuses its owner's ops, serves its keyless provider throughout, and
+/// neither reads nor writes the credential store or the mode file.
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+fn a_hosted_daemon_waits_for_its_launcher_and_touches_no_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("credentials.json");
+    let mode_file = dir.path().join("mode.toml");
+    // Anything that read these would see keys, and live.
+    let planted = r#"{"alpaca":{"type":"api_key_pair","key_id":"PLANTED","secret":"planted"}}"#;
+    std::fs::write(&store, planted).expect("plant a store");
+    std::fs::write(&mode_file, "mode = \"live\"\n").expect("plant a mode");
+    let mut daemon = common::spawn_daemon(
+        dir.path(),
+        common::unique_prefix(),
+        "[provider.alpaca]\naccount_type = \"live\"\n[provider.scripted]\nhistory_prints = 3\n",
+        "",
+        hosted_command,
+    );
+    let ask = |line: &str| common::round_trip(daemon.socket(), line);
+
+    let pong = ask(r#"{"op":"ping"}"#);
+    assert_eq!(
+        pong["switch"],
+        serde_json::json!({"state": "hosted_waiting"})
+    );
+    assert_eq!(pong["credential_backend"], "none");
+    let status = ask(r#"{"op":"provider-status"}"#);
+    assert_eq!(status["switch"]["state"], "hosted_waiting");
+    assert_eq!(status["brokerages"][0]["keys"], "none", "{status}");
+    for entry in status["brokerages"][0]["entries"]
+        .as_array()
+        .expect("entries")
+    {
+        assert_eq!(entry["state"], "disabled", "{status}");
+    }
+    // A key that is never sent, so the check needs no network.
+    for mode in ["paper", "live"] {
+        let checked = ask(&format!(
+            r#"{{"op":"check-credentials","brokerage":"alpaca","mode":"{mode}","credentials":{{"type":"api_key_pair","key_id":"AK1","secret":" "}}}}"#
+        ));
+        assert_eq!(checked["check"]["code"], "key_unsendable", "{checked}");
+    }
+
+    let mut conn = session_as(&daemon, "asker");
+    let (_, service) = open_trade_query(&mut conn, "AAPL");
+    let node = NodeBuilder::new()
+        .create::<ipc_threadsafe::Service>()
+        .expect("node");
+    let mut subscriber = DataSubscriber::open(&node, &service).expect("subscriber");
+    assert_eq!(drain_trade_query(&mut subscriber), [1.0, 2.0, 3.0]);
+
+    let given = ask(r#"{"op":"provision","mode":"paper","brokerages":{}}"#);
+    assert_eq!(given["ok"], true, "{given}");
+    let paper = serde_json::json!({"state": "hosted", "mode": "paper"});
+    assert_eq!(given["switch"], paper);
+    assert_eq!(ask(r#"{"op":"ping"}"#)["switch"], paper);
+    for (line, code) in [
+        (
+            r#"{"op":"provision","mode":"live","brokerages":{}}"#,
+            "mode_mismatch",
+        ),
+        (r#"{"op":"provision","mode":"paper"}"#, "bad_request"),
+        (
+            r#"{"op":"provision","mode":"paper","brokerages":{},"bogus":1}"#,
+            "bad_request",
+        ),
+        (r#"{"op":"set-mode","mode":"live"}"#, "hosted"),
+        (r#"{"op":"get-credentials","provider":"alpaca"}"#, "hosted"),
+        (
+            r#"{"op":"clear-credentials","provider":"alpaca"}"#,
+            "hosted",
+        ),
+        (
+            r#"{"op":"remove-provider","provider":"scripted"}"#,
+            "hosted",
+        ),
+    ] {
+        let refused = ask(line);
+        assert_eq!(refused["code"], code, "{line}: {refused}");
+    }
+    assert_eq!(ask(r#"{"op":"ping"}"#)["switch"], paper);
+
+    assert_eq!(std::fs::read_to_string(&store).expect("store"), planted);
+    assert_eq!(
+        std::fs::read_to_string(&mode_file).expect("mode"),
+        "mode = \"live\"\n"
+    );
+    daemon
+        .shutdown_within(Duration::from_secs(15))
+        .expect("clean shutdown");
+}

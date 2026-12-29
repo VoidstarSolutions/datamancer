@@ -1460,10 +1460,17 @@ Options of `alpaca`:
   one arrived.
 - **Another mode is refused** (`mode_mismatch`): restart the daemon to change
   mode.
-- **`ok` means applied, not connected.** The provider connects after the reply,
-  whose rows are a first look; poll `provider-status`. To know whether a key is
+- **`ok` means applied, not connected.** The reply's rows are a first look;
+  poll `provider-status`. An entry opens its stream only once something
+  subscribes to it, so with no subscriber it stays `idle` however good its key
+  is, and a bad key reads `unchecked`: judge a key by `keys`, and take `idle`
+  as healthy. To know whether a key is
   good before sending it, use `check-credentials`, which works while
   `hosted_waiting` and for either mode.
+- **A consumer may start first.** Until its brokerage is provisioned a
+  provider is disabled, so a subscribe to it is `provider_disabled` (verdict
+  `refused`) and nothing retries it: the consumer watches health
+  (`watch-health`) and subscribes once the provider is no longer `disabled`.
 - **No secret comes back.** The reply names key ids only, and no log line,
   error or refusal message quotes a secret.
 
@@ -1475,7 +1482,7 @@ Options of `alpaca`:
 | `unknown_provider` | `refused` | A brokerage the daemon does not have (an entry id such as `alpaca-crypto` included). |
 | `unknown_config_field` | `refused` | An option the brokerage does not have. |
 | `key_unsendable` | `refused` | A key `check-credentials` would answer `key_unsendable` for. |
-| `bad_request` | `refused` | Anything else malformed: a missing or unknown field, an option's value not listed above, a key given twice, credentials of a shape the brokerage does not take. |
+| `bad_request` | `refused` | Anything else malformed: a missing or unknown field, an option's value not listed above, a key given twice, credentials of a shape the brokerage does not take. (Inside `credentials` a field the daemon does not know is skipped, as everywhere keys are read.) |
 
 `internal` with the verdict `relink`, and `timed_out`, mean the same as for any
 op; sending the same `provision` again is safe after either.
@@ -1483,7 +1490,9 @@ op; sending the same `provision` again is safe after either.
 On a hosted daemon the launcher is the only source of mode and keys, so
 `set-mode`, `set-credentials`, `get-credentials`, `clear-credentials`,
 `configure-provider` and `remove-provider` are refused with `hosted` (verdict
-`refused`), and so is a web UI config save that changes a provider section.
+`refused`), and so is a web UI config save that changes a provider section (`409`). `get-config`
+shows the providers as provisioned, never their keys; the config file keeps its
+own sections.
 
 ## Credentials
 

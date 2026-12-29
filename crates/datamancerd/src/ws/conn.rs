@@ -773,7 +773,9 @@ mod tests {
             tokio::spawn(datamancer::transport_ws::run_writer(rx, never_flushes())),
         );
         let (shutdown, signal) = tokio::sync::broadcast::channel(1);
-        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::SwitchState::Standalone(
+            crate::mode_file::ModeState::Default,
+        ));
         let conn = super::serve(
             "127.0.0.1:1".parse().expect("addr"),
             futures::stream::pending(),
@@ -1060,7 +1062,9 @@ mod tests {
         let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (tcp, peer) = listener.accept().await.expect("accept");
         let (shutdown, signal) = tokio::sync::broadcast::channel(1);
-        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::ModeState::Default);
+        let (_, switch) = tokio::sync::watch::channel(crate::mode_file::SwitchState::Standalone(
+            crate::mode_file::ModeState::Default,
+        ));
         let conn = tokio::spawn(super::handle_connection(
             tcp,
             peer,
