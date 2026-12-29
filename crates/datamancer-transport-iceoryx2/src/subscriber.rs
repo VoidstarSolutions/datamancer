@@ -122,7 +122,7 @@ mod runtime {
     use iceoryx2::service::port_factory::{PortFactory as _, publish_subscribe::PortFactory};
 
     /// Live subscriber over a client's data + announcement services. Public so
-    /// the Phase-5 fan-out node can reuse it.
+    /// consumers can reuse it.
     pub struct DataSubscriber {
         data_service: PortFactory<ipc_threadsafe::Service, DataPayload, ()>,
         data: Subscriber<ipc_threadsafe::Service, DataPayload, ()>,

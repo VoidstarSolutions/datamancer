@@ -29,7 +29,7 @@ use async_trait::async_trait;
 #[cfg(not(windows))]
 use datamancer::transport::{
     BootScopedPrefix, DataServiceName, Iceoryx2DataSink, Iceoryx2DiagnosticsPublisher,
-    Iceoryx2HealthPublisher, ServicePrefix,
+    ServicePrefix,
 };
 use datamancer::{
     ClientSession, Datamancer, HealthView, Instrument, ProviderId, Session, TapLog,
@@ -101,11 +101,12 @@ fn create_node() -> Result<Node> {
 /// Reduce a [`datamancer::SystemSnapshot`] into the app-facing
 /// [`HealthView`] and stamp the two daemon-only fields the core reduction
 /// leaves `None` (`version`, `credential_backend`) — the one place this
-/// ritual happens, shared by the UDS `Request::Health` reply, the
-/// diagnostics-plane health publisher, and (when `web-ui` is enabled) the
-/// `/api/health` HTTP handler. Byte-identical behavior everywhere: same
-/// [`HealthView::DEFAULT_QUIET_AFTER_NS`], same `CARGO_PKG_VERSION` (all call
-/// sites live in this crate, so the version constant is identical).
+/// ritual happens, shared by a session's `health` and `watch-health` replies
+/// and `health` pushes, the WS health push (feature `ws`), and (when `web-ui`
+/// is enabled) the `/api/health` HTTP handler. Byte-identical behavior
+/// everywhere: same [`HealthView::DEFAULT_QUIET_AFTER_NS`], same
+/// `CARGO_PKG_VERSION` (all call sites live in this crate, so the version
+/// constant is identical).
 pub(crate) fn stamped_health_view(
     snapshot: &datamancer::SystemSnapshot,
     stamp: &Stamp,
@@ -1121,7 +1122,7 @@ impl WebHandles {
 /// The daemon supervisor.
 pub struct Server {
     dm: Datamancer,
-    /// The process-wide iceoryx2 node backing the unix data/diagnostics/health
+    /// The process-wide iceoryx2 node backing the unix data and diagnostics
     /// planes. Absent on Windows (WS-loopback carries the data plane there).
     #[cfg(not(windows))]
     node: Node,
@@ -1172,9 +1173,9 @@ pub struct Server {
     max_clients: usize,
     admin_socket: PathBuf,
     shutdown_timeout: Duration,
-    /// Diagnostics/health publish cadence. Read by the unix iceoryx2 diagnostics
-    /// ticker and by the WS health push (`start_ws`); on Windows without `ws`
-    /// neither runs, so it is dead only in that one config.
+    /// Diagnostics and health cadence. Read by the unix diagnostics ticker and
+    /// health tick and by the WS health push (`start_ws`); on Windows without
+    /// `ws` none of them runs, so it is dead only in that one config.
     #[cfg_attr(all(windows, not(feature = "ws")), allow(dead_code))]
     diag_interval: Duration,
     /// Optional web-UI settings (Phase 6); `None` (or `enabled=false`) disables
@@ -1479,7 +1480,7 @@ impl Server {
     /// # Errors
     ///
     /// Propagates a failure to start: the control socket, the diagnostics
-    /// publishers, the web UI or the WS surface cannot bind or open.
+    /// publisher, the web UI or the WS surface cannot bind or open.
     #[allow(
         clippy::too_many_lines,
         reason = "one sequential boot-then-select-loop-then-drain shutdown ordering; \
@@ -1489,22 +1490,15 @@ impl Server {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ServerCommand>(256);
         let accept = self.spawn_control(cmd_tx.clone())?;
 
-        // The iceoryx2 diagnostics + health push planes (unix/macOS). On Windows
-        // there is no node: health is pushed over WS (`spawn_health_push`) and
-        // diagnostics are pulled via the WS `snapshot` op, so no ticker runs.
+        // The iceoryx2 diagnostics plane, and the tick for the sessions watching
+        // health (unix/macOS). On Windows there is no node: health is pushed
+        // over WS (`spawn_health_push`) and diagnostics are pulled via the WS
+        // `snapshot` op, so no ticker runs.
         #[cfg(not(windows))]
         let diagnostics = {
             let publisher = Iceoryx2DiagnosticsPublisher::new(&self.node)
                 .map_err(|e| host_global_open_error("diagnostics publisher", &e))?;
-            let health_publisher = Iceoryx2HealthPublisher::new(&self.node)
-                .map_err(|e| host_global_open_error("health publisher", &e))?;
-            spawn_diagnostics(
-                self.dm.clone(),
-                publisher,
-                health_publisher,
-                self.stamp.clone(),
-                self.diag_interval,
-            )
+            spawn_diagnostics(self.dm.clone(), publisher, self.diag_interval)
         };
         #[cfg(not(windows))]
         let health_ticker = tokio::spawn(health_ticks(cmd_tx.clone(), self.diag_interval));
@@ -4973,18 +4967,14 @@ async fn closed_by_daemon(
 }
 
 /// Spawn the diagnostics ticker: assemble the snapshot on cadence and publish
-/// it on both the diagnostics plane and the health plane (one snapshot feeds
-/// both — the health view is stamped with the daemon version and credential
-/// backend, same as the `ActorRequest::Health` dispatch arm). `snapshot()` is
-/// async (the cache catalog does I/O); awaiting it here keeps the ticker off
-/// the actor's critical path. Unix/macOS only — the ticker publishes on the
-/// iceoryx2 planes, which do not exist on Windows (health rides WS instead).
+/// it on the diagnostics plane. `snapshot()` is async (the cache catalog does
+/// I/O); awaiting it here keeps the ticker off the actor's critical path.
+/// Unix/macOS only — the ticker publishes on an iceoryx2 plane, which does not
+/// exist on Windows.
 #[cfg(not(windows))]
 fn spawn_diagnostics(
     dm: Datamancer,
     publisher: Iceoryx2DiagnosticsPublisher,
-    health_publisher: Iceoryx2HealthPublisher,
-    stamp: Stamp,
     interval: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -4996,10 +4986,6 @@ fn spawn_diagnostics(
                 Ok(snapshot) => {
                     if let Err(e) = publisher.publish(&snapshot) {
                         tracing::warn!(error = %e, "diagnostics publish failed");
-                    }
-                    let view = stamped_health_view(&snapshot, &stamp);
-                    if let Err(e) = health_publisher.publish(&view) {
-                        tracing::warn!(error = %e, "health publish failed");
                     }
                 }
                 Err(e) => {
@@ -5222,12 +5208,12 @@ mod tests {
     fn host_global_open_error_names_the_stale_service_and_the_recovery() {
         use datamancer::transport::TransportError;
         let stale = host_global_open_error(
-            "health publisher",
-            &TransportError::StaleService("datamancer/health".to_string()),
+            "diagnostics publisher",
+            &TransportError::StaleService("datamancer/diagnostics".to_string()),
         );
         let text = stale.to_string();
-        assert!(text.contains("health publisher"), "{text}");
-        assert!(text.contains("datamancer/health"), "{text}");
+        assert!(text.contains("diagnostics publisher"), "{text}");
+        assert!(text.contains("datamancer/diagnostics"), "{text}");
         assert!(text.contains("marked for destruction"), "{text}");
         assert!(
             text.contains("Recovering from a crashed predecessor"),

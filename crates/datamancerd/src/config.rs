@@ -292,8 +292,7 @@ pub struct ServerConfig {
     /// restart never reuses its predecessor's names. Must be non-empty and
     /// short enough to form a valid iceoryx2 service name once the boot id is
     /// appended; checked at boot.
-    /// The host-global `datamancer/diagnostics` and `datamancer/health`
-    /// services are not scoped by it.
+    /// The host-global `datamancer/diagnostics` service is not scoped by it.
     #[serde(default = "default_service_prefix")]
     pub service_prefix: String,
     /// Seconds the whole exit may take after SIGTERM/SIGINT, every drain step

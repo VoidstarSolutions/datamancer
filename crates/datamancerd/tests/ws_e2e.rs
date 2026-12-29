@@ -17,7 +17,7 @@
 //! **Windows note:** on Windows the daemon boots **WS-only** (no iceoryx2 node),
 //! so `windows_ws_only_boot_smoke` needs no iceoryx2 runtime — it is the
 //! end-to-end proof that the daemon runs on Windows and serves the WS data +
-//! health planes.
+//! health pushes.
 
 #![cfg(feature = "ws")]
 
@@ -571,7 +571,8 @@ async fn slow_consumer_overrun_tears_down_connection() {
 /// which now boots WS-only, then over the WS surface (1) `snapshot` returns an
 /// ok reply, and (2) `watch-health` yields at least one pushed `HealthView`
 /// (the `{"view":…}` frame) within a diagnostics interval. No provider is
-/// configured — the point is boot + the data/health planes, not market data.
+/// configured — the point is boot, the data plane and the health push, not
+/// market data.
 ///
 /// `#[ignore]`d: it spawns the real binary and binds a loopback port; run with
 ///   `cargo test -p datamancerd --features ws --test ws_e2e windows_ws_only_boot_smoke -- --ignored`
@@ -631,7 +632,7 @@ publish_interval_ms = 200
     );
     assert!(snap["snapshot"].is_object(), "expected snapshot object");
 
-    // (2) Health plane: subscribe to the push, then a `{"view":…}` frame must
+    // (2) Health push: subscribe to the push, then a `{"view":…}` frame must
     // arrive within a couple of diagnostics intervals.
     ws.send(Message::text(r#"{"id":2,"op":"watch-health"}"#))
         .await

@@ -9,15 +9,14 @@
 //!   low-rate announcement service publishes [`SymbolAnnouncement`]s so
 //!   subscribers resolve `SymbolId -> Instrument`.
 //! - **Diagnostics plane** — a separate service carrying the serialized
-//!   Phase-3 `SystemSnapshot` (not the zero-copy hot path).
+//!   `SystemSnapshot` (not the zero-copy hot path).
 //!
 //! Per-client service naming is typed: [`ServicePrefix`] and its boot-scoped
 //! form [`BootScopedPrefix`] are prefixes, and [`DataServiceName`] is the
 //! service name derived from the latter, or parsed from the name a daemon
 //! advertised. Each data service name embeds [`WIRE_VERSION`], so peers built
 //! against different wire formats never attach to each other's data or
-//! announcement services. The diagnostics and health services keep fixed
-//! names.
+//! announcement services. The diagnostics service keeps a fixed name.
 //!
 //! `SymbolId`/interning are sink-local and **not** a global-identity concept.
 //! The forbid-unsafe gate (EXT-1) holds: every payload uses the
@@ -35,8 +34,7 @@ mod symbol_table;
 
 pub use diagnostics::{
     DIAGNOSTICS_PAYLOAD_CAPACITY, DiagnosticsError, Iceoryx2DiagnosticsPublisher,
-    Iceoryx2DiagnosticsSubscriber, Iceoryx2HealthPublisher, Iceoryx2HealthSubscriber,
-    decode_health, decode_snapshot, encode_health, encode_snapshot,
+    Iceoryx2DiagnosticsSubscriber, decode_snapshot, encode_snapshot,
 };
 pub use error::{Result, TransportError};
 pub use naming::{BootScopedPrefix, DataServiceName, ServicePrefix, WIRE_VERSION};
