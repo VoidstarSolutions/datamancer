@@ -133,6 +133,26 @@ pub enum Iceoryx2ClientError {
     },
 }
 
+#[cfg(feature = "feed")]
+impl From<Iceoryx2ClientError> for crate::ConnectError {
+    /// A version skew is not retried; every other failure is.
+    fn from(err: Iceoryx2ClientError) -> Self {
+        use crate::ConnectCause;
+        match err {
+            Iceoryx2ClientError::VersionSkew { daemon, client } => {
+                Self::fatal(ConnectCause::VersionSkew { daemon, client })
+            }
+            Iceoryx2ClientError::Io(_)
+            | Iceoryx2ClientError::Codec(_)
+            | Iceoryx2ClientError::Protocol(_)
+            | Iceoryx2ClientError::Transport(_)
+            | Iceoryx2ClientError::Node(_) => {
+                Self::retryable(ConnectCause::Transport(err.to_string()))
+            }
+        }
+    }
+}
+
 /// Check that `daemon` is a version this client talks to.
 fn check_version(daemon: &str) -> Result<(), Iceoryx2ClientError> {
     let client = env!("CARGO_PKG_VERSION");
@@ -2092,6 +2112,29 @@ mod tests {
         assert_eq!(cfg.client_name, "me");
         assert_eq!(cfg.poll_interval, std::time::Duration::from_millis(1));
         assert_eq!(cfg.event_buffer, 8192);
+    }
+
+    #[cfg(feature = "feed")]
+    #[test]
+    fn a_version_skew_met_at_connect_is_not_retried() {
+        use crate::{ConnectCause, ConnectError};
+
+        let skew: ClientError<Iceoryx2ClientError> =
+            ClientError::Transport(super::check_version("0.0.1").unwrap_err());
+        let io: ClientError<Iceoryx2ClientError> = ClientError::Transport(
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+        );
+
+        let skew = ConnectError::from(skew);
+        let io = ConnectError::from(io);
+
+        assert!(!skew.retry);
+        assert!(
+            matches!(&skew.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "0.0.1"),
+            "{skew:?}"
+        );
+        assert!(io.retry);
+        assert!(matches!(io.cause, ConnectCause::Transport(_)), "{io:?}");
     }
 
     #[cfg(unix)]

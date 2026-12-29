@@ -111,7 +111,12 @@ pub trait Client: Clone + Send + Sync + 'static {
     ///
     /// - [`ClientError::Transport`] when the daemon cannot be reached, its
     ///   answer cannot be used, or the event stream cannot be attached; over
-    ///   WebSocket also when the daemon refuses the handshake.
+    ///   WebSocket also when the daemon refuses the handshake (for the
+    ///   event-frame wire version this client offers, for a bearer token that
+    ///   is missing or wrong, or otherwise), when it answers the handshake
+    ///   with no event-frame subprotocol or with another than this client
+    ///   speaks, or when the config's URL or auth token cannot be made into a
+    ///   request.
     /// - [`ClientError::Refused`] when the daemon refuses the session, as
     ///   iceoryx2 reports it: with
     ///   [`Code::DuplicateClient`](crate::codes::Code::DuplicateClient) or

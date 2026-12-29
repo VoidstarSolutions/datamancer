@@ -32,6 +32,9 @@ iceoryx2 = [
     # "iceoryx2")); pull winsec only when it can actually be used.
     "dep:datamancer-winsec",
 ]
+# How a link to the daemon is obtained (`Connect`, `Attach`); implies
+# neither transport.
+feed = []
 # App-facing find-or-spawn facade. Pulls in `ws` because the
 # Windows hybrid `AppHandle` carries its data plane over WS-loopback
 # (iceoryx2 shm is not viable on Windows). On unix `ws` is compiled
