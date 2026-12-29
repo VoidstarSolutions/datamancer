@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::ClientError;
+use crate::connect::{ConnectCause, ConnectError};
 #[cfg(not(windows))]
 use crate::iceoryx2::Iceoryx2ClientError;
 
@@ -108,5 +109,157 @@ impl From<ClientError<Iceoryx2ClientError>> for EnsureError {
             }
             err => Self::Connect(err),
         }
+    }
+}
+
+/// How a failed find-or-spawn reads to a [`Connect`](crate::Connect)'s caller.
+/// Retried: a spawn that failed with the binary there, a daemon not ready in
+/// time, and a connect that failed, unless the daemon refused it for good.
+/// Not retried: no path to look at, no binary, and a version skew.
+impl From<EnsureError> for ConnectError {
+    fn from(err: EnsureError) -> Self {
+        match err {
+            EnsureError::NoSocketPath => Self::fatal(ConnectCause::NotReady(err.to_string())),
+            EnsureError::SpawnFailed { binary, source }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Self::fatal(ConnectCause::DaemonMissing { binary })
+            }
+            EnsureError::SpawnFailed { .. } => {
+                Self::retryable(ConnectCause::Transport(err.to_string()))
+            }
+            EnsureError::ReadyTimeout { timeout, diagnosis } => Self::retryable(
+                ConnectCause::NotReady(format!("{diagnosis}, waited {timeout:?}")),
+            ),
+            EnsureError::VersionSkew { daemon, client } => {
+                Self::fatal(ConnectCause::VersionSkew { daemon, client })
+            }
+            EnsureError::Connect(err) => err.into(),
+            #[cfg(windows)]
+            EnsureError::AdminConnect(_) => {
+                Self::retryable(ConnectCause::Transport(err.to_string()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::codes::{Code, Refusal, Verdict};
+
+    fn spawn_failed(kind: io::ErrorKind) -> EnsureError {
+        EnsureError::SpawnFailed {
+            binary: PathBuf::from("/bundle/datamancerd"),
+            source: io::Error::from(kind),
+        }
+    }
+
+    fn refused(verdict: Verdict) -> (EnsureError, Refusal) {
+        let refusal = Refusal::new(Code::DuplicateClient, verdict, "refused");
+        (
+            EnsureError::Connect(ClientError::Refused(refusal.clone())),
+            refusal,
+        )
+    }
+
+    #[test]
+    fn each_ensure_failure_maps_to_its_cause_and_retry() {
+        let no_path = ConnectError::from(EnsureError::NoSocketPath);
+        assert!(!no_path.retry);
+        assert!(matches!(no_path.cause, ConnectCause::NotReady(_)));
+
+        assert_eq!(
+            ConnectError::from(spawn_failed(io::ErrorKind::NotFound)),
+            ConnectError::fatal(ConnectCause::DaemonMissing {
+                binary: PathBuf::from("/bundle/datamancerd"),
+            })
+        );
+
+        let denied = ConnectError::from(spawn_failed(io::ErrorKind::PermissionDenied));
+        assert!(denied.retry);
+        assert!(
+            matches!(&denied.cause, ConnectCause::Transport(text) if text.contains("/bundle/datamancerd")),
+            "{denied:?}"
+        );
+
+        let slow = ConnectError::from(EnsureError::ReadyTimeout {
+            timeout: Duration::from_secs(10),
+            diagnosis: ReadyDiagnosis::Unresponsive {
+                last_ping_failure: Some("connect refused".into()),
+            },
+        });
+        assert!(slow.retry);
+        assert!(
+            matches!(&slow.cause, ConnectCause::NotReady(text)
+                if text.contains("connect refused") && text.contains("10s")),
+            "{slow:?}"
+        );
+
+        assert_eq!(
+            ConnectError::from(EnsureError::VersionSkew {
+                daemon: "9.0.0".into(),
+                client: "1.0.0".into(),
+            }),
+            ConnectError::fatal(ConnectCause::VersionSkew {
+                daemon: "9.0.0".into(),
+                client: "1.0.0".into(),
+            })
+        );
+
+        for (verdict, retry) in [
+            (Verdict::Later, true),
+            (Verdict::Relink, true),
+            (Verdict::Refused, false),
+        ] {
+            let (err, refusal) = refused(verdict);
+            assert_eq!(
+                ConnectError::from(err),
+                ConnectError {
+                    retry,
+                    cause: ConnectCause::Refused(refusal),
+                },
+                "{verdict:?}"
+            );
+        }
+
+        let timed_out = ConnectError::from(EnsureError::Connect(ClientError::TimedOut));
+        assert!(timed_out.retry);
+        assert!(matches!(timed_out.cause, ConnectCause::Transport(_)));
+    }
+
+    /// A skew the connect found, had it stayed inside the connect's error,
+    /// reads as the skew `ping` reports.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_skew_inside_a_connect_failure_is_a_version_skew() {
+        let skew = ClientError::Transport(Iceoryx2ClientError::VersionSkew {
+            daemon: "9.0.0".into(),
+            client: "1.0.0".into(),
+        });
+
+        assert_eq!(
+            ConnectError::from(EnsureError::Connect(skew)),
+            ConnectError::fatal(ConnectCause::VersionSkew {
+                daemon: "9.0.0".into(),
+                client: "1.0.0".into(),
+            })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_pipe_connect_is_retried_as_transport() {
+        let err = ConnectError::from(EnsureError::AdminConnect(
+            crate::pipe_control::PipeControlError::Protocol("no pipe".into()),
+        ));
+
+        assert!(err.retry);
+        assert!(
+            matches!(&err.cause, ConnectCause::Transport(text) if text.contains("no pipe")),
+            "{err:?}"
+        );
     }
 }

@@ -8,6 +8,8 @@
 //! again (reconnect-by-recreate). A health stream rides the same session and
 //! ends with it too.
 
+mod admin;
+mod ensure;
 mod error;
 mod lifecycle;
 #[cfg(unix)]
@@ -17,6 +19,8 @@ mod platform_windows;
 #[cfg(windows)]
 use platform_windows as platform;
 
+pub use admin::AdminHandle;
+pub use ensure::Ensure;
 pub use error::{EnsureError, ReadyDiagnosis};
 
 /// The daemon's current configuration (TOML as JSON) and whether it takes a
@@ -39,26 +43,29 @@ use datamancer_core::{
 
 use crate::Client as _;
 use crate::ProviderCredentials;
-use crate::codes::Code;
 use crate::error::ClientError;
 use crate::health::HealthStream;
 #[cfg(not(windows))]
-use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError, Iceoryx2Config};
-use crate::link::{LinkEnd, LinkWatch};
-use crate::protocol::uds::{BrokerageStatus, Check, Reply, Request};
+use crate::iceoryx2::{Iceoryx2Client, Iceoryx2ClientError};
+use crate::link::LinkWatch;
+use crate::protocol::uds::{BrokerageStatus, Check};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
 // Windows hybrid: admin ops ride the owner-DACL named pipe, the data plane
 // rides WS-loopback (iceoryx2 shm is not viable on Windows). Unix is
 // a single `Iceoryx2Client` carrying both.
 #[cfg(windows)]
-use crate::pipe_control::PipeControlClient;
-#[cfg(windows)]
 pub use crate::pipe_control::PipeControlError;
 #[cfg(windows)]
-use crate::ws::{WsClient, WsConfig};
+use crate::ws::WsClient;
+
+/// The client of a link that [`Ensure`] made: the same-host iceoryx2 client.
+#[cfg(not(windows))]
+pub type AppClient = Iceoryx2Client;
+/// The client of a link that [`Ensure`] made: the WebSocket client, over
+/// loopback.
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::NamedPipeClient;
+pub type AppClient = WsClient;
 
 /// The multiplexed event stream (same contract as the underlying
 /// [`crate::Client`] impl: `(instrument, kind, seq)`-ordered, loss never
@@ -179,6 +186,7 @@ impl EnsureConfig {
 #[cfg(not(windows))]
 pub struct AppHandle {
     client: Iceoryx2Client,
+    admin: AdminHandle,
     daemon_hello: lifecycle::DaemonHello,
 }
 
@@ -190,7 +198,7 @@ pub struct AppHandle {
 /// Every method takes `&self`, so tasks can share one handle (in an `Arc`, say).
 /// Data calls run at once, though the daemon answers them one at a time; admin
 /// calls take turns on the pipe, one round trip each, and
-/// [fail in their own way](Self#failures-common-to-every-admin-call).
+/// [fail in their own way](AdminHandle#failures-common-to-every-admin-call).
 /// An admin call may be dropped: its answer goes to no other call. One dropped
 /// while its request is being written leaves the pipe unusable, and every later
 /// admin call fails with [`ClientError::Transport`] until another handle is made. So does one
@@ -198,46 +206,14 @@ pub struct AppHandle {
 /// [`STALL_LIMIT`](crate::STALL_LIMIT), since the daemon then closes the pipe.
 #[cfg(windows)]
 pub struct AppHandle {
-    /// Locked for one round trip: the pipe answers one request at a time.
-    admin: tokio::sync::Mutex<PipeControlClient<NamedPipeClient>>,
+    admin: AdminHandle,
     data: WsClient,
     daemon_hello: lifecycle::DaemonHello,
 }
 
-/// # Failures common to every admin call
-///
-/// The admin calls are [`health`](Self::health), [`set_mode`](Self::set_mode),
-/// [`shutdown_daemon`](Self::shutdown_daemon) and those on credentials,
-/// providers and the config. The `# Errors` of each lists its own refusals. Each
-/// can also be [`ClientError::Refused`], with a code that
-/// [`Client`](crate::Client#failures-common-to-every-call) lists for every call
-/// among others, and can fail without an answer it can use, which reads
-/// differently by platform.
-///
-/// On Unix the admin calls share the one connection with the data calls:
-///
-/// - [`ClientError::Ended`] when the connection has ended, before the call or
-///   while it waited;
-/// - [`ClientError::TimedOut`] when no answer came within the daemon's own bound
-///   and [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) beats more;
-/// - [`ClientError::Transport`] when the reply cannot be read or lacks what was
-///   asked for. The connection goes on.
-///
-/// On Windows they go over a control pipe of their own, one at a time, and
-/// neither `Ended` nor `TimedOut` is returned:
-///
-/// - [`ClientError::Transport`] stands for all of it: a pipe that has closed,
-///   before the call or while it waited, a read or write that failed, and a
-///   reply that cannot be read or lacks what was asked for. Once the pipe has
-///   closed or a write to it has failed, every later admin call fails so until
-///   another handle is made; after an unreadable reply the pipe goes on.
-///   [`ClientError::verdict`] is `None` for all of them, and
-///   [`link`](Self::link) says nothing of the pipe;
-/// - a call has no limit on the client's side. It waits until the daemon answers,
-///   which refuses it [`Code::TimedOut`] when its own bound runs out, or until
-///   the pipe closes.
-///
-/// The data calls, [`subscribe`](Self::subscribe) and the others that name
+/// The admin calls are those of the [`AdminHandle`] it holds, and fail as
+/// [that says](AdminHandle#failures-common-to-every-admin-call). The data
+/// calls, [`subscribe`](Self::subscribe) and the others that name
 /// [`Client`](crate::Client), fail as that says on either platform.
 impl AppHandle {
     /// Find a running daemon at the (default or configured) control socket,
@@ -248,64 +224,26 @@ impl AppHandle {
     ///
     /// [`EnsureError`] — each variant is app-actionable (see its docs).
     pub async fn ensure(cfg: EnsureConfig) -> Result<(Self, AppEvents), EnsureError> {
-        let socket = cfg
-            .control_socket
-            .clone()
-            .or_else(crate::default_control_socket)
-            .ok_or(EnsureError::NoSocketPath)?;
-        let log_path = cfg
-            .log_path
-            .clone()
-            .or_else(crate::paths::default_daemon_log)
-            .ok_or(EnsureError::NoSocketPath)?;
-        let daemon_hello = lifecycle::ensure_daemon(
-            &platform::TokioEndpoint,
-            &platform::ProcessSpawner::new(log_path),
-            &cfg,
-            &socket,
-        )
-        .await?;
-        check_version(&daemon_hello.version)?;
-
-        #[cfg(not(windows))]
-        {
-            let mut shm = Iceoryx2Config::new(socket, cfg.client_name.clone());
-            shm.poll_interval = cfg.poll_interval;
-            shm.event_buffer = cfg.event_buffer;
-            let (client, events) = Iceoryx2Client::connect(shm).await?;
-            Ok((
+        let (link, daemon_hello) = ensure::find_or_spawn(&cfg).await?;
+        let handle = {
+            #[cfg(not(windows))]
+            {
                 Self {
-                    client,
+                    client: link.client,
+                    admin: link.admin,
                     daemon_hello,
-                },
-                events,
-            ))
-        }
-
-        // Windows hybrid: connect the admin plane (owner-verified pipe) and the
-        // data plane (WS-loopback) as two independent connections. The pipe is
-        // re-verified here (owner SID + integrity) even though `ensure_daemon`
-        // already pinged it — `connect_verified` is the security boundary for
-        // every privileged send, not a one-time probe.
-        #[cfg(windows)]
-        {
-            let admin = tokio::sync::Mutex::new(PipeControlClient::connect(&socket).await?);
-            let url = cfg
-                .ws_data_url
-                .clone()
-                .unwrap_or_else(|| DEFAULT_WS_DATA_ENDPOINT.to_string());
-            let mut ws = WsConfig::new(url);
-            ws.event_buffer = cfg.event_buffer;
-            let (data, events) = WsClient::connect(ws).await?;
-            Ok((
+                }
+            }
+            #[cfg(windows)]
+            {
                 Self {
-                    admin,
-                    data,
+                    admin: link.admin,
+                    data: link.client,
                     daemon_hello,
-                },
-                events,
-            ))
-        }
+                }
+            }
+        };
+        Ok((handle, link.events))
     }
 
     /// The daemon version reported at connect (`ping`).
@@ -322,30 +260,6 @@ impl AppHandle {
         self.data().link()
     }
 
-    // --- internal plane routing (cfg-split so the public methods above stay
-    // platform-neutral) ---
-
-    /// Route an admin (control-plane) request and map the reply to the
-    /// two-layer error model. Unix: the iceoryx2 client's UDS control. Windows:
-    /// the owner-DACL named pipe — the reject-to-`ClientError::Refused` mapping
-    /// (which `Iceoryx2Client::control_request` does on unix) is applied here.
-    #[cfg(not(windows))]
-    async fn admin_request(&self, req: &Request) -> Result<Reply, ClientError<AdminError>> {
-        self.client.control_request(req).await
-    }
-
-    #[cfg(windows)]
-    async fn admin_request(&self, req: &Request) -> Result<Reply, ClientError<AdminError>> {
-        let reply = self
-            .admin
-            .lock()
-            .await
-            .request(req)
-            .await
-            .map_err(ClientError::Transport)?;
-        reply.into_result().map_err(ClientError::Refused)
-    }
-
     /// The data-plane client. Unix: the shared iceoryx2 client (control + shm).
     /// Windows: the WS-loopback client.
     #[cfg(not(windows))]
@@ -358,312 +272,143 @@ impl AppHandle {
         &self.data
     }
 
-    /// The daemon's app-facing health view, reduced and stamped daemon-side
-    /// (version, credential backend, `schema_version`). The `ensure` version
-    /// gate makes daemon/client schema skew unrepresentable in practice; the
-    /// `schema_version` field is the detectable degradation if it ever isn't.
+    /// See [`AdminHandle::health`].
     ///
     /// # Errors
     ///
-    /// The failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::health`].
     pub async fn health(&self) -> Result<HealthView, ClientError<AdminError>> {
-        let reply = self.admin_request(&Request::Health).await?;
-        reply
-            .health
-            .ok_or_else(|| admin_protocol_error("ok health reply missing health payload"))
+        self.admin.health().await
     }
 
-    /// Set the live/paper mode the whole daemon runs in. `Ok` means the
-    /// daemon persisted the mode sent and now runs in it; the daemon persists
-    /// the choice before it applies it. [`health`](Self::health) reports the
-    /// switch as it stands.
-    ///
-    /// # Arguments
-    ///
-    /// - `mode`: the [`Mode`](crate::Mode) to run in.
+    /// See [`AdminHandle::set_mode`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them
-    /// [`Code::PermissionDenied`], [`Code::Config`] (here it means only that
-    /// the daemon could not write the mode file) or
-    /// [`Code::Internal`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    ///
-    /// Where [`ClientError::may_have_taken_effect`] is true of the error, the
-    /// choice may be persisted, running or not: set it again, on another handle
-    /// if [`ClientError::verdict`] is
-    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) or the connection has
-    /// ended. [`health`](Self::health) shows only the mode running. Any other
-    /// error leaves the mode as it was.
+    /// See [`AdminHandle::set_mode`].
     pub async fn set_mode(
         &self,
         mode: datamancer_provider::Mode,
     ) -> Result<(), ClientError<AdminError>> {
-        self.admin_request(&Request::SetMode { mode }).await?;
-        Ok(())
+        self.admin.set_mode(mode).await
     }
 
-    /// Check `credentials` against `brokerage` for `mode`. Nothing is stored
-    /// or applied, and the running providers are not touched. The daemon ends
-    /// the check within
-    /// [`CHECK_DEADLINE`](crate::protocol::uds::CHECK_DEADLINE): a provider
-    /// that has not answered by then gives
-    /// [`Outcome::Unreachable`](crate::protocol::uds::Outcome::Unreachable).
-    ///
-    /// # Arguments
-    ///
-    /// - `brokerage`: the brokerage, such as `alpaca`.
-    /// - `mode`: the mode to check the key for, whatever mode the daemon
-    ///   runs in.
-    /// - `credentials`: the key to check.
+    /// See [`AdminHandle::check_credentials`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them
-    /// [`Code::UnknownProvider`] (no such brokerage), [`Code::BadRequest`]
-    /// (credentials of a shape the brokerage does not take) or
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::check_credentials`].
     pub async fn check_credentials(
         &self,
         brokerage: &ProviderId,
         mode: datamancer_provider::Mode,
         credentials: ProviderCredentials,
     ) -> Result<Check, ClientError<AdminError>> {
-        self.check(brokerage, mode, Some(credentials)).await
+        self.admin
+            .check_credentials(brokerage, mode, credentials)
+            .await
     }
 
-    /// Check the key `brokerage`'s entries hold for `mode`, as
-    /// [`check_credentials`](Self::check_credentials) checks a given key.
-    /// When no entry holds one, the check's outcome is
-    /// [`Outcome::NothingHeld`](crate::protocol::uds::Outcome::NothingHeld).
-    ///
-    /// # Arguments
-    ///
-    /// - `brokerage`: the brokerage, such as `alpaca`.
-    /// - `mode`: the mode to check the key for, whatever mode the daemon
-    ///   runs in.
+    /// See [`AdminHandle::check_held_credentials`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them
-    /// [`Code::UnknownProvider`] (no such brokerage) or
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::check_held_credentials`].
     pub async fn check_held_credentials(
         &self,
         brokerage: &ProviderId,
         mode: datamancer_provider::Mode,
     ) -> Result<Check, ClientError<AdminError>> {
-        self.check(brokerage, mode, None).await
+        self.admin.check_held_credentials(brokerage, mode).await
     }
 
-    /// One `check-credentials` request: of `credentials`, or with `None` of
-    /// the held key.
-    async fn check(
-        &self,
-        brokerage: &ProviderId,
-        mode: datamancer_provider::Mode,
-        credentials: Option<ProviderCredentials>,
-    ) -> Result<Check, ClientError<AdminError>> {
-        let reply = self
-            .admin_request(&Request::CheckCredentials {
-                brokerage: brokerage.clone(),
-                mode,
-                credentials,
-            })
-            .await?;
-        check_from(reply)
-    }
-
-    /// Report, per brokerage, whether its key was accepted, and per entry
-    /// the key it holds and its state.
+    /// See [`AdminHandle::provider_status`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::provider_status`].
     pub async fn provider_status(&self) -> Result<Vec<BrokerageStatus>, ClientError<AdminError>> {
-        let reply = self.admin_request(&Request::ProviderStatus).await?;
-        status_from(reply)
+        self.admin.provider_status().await
     }
 
-    /// Store (create or rotate) provider credentials in the daemon's broker.
-    /// Applies live: a configured provider reconnects with the new
-    /// credentials. A key [`check_credentials`](Self::check_credentials)
-    /// would answer unsendable for is refused and nothing is stored.
+    /// See [`AdminHandle::set_credentials`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
-    /// [`Code::BadRequest`], [`Code::KeyUnsendable`] (a key no check would
-    /// send), [`Code::CredentialBackendUnavailable`] or
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    ///
-    /// Where [`ClientError::may_have_taken_effect`] is true of the error, the
-    /// change may be stored, running or not: make the same call again, on
-    /// another handle if [`ClientError::verdict`] is
-    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) or the connection has
-    /// ended.
-    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
+    /// See [`AdminHandle::set_credentials`].
     pub async fn set_credentials(
         &self,
         provider: &ProviderId,
         credentials: ProviderCredentials,
     ) -> Result<(), ClientError<AdminError>> {
-        self.admin_request(&Request::SetCredentials {
-            provider: provider.clone(),
-            credentials,
-        })
-        .await
-        .map(|_| ())
+        self.admin.set_credentials(provider, credentials).await
     }
 
-    /// Read back stored credentials for `provider`; `None` when none are
-    /// stored.
+    /// See [`AdminHandle::get_credentials`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
-    /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`];
-    /// and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::get_credentials`].
     pub async fn get_credentials(
         &self,
         provider: &ProviderId,
     ) -> Result<Option<ProviderCredentials>, ClientError<AdminError>> {
-        let reply = self
-            .admin_request(&Request::GetCredentials {
-                provider: provider.clone(),
-            })
-            .await?;
-        Ok(reply.credentials)
+        self.admin.get_credentials(provider).await
     }
 
-    /// Remove stored credentials for `provider` and withdraw them from the
-    /// running provider, which parks until
-    /// [`set_credentials`](Self::set_credentials) delivers a pair. The reply
-    /// does not wait for the key to be out of use; the full contract is on
-    /// [`Request::ClearCredentials`].
+    /// See [`AdminHandle::clear_credentials`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
-    /// [`Code::CredentialBackendUnavailable`] or [`Code::PermissionDenied`];
-    /// and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    ///
-    /// Where [`ClientError::may_have_taken_effect`] is true of the error, the
-    /// change may be stored, running or not: make the same call again, on
-    /// another handle if [`ClientError::verdict`] is
-    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) or the connection has
-    /// ended.
-    /// [`get_credentials`](Self::get_credentials) shows only what is stored.
+    /// See [`AdminHandle::clear_credentials`].
     pub async fn clear_credentials(
         &self,
         provider: &ProviderId,
     ) -> Result<(), ClientError<AdminError>> {
-        self.admin_request(&Request::ClearCredentials {
-            provider: provider.clone(),
-        })
-        .await
-        .map(|_| ())
+        self.admin.clear_credentials(provider).await
     }
 
-    /// Fetch the daemon's current config.
+    /// See [`AdminHandle::get_config`].
     ///
     /// # Errors
     ///
-    /// The failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
+    /// See [`AdminHandle::get_config`].
     pub async fn get_config(&self) -> Result<DaemonConfig, ClientError<AdminError>> {
-        let reply = self.admin_request(&Request::GetConfig).await?;
-        daemon_config_from(&reply)
+        self.admin.get_config().await
     }
 
-    /// Enable (or re-configure) a compiled-in provider. `settings` is the
-    /// provider's config-section shape, e.g.
-    /// `json!({"account_type": "live"})`; pass `json!({})` for defaults.
+    /// See [`AdminHandle::configure_provider`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`],
-    /// [`Code::UnknownConfigField`], [`Code::BadRequest`] or
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    ///
-    /// Where [`ClientError::may_have_taken_effect`] is true of the error, the
-    /// change may be stored, running or not: make the same call again, on
-    /// another handle if [`ClientError::verdict`] is
-    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) or the connection has
-    /// ended.
-    /// [`get_config`](Self::get_config) shows only what is running.
+    /// See [`AdminHandle::configure_provider`].
     pub async fn configure_provider(
         &self,
         provider: &ProviderId,
         settings: serde_json::Value,
     ) -> Result<Applied, ClientError<AdminError>> {
-        let reply = self
-            .admin_request(&Request::ConfigureProvider {
-                provider: provider.clone(),
-                settings,
-            })
-            .await?;
-        Ok(applied_from(&reply))
+        self.admin.configure_provider(provider, settings).await
     }
 
-    /// Disable a compiled-in provider. Stored credentials are untouched;
-    /// re-enabling reuses them.
+    /// See [`AdminHandle::remove_provider`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] for a refusal, among them [`Code::UnknownProvider`] or
-    /// [`Code::PermissionDenied`]; and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    ///
-    /// Where [`ClientError::may_have_taken_effect`] is true of the error, the
-    /// change may be stored, running or not: make the same call again, on
-    /// another handle if [`ClientError::verdict`] is
-    /// [`Verdict::Relink`](crate::codes::Verdict::Relink) or the connection has
-    /// ended.
-    /// [`get_config`](Self::get_config) shows only what is running.
+    /// See [`AdminHandle::remove_provider`].
     pub async fn remove_provider(
         &self,
         provider: &ProviderId,
     ) -> Result<Applied, ClientError<AdminError>> {
-        let reply = self
-            .admin_request(&Request::RemoveProvider {
-                provider: provider.clone(),
-            })
-            .await?;
-        Ok(applied_from(&reply))
+        self.admin.remove_provider(provider).await
     }
 
-    /// Deliberately stop the daemon (graceful drain). It returns once the
-    /// daemon has accepted; the connection ends when the daemon has drained,
-    /// and the calls after that fail. The event stream that came with this
-    /// handle goes on to its end: its last item is
-    /// [`ControlKind::SessionClosing`], unless the drain is cut short. Keep
-    /// reading that stream, or drop it: one left unread can slow the daemon's
-    /// drain. Returns
-    /// `Ok` too when another shutdown or a stop signal got there first: the
-    /// daemon answers [`Code::ShuttingDown`], or closes the connection saying
-    /// that it is shutting down ([`LinkEnd::Shutdown`]).
+    /// See [`AdminHandle::shutdown_daemon`].
     ///
     /// # Errors
     ///
-    /// [`ClientError::Refused`] with [`Code::PermissionDenied`], and the failures
-    /// [common to every admin call](Self#failures-common-to-every-admin-call).
-    /// One that says the connection failed can also mean that the daemon stopped
-    /// before it could answer.
-    ///
-    /// [`ControlKind::SessionClosing`]: datamancer_core::ControlKind::SessionClosing
+    /// See [`AdminHandle::shutdown_daemon`].
     pub async fn shutdown_daemon(&self) -> Result<(), ClientError<AdminError>> {
-        shutdown_outcome(self.admin_request(&Request::Shutdown).await)
+        self.admin.shutdown_daemon().await
     }
 
     /// See [`crate::Client::subscribe`].
@@ -771,68 +516,9 @@ impl AppHandle {
     }
 }
 
-/// Construct an admin-plane transport `Protocol` error (a malformed ok reply
-/// from the control plane). The concrete transport type is [`AdminError`],
-/// which differs by platform (iceoryx2 UDS on unix, named pipe on Windows).
-#[cfg(not(windows))]
-fn admin_protocol_error(msg: &str) -> ClientError<AdminError> {
-    ClientError::Transport(Iceoryx2ClientError::Protocol(msg.to_string()))
-}
-#[cfg(windows)]
-fn admin_protocol_error(msg: &str) -> ClientError<AdminError> {
-    ClientError::Transport(PipeControlError::Protocol(msg.to_string()))
-}
-
-/// Map an ok `get-config` reply to [`DaemonConfig`], or a transport error if
-/// the reply is missing its `config` payload.
-fn daemon_config_from(reply: &Reply) -> Result<DaemonConfig, ClientError<AdminError>> {
-    let config = reply
-        .config
-        .clone()
-        .ok_or_else(|| admin_protocol_error("ok get-config reply missing config payload"))?;
-    Ok(DaemonConfig {
-        config,
-        restart_required: reply.restart_required.unwrap_or(false),
-    })
-}
-
-/// A shutdown's outcome: the daemon stopping because of an earlier shutdown
-/// or a stop signal is the outcome the asker wanted, whether it says so or
-/// closes the connection before it answers.
-fn shutdown_outcome(
-    reply: Result<Reply, ClientError<AdminError>>,
-) -> Result<(), ClientError<AdminError>> {
-    match reply {
-        Ok(_) | Err(ClientError::Ended(LinkEnd::Shutdown)) => Ok(()),
-        Err(ClientError::Refused(refusal)) if refusal.code == Code::ShuttingDown => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// The check carried by an ok `check-credentials` reply.
-fn check_from(reply: Reply) -> Result<Check, ClientError<AdminError>> {
-    reply
-        .check
-        .ok_or_else(|| admin_protocol_error("ok check-credentials reply missing check payload"))
-}
-
-/// The rows carried by an ok `provider-status` reply.
-fn status_from(reply: Reply) -> Result<Vec<BrokerageStatus>, ClientError<AdminError>> {
-    reply
-        .brokerages
-        .ok_or_else(|| admin_protocol_error("ok provider-status reply missing brokerages payload"))
-}
-
-/// How an ok config-mutation reply says it took effect; a reply that does
-/// not say reads [`Applied::Live`].
-fn applied_from(reply: &Reply) -> Applied {
-    reply.applied.unwrap_or(Applied::Live)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codes::{Refusal, Verdict};
 
     #[test]
     fn app_query_alias_matches_the_platform_data_client() {
@@ -872,6 +558,8 @@ mod tests {
     #[tokio::test]
     async fn a_skew_first_seen_at_hello_is_the_same_error() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        use crate::protocol::uds::Reply;
 
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control.sock");
@@ -916,117 +604,4 @@ mod tests {
     // runtime (no existing `dispatch` arm has a unit test for the same
     // reason), so the stamping assertions live in the daemon e2e
     // test instead.
-
-    /// A shutdown someone else already started still stops the daemon, so
-    /// the asker hears it succeeded; other refusals and failures stay errors.
-    #[test]
-    fn a_shutdown_already_under_way_counts_as_done() {
-        let refused = |code: Code| -> Result<Reply, ClientError<AdminError>> {
-            Err(ClientError::Refused(Refusal::new(
-                code,
-                Verdict::Relink,
-                "",
-            )))
-        };
-        assert!(shutdown_outcome(Ok(Reply::ok())).is_ok());
-        assert!(shutdown_outcome(refused(Code::ShuttingDown)).is_ok());
-        assert!(matches!(
-            shutdown_outcome(refused(Code::PermissionDenied)),
-            Err(ClientError::Refused(Refusal { code, .. })) if code == Code::PermissionDenied
-        ));
-    }
-
-    /// A daemon that said it was shutting down and closed the connection
-    /// before its answer came has stopped; any other end says nothing of it.
-    #[test]
-    fn a_connection_the_shutdown_ended_counts_as_done() {
-        assert!(shutdown_outcome(Err(ClientError::Ended(LinkEnd::Shutdown))).is_ok());
-        for end in [
-            LinkEnd::Closed,
-            LinkEnd::lost("gone"),
-            LinkEnd::unreadable("not JSON"),
-        ] {
-            let outcome = shutdown_outcome(Err(ClientError::Ended(end.clone())));
-            assert!(
-                matches!(&outcome, Err(ClientError::Ended(e)) if *e == end),
-                "{outcome:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn applied_from_maps_restart_required() {
-        let reply = Reply::applied_restart_required();
-        assert_eq!(applied_from(&reply), Applied::RestartRequired);
-    }
-
-    #[test]
-    fn applied_from_maps_live() {
-        let reply = Reply::applied_live();
-        assert_eq!(applied_from(&reply), Applied::Live);
-    }
-
-    #[test]
-    fn applied_from_defaults_to_live_when_absent() {
-        let reply = Reply::from_config(serde_json::json!({}), false);
-        assert!(reply.applied.is_none());
-        assert_eq!(applied_from(&reply), Applied::Live);
-    }
-
-    #[test]
-    fn daemon_config_from_reads_config_and_restart_flag() {
-        let reply = Reply::from_config(serde_json::json!({"providers": {}}), true);
-        let config = daemon_config_from(&reply).expect("config payload present");
-        assert_eq!(config.config, serde_json::json!({"providers": {}}));
-        assert!(config.restart_required);
-    }
-
-    #[test]
-    fn daemon_config_from_missing_config_is_transport_error() {
-        let reply = Reply::applied_live();
-        match daemon_config_from(&reply) {
-            // The concrete transport type is `AdminError` (platform-specific);
-            // assert on its `Display` so the test holds on both the iceoryx2
-            // (unix) and named-pipe (Windows) admin errors.
-            Err(ClientError::Transport(e)) => {
-                assert!(e.to_string().contains("config"));
-            }
-            other => panic!("expected Transport(_), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn check_from_reads_the_check() {
-        let check = Check::accepted();
-        let reply = Reply::checked(check.clone());
-        assert_eq!(check_from(reply).expect("check present"), check);
-    }
-
-    #[test]
-    fn check_from_missing_check_is_transport_error() {
-        match check_from(Reply::ok()) {
-            Err(ClientError::Transport(e)) => assert!(e.to_string().contains("check")),
-            other => panic!("expected Transport(_), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn status_from_reads_the_brokerages() {
-        assert_eq!(
-            status_from(Reply::from_status(
-                datamancer_core::Switch::HostedWaiting,
-                Vec::new()
-            ))
-            .expect("brokerages present"),
-            Vec::new()
-        );
-    }
-
-    #[test]
-    fn status_from_missing_brokerages_is_transport_error() {
-        match status_from(Reply::ok()) {
-            Err(ClientError::Transport(e)) => assert!(e.to_string().contains("brokerages")),
-            other => panic!("expected Transport(_), got {other:?}"),
-        }
-    }
 }

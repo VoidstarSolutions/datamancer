@@ -2119,11 +2119,11 @@ mod tests {
     fn a_version_skew_met_at_connect_is_not_retried() {
         use crate::{ConnectCause, ConnectError};
 
-        let skew: ClientError<Iceoryx2ClientError> =
-            ClientError::Transport(super::check_version("0.0.1").unwrap_err());
-        let io: ClientError<Iceoryx2ClientError> = ClientError::Transport(
-            std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
-        );
+        type Failure = crate::ClientError<super::Iceoryx2ClientError>;
+
+        let skew = Failure::Transport(super::check_version("0.0.1").unwrap_err());
+        let io =
+            Failure::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
 
         let skew = ConnectError::from(skew);
         let io = ConnectError::from(io);

@@ -40,7 +40,7 @@ feed = []
 # (iceoryx2 shm is not viable on Windows). On unix `ws` is compiled
 # but unused by the facade (every WS reference is `#[cfg(windows)]`); the
 # iceoryx2 data path and all unix behavior are unchanged.
-app = ["iceoryx2", "ws"]
+app = ["feed", "iceoryx2", "ws"]
 
 [dependencies]
 datamancer-core = { path = "../datamancer-core", version = "0.12.0" }

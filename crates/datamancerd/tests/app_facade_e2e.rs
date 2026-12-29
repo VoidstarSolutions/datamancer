@@ -10,8 +10,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use datamancer_client::ClientError;
-use datamancer_client::app::{AppHandle, EnsureConfig};
+use datamancer_client::app::{AdminHandle, AppHandle, Ensure, EnsureConfig};
+use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
+use datamancer_client::{Attach, Client as _, ClientError, Connect as _, ConnectCause, LinkEnd};
 
 /// Minimal daemon config in a tempdir; socket path returned alongside.
 /// Mirrors `daemon_e2e.rs`'s fixture (same provider + `[server]` sections,
@@ -87,22 +88,39 @@ async fn stop_daemon(handle: AppHandle) {
     if let Err(e @ ClientError::Refused(_)) = handle.shutdown_daemon().await {
         panic!("shutdown_daemon refused: {e}");
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_until_no_daemon().await;
+}
+
+/// [`stop_daemon`], asked through a link's admin handle.
+async fn stop_daemon_of(admin: &AdminHandle) {
+    if let Err(e @ ClientError::Refused(_)) = admin.shutdown_daemon().await {
+        panic!("shutdown_daemon refused: {e}");
+    }
+    wait_until_no_daemon().await;
+}
+
+/// Whether a daemon holds the instance lock. It never reads the lock's pid.
+fn a_daemon_runs() -> bool {
     let lock = directories::ProjectDirs::from("", "", "datamancer")
         .expect("a home directory")
         .data_dir()
         .join("datamancerd.lock");
-    loop {
-        match std::fs::File::open(&lock) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => panic!("open the instance lock: {e}"),
-            // Taken and dropped at once: free means the daemon has exited.
-            Ok(file) => match file.try_lock() {
-                Ok(()) => return,
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => panic!("try the instance lock: {e}"),
-            },
-        }
+    match std::fs::File::open(&lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("open the instance lock: {e}"),
+        // Taken and dropped at once: free means the daemon has exited.
+        Ok(file) => match file.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(e)) => panic!("try the instance lock: {e}"),
+        },
+    }
+}
+
+/// Wait until the instance lock is free.
+async fn wait_until_no_daemon() {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while a_daemon_runs() {
         assert!(
             Instant::now() < deadline,
             "daemon still holds its instance lock after shutdown"
@@ -148,4 +166,104 @@ async fn concurrent_ensures_share_one_daemon() {
     assert!(snapshot.client_sessions.len() >= 2);
     b.close().await;
     stop_daemon(a).await;
+}
+
+/// With nothing at the socket, a connect spawns the daemon and its link's
+/// client and admin handle both reach it.
+#[tokio::test]
+#[ignore = "needs live iceoryx2 runtime and host-global single-instance lock"]
+async fn ensure_spawns_a_daemon_when_none_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ensure_cfg(dir.path(), "e2e-ensure");
+    assert!(!a_daemon_runs(), "a daemon is already running");
+
+    let link = Ensure::new(cfg)
+        .connect(1)
+        .await
+        .expect("a connect must spawn and connect");
+
+    assert!(a_daemon_runs(), "no daemon holds the instance lock");
+    let health = link.admin.health().await.expect("health");
+    assert_eq!(
+        health.daemon.version.as_deref(),
+        Some(link.client.daemon_version())
+    );
+    let snapshot = link.client.snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.client_sessions.len(), 1);
+    stop_daemon_of(&link.admin).await;
+}
+
+/// `Attach` fails, to be retried, when no daemon answers, and starts none;
+/// with a daemon running it connects to that one.
+#[tokio::test]
+#[ignore = "needs live iceoryx2 runtime and host-global single-instance lock"]
+async fn attach_connects_to_a_running_daemon_and_spawns_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ensure_cfg(dir.path(), "e2e-spawner");
+    let socket = cfg.control_socket.clone().expect("a socket");
+    let mut attach = Attach::<Iceoryx2Client>::new(Iceoryx2Config::new(&socket, "e2e-attach"));
+
+    let Err(err) = attach.connect(1).await else {
+        panic!("attached to no daemon");
+    };
+    assert!(err.retry, "{err:?}");
+    assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+    assert!(!socket.exists(), "a control socket appeared");
+    assert!(!a_daemon_runs(), "a daemon was started");
+
+    let spawned = Ensure::new(cfg).connect(1).await.expect("spawn a daemon");
+    let attached = attach.connect(2).await.expect("attach to it");
+
+    let () = attached.admin;
+    assert_eq!(
+        attached.client.daemon_version(),
+        spawned.client.daemon_version()
+    );
+    // Both sessions are on the one daemon.
+    let snapshot = attached.client.snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.client_sessions.len(), 2);
+    attached.client.close().await;
+    stop_daemon_of(&spawned.admin).await;
+}
+
+/// Once its link's session is closed an admin handle's calls fail, and open
+/// no session in its place.
+#[tokio::test]
+#[ignore = "needs live iceoryx2 runtime and host-global single-instance lock"]
+async fn an_admin_handle_outlives_nothing_but_its_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = Ensure::new(ensure_cfg(dir.path(), "e2e-admin"))
+        .connect(1)
+        .await
+        .expect("spawn and connect");
+    let observer = Ensure::new(ensure_cfg(dir.path(), "e2e-observer"))
+        .connect(1)
+        .await
+        .expect("connect beside it");
+    let sessions = async || {
+        let snapshot = observer.client.snapshot().await.expect("snapshot");
+        snapshot.client_sessions.len()
+    };
+    let admin = link.admin.clone();
+    admin.health().await.expect("health on an open link");
+    assert_eq!(sessions().await, 2);
+
+    link.client.close().await;
+    let end = tokio::time::timeout(Duration::from_secs(10), link.client.link().ended())
+        .await
+        .expect("the link ends");
+    assert_eq!(end, LinkEnd::Closed);
+    drop(link);
+
+    for outcome in [
+        admin.health().await.map(|_| ()),
+        admin.get_config().await.map(|_| ()),
+    ] {
+        assert!(
+            matches!(outcome, Err(ClientError::Ended(LinkEnd::Closed))),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(sessions().await, 1, "an admin call opened a session");
+    stop_daemon_of(&observer.admin).await;
 }

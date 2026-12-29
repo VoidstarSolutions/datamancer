@@ -1762,6 +1762,48 @@ fn ping_answers_during_a_cold_subscribe() {
     );
 }
 
+/// A `health` on a link's admin handle answers while a subscribe on the same
+/// link's client waits for a cold provider.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn admin_calls_run_beside_a_subscribe() {
+    use datamancer_client::app::{Ensure, EnsureConfig};
+    use datamancer_client::{Client as _, Connect as _};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_cold_daemon(dir.path());
+    let mut cfg = EnsureConfig::new("/nonexistent", "beside");
+    cfg.control_socket = Some(daemon.socket().to_owned());
+    cfg.log_path = Some(dir.path().join("ensure.log"));
+    let link = Ensure::new(cfg).connect(1).await.expect("connect");
+    let client = link.client.clone();
+    let subscribe = tokio::spawn(async move {
+        let spec: datamancer_client::spec::SubscriptionSpec =
+            serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec");
+        let started = Instant::now();
+        let reply = client.subscribe(&spec).await;
+        (reply, started.elapsed())
+    });
+    let socket = daemon.socket().to_owned();
+    tokio::task::spawn_blocking(move || wait_for_subscribes(&socket, 1))
+        .await
+        .expect("the subscribe reaches the provider");
+
+    let health = tokio::time::timeout(Duration::from_secs(1), link.admin.health())
+        .await
+        .expect("health did not answer during a cold subscribe");
+    health.expect("health");
+    assert!(!subscribe.is_finished(), "the subscribe did not wait");
+
+    let (reply, took) = subscribe.await.expect("subscribe task");
+    reply.expect("subscribe");
+    assert!(
+        took >= COLD_CONNECT,
+        "the reply must wait for the provider: {took:?}"
+    );
+}
+
 /// A second client's subscribe to another pair, sent while the first
 /// client's subscribe waits for a cold provider, waits for its own connect
 /// only.
