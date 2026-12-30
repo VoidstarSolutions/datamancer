@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod fake;
+mod fold;
 mod policy;
 mod wanted;
 
