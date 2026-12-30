@@ -41,8 +41,29 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WsConfig {
-    /// `ws://host:port` (TLS terminates at a reverse proxy; see the daemon's
-    /// security posture).
+    /// `ws://host:port`, or `wss://host:port` for a reverse proxy that
+    /// terminates TLS (the daemon has none of its own; see its security
+    /// posture).
+    ///
+    /// `wss` needs a TLS feature of `tokio-tungstenite`, and none is on by
+    /// default. Either of these turns one on:
+    ///
+    /// - this crate's feature `ws-native-tls`, for the platform's own TLS library;
+    /// - the app's own dependency on the same version of `tokio-tungstenite`, with
+    ///   the TLS feature it wants: Cargo builds the crate once, with the features
+    ///   of all who depend on it. A `rustls` feature also needs a crypto provider,
+    ///   as *Panics* says.
+    ///
+    /// In a build with neither, a connect fails with [`WsClientError::Config`],
+    /// though only once something listens there: until then it fails as a refused
+    /// connection, which is retried.
+    ///
+    /// # Panics
+    ///
+    /// Never with `ws-native-tls` on. Without it, a `wss` connect panics, once
+    /// something listens there, if the app turns on one of the `rustls` features
+    /// of `tokio-tungstenite` and has neither installed a default `rustls` crypto
+    /// provider nor turned on exactly one of `rustls`'s provider features.
     pub url: String,
     /// Optional shared bearer token, sent as `Authorization: Bearer …` on the
     /// handshake.
@@ -58,7 +79,8 @@ pub struct WsConfig {
     /// socket, so a consumer that stops draining for long also delays its own
     /// in-flight control calls — size this bound for the burstiest gap the
     /// consumer expects to absorb. They fail with [`ClientError::Ended`] once
-    /// the daemon's end of the connection reaches this machine. While the
+    /// the daemon's end of the connection reaches this machine; over `wss`, only
+    /// once the stream is read up to it or dropped. While the
     /// socket itself is full of unread events it cannot, not even after the
     /// daemon has disconnected the consumer: the calls then wait until the
     /// stream is read on or dropped.
@@ -95,7 +117,9 @@ pub enum WsClientError {
     Codec(#[from] serde_json::Error),
     /// The [`WsConfig`] cannot be made into a request: its URL does not parse or
     /// cannot be used for a WebSocket, or its auth token is not a valid header
-    /// value. Connecting again with the same config fails the same way.
+    /// value. A `wss` URL is one that cannot be used in a build where no TLS
+    /// feature of `tokio-tungstenite` is on, by either way [`WsConfig::url`]
+    /// gives. Connecting again with the same config fails the same way.
     #[error("invalid config: {0}")]
     Config(String),
     #[error("protocol violation: {0}")]
@@ -144,14 +168,12 @@ impl From<WsClientError> for crate::ConnectError {
 }
 
 /// Why no WebSocket connection can be made to `uri`, if none can: the fault
-/// is in the URL alone, whatever listens at its address. Never quotes the URL.
+/// is in the URL alone, whatever listens at its address and however this was
+/// built. Never quotes the URL.
 fn url_fault(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&'static str> {
-    // `wss` needs a TLS feature of tokio-tungstenite, and this crate turns
-    // none on.
     match uri.scheme_str() {
-        Some("ws") => {}
-        Some("wss") => return Some("its scheme is wss, and TLS is not built in"),
-        Some(_) => return Some("its scheme is not ws"),
+        Some("ws" | "wss") => {}
+        Some(_) => return Some("its scheme is neither ws nor wss"),
         None => return Some("it has no scheme"),
     }
     let authority = uri.authority()?.as_str();
@@ -168,6 +190,9 @@ fn url_fault(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&'static
         .unwrap_or_default();
     if after_host.len() > 1 && uri.port_u16().is_none() {
         return Some("its port is not a port number");
+    }
+    if uri.port_u16() == Some(0) {
+        return Some("nothing can listen on its port, 0");
     }
     None
 }
@@ -942,7 +967,7 @@ impl Client for WsClient {
                         WsClientError::Unauthorized
                     }
                     // The URL parsed, but no WebSocket request can be made from
-                    // it (its scheme, its host, TLS not built in).
+                    // it: its scheme, its host, or `wss` with no TLS built in.
                     Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
                         WsClientError::Config(format!("url cannot be used: {fault}"))
                     }
@@ -1179,9 +1204,9 @@ mod tests {
             .unwrap();
         for url in [
             format!("http://{closed}"),         // not a WebSocket scheme
-            format!("wss://{closed}"),          // TLS is not built in
             format!("{closed}"),                // no scheme
             "ws://127.0.0.1:99999".to_string(), // a port that is none
+            "ws://127.0.0.1:0".to_string(),     // one nothing can listen on
         ] {
             let mut attach = Attach::<WsClient>::new(WsConfig::new(url.clone()));
             let err = attach.connect(1).await.expect_err("an unusable url");
@@ -1192,6 +1217,83 @@ mod tests {
                 "{url:?}: {err:?}"
             );
         }
+    }
+
+    /// Whether TLS is built in is for the WebSocket library to say, which it
+    /// does once it has connected: a build without it is not retried then.
+    #[cfg(all(feature = "feed", not(feature = "ws-native-tls")))]
+    #[tokio::test]
+    async fn a_wss_url_is_dialed_and_not_retried_without_tls() {
+        use crate::{Attach, Connect, ConnectCause};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{addr}")));
+        let dialed = async { listener.accept().await.map(drop) };
+        let (dialed, failed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dialed, attach.connect(1))
+        })
+        .await
+        .expect("the url is dialed");
+
+        dialed.unwrap();
+        let err = failed.expect_err("no TLS is built in");
+        assert!(!err.retry, "retried: {err}");
+        assert!(
+            matches!(&err.cause, ConnectCause::Transport(text)
+                if text.contains("url cannot be used") && text.contains("TLS")),
+            "{err:?}"
+        );
+    }
+
+    /// The first byte of a TLS record that carries a handshake is 0x16, and the
+    /// sixth, the type of a handshake message, is 1 for a `ClientHello`.
+    #[cfg(feature = "ws-native-tls")]
+    #[tokio::test]
+    async fn a_wss_url_begins_a_tls_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut opening = [0; 6];
+            tcp.read_exact(&mut opening).await.map(|_| opening)
+        };
+        let (opening, failed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                peer,
+                WsClient::connect(WsConfig::new(format!("wss://{addr}")))
+            )
+        })
+        .await
+        .expect("the peer hangs up, which ends the connect");
+
+        let opening = opening.expect("the client writes first");
+        assert_eq!((opening[0], opening[5]), (0x16, 1), "{opening:?}");
+        assert!(
+            matches!(
+                &failed,
+                Err(ClientError::Transport(WsClientError::Socket(_)))
+            ),
+            "a handshake cut off is no fault of the config"
+        );
+    }
+
+    /// With nothing listening, `wss` fails as `ws` does.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_wss_url_is_retried_while_nothing_listens() {
+        use crate::{Attach, Connect, ConnectCause};
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{closed}")));
+        let err = attach.connect(1).await.expect_err("nothing listens");
+        assert!(err.retry, "not retried: {err}");
+        assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
     }
 
     #[cfg(feature = "feed")]

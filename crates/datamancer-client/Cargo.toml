@@ -17,6 +17,8 @@ ws = [
     "tokio/rt",
     "tokio/time",
 ]
+# `wss` URLs for the WebSocket client, by the platform's own TLS library.
+ws-native-tls = ["ws", "tokio-tungstenite/native-tls"]
 # The same-host iceoryx2 client (UDS control + shared-memory data).
 iceoryx2 = [
     "dep:datamancer-transport-iceoryx2",

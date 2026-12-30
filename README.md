@@ -262,6 +262,7 @@ Windows builds need LLVM and the MSVC toolchain — see
 | `datamancer` | `transport-ws` | — | Remote WebSocket transport |
 | `datamancer` | `client-ws` / `client-iceoryx2` | — | Re-export `datamancer-client` as `datamancer::client` |
 | `datamancer-client` | `ws` / `iceoryx2` | — | The two `Client` implementations |
+| `datamancer-client` | `ws-native-tls` | — | TLS for the WebSocket client's `wss://` URLs, by the platform's own library (implies `ws`) |
 | `datamancer-client` | `feed` | — | `Connect`, `Link` and `Attach`: how a link to the daemon is obtained (implies neither transport) |
 | `datamancer-client` | `app` | — | `Ensure` find-or-spawn `Connect` with an `AdminHandle` (implies `feed` and both transports) |
 | `datamancerd` | `web-ui` | ✅ | Embedded read-only introspection UI + JSON API |

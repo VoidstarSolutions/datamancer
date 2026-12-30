@@ -55,6 +55,11 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   and, on iceoryx2, after the last clone is dropped. A reader too slow for the
   daemon's teardown can miss it; the rustdoc of each client has the exceptions.
   The client never synthesizes events (`rx_ts` included).
+- **TLS is opt-in, for the WebSocket client alone:** `ws-native-tls` (off by
+  default, implied by no other feature) lets it dial a `wss://` proxy. So does a
+  TLS feature of `tokio-tungstenite` that the app turns on itself, which is
+  supported too: refuse no `wss` URL for want of `ws-native-tls`. The daemon has
+  no TLS of its own.
 - **Pinned versions in lockstep:** tokio-tungstenite 0.29.0 and iceoryx2
   0.10.0 must match the transport crates and `datamancerd`. Separately, the
   `datamancer-client` and `datamancerd` **crate versions** must also bump in

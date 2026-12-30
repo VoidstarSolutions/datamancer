@@ -672,8 +672,16 @@ crates they wrap:
 - The **WebSocket** client is a remote, network-reachable surface. It sends
   an optional bearer token (`WsConfig::auth_token`) on the handshake, but TLS
   is out of scope — terminate it at a reverse proxy if the deployment needs
-  it. Running against a daemon without a token configured is a deployment
-  choice, not one this crate second-guesses.
+  it. To dial that proxy with a `wss://` URL, the build needs a TLS feature of
+  `tokio-tungstenite`. Turn on this crate's feature `ws-native-tls` (off by
+  default), which uses the platform's own TLS library, or have the app depend on
+  the same version of `tokio-tungstenite` with the TLS feature it wants, which
+  Cargo then turns on for this crate too. A `rustls` feature also needs a
+  `rustls` crypto provider, or that connect panics. In a build with no TLS
+  feature on, the connect is retried until something listens there, and then
+  fails for good.
+  Running against a daemon without a token configured is a deployment choice, not
+  one this crate second-guesses.
 - The **iceoryx2** client is same-host only (UDS control socket + shared
   memory data plane) and assumes a trusted local process boundary; it does
   no authentication of its own.
