@@ -16,8 +16,8 @@
 //! - At most one request per pair is in flight. An unsubscribe waits for the
 //!   answer to a subscribe of its pair that is in flight.
 //! - Every link starts with nothing held, so on each link the feed subscribes
-//!   each wanted pair again, with its spec as it was given: a spec that asks
-//!   for a backfill from a time is backfilled from that time again.
+//!   each wanted pair again. [Across a link](self#across-a-link) says with
+//!   which spec, and what the consumer is told of the join.
 //! - A pair whose stream the daemon ends while it holds the pair is
 //!   subscribed again after the pair's backoff. The feed learns of that
 //!   `Ended` where the link's events are read. While [`FeedEvents`] is held
@@ -118,14 +118,136 @@
 //!   counts the tries since a link was last up; a link ended for a `Relink`
 //!   verdict counts as the first.
 //!
+//! # Across a link
+//!
+//! A link's session starts with nothing held, so a pair the feed subscribes
+//! on a new link is a new subscription: its `seq` starts over, and what lies
+//! between the data the consumer has and the new subscription's is not
+//! known. This section is the contract for what the feed sends and tells
+//! then. It says what a consumer can see and rely on; how the feed reckons
+//! which data is a spec's is its own, and errs one way throughout: a backfill
+//! may repeat data and never skips any, and a gap may be spare and is never
+//! left out.
+//!
+//! ## The spec that is sent
+//!
+//! - When a link comes up the feed settles, for each wanted pair, the spec
+//!   it sends on that link. Every subscribe of the pair on the link sends that
+//!   spec: the first, one asked again after a request left without an
+//!   answer, and one asked again after an `Ended`.
+//! - A spec with no backfill is sent as it was given on every link.
+//! - A spec that asks for a backfill is sent with a start that lies between
+//!   the spec's own start and 1 ns after the `source_ts` of the last data
+//!   event [`FeedEvents`] gave for the pair, as that stands when the link
+//!   comes up; never later. It is 1 ns after the last data event given that
+//!   the feed knows to be of a subscription the daemon created for the spec
+//!   it sent, the answer [`Subscribed::Created`] with the scope asked for,
+//!   and the spec's own start when there is none. Data the feed cannot know
+//!   to be so leaves the start where it was: data of a subscription answered
+//!   [`Subscribed::Joined`], which takes a session another subscriber opened
+//!   and gets no backfill of its own, data read before the subscribe's answer
+//!   is known, and data that may be of a subscription opened for the pair
+//!   before the spec was wanted.
+//! - Taking a backfill up so skips nothing the daemon serves whose
+//!   `source_ts` is later than that of the last data event given, and can
+//!   repeat data: the feed filters nothing. The daemon replays from the start
+//!   it is sent, that start included, so a data event that shares the
+//!   `source_ts` of the last one given, and was not given, is not replayed:
+//!   bars sent again for a period in progress carry one `source_ts`, and are
+//!   the common case. Events of the last link's tail that the consumer reads
+//!   after the new link came up are given, and the backfill gives them again.
+//!   A pair subscribed again on the same link, after an `Ended`, is sent the
+//!   spec settled for that link, so its backfill starts where the link's
+//!   first did and gives again what the link gave since.
+//! - Given means yielded by [`FeedEvents`]. An event the feed reads and
+//!   discards, with its `FeedEvents` dropped, is not given: a feed whose
+//!   events are dropped, or held and not polled, takes a backfill up from the
+//!   same point on every link.
+//! - Unsubscribing a pair, or wanting another spec for it, forgets the pair's
+//!   data: the next spec is sent as it was given.
+//! - A [`Gap`](datamancer_core::ControlKind::Gap) the daemon tells inside a
+//!   backfill, for a fetch that failed or events it dropped, leaves a hole
+//!   the backfill goes on after. A backfill taken up on a later link starts
+//!   after the data that followed the hole and does not go back for what
+//!   that `Gap` spans; the consumer was given the `Gap`.
+//! - A backfill the daemon held before and refuses as
+//!   [`backfill_too_old`](crate::codes::Code::BackfillTooOld) or
+//!   [`backfill_not_in_past`](crate::codes::Code::BackfillNotInPast) is asked
+//!   at once as a live subscription with no seed, which is what the pair is
+//!   sent for the rest of that link. The refusal is no answer: no `Err` is
+//!   told and no step of the backoff is taken. The next link tries the
+//!   backfill again. These are the only codes the feed reads by name, and
+//!   for a spec the daemon never held they are a refusal like any other,
+//!   told as `Err`.
+//! - What the daemon opened is told. An accepted subscribe's
+//!   [`Held::Opened`] carries the scope the daemon opened and whether it
+//!   created the subscription or joined one, so the answer of a backfill
+//!   taken up, or of the live subscription in its place, differs from the
+//!   one told before and is told as a [`FeedEvent::Subscription`]. An
+//!   [`Answer`] that has resolved is not resolved again.
+//! - The spec so sent is not a spec the consumer wants. A
+//!   [`subscribe`](Feed::subscribe) of a spec that equals it wants another
+//!   spec: its [`Answer`] resolves [`Held::Already`] when the daemon is
+//!   known to hold the pair with the spec sent, and otherwise with what a
+//!   new subscription of the spec as given opened.
+//!
+//! ## The gap
+//!
+//! - When the feed opens a subscription for a pair that was given data, it
+//!   tells one [`Gap`](datamancer_core::ControlKind::Gap) for the pair, with
+//!   `span: None` and the feed's wall clock as its
+//!   [`at`](datamancer_core::Control::at): the span of the loss is not
+//!   known. A pair given no data is told none.
+//! - A pair was given data when [`FeedEvents`] yielded a data event of the
+//!   pair since the feed sent a subscribe for the spec that is wanted,
+//!   whether or not that subscribe's answer was known by then and whether or
+//!   not the event moves the start of a later backfill.
+//! - A subscription is opened when the daemon accepts a subscribe of the
+//!   pair, on a new link or on the same one after an `Ended`, and when the
+//!   feed learns the link's session holds a pair it had no answer for.
+//! - The feed tells a gap too many before it tells one too few. A link's
+//!   stream does not say which subscription an event or an `Ended` is of, so
+//!   where the feed cannot tell whether a subscription was opened, or whose
+//!   the data a pair was given is, it tells the gap, which is then spare:
+//!   after a subscribe that was left without an answer, and on the link a
+//!   spec took another's place on, when data of the pair was read between
+//!   the new spec's subscribe and its answer.
+//! - The gap is told with the first thing of the subscription that
+//!   `FeedEvents` gives: straight after the pair's state, when a state of
+//!   the subscription is given first, and straight before a data event of
+//!   the pair that is read from the link before any such state is given.
+//!   What the feed tells of its own (the link, an answer, a provider) is not
+//!   ordered against a gap.
+//! - For a pair first held on a link, the gap so goes before all of the
+//!   subscription's data. When the subscribe's answer is known before the
+//!   pair's data is read, the consumer reads the pair's state, the gap, then
+//!   the data. When data is read first, the pair still reads
+//!   `Down { cause: Refused }`, as the table on [`FeedEvent::Market`] says
+//!   of a pair with no answer: the consumer reads the gap, the data, and the
+//!   pair's state once the answer is known.
+//! - For a pair subscribed again on its link after an `Ended`, the
+//!   subscription is known only by its answer: data of it that is read
+//!   before the answer is given with no gap before it, and the pair's state
+//!   and the gap follow when the answer is known.
+//! - The gap is told while its link is the one being read. When a link ends
+//!   with nothing of a subscription given, that subscription's gap is not
+//!   told: the events a link still holds after its end are given with no
+//!   gap of the feed's before them, and the subscription the next link
+//!   opens tells its own.
+//! - A `Gap` the daemon sends is forwarded as it is. Neither kind says a
+//!   pair's `seq` goes on: `seq` holds within one subscription, and
+//!   [`LinkState::Up::epoch`](LinkState::Up) says which link an event is of.
+//!
 //! # What is told
 //!
 //! A [`FeedEvent`], of four kinds:
 //!
 //! - [`Market`](FeedEvent::Market): the link's own events, read from the
 //!   link's stream as [`FeedEvents`] is polled and never copied or queued by
-//!   the feed, with each wanted pair's state folded by the table there. A
-//!   feed whose `FeedEvents` is dropped reads and discards them.
+//!   the feed, with each wanted pair's state folded by the table there and
+//!   the [gap](self#the-gap) of each subscription the feed opens for a pair
+//!   that was given data. A feed whose `FeedEvents` is dropped reads and
+//!   discards them.
 //! - [`Subscription`](FeedEvent::Subscription): the daemon's answer for a
 //!   pair's spec.
 //! - [`Provider`](FeedEvent::Provider): a provider's health, from the health
@@ -193,7 +315,11 @@ pub use policy::FeedPolicy;
 ///   requests, one in flight per pair, and makes them again as the daemon's
 ///   [verdict](self#what-each-verdict-does) says.
 /// - After a link is lost or replaced the feed subscribes each wanted pair
-///   again on the next, with its spec as it was given.
+///   again on the next: a backfill is taken up 1 ns after the last data
+///   event given for the pair, which skips nothing later than that event
+///   and replays no other event that shares its `source_ts`, and a pair
+///   that was given data is told a `Gap` with no span, as
+///   [the module](self#across-a-link) says.
 /// - Each pair reads one state, [folded](FeedEvent::Market) from the link,
 ///   the pair's acceptance and what the daemon sends.
 /// - The feed works whether or not its [`FeedEvents`] is polled, with one
@@ -325,8 +451,9 @@ impl<K: Connect> Feed<K> {
     ///
     /// # Arguments
     ///
-    /// * `spec` - what to subscribe, given to the daemon as it is on each
-    ///   link.
+    /// * `spec` - what to subscribe. The daemon is given it as it is, but for
+    ///   where a backfill starts on a later link, which is where the pair's
+    ///   data stopped: see [the module](self#the-spec-that-is-sent).
     #[expect(
         clippy::must_use_candidate,
         reason = "the answer need not be awaited: it is told as an event too"
@@ -446,6 +573,11 @@ impl<K: Connect> fmt::Debug for Feed<K> {
 ///
 /// `Err` always means the pair is not subscribed.
 ///
+/// It is the first answer alone: what the daemon opens for the spec on a
+/// later link, a backfill [taken up](self#the-spec-that-is-sent) where the
+/// pair's data stopped say, is told as a [`FeedEvent::Subscription`] and
+/// resolves nothing.
+///
 /// A call for a spec the daemon already holds for the feed resolves with the
 /// answer that spec was told. That answer is not replaced by a later
 /// [`Held::Already`]: when the feed asks again of its own accord for a spec
@@ -485,8 +617,9 @@ fn wall_clock() -> Timestamp {
 /// that reads slowly is told how things stand, not how they came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeedEvent {
-    /// A data event or a control from the link, or a pair's state that the
-    /// feed adds.
+    /// A data event or a control from the link, or one of the two kinds the
+    /// feed adds: a pair's state, and the gap of a subscription it opens for
+    /// a pair that was given data.
     ///
     /// A consumer holds the last
     /// [`SubscriptionState`](datamancer_core::SubscriptionState) it is given
@@ -506,6 +639,15 @@ pub enum FeedEvent {
     /// - Data events, [`Gap`](datamancer_core::ControlKind::Gap)s and
     ///   [`SessionClosing`](datamancer_core::ControlKind::SessionClosing) are
     ///   always forwarded, as they are.
+    /// - The feed adds a `Gap` with `span: None`, stamped like a state it
+    ///   adds, once for each subscription it opens for a wanted pair that
+    ///   was given data: on a new link, and on the same link after an
+    ///   `Ended`, where one more is told when the feed cannot tell whether
+    ///   a subscribe left without an answer opened one. It goes before the
+    ///   subscription's first data on a link the pair is first held on, with
+    ///   at most the pair's state between, and straight after the pair's
+    ///   state when one is given before that data is read.
+    ///   [Across a link](self#the-gap) is the whole rule.
     /// - The link is down only on evidence about the link: its end, or its
     ///   missed beats.
     /// - A pair the feed does not want is not folded: what the link still
@@ -526,8 +668,10 @@ pub enum FeedEvent {
     Market(MarketEvent),
     /// The daemon's answer for the pair's current spec, when it differs from
     /// the last answer told for that spec: the same answer on the next link
-    /// is not told again. It is the latest for its pair, and none is told for
-    /// a pair once it is unsubscribed.
+    /// is not told again. A backfill
+    /// [taken up](self#the-spec-that-is-sent) on a later link is opened with
+    /// another scope, so its answer differs and is told. It is the latest
+    /// for its pair, and none is told for a pair once it is unsubscribed.
     ///
     /// `Ok` says the daemon holds the pair, and `Err` that the pair is not
     /// subscribed. The [verdict](crate::codes::Verdict) of a refusal says
@@ -576,8 +720,10 @@ pub enum LinkState {
     Up {
         /// Which link this is, counted from 1 over the feed's life. `seq` and
         /// the loss rule hold within one epoch: a pair's `seq` starts over on
-        /// each link. Every event of a link is told after an `Up` with the
-        /// link's epoch, as [`FeedEvents`] says.
+        /// each link, and a pair that was given data is told a gap for the
+        /// subscription the link opens, as [the module](self#the-gap) says.
+        /// Every event of a link is told after an `Up` with the link's
+        /// epoch, as [`FeedEvents`] says.
         epoch: u32,
         /// The daemon's version, as the link's client
         /// [gives it](crate::Client::daemon_version).
