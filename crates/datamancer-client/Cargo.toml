@@ -34,9 +34,9 @@ iceoryx2 = [
     # "iceoryx2")); pull winsec only when it can actually be used.
     "dep:datamancer-winsec",
 ]
-# How a link to the daemon is obtained (`Connect`, `Attach`); implies
-# neither transport.
-feed = []
+# How a link to the daemon is obtained (`Connect`, `Attach`) and the feed that
+# keeps one; implies neither transport.
+feed = ["dep:tracing", "tokio/rt", "tokio/time", "tokio/macros"]
 # Find or spawn a same-host daemon (`Ensure`), with an `AdminHandle` in its
 # link. Pulls in `ws` because on Windows the link's data plane rides
 # WS-loopback (iceoryx2 shm is not viable on Windows). On unix `ws` is

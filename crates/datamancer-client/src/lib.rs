@@ -30,6 +30,8 @@ pub mod codes;
 mod connect;
 #[cfg(feature = "iceoryx2")]
 mod faults;
+#[cfg(feature = "feed")]
+pub mod feed;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
 // Who holds each subscribed pair, for both clients.
