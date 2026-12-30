@@ -87,5 +87,9 @@ required-features = ["iceoryx2"]
 name = "provision_credentials"
 required-features = ["app"]
 
+[[example]]
+name = "feed_watch"
+required-features = ["feed", "iceoryx2"]
+
 [lints]
 workspace = true
