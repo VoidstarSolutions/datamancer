@@ -2340,4 +2340,682 @@ mod tests {
             settling_walk(seed, true);
         }
     }
+
+    /// The wanted set, the fold and the slots together, as the feed's task
+    /// joins them, around a model of the daemon's session and its stream and
+    /// a consumer that reads when the walk says.
+    mod together {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        use std::time::{Duration, Instant};
+
+        use datamancer_core::{
+            Control, ControlKind, MarketDataState, MarketEvent, SubscriptionState, Timestamp,
+        };
+
+        use super::super::{Effect, Outcome, Request, Wanted};
+        use super::{SYMBOLS, Walk, alpaca, ms, symbol_of};
+        use crate::codes::{Refusal, Verdict};
+        use crate::feed::events::{Shared, Slots, lock};
+        use crate::feed::fake::{backfill, opened, pair, refusal, spec};
+        use crate::feed::fold::{Acceptance, Fold, LinkReads};
+        use crate::feed::{FeedPolicy, Held, LinkState};
+        use crate::spec::SubscriptionSpec;
+
+        /// How many walks a test makes.
+        pub(super) const WALKS: u64 = 20_000;
+
+        /// How many walks the test of a busy daemon makes: the walks in
+        /// which a busy daemon's refusal changes what a pair reads are few.
+        pub(super) const BUSY_WALKS: u64 = 50_000;
+
+        /// How many walks each test of a harsh daemon makes for one set of
+        /// rules: past the first walk in which the daemon refuses for good a
+        /// pair it holds and the feed has no word of that yet.
+        pub(super) const HARSH_WALKS: u64 = 12_000;
+
+        /// As [`HARSH_WALKS`], for a daemon that is busy too: that walk
+        /// comes later.
+        pub(super) const HARSH_BUSY_WALKS: u64 = 36_000;
+
+        /// How many walks the test of pairs let go makes for one set of
+        /// rules, with a link and without.
+        pub(super) const LET_GO_WALKS: u64 = 10_000;
+
+        const REALTIME: SubscriptionState = SubscriptionState::Up {
+            data: MarketDataState::Realtime,
+        };
+        const DELAYED: SubscriptionState = SubscriptionState::Up {
+            data: MarketDataState::Delayed,
+        };
+
+        /// What a walk's daemon and consumer may do.
+        #[derive(Debug, Clone, Copy)]
+        pub(super) struct Rules {
+            /// Whether the daemon refuses a subscribe `Later` with its
+            /// session as it stands, a pair it holds included.
+            pub(super) busy: bool,
+            /// Whether the consumer unsubscribes a pair whose subscribe has
+            /// no answer yet.
+            pub(super) unsubscribes_unanswered: bool,
+            /// Whether the daemon answers some requests `Relink`, refuses an
+            /// unsubscribe `Later`, and refuses for good a subscribe of a
+            /// pair it holds, and the link goes unresponsive and recovers.
+            pub(super) harsh: bool,
+        }
+
+        struct Sim {
+            rules: Rules,
+            set: Wanted,
+            shared: Shared,
+            now: Instant,
+            /// The daemon's session: the spec held, and whether it has ended.
+            held: BTreeMap<&'static str, (SubscriptionSpec, bool)>,
+            /// The last state the daemon put on the stream for each pair.
+            emitted: BTreeMap<&'static str, SubscriptionState>,
+            /// The link's stream, not yet read.
+            stream: VecDeque<MarketEvent>,
+            /// Sent, and not yet come to the daemon.
+            flight: BTreeMap<&'static str, Request>,
+            /// Answered by the daemon, the answer not yet with the feed.
+            replies: BTreeMap<&'static str, Outcome>,
+            want: BTreeMap<&'static str, SubscriptionSpec>,
+            /// The last state the consumer was given for each pair.
+            given: BTreeMap<&'static str, SubscriptionState>,
+            calls: u64,
+            requests: usize,
+            links: u32,
+            log: Vec<String>,
+            /// The answer last told for each pair's spec.
+            told: BTreeMap<&'static str, Result<Held, Refusal>>,
+            /// The calls not yet resolved.
+            waiting: BTreeSet<u64>,
+            /// Whether the link reads unresponsive.
+            silent: bool,
+        }
+
+        impl Sim {
+            fn new(seed: u64, rules: Rules) -> Self {
+                let shared = Slots::new(Fold::new(|| Timestamp(7)));
+                {
+                    let mut slots = lock(&shared);
+                    slots.fold.new_link();
+                    slots.fold.link(LinkReads::Up);
+                }
+                let mut set = Wanted::new(&FeedPolicy::default());
+                assert_eq!(set.link_up(), []);
+                Self {
+                    rules,
+                    set,
+                    shared,
+                    now: Instant::now(),
+                    held: BTreeMap::new(),
+                    emitted: BTreeMap::new(),
+                    stream: VecDeque::new(),
+                    flight: BTreeMap::new(),
+                    replies: BTreeMap::new(),
+                    want: BTreeMap::new(),
+                    given: BTreeMap::new(),
+                    calls: 0,
+                    requests: 0,
+                    links: 1,
+                    log: vec![format!("seed {seed}, {rules:?}")],
+                    told: BTreeMap::new(),
+                    waiting: BTreeSet::new(),
+                    silent: false,
+                }
+            }
+
+            fn fail(&self, why: &str) -> ! {
+                panic!("{why}\nwalk:\n  {}", self.log.join("\n  "));
+            }
+
+            /// The spec the daemon's session holds for `symbol`, not ended.
+            fn live(&self, symbol: &str) -> Option<&SubscriptionSpec> {
+                let held = self.held.get(symbol).filter(|(_, ended)| !ended);
+                held.map(|(spec, _)| spec)
+            }
+
+            /// The daemon says `state` of `symbol` on the stream, when it
+            /// differs from the last it said.
+            fn emit(&mut self, symbol: &'static str, state: SubscriptionState) {
+                if self.emitted.get(symbol) == Some(&state) {
+                    return;
+                }
+                self.emitted.insert(symbol, state);
+                self.log
+                    .push(format!("  the daemon says {symbol} {state:?}"));
+                self.stream.push_back(MarketEvent::Control(Control {
+                    at: Timestamp(1),
+                    kind: ControlKind::Stream {
+                        subscription: pair(symbol),
+                        state,
+                    },
+                }));
+            }
+
+            /// Take in what `effect` tells the consumer: an answer told is
+            /// of a wanted pair, and `Err` only of a pair the daemon does
+            /// not hold; a call resolves once.
+            fn told(&mut self, effect: &Effect) {
+                match effect {
+                    Effect::Answer { pair: of, answer } => {
+                        let symbol = symbol_of(of);
+                        if answer.is_err() && self.live(symbol).is_some() {
+                            self.fail(&format!(
+                                "`Err` is told for {symbol} and the daemon holds it"
+                            ));
+                        }
+                        if !self.want.contains_key(symbol) {
+                            self.fail(&format!("an answer is told for {symbol}, not wanted"));
+                        }
+                        self.told.insert(symbol, answer.clone());
+                    }
+                    Effect::Unanswer(of) => {
+                        self.told.remove(symbol_of(of));
+                    }
+                    Effect::Resolve { waiter, .. } if !self.waiting.remove(waiter) => {
+                        self.fail(&format!("call {waiter} resolved twice"));
+                    }
+                    _ => {}
+                }
+            }
+
+            /// Do what the set asked, as the feed's task does: a new link
+            /// follows when the set asked for one.
+            fn apply(&mut self, step: &str, effects: Vec<Effect>) {
+                self.log.push(format!("{step} -> {effects:?}"));
+                for effect in &effects {
+                    self.told(effect);
+                }
+                let mut relink = false;
+                {
+                    let mut slots = lock(&self.shared);
+                    for effect in effects {
+                        match effect {
+                            Effect::Unanswered(of) => {
+                                slots.fold.acceptance(&of, Acceptance::Unanswered);
+                            }
+                            Effect::Accepted(of) => slots.accepted(&of),
+                            Effect::AlreadyHeld(of) => slots.already_held(&of),
+                            Effect::NotAccepted(of) => {
+                                slots.fold.acceptance(&of, Acceptance::NotAccepted);
+                            }
+                            Effect::Send(request) => {
+                                let symbol = symbol_of(&request.pair());
+                                assert!(!self.flight.contains_key(symbol));
+                                assert!(!self.replies.contains_key(symbol));
+                                self.requests += 1;
+                                self.flight.insert(symbol, request);
+                            }
+                            Effect::LetGo(of) => slots.fold.drop_pair(&of),
+                            Effect::Relink => relink = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if relink {
+                    self.new_link();
+                }
+            }
+
+            fn subscribe(&mut self, symbol: &'static str, wanted: SubscriptionSpec) {
+                self.calls += 1;
+                self.waiting.insert(self.calls);
+                lock(&self.shared).fold.want(pair(symbol));
+                self.want.insert(symbol, wanted.clone());
+                let effects = self.set.subscribe(wanted, self.calls);
+                self.apply(&format!("subscribe {symbol}"), effects);
+            }
+
+            /// Unsubscribe `symbol`, unless its subscribe has no answer yet
+            /// and the walk's consumer waits for one.
+            fn unsubscribe(&mut self, symbol: &'static str) {
+                let sent = matches!(self.flight.get(symbol), Some(Request::Subscribe(_)));
+                let answered = matches!(
+                    self.replies.get(symbol),
+                    Some(Outcome::Accepted(_) | Outcome::Refused(_) | Outcome::TimedOut)
+                ) && self.want.contains_key(symbol);
+                if (sent || answered) && !self.rules.unsubscribes_unanswered {
+                    return;
+                }
+                lock(&self.shared).forget(&pair(symbol));
+                self.want.remove(symbol);
+                self.told.remove(symbol);
+                let effects = self.set.unsubscribe(&pair(symbol));
+                self.apply(&format!("unsubscribe {symbol}"), effects);
+            }
+
+            /// The request in flight comes to the daemon. `how`: 1 loses it;
+            /// 2 fails the open of a pair not held, `Later`; 3 refuses a
+            /// subscribe `Later` with the session as it stands, when the
+            /// daemon is busy, and an unsubscribe, when it is harsh; 4
+            /// refuses for good a pair not held, and one it holds when it is
+            /// harsh; 5 asks for a new link; anything else is the session's
+            /// rules.
+            fn process(&mut self, symbol: &'static str, how: u64) {
+                let Some(request) = self.flight.remove(symbol) else {
+                    return;
+                };
+                let live = self.live(symbol).cloned();
+                let outcome = match (&request, how) {
+                    (_, 1) => Outcome::TimedOut,
+                    (_, 5) => Outcome::Refused(refusal(Verdict::Relink)),
+                    (Request::Unsubscribe(_), 3) if self.rules.harsh => {
+                        Outcome::Refused(refusal(Verdict::Later))
+                    }
+                    (Request::Subscribe(_), 3) if self.rules.busy => {
+                        Outcome::Refused(refusal(Verdict::Later))
+                    }
+                    (Request::Subscribe(_), 4) if self.rules.harsh => {
+                        Outcome::Refused(refusal(Verdict::Refused))
+                    }
+                    (Request::Subscribe(sent), _) => match live {
+                        Some(held) if held == *sent => {
+                            Outcome::Refused(refusal(Verdict::AlreadySo))
+                        }
+                        Some(_) => Outcome::Refused(refusal(Verdict::Refused)),
+                        None if how == 2 => {
+                            self.emit(symbol, SubscriptionState::Pending);
+                            self.emit(symbol, SubscriptionState::Ended);
+                            Outcome::Refused(refusal(Verdict::Later))
+                        }
+                        None if how == 4 => Outcome::Refused(refusal(Verdict::Refused)),
+                        None => {
+                            self.emit(symbol, SubscriptionState::Pending);
+                            self.held.insert(symbol, (sent.clone(), false));
+                            Outcome::Accepted(opened())
+                        }
+                    },
+                    (Request::Unsubscribe(_), _) => match self.held.remove(symbol) {
+                        Some(_) => {
+                            self.emit(symbol, SubscriptionState::Ended);
+                            Outcome::Unsubscribed
+                        }
+                        None => Outcome::Refused(refusal(Verdict::AlreadySo)),
+                    },
+                };
+                self.log
+                    .push(format!("  the daemon answers {symbol} {outcome:?}"));
+                self.replies.insert(symbol, outcome);
+            }
+
+            /// The daemon's answer comes to the feed, or, `lost`, the request
+            /// times out.
+            fn deliver(&mut self, symbol: &'static str, lost: bool) {
+                let Some(outcome) = self.replies.remove(symbol) else {
+                    return;
+                };
+                let outcome = if lost { Outcome::TimedOut } else { outcome };
+                let effects = self.set.answered(&pair(symbol), outcome, self.now);
+                self.apply(&format!("answer {symbol}, lost: {lost}"), effects);
+            }
+
+            /// The daemon says `state` of a pair it holds that has not ended.
+            fn daemon_state(&mut self, symbol: &'static str, state: SubscriptionState) {
+                if self.live(symbol).is_some() {
+                    self.emit(symbol, state);
+                }
+            }
+
+            /// The daemon ends a pair it holds.
+            fn daemon_ends(&mut self, symbol: &'static str) {
+                if let Some((_, ended)) = self.held.get_mut(symbol)
+                    && !*ended
+                {
+                    *ended = true;
+                    self.emit(symbol, SubscriptionState::Ended);
+                }
+            }
+
+            /// The consumer is given `event`.
+            fn give(&mut self, event: &MarketEvent, from: &str) {
+                if let MarketEvent::Control(Control {
+                    kind:
+                        ControlKind::Stream {
+                            subscription,
+                            state,
+                        },
+                    ..
+                }) = event
+                {
+                    let symbol = symbol_of(subscription);
+                    self.log.push(format!(
+                        "  the consumer is given {symbol} {state:?} ({from})"
+                    ));
+                    self.given.insert(symbol, *state);
+                }
+            }
+
+            /// The consumer is given every state the fold owes.
+            fn owed(&mut self) {
+                loop {
+                    let owed = lock(&self.shared).fold.owed();
+                    let Some(event) = owed else { break };
+                    self.give(&event, "the fold");
+                }
+            }
+
+            /// The consumer reads up to `count` of the stream's events, what
+            /// the fold owes before each, as the feed's events do.
+            fn read(&mut self, count: u64) {
+                for _ in 0..count {
+                    self.owed();
+                    let Some(event) = self.stream.pop_front() else {
+                        break;
+                    };
+                    let forwarded = lock(&self.shared).read(event);
+                    if let Some(event) = forwarded {
+                        self.give(&event, "the stream");
+                    }
+                }
+                self.owed();
+            }
+
+            /// The task takes what the slots noted.
+            fn notes(&mut self) {
+                let ended = lock(&self.shared).take_ended();
+                for of in ended {
+                    let effects = self.set.ended_by_daemon(&of, self.now);
+                    self.apply(&format!("noted ended {}", symbol_of(&of)), effects);
+                }
+            }
+
+            /// The link is lost and another comes up, its session holding
+            /// nothing.
+            fn new_link(&mut self) {
+                self.set.link_down();
+                self.held.clear();
+                self.emitted.clear();
+                self.stream.clear();
+                self.flight.clear();
+                self.replies.clear();
+                self.silent = false;
+                self.links += 1;
+                let up = LinkState::Up {
+                    epoch: self.links,
+                    daemon_version: String::new(),
+                    responsive: true,
+                };
+                {
+                    let mut slots = lock(&self.shared);
+                    slots.link_ended(self.links - 1);
+                    slots.link_up(self.links, Box::new(futures::stream::empty()), up);
+                }
+                self.owed();
+                let effects = self.set.link_up();
+                self.apply("new link", effects);
+            }
+
+            fn tick(&mut self, wait: Duration) {
+                self.now += wait;
+                let effects = self.set.tick(self.now);
+                self.apply(&format!("tick +{wait:?}"), effects);
+            }
+
+            /// The link goes unresponsive, or recovers.
+            fn toggle_silent(&mut self) {
+                self.silent = !self.silent;
+                let state = LinkState::Up {
+                    epoch: self.links,
+                    daemon_version: String::new(),
+                    responsive: !self.silent,
+                };
+                let reads = if self.silent {
+                    LinkReads::Down
+                } else {
+                    LinkReads::Up
+                };
+                lock(&self.shared).link_reads(reads, state);
+                self.log.push(format!("silent: {}", self.silent));
+            }
+
+            /// The pairs' provider changes state: a pair refused for good is
+            /// asked for again.
+            fn provider_changed(&mut self) {
+                let effects = self.set.provider_changed(&alpaca(), self.now);
+                self.apply("provider changed", effects);
+            }
+
+            /// One thing that happens, chosen by `walk`.
+            fn step(&mut self, walk: &mut Walk) {
+                let symbol = walk.pick(&SYMBOLS);
+                match walk.below(16) {
+                    0 | 1 => self.subscribe(symbol, spec(symbol)),
+                    2 => self.subscribe(symbol, backfill(symbol)),
+                    3 => self.unsubscribe(symbol),
+                    4 | 5 => {
+                        let how = walk.below(8).min(3);
+                        let how = if how == 3 { walk.pick(&[0, 3, 4]) } else { how };
+                        let how = if self.rules.harsh && walk.below(10) == 0 {
+                            5
+                        } else {
+                            how
+                        };
+                        self.process(symbol, how);
+                    }
+                    6 | 7 => {
+                        let lost = walk.below(6) == 0;
+                        self.deliver(symbol, lost);
+                    }
+                    8 => self.daemon_ends(symbol),
+                    9 => self.daemon_state(symbol, walk.pick(&[REALTIME, DELAYED, REALTIME])),
+                    10 | 11 => self.read(1 + walk.below(4)),
+                    12 => self.notes(),
+                    13 | 14 => self.tick(walk.pick(&[ms(100), ms(600), ms(60_000)])),
+                    _ => match walk.below(if self.rules.harsh { 6 } else { 4 }) {
+                        0 => self.provider_changed(),
+                        1 => self.new_link(),
+                        4 | 5 => self.toggle_silent(),
+                        _ => {
+                            self.read(u64::MAX);
+                            self.notes();
+                        }
+                    },
+                }
+            }
+
+            /// On the link that is up, with every request answered by the
+            /// session's rules, everything read and time passing: the daemon
+            /// comes to hold what is wanted and nothing else, and each wanted
+            /// pair reads the last state the daemon said of it.
+            fn settle(&mut self) {
+                self.log.push("-- settle --".to_owned());
+                if self.silent {
+                    self.toggle_silent();
+                }
+                let before = self.requests;
+                for round in 0..200 {
+                    for symbol in SYMBOLS {
+                        self.process(symbol, 0);
+                        self.deliver(symbol, false);
+                    }
+                    self.read(u64::MAX);
+                    self.notes();
+                    self.provider_changed();
+                    if self.flight.is_empty() && self.replies.is_empty() {
+                        let sent = self.requests;
+                        self.tick(Duration::from_hours(1));
+                        if self.requests == sent {
+                            break;
+                        }
+                    }
+                    if round == 199 {
+                        self.fail("the feed never settles");
+                    }
+                }
+                self.read(u64::MAX);
+                if self.requests - before > 40 {
+                    self.fail("too many requests to settle");
+                }
+                for symbol in SYMBOLS {
+                    let live = self.live(symbol);
+                    let want = self.want.get(symbol);
+                    if live != want {
+                        self.fail(&format!(
+                            "the daemon holds {live:?} of {symbol}, wanted is {want:?}"
+                        ));
+                    }
+                    let (given, said) = (self.given.get(symbol), self.emitted.get(symbol));
+                    if want.is_some() && given != said {
+                        self.fail(&format!(
+                            "{symbol} reads {given:?} and the daemon last said {said:?}"
+                        ));
+                    }
+                    let told = self.told.get(symbol);
+                    if want.is_some() && !matches!(told, Some(Ok(_))) {
+                        self.fail(&format!("{symbol} is held and told {told:?}"));
+                    }
+                }
+                if !self.waiting.is_empty() {
+                    let waiting = &self.waiting;
+                    self.fail(&format!("calls {waiting:?} still wait"));
+                }
+            }
+        }
+
+        /// The steps of one walk, and its provider's change of state after
+        /// them.
+        fn walked(seed: u64, rules: Rules) -> Sim {
+            let mut walk = Walk(seed);
+            let mut sim = Sim::new(seed, rules);
+            let steps = 4 + walk.below(24);
+            for _ in 0..steps {
+                sim.step(&mut walk);
+            }
+            sim.provider_changed();
+            sim
+        }
+
+        /// One walk, which settles, or whose link is lost with none to
+        /// follow; then every pair is unsubscribed and, `linked`, it settles
+        /// again. The set knows no pair, nor does the fold on a link, and no
+        /// call waits.
+        pub(super) fn walk_then_let_go(seed: u64, rules: Rules, linked: bool) {
+            let mut sim = walked(seed, rules);
+            if linked {
+                sim.settle();
+            } else {
+                // The link is lost with whatever is in flight, and none follows.
+                sim.set.link_down();
+                sim.held.clear();
+                sim.flight.clear();
+                sim.replies.clear();
+                lock(&sim.shared).link_ended(sim.links);
+            }
+            sim.rules.unsubscribes_unanswered = true;
+            for symbol in SYMBOLS {
+                sim.unsubscribe(symbol);
+            }
+            if linked {
+                sim.settle();
+            }
+            if !sim.set.pairs.is_empty() {
+                let pairs = format!("{:?}", sim.set.pairs);
+                sim.fail(&format!("the set still knows {pairs}"));
+            }
+            let fold = format!("{:?}", lock(&sim.shared).fold);
+            if linked && fold.contains("Pair {") {
+                sim.fail(&format!("the fold still knows a pair: {fold}"));
+            }
+            if !sim.waiting.is_empty() {
+                sim.fail("a call still waits");
+            }
+        }
+
+        /// One walk, which then settles.
+        pub(super) fn walk(seed: u64, rules: Rules) {
+            walked(seed, rules).settle();
+        }
+    }
+
+    #[test]
+    fn a_settled_pair_reads_what_the_daemon_last_said() {
+        let rules = together::Rules {
+            busy: false,
+            unsubscribes_unanswered: false,
+            harsh: false,
+        };
+        for seed in 0..together::WALKS {
+            together::walk(seed, rules);
+        }
+    }
+
+    #[test]
+    fn with_a_busy_daemon_a_settled_pair_reads_what_the_daemon_last_said() {
+        let rules = together::Rules {
+            busy: true,
+            unsubscribes_unanswered: false,
+            harsh: false,
+        };
+        for seed in 0..together::BUSY_WALKS {
+            together::walk(seed, rules);
+        }
+    }
+
+    #[test]
+    fn a_pair_unsubscribed_during_its_subscribe_settles_reading_what_the_daemon_last_said() {
+        let rules = together::Rules {
+            busy: false,
+            unsubscribes_unanswered: true,
+            harsh: false,
+        };
+        for seed in 0..together::WALKS {
+            together::walk(seed, rules);
+        }
+    }
+
+    #[test]
+    fn with_a_busy_daemon_a_pair_unsubscribed_during_its_subscribe_settles() {
+        let rules = together::Rules {
+            busy: true,
+            unsubscribes_unanswered: true,
+            harsh: false,
+        };
+        for seed in 0..together::BUSY_WALKS {
+            together::walk(seed, rules);
+        }
+    }
+
+    #[test]
+    fn with_a_harsh_daemon_and_link_a_settled_pair_reads_what_the_daemon_last_said() {
+        for unsubscribes_unanswered in [false, true] {
+            let rules = together::Rules {
+                busy: false,
+                unsubscribes_unanswered,
+                harsh: true,
+            };
+            for seed in 0..together::HARSH_WALKS {
+                together::walk(seed, rules);
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_harsh_and_busy_daemon_a_settled_pair_reads_what_the_daemon_last_said() {
+        for unsubscribes_unanswered in [false, true] {
+            let rules = together::Rules {
+                busy: true,
+                unsubscribes_unanswered,
+                harsh: true,
+            };
+            for seed in 0..together::HARSH_BUSY_WALKS {
+                together::walk(seed, rules);
+            }
+        }
+    }
+
+    #[test]
+    fn walks_whose_pairs_are_then_unsubscribed_leave_no_pair_known() {
+        for busy in [false, true] {
+            let rules = together::Rules {
+                busy,
+                unsubscribes_unanswered: true,
+                harsh: true,
+            };
+            for seed in 0..together::LET_GO_WALKS {
+                together::walk_then_let_go(seed, rules, true);
+                together::walk_then_let_go(seed, rules, false);
+            }
+        }
+    }
 }
