@@ -129,7 +129,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
     which `datamancerd` binds and validates by too.
   - `SpawnError::start` tells a missing binary from one that cannot be run.
 - **A `ping` answered with a refusal is a running daemon**
-  (`PingFailure::Refused`): it spawns nothing and ends a wait for a spawned
+  (`PingFailure::Refused`, read even if the daemon closed the connection before
+  the `ping` was written): it spawns nothing and ends a wait for a spawned
   daemon. The reply to one that is not refused
   (`{"ok":true,"version":"…","credential_backend":"…","switch":{…}}`) is the
   daemon's control protocol, documented in `datamancerd/README.md`; this crate

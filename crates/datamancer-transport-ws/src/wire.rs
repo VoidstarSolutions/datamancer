@@ -43,6 +43,12 @@ use serde::{Deserialize, Serialize};
 /// missing echo is the only mismatch signal on the client side).
 pub const WS_SUBPROTOCOL: &str = "datamancer.v4";
 
+/// What the body says of the status 400 with which a server refuses a handshake
+/// that does not offer [`WS_SUBPROTOCOL`]. The server states the version it speaks
+/// in that answer's `Sec-WebSocket-Protocol` header too. A 400 with neither is
+/// not about the wire version: a proxy sends its own.
+pub const WIRE_VERSION_REFUSAL: &str = "unsupported event-frame wire version";
+
 /// The tagged JSON event frame. One `type` per data/control kind.
 ///
 /// It is always a JSON object. It serializes through serde but has no

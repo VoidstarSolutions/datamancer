@@ -14,7 +14,9 @@ use datamancer_core::{
     Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
     SystemSnapshot,
 };
-use datamancer_transport_ws::{Decoded, EventFrame, WS_SUBPROTOCOL, from_wire};
+use datamancer_transport_ws::{
+    Decoded, EventFrame, WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, from_wire,
+};
 use futures::future::{Either, select};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
@@ -25,6 +27,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::Response;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::client::Client;
@@ -125,10 +128,14 @@ pub enum WsClientError {
     #[error("protocol violation: {0}")]
     Protocol(String),
     /// The daemon did not accept the event-frame wire version this client
-    /// offered at the handshake: it refused the handshake with status 400, or
-    /// answered it with no subprotocol or with another than `client`. It
+    /// offered at the handshake: it refused the handshake with status 400 over
+    /// that, or answered it with no subprotocol or with another than `client`. It
     /// speaks another wire version, so connecting again fails the same way
     /// until one side is replaced. The daemon's own version is not read.
+    ///
+    /// A refusal that reaches this client through something that splits it reads as
+    /// a [`Self::Socket`], and is retried, if the daemon is of a release that does
+    /// not state its version in the refusal's header.
     #[error("the daemon speaks another wire version than {client}")]
     WireVersion {
         /// The subprotocol this client speaks.
@@ -140,6 +147,17 @@ pub enum WsClientError {
     /// the same.
     #[error("the daemon refused the bearer token")]
     Unauthorized,
+}
+
+/// Whether `refusal`, of status 400, is the daemon's of the wire version and not
+/// a proxy's own. The daemon states its version in the header; one that does not
+/// says so in the body, of which only a part may have been read.
+fn refuses_the_wire_version(refusal: &Response<Option<Vec<u8>>>) -> bool {
+    let body = refusal.body().as_deref().unwrap_or_default();
+    refusal.headers().contains_key("sec-websocket-protocol")
+        || body
+            .windows(WIRE_VERSION_REFUSAL.len())
+            .any(|said| said == WIRE_VERSION_REFUSAL.as_bytes())
 }
 
 #[cfg(feature = "feed")]
@@ -938,7 +956,7 @@ impl Client for WsClient {
             request.headers_mut().insert("authorization", value);
         }
         // Offer the event-frame wire version as a subprotocol. The daemon
-        // refuses the handshake with 400 on a mismatch; a pre-versioning
+        // refuses the handshake with a 400 of its own on a mismatch; a pre-versioning
         // daemon instead silently ignores the offer, which tungstenite's own
         // echo validation turns into a handshake error, as it does an answer
         // other than the offer: all three are named here as the wire version.
@@ -960,7 +978,10 @@ impl Client for WsClient {
                 };
                 match e {
                     Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
-                    Error::Http(refusal) if refusal.status() == StatusCode::BAD_REQUEST => {
+                    Error::Http(refusal)
+                        if refusal.status() == StatusCode::BAD_REQUEST
+                            && refuses_the_wire_version(&refusal) =>
+                    {
                         wire_version
                     }
                     Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
@@ -1335,35 +1356,25 @@ mod tests {
         }
     }
 
-    /// Spawn a fake daemon endpoint that refuses one upgrade with `status`.
-    /// Returns the `ws://` URL.
+    /// The failure of a connect to a server that answers the upgrade with
+    /// `status`, the header lines `headers` and `body`.
     #[cfg(feature = "feed")]
-    async fn refusing_server(status: u16) -> String {
-        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    async fn connect_answered(status: u16, headers: &str, body: &str) -> crate::ConnectError {
+        use crate::{Attach, Connect};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {status} Refused\r\n{headers}\r\n{body}");
         tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            #[allow(clippy::result_large_err)]
-            let refused = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, _: Response| {
-                let mut refusal = ErrorResponse::new(Some("refused".into()));
-                *refusal.status_mut() = status.try_into().unwrap();
-                Err(refusal)
-            })
-            .await;
-            assert!(refused.is_err());
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(tcp.read_u8().await.unwrap());
+            }
+            tcp.write_all(answer.as_bytes()).await.unwrap();
         });
-        format!("ws://{addr}")
-    }
-
-    /// The failure of a connect to a daemon that refuses the upgrade with
-    /// `status`.
-    #[cfg(feature = "feed")]
-    async fn connect_refused_with(status: u16) -> crate::ConnectError {
-        use crate::{Attach, Connect};
-
-        let mut attach = Attach::<WsClient>::new(WsConfig::new(refusing_server(status).await));
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(url));
         attach.connect(1).await.expect_err("refused")
     }
 
@@ -1372,16 +1383,44 @@ mod tests {
     async fn a_ws_daemon_that_refuses_the_wire_version_is_not_retried() {
         use crate::ConnectCause;
 
-        let err = connect_refused_with(400).await;
-        assert!(!err.retry, "retried: {err}");
-        assert!(
-            matches!(
-                &err.cause,
-                ConnectCause::VersionSkew { client, .. }
-                    if client == datamancer_transport_ws::WS_SUBPROTOCOL
+        let refusal =
+            "unsupported event-frame wire version: this server speaks subprotocol datamancer.v3";
+        let stated = "Sec-WebSocket-Protocol: datamancer.v3\r\n";
+        for (of, headers, body) in [
+            ("a daemon", stated, refusal),
+            ("a daemon whose body is lost on its way", stated, ""),
+            ("a daemon that states it in the body alone", "", refusal),
+            (
+                "that daemon behind a proxy that sends the body in chunks",
+                "Transfer-Encoding: chunked\r\n",
+                &format!("52\r\n{refusal}\r\n0\r\n\r\n"),
             ),
-            "{err:?}"
-        );
+        ] {
+            let err = connect_answered(400, headers, body).await;
+            assert!(!err.retry, "{of}: retried: {err}");
+            assert!(
+                matches!(
+                    &err.cause,
+                    ConnectCause::VersionSkew { client, .. }
+                        if client == datamancer_transport_ws::WS_SUBPROTOCOL
+                ),
+                "{of}: {err:?}"
+            );
+        }
+    }
+
+    /// A proxy whose TLS port is dialed with `ws://` answers so.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_400_that_is_not_the_daemons_is_no_version_skew() {
+        use crate::ConnectCause;
+
+        let page = "<html><title>400 The plain HTTP request was sent to HTTPS port</title></html>";
+        for body in [page, ""] {
+            let err = connect_answered(400, "", body).await;
+            assert!(err.retry, "{body:?}: not retried: {err}");
+            assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
+        }
     }
 
     #[cfg(feature = "feed")]
@@ -1389,7 +1428,7 @@ mod tests {
     async fn a_ws_daemon_that_refuses_the_token_is_not_retried() {
         use crate::ConnectCause;
 
-        let err = connect_refused_with(401).await;
+        let err = connect_answered(401, "", "refused").await;
         assert!(!err.retry, "retried: {err}");
         assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
     }
@@ -1397,7 +1436,7 @@ mod tests {
     #[cfg(feature = "feed")]
     #[tokio::test]
     async fn a_ws_daemon_that_refuses_with_another_status_is_retried() {
-        let err = connect_refused_with(503).await;
+        let err = connect_answered(503, "", "refused").await;
         assert!(err.retry, "not retried: {err}");
     }
 

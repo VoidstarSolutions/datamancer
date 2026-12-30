@@ -619,6 +619,21 @@ pub(crate) fn hung_up(error: &std::io::Error) -> bool {
     matches!(error.kind(), BrokenPipe | ConnectionReset)
 }
 
+/// Write a request's `line` to a daemon that may have closed the connection
+/// already, as one that refuses it does. What such a daemon wrote first is
+/// still to be read, so finding that it [hung up](hung_up) is no failure here:
+/// that error is returned as `Some`, for a caller that then reads no answer.
+pub(crate) async fn write_request(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &[u8],
+) -> std::io::Result<Option<std::io::Error>> {
+    match write.write_all(line).await {
+        Ok(()) => Ok(None),
+        Err(e) if hung_up(&e) => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
+}
+
 /// The lines a control connection receives, in [memory that is
 /// cleared](ReplyLines).
 struct ControlLines(ReplyLines<ControlRead>);
@@ -743,12 +758,9 @@ impl ControlConn {
     /// Send `req` with no id and take the next reply as its own.
     async fn request(&mut self, req: &Request) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
         let buf = control_line(req).map_err(|e| ClientError::Transport(e.into()))?;
-        match self.write.write_all(&buf).await {
-            Ok(()) => {}
-            // What the daemon wrote before it closed is still to be read.
-            Err(e) if hung_up(&e) => {}
-            Err(e) => return Err(ClientError::Transport(e.into())),
-        }
+        write_request(&mut self.write, &buf)
+            .await
+            .map_err(|e| ClientError::Transport(e.into()))?;
         self.read_reply().await
     }
 

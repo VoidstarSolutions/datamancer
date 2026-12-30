@@ -7,14 +7,15 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::time::Instant;
 
 use crate::app::EnsureConfig;
 use crate::app::error::{EnsureFailure, Unready};
 use crate::codes::Refusal;
 use crate::connect::PathSetting;
-use crate::iceoryx2::Iceoryx2ClientError;
-use crate::protocol::uds::Reply;
+use crate::iceoryx2::{Iceoryx2ClientError, write_request};
+use crate::protocol::uds::{Reply, Request, control_line};
 
 /// Interval between readiness probes while awaiting a spawned daemon.
 const READY_POLL: Duration = Duration::from_millis(100);
@@ -76,6 +77,27 @@ pub(crate) struct DaemonHello {
 /// [`PingFailure::Unanswered`].
 pub(crate) trait ControlEndpoint {
     async fn ping(&self, socket: &Path, timeout: Duration) -> Result<DaemonHello, PingFailure>;
+}
+
+/// Send a `ping` on `stream` and read what it is answered. The refusal of a
+/// daemon that closed the connection before the `ping` was written counts.
+pub(crate) async fn ping_over(
+    stream: impl AsyncRead + AsyncWrite,
+) -> Result<DaemonHello, PingFailure> {
+    let (read, mut write) = tokio::io::split(stream);
+    let line = control_line(&Request::Ping)
+        .map_err(|e| PingFailure::Unanswered(format!("encode: {e}")))?;
+    let unwritten = |e: std::io::Error| PingFailure::Unanswered(format!("write: {e}"));
+    let unsent = write_request(&mut write, &line).await.map_err(unwritten)?;
+    let reply_line = match (BufReader::new(read).lines().next_line().await, unsent) {
+        (Ok(Some(line)), _) => line,
+        (_, Some(e)) => return Err(unwritten(e)),
+        (Err(e), None) => return Err(PingFailure::Unanswered(format!("read: {e}"))),
+        (Ok(None), None) => return Err(PingFailure::Unanswered("eof before reply".to_string())),
+    };
+    let reply: Reply = serde_json::from_str(&reply_line)
+        .map_err(|e| PingFailure::Unanswered(format!("decode: {e}")))?;
+    PingFailure::read(reply)
 }
 
 /// A spawned daemon's exit observation (best effort).
@@ -279,6 +301,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
 
     /// Ping outcomes served in order; the last entry repeats forever.
     struct ScriptedEndpoint {
@@ -369,6 +392,39 @@ mod tests {
         let mut c = EnsureConfig::new("/bundle/datamancerd", "test-app");
         c.ready_timeout = Duration::from_millis(300);
         c
+    }
+
+    /// A daemon that refuses the connection may close it before the `ping` is
+    /// written: its refusal is still there to read.
+    #[tokio::test]
+    async fn a_refusal_sent_before_the_ping_is_written_is_the_answer() {
+        let (ours, mut daemon) = tokio::io::duplex(4096);
+        daemon
+            .write_all(
+                b"{\"ok\":false,\"error\":\"no\",\"code\":\"integrity_rejected\",\
+                \"verdict\":\"refused\"}\n",
+            )
+            .await
+            .unwrap();
+        drop(daemon);
+        match ping_over(ours).await {
+            Err(PingFailure::Refused(refusal)) => {
+                assert_eq!(refusal.code, Code::IntegrityRejected);
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_with_nothing_said_is_unanswered() {
+        let (ours, daemon) = tokio::io::duplex(4096);
+        drop(daemon);
+        match ping_over(ours).await {
+            Err(PingFailure::Unanswered(reason)) => {
+                assert!(reason.starts_with("write: "), "{reason}");
+            }
+            other => panic!("expected no answer, got {other:?}"),
+        }
     }
 
     #[tokio::test]

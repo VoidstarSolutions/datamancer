@@ -10,13 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
 use crate::app::lifecycle::{
     ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnError, SpawnedDaemon,
-    open_log,
+    open_log, ping_over,
 };
-use crate::protocol::uds::{Reply, Request};
 
 /// How much of the daemon log to quote in an exit diagnosis.
 const LOG_TAIL_BYTES: u64 = 2048;
@@ -42,23 +39,7 @@ impl ControlEndpoint for TokioEndpoint {
             let stream = crate::win_pipe::connect_verified(socket)
                 .await
                 .map_err(PingFailure::unconnected)?;
-            let (read, mut write) = tokio::io::split(stream);
-            let mut line = serde_json::to_vec(&Request::Ping)
-                .map_err(|e| PingFailure::Unanswered(format!("encode: {e}")))?;
-            line.push(b'\n');
-            write
-                .write_all(&line)
-                .await
-                .map_err(|e| PingFailure::Unanswered(format!("write: {e}")))?;
-            let reply_line = BufReader::new(read)
-                .lines()
-                .next_line()
-                .await
-                .map_err(|e| PingFailure::Unanswered(format!("read: {e}")))?
-                .ok_or_else(|| PingFailure::Unanswered("eof before reply".to_string()))?;
-            let reply: Reply = serde_json::from_str(&reply_line)
-                .map_err(|e| PingFailure::Unanswered(format!("decode: {e}")))?;
-            PingFailure::read(reply)
+            ping_over(stream).await
         };
         tokio::time::timeout(timeout, attempt)
             .await
