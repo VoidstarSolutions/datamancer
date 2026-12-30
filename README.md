@@ -51,7 +51,7 @@ Cargo workspace (resolver 3, edition 2024), nine crates.
 | [`datamancer`](crates/datamancer/README.md) | The session orchestrator. Re-exports core, adds `Datamancer`, `Query`, provider integrations, and storage backends behind features. |
 | [`datamancer-transport-iceoryx2`](crates/datamancer-transport-iceoryx2) | Optional same-host zero-copy iceoryx2 transport (data + diagnostics planes). |
 | [`datamancer-transport-ws`](crates/datamancer-transport-ws/README.md) | Optional remote WebSocket client transport (one connection = one client; JSON frames, no interning). |
-| [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait (a cloneable client, and a `LinkWatch` on its connection), and the `app` facade (`Ensure`). |
+| [`datamancer-client`](crates/datamancer-client/README.md) | Consumer-side crate: the control vocabulary (`spec`, `codes`, `protocol`) plus two implementations of one generic `Client` trait (a cloneable client, and a `LinkWatch` on its connection), a `Feed` that keeps what a consumer wants subscribed on one link and the next, and the `app` facade (`Ensure`). |
 | [`datamancer-credentials`](crates/datamancer-credentials/README.md) | Credential storage — OS keychain / secret-service with a locked-down file fallback. Synchronous by design. |
 | [`datamancer-provider`](crates/datamancer-provider/README.md) | The credential wire a launcher and the daemon share: core's `ProviderId`, `Mode`, `Secret` and `ProviderCredentials`, datamancer's one credential type. No I/O. |
 | [`datamancer-winsec`](crates/datamancer-winsec) | Shared Windows security primitives: token/handle identity and process integrity level. The workspace's single audited `unsafe` surface for these. |
@@ -137,8 +137,10 @@ cargo run --example resume            # drop and re-take a live stream
 cargo run --example tap_replay        # replay from a tap log
 ```
 
-[`datamancer-client`](crates/datamancer-client/examples) has a runnable `backfill_tape`
-example against a running daemon, and `datamancerd` a `ws_consumer` example.
+[`datamancer-client`](crates/datamancer-client/examples) has runnable `backfill_tape`
+and `feed_watch` examples against a running daemon (`feed_watch` shows a
+[feed](crates/datamancer-client/README.md#a-feed-feature-feed) keeping one pair subscribed
+while the daemon is stopped and started), and `datamancerd` a `ws_consumer` example.
 
 ## Running the server
 
@@ -263,7 +265,7 @@ Windows builds need LLVM and the MSVC toolchain — see
 | `datamancer` | `client-ws` / `client-iceoryx2` | — | Re-export `datamancer-client` as `datamancer::client` |
 | `datamancer-client` | `ws` / `iceoryx2` | — | The two `Client` implementations |
 | `datamancer-client` | `ws-native-tls` | — | TLS for the WebSocket client's `wss://` URLs, by the platform's own library (implies `ws`) |
-| `datamancer-client` | `feed` | — | `Connect`, `Link` and `Attach`: how a link to the daemon is obtained (implies neither transport) |
+| `datamancer-client` | `feed` | — | `Connect`, `Link` and `Attach`: how a link to the daemon is obtained, and `Feed`, which keeps a consumer's subscriptions on each link it obtains (implies neither transport) |
 | `datamancer-client` | `app` | — | `Ensure` find-or-spawn `Connect` with an `AdminHandle` (implies `feed` and both transports) |
 | `datamancerd` | `web-ui` | ✅ | Embedded read-only introspection UI + JSON API |
 | `datamancerd` | `ws` | — | Remote WebSocket client surface |

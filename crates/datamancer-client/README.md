@@ -504,6 +504,12 @@ What `Ensure` does on each `connect`:
   single-instance daemon and this app's spawned child exits first, that's
   fine as long as a subsequent `ping` on the socket answers: the connect
   succeeds either way.
+- **A name per attempt.** Off Windows each connect says `hello` as
+  `{client_name}-{pid}-{attempt}`: `EnsureConfig::client_name`, this process's
+  id and the attempt it was given. A caller that never repeats an attempt, as
+  a [feed](#a-feed-feature-feed) does not, gives every link a name of its own,
+  so a link made while the daemon still holds the last one's session is not
+  refused `duplicate_client`.
 - **Spawn-don't-supervise.** Once connected, the daemon is not monitored;
   when the event stream ends (daemon died, connection dropped), the app's
   recovery is to call `connect` again, which looks for the daemon again and
@@ -663,6 +669,174 @@ admin.clear_credentials(&alpaca).await?;
   — the same two-layer error model as every `Client` call.
 
 [`HealthView`]: ../datamancer-core/src/health.rs
+
+## A feed (feature `feed`)
+
+A `Feed` owns what a consumer wants subscribed and keeps it so on one link and
+the next. `Feed::open(connect, policy)` takes any `Connect` and returns the
+`Feed`, a cloneable handle, and `FeedEvents`, the stream of what the feed
+tells. One task owns the link: it connects, subscribes what is wanted, watches
+the link, and connects and subscribes again when the link is lost or stays
+unresponsive past `FeedPolicy::unresponsive_limit` (10 s, raised to three
+beats of the link when below that). Only the feed changes what its link's
+session holds. It must be opened inside a tokio runtime. (It is not a
+provider's `feed` setting, which picks the market data source a provider
+reads.)
+
+```rust,no_run
+use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
+use datamancer_client::spec::SubscriptionSpec;
+use datamancer_client::feed::{Feed, FeedEvent, FeedPolicy, Held, LinkState};
+use futures::StreamExt as _;
+
+# async fn run(spec: SubscriptionSpec) {
+let cfg = EnsureConfig::new(SpawnConfig::new("/opt/myapp/bin/datamancerd"), "my-app");
+let (feed, mut events) = Feed::open(Ensure::new(cfg), FeedPolicy::default());
+
+// Wanted from here on, whatever becomes of the link. The answer is told as
+// an event too, so the value returned need not be kept.
+drop(feed.subscribe(spec));
+
+while let Some(event) = events.next().await {
+    match event {
+        FeedEvent::Link(LinkState::Up { epoch, .. }) => println!("link {epoch} is up"),
+        FeedEvent::Link(state) => println!("{state:?}"),
+        // `Ok` is a pair the daemon holds, `Err` one it does not.
+        FeedEvent::Subscription { pair, answer } => match answer {
+            Ok(Held::Opened(opened)) => println!("{pair:?}: opened, {opened:?}"),
+            Ok(Held::Already) => println!("{pair:?}: held already"),
+            Err(refusal) => println!("{pair:?}: not subscribed, {refusal}"),
+        },
+        FeedEvent::Provider(health) => println!("{}: {:?}", health.provider, health.state),
+        FeedEvent::Market(event) => println!("{event:?}"),
+    }
+}
+# }
+```
+
+**What is wanted.** `subscribe(spec)` wants a spec for its pair and
+`unsubscribe(&pair)` is the only thing that stops a pair being wanted; both
+return at once, with or without a link. A second spec for a pair takes the
+place of the first (an unsubscribe, then a subscribe). At most one request per
+pair is in flight. Every link starts with nothing held, so on each link the
+feed subscribes each wanted pair again with its spec as it was given: a spec
+that asks for a backfill from a time is backfilled from that time again.
+`subscribe` returns an `Answer`, a future that need not be awaited: it resolves
+with the daemon's first answer for the spec, or `NoAnswer::Withdrawn` when the
+spec is replaced, its pair is unsubscribed or the feed closes first.
+
+**`Ok` is subscribed, `Err` is not.** An `Answer`, and the answer in a
+`FeedEvent::Subscription`, is `Ok` exactly when the daemon holds the pair, and
+says how as a `Held`: `Held::Opened(subscribed)` carries what the subscribe
+opened, and `Held::Already` says the daemon's session held the pair when it
+was asked, so there is no `Subscribed` to give (a subscribe that timed out
+and took effect all the same is answered so when it is asked again). `Err`
+carries the refusal, `NoAnswer::Refused` from an `Answer`, and only one whose
+verdict leaves the pair not held: `later` or `refused`. A `relink` refusal is
+no answer. A spec told an `Ok` answer keeps it: when the feed asks again of
+its own accord, after an `Ended` or a request left without an answer, and the
+daemon answers `already_so`, no `Subscription` is told and a later `subscribe`
+of the spec resolves with the answer told.
+
+**One state per pair.** A consumer holds the last `SubscriptionState` it is
+given for each wanted pair, and that is complete. The feed decides which are
+given, by this precedence:
+
+| Condition | The pair reads |
+|---|---|
+| No link is up, or the link is `Unresponsive` | `Down { cause: Link }` |
+| The pair's subscribe has no answer on this link yet, or the daemon refused it and does not hold the pair | `Down { cause: Refused }`, with the refusal in `FeedEvent::Subscription` |
+| Accepted on this link | whatever the daemon sends |
+
+A state is given only when what the pair reads changes. Data events, `Gap`s
+and `SessionClosing` are always forwarded as they are, and so is everything
+for a pair the feed does not want. The link is down only on evidence about the
+link (its end, or its missed beats), so a WebSocket link, which has no
+heartbeat, is never unresponsive.
+
+**What each verdict does.** The daemon's [verdict](#refusals-codes-and-verdicts)
+on a subscribe is all the feed acts on:
+
+| The answer | What the feed does | The answer told |
+|---|---|---|
+| accepted | holds the pair | `Ok(Held::Opened(..))` |
+| refused `already_so` | holds the pair | `Ok(Held::Already)`, or the `Ok` answer the spec was told before |
+| refused `later`, the pair not held | asks again on the pair's backoff while the pair is wanted | `Err` of the refusal |
+| refused `later`, a pair the daemon may hold (a request of it timed out, or an `Ended` was read for it while held) | asks again on the pair's backoff: a busy daemon's refusal says nothing of what it holds | none |
+| none (timed out, failed in transport) | asks again on the pair's backoff while the pair is wanted | none |
+| refused `refused`, the pair not held | asks again on the next link, when the spec is subscribed again, and after the pair's provider changes `state` in health: no sooner than the pair's backoff after the refusal | `Err` of the refusal |
+| refused `refused`, a pair the daemon may hold | unsubscribes the pair, so that it is known not held, then does as the row above | `Err` of the refusal, once the unsubscribe is answered |
+| refused `relink` | closes the link, waits the next step of the link's backoff (`LinkState::Waiting` with the refusal as its cause), and connects again | none |
+
+The backoff is `FeedPolicy`'s: 500 ms doubling to 30 s by default, one
+schedule for the links and one per pair. A pair refused `refused` takes a step
+of its schedule like any retry, and time alone brings no ask: the ask a change
+of its provider's state brings is sent no sooner than that step after the
+refusal. A change seen during the wait does not shorten it and is not lost
+(the pair is asked once when the wait is over), each further refusal doubles
+the wait up to the cap, and an acceptance starts it over. The feed's own ask
+can move the provider's state (a provider with nothing else asked of it
+connects for the open and goes idle when it is refused), so a pair refused for
+good is asked at most once per `backoff_cap`, and a pair whose provider was
+put right is asked within the pair's wait, 500 ms after a first refusal.
+
+**What is told.** `FeedEvent::Market` is the link's own events, read from the
+link's stream as `FeedEvents` is polled. The other three are what the feed
+says of its own, and each is a latest value, not a queue: one `Link` state,
+one `Subscription` answer per pair (told when it differs from the last for
+that spec) and one `Provider` health per provider (told when it changes, and
+afresh on each link). A value not read before a newer one replaces it is never
+told. A link that has ended is read out before anything the feed says after
+it, and of the links a consumer has not come to, only the newest one's stream
+is kept: a link that comes up and ends between two polls has its events
+dropped unread. `LinkState::Up::epoch` counts the feed's links from 1: `seq`
+and the loss rule hold within one epoch. A link's events are told only after
+an `Up` with that link's epoch: the `Up` of a link that ended before its
+events were read, a latest value never told, is told as the link came up
+before the first event its stream yields, and the pairs' `Down { cause: Link }`
+and the next `Link` state follow that link's last event.
+
+**Poll `FeedEvents`, or drop it.** The feed connects, subscribes and resolves
+each `Answer` whether or not its events are read. The exception is a pair
+whose stream the daemon ends while it holds the pair: the feed learns of that
+`Ended` where the stream is read, and only then subscribes the pair again. A
+`FeedEvents` that is held and not polled also leaves its link's stream unread.
+Once it is dropped the feed reads each link's stream itself, discards what it
+reads, and subscribes an ended pair again.
+
+**An `Ended` is asked about, whichever subscription it closed.** A link's
+stream does not say which subscription of a pair a state is of. The `Ended`
+of a subscription the feed itself unsubscribed, a replaced spec's say, may be
+read for a pair that is wanted again: it is given like any state, and is
+followed by the states of the subscription that replaced it. After every
+`Ended` it reads for a pair it holds, the feed subscribes the pair again on
+the pair's backoff, so it may ask for a pair the daemon still holds. The
+daemon answers `already_so`, and the pair reads the daemon's latest state, or
+`Pending` when the latest read is that `Ended`: the session holds no
+subscription that has ended. The answer told for the spec stands.
+
+**`lookup()` and `admin()` are taken per use.** `feed.lookup()` gives a
+`Lookup` on the link that is up at that moment (`query`, `cancel_query`,
+`instruments`, `capabilities`, `snapshot`, and nothing that subscribes or
+closes), and `feed.admin()` a clone of that link's `admin` value, an
+`AdminHandle` under `Ensure`. Both answer `Unlinked` when no link is up; an
+unresponsive link is still up. A value belongs to its link: once the link has
+ended its calls fail with `ClientError::Ended`, and one that is held can keep
+the ended link's session open, so take one where it is used and drop it after.
+
+**Ending.** `feed.close().await` ends the feed for every handle and returns
+once its task has stopped and its link's client is closed; dropping the last
+handle does the same without waiting. `FeedEvents` then yields what the closed
+link's stream still holds, and ends. Every `Answer` still waiting resolves
+`Withdrawn`, as does a later `subscribe`.
+
+The [`feed_watch`](examples/feed_watch.rs) example prints one line per thing a
+feed tells, against a running daemon:
+
+```text
+cargo run -p datamancer-client --features feed,iceoryx2 --example feed_watch -- \
+    alpaca-crypto:BTC/USD trade
+```
 
 ## Honest scoping
 
