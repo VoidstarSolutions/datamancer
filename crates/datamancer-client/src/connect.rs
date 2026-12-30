@@ -136,10 +136,10 @@ pub enum ConnectCause {
         /// The version this client speaks.
         client: String,
     },
-    /// No daemon can be started for the control endpoint: on unix its path is too
-    /// long, say. Never retried: change the path.
-    ///
-    /// From [`Attach`] such a path is a [`Self::Transport`].
+    /// The control endpoint is one this process cannot use, whatever daemon
+    /// starts, or one that no daemon can be started for: its path is too long,
+    /// say, or on Windows another user owns the pipe. Never retried: change the
+    /// path, or what `reason` names.
     #[error("the control endpoint at {endpoint} cannot be used: {reason}", endpoint = endpoint.display())]
     EndpointUnusable {
         /// The control socket's path, or on Windows the pipe's name.

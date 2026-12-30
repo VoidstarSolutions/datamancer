@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::iceoryx2::Iceoryx2ClientError;
 use crate::iceoryx2::hung_up;
 use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId, ServerLine, control_line};
 use crate::reply_lines::ReplyLines;
@@ -59,7 +61,7 @@ impl PipeControlClient<NamedPipeClient> {
     /// pipe's owner SID + this process's integrity are verified by
     /// [`crate::win_pipe::connect_verified`] before anything is sent, so
     /// credentials never flow to a foreign-owner endpoint.
-    pub(crate) async fn connect(path: &Path) -> Result<Self, PipeControlError> {
+    pub(crate) async fn connect(path: &Path) -> Result<Self, Iceoryx2ClientError> {
         let stream = crate::win_pipe::connect_verified(path).await?;
         Ok(Self::over(stream))
     }

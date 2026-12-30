@@ -5,7 +5,6 @@ use crate::ClientError;
 use crate::codes::Refusal;
 use crate::connect::{ConnectCause, ConnectError, PathSetting};
 use crate::faults::stands;
-#[cfg(not(windows))]
 use crate::iceoryx2::Iceoryx2ClientError;
 
 /// Why a spawned daemon never became ready (inside
@@ -58,8 +57,8 @@ pub(super) enum EnsureFailure {
     /// The path that `setting` holds is neither set nor derivable, for want of a
     /// home or runtime directory.
     NoDefaultPath { setting: PathSetting },
-    /// No daemon can bind the control endpoint, so none was started.
-    #[cfg(unix)]
+    /// No daemon can bind the control endpoint, or this process cannot use it
+    /// whatever daemon starts.
     EndpointUnusable { endpoint: PathBuf, reason: String },
     /// No daemon answers at the control endpoint, and `reason` says why none is
     /// started.
@@ -105,7 +104,7 @@ pub(super) enum EnsureFailure {
     /// Distinct from [`Self::Connect`] (the WS data plane) — the two planes are
     /// independent connections on Windows.
     #[cfg(windows)]
-    AdminConnect(crate::pipe_control::PipeControlError),
+    AdminConnect(Iceoryx2ClientError),
 }
 
 #[cfg(not(windows))]
@@ -129,7 +128,6 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::NoDefaultPath { setting } => {
                 Self::fatal(ConnectCause::NoDefaultPath { setting })
             }
-            #[cfg(unix)]
             EnsureFailure::EndpointUnusable { endpoint, reason } => {
                 Self::fatal(ConnectCause::EndpointUnusable { endpoint, reason })
             }
@@ -170,6 +168,10 @@ impl From<EnsureFailure> for ConnectError {
                 Self::fatal(ConnectCause::VersionSkew { daemon, client })
             }
             EnsureFailure::Connect(err) => err.into(),
+            #[cfg(windows)]
+            EnsureFailure::AdminConnect(err @ Iceoryx2ClientError::EndpointUnusable { .. }) => {
+                err.into()
+            }
             #[cfg(windows)]
             EnsureFailure::AdminConnect(err) => Self::retryable(ConnectCause::Transport(format!(
                 "admin control pipe connect failed: {err}"
@@ -374,15 +376,34 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_failed_pipe_connect_is_retried_as_transport() {
-        let err = ConnectError::from(EnsureFailure::AdminConnect(
-            crate::pipe_control::PipeControlError::Protocol("no pipe".into()),
-        ));
+    fn a_pipe_this_process_may_not_use_is_not_retried() {
+        let pipe = PathBuf::from(r"\\.\pipe\datamancer\me\control");
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let fault = Iceoryx2ClientError::unconnected(&pipe, denied);
+        let err = ConnectError::from(EnsureFailure::AdminConnect(fault));
 
-        assert!(err.retry);
+        assert!(!err.retry);
         assert!(
-            matches!(&err.cause, ConnectCause::Transport(text) if text.contains("no pipe")),
+            matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
+                if *endpoint == pipe),
             "{err:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_pipe_connect_is_retried() {
+        let pipe = PathBuf::from(r"\\.\pipe\datamancer\me\control");
+        let connecting = |kind| {
+            let fault = Iceoryx2ClientError::unconnected(&pipe, io::Error::from(kind));
+            ConnectError::from(EnsureFailure::AdminConnect(fault))
+        };
+        let absent = connecting(io::ErrorKind::NotFound);
+        let busy = connecting(io::ErrorKind::ResourceBusy);
+
+        for err in [absent, busy] {
+            assert!(err.retry, "{err:?}");
+            assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+        }
     }
 }

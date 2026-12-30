@@ -13,6 +13,7 @@ use crate::app::EnsureConfig;
 use crate::app::error::{EnsureFailure, Unready};
 use crate::codes::Refusal;
 use crate::connect::PathSetting;
+use crate::iceoryx2::Iceoryx2ClientError;
 use crate::protocol::uds::Reply;
 
 /// Interval between readiness probes while awaiting a spawned daemon.
@@ -26,6 +27,11 @@ pub(crate) enum PingFailure {
     /// The endpoint answered the `ping` with a refusal: a daemon is running
     /// there and will not serve this client.
     Refused(Refusal),
+    /// This process cannot use the endpoint, by the operating system's word
+    /// or its own checks, made before anything is sent: the path can hold no
+    /// endpoint, or on Windows this process is elevated or another user owns
+    /// the pipe. No daemon it starts changes that.
+    Barred(String),
     /// Nothing answered, or the answer cannot be read (absent socket,
     /// connection refused, stale socket, no or bad reply). The reason is
     /// diagnostic only: every one means "not ready". Kept as
@@ -34,6 +40,18 @@ pub(crate) enum PingFailure {
 }
 
 impl PingFailure {
+    /// Why the endpoint could not be connected to: [`Self::Barred`] for an
+    /// [`Iceoryx2ClientError::EndpointUnusable`], and [`Self::Unanswered`]
+    /// otherwise.
+    pub(crate) fn unconnected(fault: Iceoryx2ClientError) -> Self {
+        match fault {
+            Iceoryx2ClientError::EndpointUnusable { source, .. } => {
+                Self::Barred(source.to_string())
+            }
+            fault => Self::Unanswered(fault.to_string()),
+        }
+    }
+
     /// What a decoded `ping` reply says: the daemon's hello, or the refusal
     /// it carries.
     pub(crate) fn read(reply: Reply) -> Result<DaemonHello, Self> {
@@ -53,7 +71,8 @@ pub(crate) struct DaemonHello {
 
 /// One control-surface probe: ping the socket, return the daemon's hello.
 /// A `ping` the endpoint answers with a refusal is
-/// [`PingFailure::Refused`], and every other failure
+/// [`PingFailure::Refused`], an endpoint this process cannot use is
+/// [`PingFailure::Barred`], and every other failure
 /// [`PingFailure::Unanswered`].
 pub(crate) trait ControlEndpoint {
     async fn ping(&self, socket: &Path, timeout: Duration) -> Result<DaemonHello, PingFailure>;
@@ -163,18 +182,24 @@ pub(crate) trait DaemonSpawner {
 /// answers.
 ///
 /// A `ping` answered with a refusal ends it at once with
-/// [`EnsureFailure::Refused`], at the first probe (nothing is spawned) or at
-/// one made while waiting for a spawned daemon.
+/// [`EnsureFailure::Refused`], and an endpoint this process cannot use with
+/// [`EnsureFailure::EndpointUnusable`], at the first probe (nothing is spawned)
+/// or at one made while waiting for a spawned daemon.
 pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     endpoint: &E,
     spawner: &S,
     cfg: &EnsureConfig,
     socket: &Path,
 ) -> Result<DaemonHello, EnsureFailure> {
+    let barred = |reason| EnsureFailure::EndpointUnusable {
+        endpoint: socket.to_path_buf(),
+        reason,
+    };
     #[cfg_attr(not(unix), expect(unused_variables))]
     let unanswered = match endpoint.ping(socket, PROBE_TIMEOUT).await {
         Ok(hello) => return Ok(hello),
         Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
+        Err(PingFailure::Barred(reason)) => return Err(barred(reason)),
         Err(PingFailure::Unanswered(reason)) => reason,
     };
     #[cfg(unix)]
@@ -188,10 +213,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     }
     #[cfg(unix)]
     if let Err(fault) = crate::paths::control_socket_staging(socket) {
-        return Err(EnsureFailure::EndpointUnusable {
-            endpoint: socket.to_path_buf(),
-            reason: format!("no daemon can bind it: {fault}"),
-        });
+        return Err(barred(format!("no daemon can bind it: {fault}")));
     }
     let log_path = cfg
         .log_path
@@ -219,6 +241,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         match endpoint.ping(socket, PROBE_TIMEOUT).await {
             Ok(hello) => return Ok(hello),
             Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
+            Err(PingFailure::Barred(reason)) => return Err(barred(reason)),
             Err(PingFailure::Unanswered(reason)) => last_failure = Some(reason),
         }
         if observed_exit.is_none() {
@@ -251,7 +274,7 @@ mod tests {
     use super::*;
     use crate::app::EnsureConfig;
     use crate::codes::{Code, Verdict};
-    use crate::connect::ConnectError;
+    use crate::connect::{ConnectCause, ConnectError};
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -372,6 +395,82 @@ mod tests {
             other => panic!("expected Refused, got {other:?}"),
         }
         assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    fn barred() -> PingFailure {
+        PingFailure::Barred("Re-launch without elevation".to_string())
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_this_process_cannot_use_is_fatal_and_spawns_nothing() {
+        let ep = ScriptedEndpoint::new(vec![Err(barred())]);
+        let sp = ScriptedSpawner::unreachable();
+        let err = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock"))
+            .await
+            .expect_err("barred");
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+        let err = ConnectError::from(err);
+        assert!(!err.retry, "{err:?}");
+        assert!(
+            matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, reason }
+                if endpoint == Path::new("/tmp/x.sock")
+                    && reason == "Re-launch without elevation"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_found_barred_while_waiting_ends_the_wait() {
+        let ep = ScriptedEndpoint::new(vec![fail(), fail(), Err(barred())]);
+        let sp = ScriptedSpawner::ok(ScriptedProc {
+            alive_polls: usize::MAX,
+            exit: None,
+        });
+        let mut cfg = cfg();
+        cfg.ready_timeout = Duration::from_mins(1);
+        let err = ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock"))
+            .await
+            .expect_err("barred");
+        assert!(!ConnectError::from(err).retry);
+        assert_eq!(ep.calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// What a `ping` says of an endpoint that connecting to gives `fault`.
+    fn unconnected(fault: std::io::Error) -> PingFailure {
+        let endpoint = Path::new("/tmp/x.sock");
+        PingFailure::unconnected(Iceoryx2ClientError::unconnected(endpoint, fault))
+    }
+
+    #[test]
+    fn an_endpoint_that_is_absent_or_busy_is_unanswered() {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound, ResourceBusy};
+        for kind in [NotFound, ConnectionRefused, ResourceBusy] {
+            let failure = unconnected(kind.into());
+            assert!(matches!(failure, PingFailure::Unanswered(_)), "{kind:?}");
+        }
+    }
+
+    /// A unix socket that may not be opened is one a daemon that starts
+    /// replaces. A Windows pipe is another user's, or this process is elevated.
+    #[test]
+    fn an_endpoint_that_no_daemon_can_open_up_is_barred() {
+        let nowhere = unconnected(std::io::ErrorKind::NotADirectory.into());
+        assert!(matches!(nowhere, PingFailure::Barred(_)), "{nowhere:?}");
+        #[cfg(unix)]
+        {
+            let sandboxed = unconnected(std::io::Error::from_raw_os_error(1));
+            assert!(matches!(sandboxed, PingFailure::Barred(_)), "{sandboxed:?}");
+        }
+        let denied = unconnected(std::io::Error::from_raw_os_error(if cfg!(windows) {
+            5
+        } else {
+            13
+        }));
+        assert_eq!(
+            matches!(denied, PingFailure::Barred(_)),
+            cfg!(windows),
+            "{denied:?}"
+        );
     }
 
     #[tokio::test]

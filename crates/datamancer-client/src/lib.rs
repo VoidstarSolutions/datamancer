@@ -28,7 +28,7 @@ pub mod app;
 pub mod codes;
 #[cfg(feature = "feed")]
 mod connect;
-#[cfg(feature = "app")]
+#[cfg(feature = "iceoryx2")]
 mod faults;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;

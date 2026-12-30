@@ -42,6 +42,8 @@ use crate::ws::{WsClient, WsConfig};
 /// - A daemon that exits at once is retried, since a later start can differ, and
 ///   is reported ([`ConnectCause::NotReady`]) only when
 ///   [`EnsureConfig::ready_timeout`] is over.
+/// - On unix a control socket whose own permissions keep this process out counts
+///   as no answer, since a daemon that starts replaces it.
 ///
 /// [`ConnectCause`]: crate::ConnectCause
 /// [`ConnectCause::BinaryUnusable`]: crate::ConnectCause::BinaryUnusable
@@ -465,6 +467,49 @@ mod tests {
             err,
             ConnectError::fatal(ConnectCause::DaemonMissing { binary })
         );
+    }
+
+    /// No daemon can bind a socket whose path ends in no file's name, or leads
+    /// through a regular file, round a symlink loop or through a directory that
+    /// may not be searched, or replaces what is there and is not a socket, so
+    /// none is started for it.
+    #[tokio::test]
+    async fn a_socket_path_that_leads_nowhere_is_not_retried_and_spawns_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned");
+        let script = format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display());
+        let binary = executable(dir.path(), &script);
+        let around = dir.path().join("around");
+        std::os::unix::fs::symlink(&around, &around).unwrap();
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for socket in [
+            binary.join("c.sock"),
+            around.join("c.sock"),
+            binary.clone(),
+            dir.path().to_path_buf(),
+            dir.path().join("c.sock/"),
+            dir.path().join("c.sock/."),
+            hidden.join("c.sock"),
+        ] {
+            let mut cfg = EnsureConfig::new(&binary, "socket-nowhere");
+            cfg.control_socket = Some(socket.clone());
+            cfg.log_path = Some(dir.path().join("daemon.log"));
+            cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(!err.retry, "{}: {err:?}", socket.display());
+            assert!(
+                matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
+                    if *endpoint == socket),
+                "{err:?}"
+            );
+            assert!(!marker.exists(), "a daemon was spawned: {err:?}");
+        }
     }
 
     /// The daemon does not bind a path that is a symlink, whatever it points

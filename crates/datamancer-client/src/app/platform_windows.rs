@@ -41,7 +41,7 @@ impl ControlEndpoint for TokioEndpoint {
             // daemon's hello.
             let stream = crate::win_pipe::connect_verified(socket)
                 .await
-                .map_err(|e| PingFailure::Unanswered(format!("connect: {e}")))?;
+                .map_err(PingFailure::unconnected)?;
             let (read, mut write) = tokio::io::split(stream);
             let mut line = serde_json::to_vec(&Request::Ping)
                 .map_err(|e| PingFailure::Unanswered(format!("encode: {e}")))?;

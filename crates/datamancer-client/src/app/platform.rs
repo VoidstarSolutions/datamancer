@@ -9,12 +9,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
 
 use crate::app::lifecycle::{
     ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnError, SpawnedDaemon,
     open_log,
 };
+use crate::iceoryx2::connect_socket;
 use crate::protocol::uds::{Reply, Request};
 
 /// How much of the daemon log to quote in an exit diagnosis.
@@ -25,9 +25,9 @@ pub(crate) struct TokioEndpoint;
 impl ControlEndpoint for TokioEndpoint {
     async fn ping(&self, socket: &Path, timeout: Duration) -> Result<DaemonHello, PingFailure> {
         let attempt = async {
-            let stream = UnixStream::connect(socket)
+            let stream = connect_socket(socket)
                 .await
-                .map_err(|e| PingFailure::Unanswered(format!("connect: {e}")))?;
+                .map_err(PingFailure::unconnected)?;
             let (read, mut write) = stream.into_split();
             let mut line = serde_json::to_vec(&Request::Ping)
                 .map_err(|e| PingFailure::Unanswered(format!("encode: {e}")))?;

@@ -78,6 +78,7 @@ Consumer-side surface for datamancerd: the shared control vocabulary
 - **`Attach<C>` connects to a running daemon and starts none** (`Admin = ()`).
   It needs `C::Error: Into<ConnectError>`, which is where a client says which
   of its own failures can be retried: `Iceoryx2ClientError::VersionSkew`,
+  `Iceoryx2ClientError::EndpointUnusable`,
   `WsClientError::Config`, `WsClientError::WireVersion` and
   `WsClientError::Unauthorized` cannot. A new client error variant is classed
   there.
@@ -121,6 +122,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   section; change those with the code. Each thing is decided in one place:
   - `app/error.rs` maps a failed find-or-spawn to its cause and `retry`.
   - `faults::stands` is the list of I/O faults no attempt gets past.
+  - `Iceoryx2ClientError::unconnected` and `connect_socket` say, for `Attach` and
+    `Ensure` alike, when the control endpoint is unusable.
   - `lifecycle::ensure_daemon` says when no daemon is started.
     `paths::control_socket_staging` is the rule for a path too long to bind,
     which `datamancerd` binds and validates by too.
