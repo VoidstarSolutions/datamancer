@@ -127,33 +127,14 @@ async fn provision(
     args: &Args,
     credentials: ProviderCredentials,
 ) -> Result<Result<(), String>, Box<dyn Error>> {
-    // `Ensure` spawns a daemon when none answers, after opening its log:
-    // an empty path spawns nothing, and the null device keeps no log.
-    let mut config = EnsureConfig::new(
-        PathBuf::new(),
-        format!("provision-credentials-{}", std::process::id()),
-    );
+    let mut config =
+        EnsureConfig::running_only(format!("provision-credentials-{}", std::process::id()));
     config.control_socket.clone_from(&args.socket);
-    config.log_path = Some(PathBuf::from(if cfg!(windows) {
-        "NUL"
-    } else {
-        "/dev/null"
-    }));
     let link = match Ensure::new(config).connect(1).await {
         Ok(link) => link,
         Err(err) => match err.cause {
-            ConnectCause::DaemonMissing { .. } => {
-                // Also reached by a daemon that is up but missed the ping's
-                // timeout, so name only what was seen.
-                let at = args
-                    .socket
-                    .clone()
-                    .or_else(datamancer_client::default_control_socket)
-                    .map_or_else(
-                        || "its control socket".to_owned(),
-                        |p| p.display().to_string(),
-                    );
-                return Err(format!("no daemon answered at {at}").into());
+            ConnectCause::NotRunning { endpoint, .. } => {
+                return Err(format!("no daemon answers at {}", endpoint.display()).into());
             }
             ConnectCause::Refused(refusal) => return Ok(Err(refusal.code.to_string())),
             _ => return Err(err.into()),

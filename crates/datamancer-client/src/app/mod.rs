@@ -88,13 +88,9 @@ fn check_version(daemon: &str) -> Result<(), error::EnsureFailure> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct EnsureConfig {
-    /// The datamancerd binary to spawn if none is running. Explicit — no
-    /// `PATH` search (a bundling app knows its sidecar's location; guessing
-    /// invites version skew and PATH hijack).
-    pub daemon_binary: PathBuf,
-    /// Daemon config file. `None` = the daemon's platform default (which
-    /// self-scaffolds on first run).
-    pub config_path: Option<PathBuf>,
+    /// How to start a daemon if none is running. `None` finds a running one and
+    /// starts none, as [`Self::running_only`] sets.
+    pub spawn: Option<SpawnConfig>,
     /// Control socket. `None` = `crate::default_control_socket()`.
     ///
     /// On unix a path that ends in no file's name, or that no socket address can
@@ -105,11 +101,6 @@ pub struct EnsureConfig {
     /// The name this client says `hello` with; unique among the daemon's live
     /// sessions.
     pub client_name: String,
-    /// Bound on spawn-to-ready. Default 10 s.
-    pub ready_timeout: Duration,
-    /// Spawned daemon's stdout/stderr destination. `None` = the platform
-    /// default (`crate::paths::default_daemon_log()`).
-    pub log_path: Option<PathBuf>,
     /// Forwarded to the iceoryx2 client (idle poll sleep).
     pub poll_interval: Duration,
     /// Forwarded to the iceoryx2 client (local event buffer bound).
@@ -124,21 +115,77 @@ pub struct EnsureConfig {
 }
 
 impl EnsureConfig {
-    /// Defaults: 10 s ready timeout, 1 ms poll, 8192-event buffer, platform
-    /// socket/config/log paths.
+    /// Find a running daemon, or start one as `spawn` says. Defaults: 1 ms poll,
+    /// 8192-event buffer, platform control socket.
+    ///
+    /// # Arguments
+    ///
+    /// * `spawn` - how to start a daemon, a [`SpawnConfig`].
+    /// * `client_name` - the name the daemon knows this client by.
     #[must_use]
-    pub fn new(daemon_binary: impl Into<PathBuf>, client_name: impl Into<String>) -> Self {
+    pub fn new(spawn: SpawnConfig, client_name: impl Into<String>) -> Self {
         Self {
-            daemon_binary: daemon_binary.into(),
-            config_path: None,
+            spawn: Some(spawn),
+            ..Self::running_only(client_name)
+        }
+    }
+
+    /// Find a running daemon and never start one, with the defaults of
+    /// [`Self::new`].
+    ///
+    /// # Arguments
+    ///
+    /// * `client_name` - the name the daemon knows this client by.
+    #[must_use]
+    pub fn running_only(client_name: impl Into<String>) -> Self {
+        Self {
+            spawn: None,
             control_socket: None,
             client_name: client_name.into(),
-            ready_timeout: Duration::from_secs(10),
-            log_path: None,
             poll_interval: crate::iceoryx2::Iceoryx2Config::DEFAULT_POLL_INTERVAL,
             event_buffer: crate::DEFAULT_EVENT_BUFFER,
             #[cfg(windows)]
             ws_data_url: None,
+        }
+    }
+}
+
+/// How [`Ensure`] starts a daemon.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SpawnConfig {
+    /// The datamancerd binary. Explicit — no
+    /// `PATH` search (a bundling app knows its sidecar's location; guessing
+    /// invites version skew and PATH hijack): a name alone is a file in the
+    /// current directory.
+    pub binary: PathBuf,
+    /// Daemon config file. `None` = the daemon's platform default (which
+    /// self-scaffolds on first run).
+    pub config_path: Option<PathBuf>,
+    /// The daemon's stdout/stderr destination. `None` = the platform
+    /// default (`crate::paths::default_daemon_log()`).
+    pub log_path: Option<PathBuf>,
+    /// Bound on spawn-to-ready. Default 10 s.
+    /// One too long for the clock to count, such as [`Duration::MAX`], is no
+    /// bound: a daemon that exits and leaves none answering is then waited on for
+    /// ever.
+    pub ready_timeout: Duration,
+}
+
+impl SpawnConfig {
+    /// Start `binary`, with a 10 s ready timeout and the platform's config and
+    /// log paths.
+    ///
+    /// # Arguments
+    ///
+    /// * `binary` - the daemon's binary, as [`Self::binary`].
+    #[must_use]
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            config_path: None,
+            log_path: None,
+            ready_timeout: Duration::from_secs(10),
         }
     }
 }

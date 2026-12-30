@@ -9,7 +9,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use datamancer_client::app::{AppClient, Ensure, EnsureConfig};
+use datamancer_client::app::{AppClient, Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::spec::SubscriptionSpec;
 use datamancer_client::{Client as _, Connect as _, Link};
 use datamancer_core::{ConnectionState, ProviderId};
@@ -46,11 +46,12 @@ publish_interval_ms = 200
 }
 
 fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBuf) -> EnsureConfig {
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), name);
-    cfg.config_path = Some(config);
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.config_path = Some(config);
+    spawn.log_path = Some(dir.join("daemon.log"));
+    spawn.ready_timeout = Duration::from_secs(15);
+    let mut cfg = EnsureConfig::new(spawn, name);
     cfg.control_socket = Some(socket);
-    cfg.log_path = Some(dir.join("daemon.log"));
-    cfg.ready_timeout = Duration::from_secs(15);
     cfg
 }
 

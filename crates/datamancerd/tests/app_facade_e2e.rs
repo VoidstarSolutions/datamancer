@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use datamancer_client::app::{AdminHandle, Ensure, EnsureConfig};
+use datamancer_client::app::{AdminHandle, Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 use datamancer_client::{Attach, Client as _, ClientError, Connect as _, ConnectCause, LinkEnd};
 
@@ -68,11 +68,12 @@ fn write_pinned_launcher(dir: &Path) -> PathBuf {
 
 fn ensure_cfg(dir: &Path, name: &str) -> EnsureConfig {
     let (config, socket) = write_config(dir);
-    let mut cfg = EnsureConfig::new(write_pinned_launcher(dir), name);
-    cfg.config_path = Some(config);
+    let mut spawn = SpawnConfig::new(write_pinned_launcher(dir));
+    spawn.config_path = Some(config);
+    spawn.log_path = Some(dir.join("daemon.log"));
+    spawn.ready_timeout = Duration::from_secs(15);
+    let mut cfg = EnsureConfig::new(spawn, name);
     cfg.control_socket = Some(socket);
-    cfg.log_path = Some(dir.join("daemon.log"));
-    cfg.ready_timeout = Duration::from_secs(15);
     cfg
 }
 
@@ -201,7 +202,10 @@ async fn attach_connects_to_a_running_daemon_and_spawns_none() {
         panic!("attached to no daemon");
     };
     assert!(err.retry, "{err:?}");
-    assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+    assert!(
+        matches!(&err.cause, ConnectCause::NotRunning { endpoint, .. } if *endpoint == socket),
+        "{err:?}"
+    );
     assert!(!socket.exists(), "a control socket appeared");
     assert!(!a_daemon_runs(), "a daemon was started");
 

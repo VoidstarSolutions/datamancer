@@ -147,17 +147,18 @@ pub enum ConnectCause {
         /// What is wrong with it, for a person to read.
         reason: String,
     },
-    /// No daemon answers at the control endpoint, and `Ensure` starts none: on
-    /// unix the control socket's path is a symlink, which no daemon binds.
+    /// No daemon answers at the control endpoint, and this attempt starts none:
+    /// [`Attach`] never does, and `Ensure` does not without a binary, or on unix
+    /// where the control socket's path is a symlink, which no daemon binds.
     /// Always retried: a daemon started by other means may answer.
     ///
-    /// From [`Attach`] a daemon that is not running is a [`Self::Transport`].
+    /// Over WebSocket a daemon that is not running is a [`Self::Transport`].
     #[error("no daemon answers at {endpoint}: {reason}", endpoint = endpoint.display())]
     NotRunning {
         /// The control socket's path, or on Windows the pipe's name.
         endpoint: PathBuf,
-        /// How the look for a daemon failed, and why none is started, for a
-        /// person to read.
+        /// How the look for a daemon failed, and from `Ensure` why it starts
+        /// none, for a person to read.
         reason: String,
     },
     /// The control socket or the daemon's log was given no path, and the
@@ -202,13 +203,13 @@ pub enum ConnectCause {
     Transport(String),
 }
 
-/// A path that `EnsureConfig` may leave to the platform's default. Displayed as
+/// A path that `EnsureConfig` or its `SpawnConfig` may leave to the platform's default. Displayed as
 /// the field that holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathSetting {
     /// `EnsureConfig::control_socket`.
     ControlSocket,
-    /// `EnsureConfig::log_path`.
+    /// `SpawnConfig::log_path`.
     DaemonLog,
 }
 
@@ -216,7 +217,7 @@ impl fmt::Display for PathSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ControlSocket => "EnsureConfig::control_socket",
-            Self::DaemonLog => "EnsureConfig::log_path",
+            Self::DaemonLog => "SpawnConfig::log_path",
         })
     }
 }

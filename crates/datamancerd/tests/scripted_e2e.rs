@@ -1767,14 +1767,15 @@ fn ping_answers_during_a_cold_subscribe() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn admin_calls_run_beside_a_subscribe() {
-    use datamancer_client::app::{Ensure, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
     use datamancer_client::{Client as _, Connect as _};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = spawn_cold_daemon(dir.path());
-    let mut cfg = EnsureConfig::new("/nonexistent", "beside");
+    let mut spawn = SpawnConfig::new("/nonexistent");
+    spawn.log_path = Some(dir.path().join("ensure.log"));
+    let mut cfg = EnsureConfig::new(spawn, "beside");
     cfg.control_socket = Some(daemon.socket().to_owned());
-    cfg.log_path = Some(dir.path().join("ensure.log"));
     let link = Ensure::new(cfg).connect(1).await.expect("connect");
     let client = link.client.clone();
     let subscribe = tokio::spawn(async move {
@@ -3326,16 +3327,17 @@ fn a_catalog_request_naming_a_disabled_provider_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exits_cleanly() {
-    use datamancer_client::app::{Ensure, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
     use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut daemon =
         spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "self-stopped");
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.log_path = Some(dir.path().join("ensure.log"));
+    let mut cfg = EnsureConfig::new(spawn, "self-stopped");
     cfg.control_socket = Some(daemon.socket().to_path_buf());
-    cfg.log_path = Some(dir.path().join("ensure.log"));
     let Link {
         client,
         admin,
@@ -3591,7 +3593,7 @@ fn no_request_across_a_shutdown_is_answered_internal() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs() {
     use datamancer_client::ClientError;
-    use datamancer_client::app::{Ensure, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
     use datamancer_client::codes::Code;
     use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
@@ -3609,9 +3611,10 @@ async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs
     let made = std::process::Command::new("mkfifo").arg(&store).status();
     assert!(made.expect("mkfifo").success());
 
-    let mut config = EnsureConfig::new("/nonexistent", "hung");
+    let mut spawn = SpawnConfig::new("/nonexistent");
+    spawn.log_path = Some(dir.path().join("log"));
+    let mut config = EnsureConfig::new(spawn, "hung");
     config.control_socket = Some(daemon.socket().to_owned());
-    config.log_path = Some(dir.path().join("log"));
     let Link {
         client,
         admin,

@@ -472,12 +472,12 @@ pipe, and the WebSocket client's `daemon_version()` is `"unknown"`:
 `AdminHandle::health` gives the daemon's version there.
 
 ```rust,no_run
-use datamancer_client::app::{Ensure, EnsureConfig};
+use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::{Connect as _, Link};
 use futures::StreamExt as _;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let cfg = EnsureConfig::new("/opt/myapp/bin/datamancerd", "my-app");
+let cfg = EnsureConfig::new(SpawnConfig::new("/opt/myapp/bin/datamancerd"), "my-app");
 let Link { client, mut events, admin } = Ensure::new(cfg).connect(1).await?;
 
 let view = admin.health().await?;
@@ -494,11 +494,12 @@ while let Some(event) = events.next().await {
 What `Ensure` does on each `connect`:
 
 - **Connect-or-spawn.** It pings the control socket first; only on failure
-  does it spawn `cfg.daemon_binary` (detached, stdio to
-  `cfg.log_path` or the platform default) and poll `ping` until ready or
-  `cfg.ready_timeout` elapses. On unix it spawns none when the socket's path is a
-  symlink, which no daemon binds: one that answers through it is used, and with
-  none answering the attempt fails as `NotRunning` and is retried.
+  does it start a daemon as its `SpawnConfig` says: it spawns `binary` (detached,
+  stdio to `log_path` or the platform default) and polls `ping` until ready or
+  `ready_timeout` elapses. `EnsureConfig::running_only(client_name)` has no
+  `SpawnConfig` and spawns none: with no daemon answering, the attempt fails
+  as `NotRunning` and is retried. So it does on unix when the socket's path is a
+  symlink, which no daemon binds: one that answers through it is used.
 - **A lost spawn race is success.** If another process wins the
   single-instance daemon and this app's spawned child exits first, that's
   fine as long as a subsequent `ping` on the socket answers: the connect

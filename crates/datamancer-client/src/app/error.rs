@@ -62,7 +62,6 @@ pub(super) enum EnsureFailure {
     EndpointUnusable { endpoint: PathBuf, reason: String },
     /// No daemon answers at the control endpoint, and `reason` says why none is
     /// started.
-    #[cfg(unix)]
     NotRunning { endpoint: PathBuf, reason: String },
     /// The binary's path names no file.
     BinaryMissing { binary: PathBuf },
@@ -131,7 +130,6 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::EndpointUnusable { endpoint, reason } => {
                 Self::fatal(ConnectCause::EndpointUnusable { endpoint, reason })
             }
-            #[cfg(unix)]
             EnsureFailure::NotRunning { endpoint, reason } => {
                 Self::retryable(ConnectCause::NotRunning { endpoint, reason })
             }
@@ -167,6 +165,13 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::VersionSkew { daemon, client } => {
                 Self::fatal(ConnectCause::VersionSkew { daemon, client })
             }
+            // It answered its `ping` just now, and may be the daemon this
+            // attempt started, so it is not reported as `NotRunning`.
+            // On Windows the pipe's own arm below does the same.
+            #[cfg(not(windows))]
+            EnsureFailure::Connect(ClientError::Transport(
+                gone @ Iceoryx2ClientError::NotRunning { .. },
+            )) => Self::retryable(ConnectCause::Transport(gone.to_string())),
             EnsureFailure::Connect(err) => err.into(),
             #[cfg(windows)]
             EnsureFailure::AdminConnect(err @ Iceoryx2ClientError::EndpointUnusable { .. }) => {
@@ -204,7 +209,7 @@ mod tests {
             ConnectError::fatal(ConnectCause::NoDefaultPath { setting })
         );
         assert!(
-            no_path.to_string().contains("EnsureConfig::log_path"),
+            no_path.to_string().contains("SpawnConfig::log_path"),
             "{no_path}"
         );
 

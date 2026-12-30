@@ -122,6 +122,17 @@ pub enum Iceoryx2ClientError {
         #[source]
         source: std::io::Error,
     },
+    /// No daemon answers at the control socket: nothing is there, or nothing
+    /// listens on what is. macOS says the same of a daemon with too many
+    /// connections waiting. On Windows, there is no such pipe.
+    #[error("no daemon answers at {path}: {source}", path = path.display())]
+    NotRunning {
+        /// The control socket's path, or on Windows the pipe's name.
+        path: PathBuf,
+        /// How connecting to it failed.
+        #[source]
+        source: std::io::Error,
+    },
     /// Control-frame codec failure.
     #[error("control codec: {0}")]
     Codec(#[from] serde_json::Error),
@@ -155,8 +166,9 @@ pub enum Iceoryx2ClientError {
 impl From<Iceoryx2ClientError> for crate::ConnectError {
     /// An [`Iceoryx2ClientError::VersionSkew`] and an
     /// [`Iceoryx2ClientError::EndpointUnusable`] are not retried, and are the
-    /// causes of the same names; every other failure is, as a
-    /// [`ConnectCause::Transport`](crate::ConnectCause::Transport).
+    /// causes of the same names. Every other failure is: an
+    /// [`Iceoryx2ClientError::NotRunning`] as the cause of that name, and the
+    /// rest as a [`ConnectCause::Transport`](crate::ConnectCause::Transport).
     fn from(err: Iceoryx2ClientError) -> Self {
         use crate::ConnectCause;
         match err {
@@ -165,6 +177,12 @@ impl From<Iceoryx2ClientError> for crate::ConnectError {
             }
             Iceoryx2ClientError::EndpointUnusable { path, source } => {
                 Self::fatal(ConnectCause::EndpointUnusable {
+                    endpoint: path,
+                    reason: source.to_string(),
+                })
+            }
+            Iceoryx2ClientError::NotRunning { path, source } => {
+                Self::retryable(ConnectCause::NotRunning {
                     endpoint: path,
                     reason: source.to_string(),
                 })
@@ -187,12 +205,21 @@ impl Iceoryx2ClientError {
     /// that starts replaces. Of the sandboxes that allow no socket, those that
     /// answer `EPERM` are told apart from that.
     ///
-    /// Any other fault, that `EACCES` among them, is an [`Self::Io`].
+    /// [`Self::NotRunning`] is for "not found" and "refused" alone. Any other
+    /// fault, that `EACCES` and being out of file handles among them, does not
+    /// tell whether a daemon runs, and is an [`Self::Io`].
     pub(crate) fn unconnected(path: &Path, fault: std::io::Error) -> Self {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+
         const EACCES: i32 = 13;
         let replaced = cfg!(unix) && fault.raw_os_error() == Some(EACCES);
         if stands(&fault) && !replaced {
             Self::unusable(path, fault)
+        } else if matches!(fault.kind(), NotFound | ConnectionRefused) {
+            Self::NotRunning {
+                path: path.to_path_buf(),
+                source: fault,
+            }
         } else {
             Self::Io(fault)
         }
@@ -1944,6 +1971,8 @@ impl Client for Iceoryx2Client {
     /// - [`ClientError::Transport`] with
     ///   [`Iceoryx2ClientError::EndpointUnusable`] when the control socket
     ///   cannot be used, whatever daemon starts.
+    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::NotRunning`] when
+    ///   no daemon answers there.
     /// - [`ClientError::Transport`] when the socket cannot be reached or read,
     ///   a reply cannot be used, or the data service cannot be attached.
     async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
@@ -2229,7 +2258,7 @@ mod tests {
 
         let skew = Failure::Transport(super::check_version("0.0.1").unwrap_err());
         let io =
-            Failure::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            Failure::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
 
         let skew = ConnectError::from(skew);
         let io = ConnectError::from(io);
@@ -2288,6 +2317,34 @@ mod tests {
         }
     }
 
+    /// Each of the rest may be met with a daemon running: the socket's own
+    /// permissions, being out of file handles, and a daemon that is busy.
+    #[test]
+    fn a_connect_that_does_not_tell_whether_a_daemon_runs_is_an_io_error() {
+        use std::io::{Error, ErrorKind};
+
+        let path = std::path::Path::new("/tmp/d.sock");
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+            let fault = super::Iceoryx2ClientError::unconnected(path, kind.into());
+            assert!(
+                matches!(&fault, super::Iceoryx2ClientError::NotRunning { path: at, .. }
+                    if at == path),
+                "{fault:?}"
+            );
+        }
+        let mut others: Vec<Error> = vec![ErrorKind::WouldBlock.into()];
+        if cfg!(unix) {
+            others.extend([13, 24].map(Error::from_raw_os_error));
+        }
+        for other in others {
+            let fault = super::Iceoryx2ClientError::unconnected(path, other);
+            assert!(
+                matches!(fault, super::Iceoryx2ClientError::Io(_)),
+                "{fault:?}"
+            );
+        }
+    }
+
     /// A daemon may yet bind an absent socket or replace one that may not be
     /// opened, and never bind one whose path is too long, leads through a
     /// regular file or a directory that may not be searched, or names something
@@ -2329,14 +2386,21 @@ mod tests {
             absent,
             stale,
             stale_alias,
-            closed,
             dir.path().join("s".repeat(room)),
             dir.path().join("gone/control.sock"),
         ] {
             let err = attach_to(&socket).await;
             assert!(err.retry, "{}: {err:?}", socket.display());
-            assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::NotRunning { endpoint, .. }
+                    if *endpoint == socket),
+                "{err:?}"
+            );
         }
+        // A daemon may be running behind it.
+        let err = attach_to(&closed).await;
+        assert!(err.retry, "{err:?}");
+        assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
         for socket in [
             hidden.join("control.sock"),
             dir.path().join("control.sock/"),

@@ -49,6 +49,7 @@ impl PingFailure {
             Iceoryx2ClientError::EndpointUnusable { source, .. } => {
                 Self::Barred(source.to_string())
             }
+            Iceoryx2ClientError::NotRunning { source, .. } => Self::Unanswered(source.to_string()),
             fault => Self::Unanswered(fault.to_string()),
         }
     }
@@ -193,8 +194,11 @@ pub(crate) trait DaemonSpawner {
 }
 
 /// Find a ready daemon on `socket` or spawn one and await readiness.
-/// Returns the daemon's hello (from `ping`). On unix it spawns nothing for a
-/// `socket` that no daemon can bind: one with no daemon answering is
+/// Returns the daemon's hello (from `ping`). With no
+/// [`EnsureConfig::spawn`] it spawns nothing, and a daemon that does not
+/// answer is [`EnsureFailure::NotRunning`]. An empty binary path is
+/// [`EnsureFailure::BinaryMissing`]. On unix it spawns nothing for a `socket`
+/// that no daemon can bind either: one with no daemon answering is
 /// [`EnsureFailure::NotRunning`] if it is a symlink, however long, and otherwise,
 /// if its path is too long, [`EnsureFailure::EndpointUnusable`].
 ///
@@ -217,46 +221,55 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         endpoint: socket.to_path_buf(),
         reason,
     };
-    #[cfg_attr(not(unix), expect(unused_variables))]
     let unanswered = match endpoint.ping(socket, PROBE_TIMEOUT).await {
         Ok(hello) => return Ok(hello),
         Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
         Err(PingFailure::Barred(reason)) => return Err(barred(reason)),
         Err(PingFailure::Unanswered(reason)) => reason,
     };
+    let not_running = |why| EnsureFailure::NotRunning {
+        endpoint: socket.to_path_buf(),
+        reason: format!("{unanswered}; none is started, since {why}"),
+    };
+    let Some(spawn) = &cfg.spawn else {
+        return Err(not_running("there is no binary to start"));
+    };
+    if spawn.binary.as_os_str().is_empty() {
+        return Err(EnsureFailure::BinaryMissing {
+            binary: spawn.binary.clone(),
+        });
+    }
     #[cfg(unix)]
     if std::fs::symlink_metadata(socket).is_ok_and(|there| there.is_symlink()) {
-        return Err(EnsureFailure::NotRunning {
-            endpoint: socket.to_path_buf(),
-            reason: format!(
-                "{unanswered}; none is started, since the path is a symlink, which no daemon binds"
-            ),
-        });
+        return Err(not_running("the path is a symlink, which no daemon binds"));
     }
     #[cfg(unix)]
     if let Err(fault) = crate::paths::control_socket_staging(socket) {
         return Err(barred(format!("no daemon can bind it: {fault}")));
     }
-    let log_path = cfg
+    let log_path = spawn
         .log_path
         .clone()
         .or_else(crate::paths::default_daemon_log)
         .ok_or(EnsureFailure::NoDefaultPath {
             setting: PathSetting::DaemonLog,
         })?;
+    // A name alone would be looked for on `PATH`. Joining leaves an absolute
+    // path as it is.
+    let binary = Path::new(".").join(&spawn.binary);
     let mut proc_ = spawner
-        .spawn(&cfg.daemon_binary, cfg.config_path.as_deref(), &log_path)
+        .spawn(&binary, spawn.config_path.as_deref(), &log_path)
         .map_err(|err| match err {
             SpawnError::Log { path, source } => EnsureFailure::LogUnusable { path, source },
             SpawnError::Missing => EnsureFailure::BinaryMissing {
-                binary: cfg.daemon_binary.clone(),
+                binary: spawn.binary.clone(),
             },
             SpawnError::Start(source) => EnsureFailure::SpawnFailed {
-                binary: cfg.daemon_binary.clone(),
+                binary: spawn.binary.clone(),
                 source,
             },
         })?;
-    let deadline = Instant::now() + cfg.ready_timeout;
+    let deadline = Instant::now().checked_add(spawn.ready_timeout);
     let mut observed_exit: Option<ExitInfo> = None;
     let mut last_failure: Option<String>;
     loop {
@@ -269,7 +282,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         if observed_exit.is_none() {
             observed_exit = proc_.poll_exit();
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let diagnosis = match observed_exit {
                 Some(ExitInfo {
                     status,
@@ -283,7 +296,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
                 },
             };
             return Err(EnsureFailure::ReadyTimeout {
-                timeout: cfg.ready_timeout,
+                timeout: spawn.ready_timeout,
                 diagnosis,
             });
         }
@@ -294,7 +307,7 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::EnsureConfig;
+    use crate::app::{EnsureConfig, SpawnConfig};
     use crate::codes::{Code, Verdict};
     use crate::connect::{ConnectCause, ConnectError};
     use std::path::Path;
@@ -388,10 +401,13 @@ mod tests {
     fn fail() -> Result<DaemonHello, PingFailure> {
         Err(PingFailure::Unanswered("connection refused".to_string()))
     }
+    fn spawn() -> SpawnConfig {
+        let mut spawn = SpawnConfig::new("/bundle/datamancerd");
+        spawn.ready_timeout = Duration::from_millis(300);
+        spawn
+    }
     fn cfg() -> EnsureConfig {
-        let mut c = EnsureConfig::new("/bundle/datamancerd", "test-app");
-        c.ready_timeout = Duration::from_millis(300);
-        c
+        EnsureConfig::new(spawn(), "test-app")
     }
 
     /// A daemon that refuses the connection may close it before the `ping` is
@@ -482,8 +498,9 @@ mod tests {
             alive_polls: usize::MAX,
             exit: None,
         });
-        let mut cfg = cfg();
-        cfg.ready_timeout = Duration::from_mins(1);
+        let mut spawn = spawn();
+        spawn.ready_timeout = Duration::from_mins(1);
+        let cfg = EnsureConfig::new(spawn, "test-app");
         let err = ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock"))
             .await
             .expect_err("barred");
@@ -536,14 +553,31 @@ mod tests {
             alive_polls: usize::MAX,
             exit: None,
         });
-        let mut cfg = cfg();
-        cfg.ready_timeout = Duration::from_mins(1);
+        let mut spawn = spawn();
+        spawn.ready_timeout = Duration::from_mins(1);
+        let cfg = EnsureConfig::new(spawn, "test-app");
         match ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock")).await {
             Err(EnsureFailure::Refused(refusal)) => assert_eq!(refusal, refused()),
             other => panic!("expected Refused, got {other:?}"),
         }
         assert_eq!(ep.calls.load(Ordering::SeqCst), 3);
         assert_eq!(sp.spawned.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_ready_timeout_past_what_the_clock_holds_is_no_limit() {
+        let ep = ScriptedEndpoint::new(vec![fail(), fail(), Ok(hello("0.1.0"))]);
+        let sp = ScriptedSpawner::ok(ScriptedProc {
+            alive_polls: usize::MAX,
+            exit: None,
+        });
+        let mut spawn = spawn();
+        spawn.ready_timeout = Duration::MAX;
+        let cfg = EnsureConfig::new(spawn, "test-app");
+        let v = ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock"))
+            .await
+            .unwrap();
+        assert_eq!(v.version, "0.1.0");
     }
 
     #[tokio::test]
@@ -663,6 +697,52 @@ mod tests {
             }
             other => panic!("expected BinaryMissing, got {other:?}"),
         }
+    }
+
+    /// The platforms differ in the fault that spawning an empty path gives, so
+    /// none is asked for one.
+    #[tokio::test]
+    async fn an_empty_binary_path_is_missing_and_is_not_spawned() {
+        let ep = ScriptedEndpoint::new(vec![fail()]);
+        let sp = ScriptedSpawner::answering(Some(Err(SpawnError::Start(
+            std::io::ErrorKind::InvalidInput.into(),
+        ))));
+        let cfg = EnsureConfig::new(SpawnConfig::new(""), "test-app");
+        match ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock")).await {
+            Err(EnsureFailure::BinaryMissing { binary }) => assert_eq!(binary, Path::new("")),
+            other => panic!("expected BinaryMissing, got {other:?}"),
+        }
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn with_no_binary_a_daemon_that_does_not_answer_is_retried_and_none_is_spawned() {
+        let ep = ScriptedEndpoint::new(vec![fail(), Ok(hello("0.1.0"))]);
+        let sp = ScriptedSpawner::unreachable();
+        let cfg = EnsureConfig::running_only("test-app");
+        let socket = Path::new("/tmp/x.sock");
+        let err = ensure_daemon(&ep, &sp, &cfg, socket)
+            .await
+            .expect_err("no daemon");
+        assert_eq!(ep.calls.load(Ordering::SeqCst), 1, "one probe an attempt");
+        let err = ConnectError::from(err);
+        assert!(err.retry, "{err:?}");
+        assert!(
+            matches!(&err.cause, ConnectCause::NotRunning { endpoint, reason }
+                if endpoint == socket
+                    && reason.contains("connection refused")
+                    && reason.contains("no binary to start")),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("no daemon answers at /tmp/x.sock: "),
+            "{err}"
+        );
+
+        let found = ensure_daemon(&ep, &sp, &cfg, socket).await.expect("found");
+        assert_eq!(found.version, "0.1.0");
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
     }
 
     #[test]

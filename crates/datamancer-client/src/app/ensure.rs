@@ -16,7 +16,7 @@ use crate::ws::{WsClient, WsConfig};
 
 /// Finds the daemon at the control socket, or spawns one and waits for it to
 /// be ready, then connects: a [`Connect`] whose link carries an
-/// [`AdminHandle`].
+/// [`AdminHandle`]. With no [`EnsureConfig::spawn`] it spawns none.
 ///
 /// Every [`connect`](Connect::connect) looks for the daemon again, so a
 /// daemon that has died is started again. The spawn is detached and
@@ -28,20 +28,23 @@ use crate::ws::{WsClient, WsConfig};
 /// [`ConnectCause`] says what each failure means, and [`ConnectError::retry`]
 /// what to do next. What is particular to this way to connect:
 ///
-/// - A daemon is started only when none answers, and on unix none is if the
-///   control socket's path is a symlink ([`ConnectCause::NotRunning`]) or too
-///   long to bind ([`ConnectCause::EndpointUnusable`]). A daemon that answers
-///   there is connected to.
+/// - A daemon is started only when none answers, and none is if there is no
+///   binary, or on unix if the control socket's path is a symlink
+///   ([`ConnectCause::NotRunning`]) or too long to bind
+///   ([`ConnectCause::EndpointUnusable`]). A daemon that answers there is
+///   connected to.
 /// - One that answers with a refusal is running, so none is started, and a wait
 ///   for a started one ends: the attempt is a [`ConnectCause::Refused`].
-/// - A missing binary is final ([`ConnectCause::DaemonMissing`]). One that is
-///   there and cannot be run ([`ConnectCause::BinaryUnusable`]) is final if the
-///   fault is known to last.
+/// - A missing binary, an empty path included, is final
+///   ([`ConnectCause::DaemonMissing`]). One that is there and cannot be run
+///   ([`ConnectCause::BinaryUnusable`]) is final if the fault is known to last.
 /// - The log is opened before the binary is looked for, so with both at fault the
-///   log's ([`ConnectCause::LogUnusable`]) is the one reported.
+///   log's ([`ConnectCause::LogUnusable`]) is the one reported, unless the
+///   binary's path is empty.
 /// - A daemon that exits at once is retried, since a later start can differ, and
 ///   is reported ([`ConnectCause::NotReady`]) only when
-///   [`EnsureConfig::ready_timeout`] is over.
+///   [`SpawnConfig::ready_timeout`](super::SpawnConfig::ready_timeout) is over. An endless one waits for ever,
+///   unless some daemon answers.
 /// - On unix a control socket whose own permissions keep this process out counts
 ///   as no answer, since a daemon that starts replaces it.
 ///
@@ -89,7 +92,7 @@ impl Connect for Ensure {
 }
 
 /// Find a running daemon at the (default or configured) control socket, or
-/// spawn `cfg.daemon_binary` detached and await readiness; then connect.
+/// start one as `cfg.spawn` says, detached, and await readiness; then connect.
 async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle>, EnsureFailure> {
     let socket = cfg
         .control_socket
@@ -151,6 +154,7 @@ async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle
 mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+    use super::super::SpawnConfig;
     use super::*;
     use crate::ConnectCause;
     use crate::protocol::uds::{Reply, RequestFrame};
@@ -190,6 +194,43 @@ mod tests {
         answer_one(&listener, welcome).await;
     }
 
+    /// `true` is on every `PATH`, and not in the directory tests run in.
+    #[tokio::test]
+    async fn a_binary_given_by_name_alone_is_not_looked_for_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spawn = SpawnConfig::new("true");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        spawn.ready_timeout = std::time::Duration::from_millis(200);
+        let mut cfg = EnsureConfig::new(spawn, "app");
+        cfg.control_socket = Some(dir.path().join("control.sock"));
+        let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+        let missing = ConnectCause::DaemonMissing {
+            binary: "true".into(),
+        };
+        assert_eq!((err.retry, err.cause), (false, missing));
+    }
+
+    /// `NotRunning` says that this attempt starts no daemon, which is not known
+    /// of one that answered its `ping`: it may be the one just started.
+    #[tokio::test]
+    async fn a_daemon_gone_after_its_ping_is_a_failed_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "app");
+        cfg.control_socket = Some(socket.clone());
+        tokio::spawn(async move {
+            std::fs::remove_file(&socket).unwrap();
+            answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
+        });
+
+        let err = Ensure::new(cfg).connect(1).await.expect_err("it is gone");
+        assert!(err.retry, "{err:?}");
+        assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+    }
+
     /// A daemon replaced by one of another version after it answered the
     /// `ping` is the same version skew as one the `ping` reports.
     #[tokio::test]
@@ -198,9 +239,10 @@ mod tests {
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         tokio::spawn(skew_at_hello(listener));
-        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "test-client");
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "test-client");
         cfg.control_socket = Some(socket);
-        cfg.log_path = Some(dir.path().join("daemon.log"));
 
         let err = Ensure::new(cfg)
             .connect(1)
@@ -221,10 +263,11 @@ mod tests {
         let binary = executable(dir.path(), "#!/bin/sh\nexit 0\n");
         let log = dir.path().join("daemon.log");
         std::os::unix::fs::symlink(dir.path().join("gone/away.log"), &log).unwrap();
-        let mut cfg = EnsureConfig::new(binary, "log-fault");
+        let mut spawn = SpawnConfig::new(binary);
+        spawn.log_path = Some(log.clone());
+        spawn.ready_timeout = std::time::Duration::from_millis(300);
+        let mut cfg = EnsureConfig::new(spawn, "log-fault");
         cfg.control_socket = Some(dir.path().join("control.sock"));
-        cfg.log_path = Some(log.clone());
-        cfg.ready_timeout = std::time::Duration::from_millis(300);
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -251,9 +294,10 @@ mod tests {
             plain.join("logs/daemon.log"),
             dir.path().to_path_buf(),
         ] {
-            let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "log-path");
+            let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+            spawn.log_path = Some(log.clone());
+            let mut cfg = EnsureConfig::new(spawn, "log-path");
             cfg.control_socket = Some(dir.path().join("control.sock"));
-            cfg.log_path = Some(log.clone());
 
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -272,9 +316,10 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "log-name");
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff.log")));
+        let mut cfg = EnsureConfig::new(spawn, "log-name");
         cfg.control_socket = Some(dir.path().join("control.sock"));
-        cfg.log_path = Some(dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff.log")));
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -299,10 +344,11 @@ mod tests {
             ("/bin/sh".into(), one.join("daemon.log")),
             (one.clone(), sound_log),
         ] {
-            let mut cfg = EnsureConfig::new(&binary, "symlink-loop");
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(log.clone());
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, "symlink-loop");
             cfg.control_socket = Some(dir.path().join("control.sock"));
-            cfg.log_path = Some(log.clone());
-            cfg.ready_timeout = std::time::Duration::from_millis(300);
 
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -323,9 +369,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let binary = executable(dir.path(), "#!/bin/sh\nexit 0\n");
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let mut cfg = EnsureConfig::new(&binary, "not-executable");
+        let mut spawn = SpawnConfig::new(&binary);
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "not-executable");
         cfg.control_socket = Some(dir.path().join("control.sock"));
-        cfg.log_path = Some(dir.path().join("daemon.log"));
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -343,10 +390,11 @@ mod tests {
     async fn a_binary_that_is_there_is_not_reported_missing() {
         let dir = tempfile::tempdir().unwrap();
         let binary = executable(dir.path(), "#!/nonexistent/interpreter\n");
-        let mut cfg = EnsureConfig::new(&binary, "no-interpreter");
+        let mut spawn = SpawnConfig::new(&binary);
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        spawn.ready_timeout = std::time::Duration::from_millis(300);
+        let mut cfg = EnsureConfig::new(spawn, "no-interpreter");
         cfg.control_socket = Some(dir.path().join("control.sock"));
-        cfg.log_path = Some(dir.path().join("daemon.log"));
-        cfg.ready_timeout = std::time::Duration::from_millis(300);
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -382,10 +430,11 @@ mod tests {
         let log = dir.path().join("daemon.log");
         for name in [first_too_long, last_address, non_ascii] {
             let socket = dir.path().join(name);
-            let mut cfg = EnsureConfig::new(&binary, "long-socket");
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(log.clone());
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, "long-socket");
             cfg.control_socket = Some(socket.clone());
-            cfg.log_path = Some(log.clone());
-            cfg.ready_timeout = std::time::Duration::from_millis(300);
 
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -409,46 +458,80 @@ mod tests {
             .path()
             .join("s".repeat(LONGEST_SOCKET - dir.path().as_os_str().len()));
         std::os::unix::fs::symlink(&socket, &link).unwrap();
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(skew_at_hello(listener));
-        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "long-link");
-        cfg.control_socket = Some(link);
-        cfg.log_path = Some(dir.path().join("daemon.log"));
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        for cfg in [
+            EnsureConfig::new(spawn, "long-link"),
+            EnsureConfig::running_only("long-link"),
+        ] {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(skew_at_hello(listener));
+            let mut cfg = cfg;
+            cfg.control_socket = Some(link.clone());
 
-        let err = Ensure::new(cfg)
-            .connect(1)
-            .await
-            .expect_err("a fake daemon");
+            let err = Ensure::new(cfg)
+                .connect(1)
+                .await
+                .expect_err("a fake daemon");
 
+            assert!(
+                matches!(&err.cause, ConnectCause::VersionSkew { daemon, .. }
+                    if daemon == "999.0.0"),
+                "the session's own hello is answered: {err:?}"
+            );
+        }
+    }
+
+    /// A daemon started by other means may yet answer there, by a shorter name.
+    #[tokio::test]
+    async fn with_no_binary_a_path_too_long_to_bind_is_retried() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir
+            .path()
+            .join("s".repeat(LONGEST_SOCKET - dir.path().as_os_str().len()));
+        let mut cfg = EnsureConfig::running_only("long-socket");
+        cfg.control_socket = Some(socket.clone());
+
+        let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+        assert!(err.retry, "{err:?}");
         assert!(
-            matches!(&err.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "999.0.0"),
-            "the session's own hello is answered: {err:?}"
+            matches!(&err.cause, ConnectCause::NotRunning { endpoint, .. }
+                if *endpoint == socket),
+            "{err:?}"
         );
     }
 
-    /// Nothing can answer at such a path, nor bind it.
+    /// Nothing can answer at such a path either.
     #[tokio::test]
-    async fn a_socket_path_that_is_no_address_is_not_retried() {
+    async fn a_socket_path_that_is_no_address_is_not_retried_with_a_binary_or_without() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("daemon.log");
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(log.clone());
         for socket in [
             dir.path().join("s".repeat(200)),
             dir.path().join("c.sock/"),
             dir.path().join("c.sock/."),
         ] {
-            let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "no-address");
-            cfg.control_socket = Some(socket.clone());
-            cfg.log_path = Some(log.clone());
+            for cfg in [
+                EnsureConfig::new(spawn.clone(), "no-address"),
+                EnsureConfig::running_only("no-address"),
+            ] {
+                let mut cfg = cfg;
+                cfg.control_socket = Some(socket.clone());
 
-            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+                let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
-            assert!(!err.retry, "{err:?}");
-            assert!(
-                matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
-                    if *endpoint == socket),
-                "{err:?}"
-            );
-            assert!(!log.exists(), "a log was made: {err:?}");
+                assert!(!err.retry, "{err:?}");
+                assert!(
+                    matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
+                        if *endpoint == socket),
+                    "{err:?}"
+                );
+                assert!(!log.exists(), "a log was made: {err:?}");
+            }
         }
     }
 
@@ -457,9 +540,10 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let name = "s".repeat(LONGEST_SOCKET - dir.path().as_os_str().len() - 1);
         let binary = dir.path().join("no-such-datamancerd");
-        let mut cfg = EnsureConfig::new(&binary, "longest-socket");
+        let mut spawn = SpawnConfig::new(&binary);
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "longest-socket");
         cfg.control_socket = Some(dir.path().join(name));
-        cfg.log_path = Some(dir.path().join("daemon.log"));
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -495,10 +579,11 @@ mod tests {
             dir.path().join("c.sock/."),
             hidden.join("c.sock"),
         ] {
-            let mut cfg = EnsureConfig::new(&binary, "socket-nowhere");
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(dir.path().join("daemon.log"));
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, "socket-nowhere");
             cfg.control_socket = Some(socket.clone());
-            cfg.log_path = Some(dir.path().join("daemon.log"));
-            cfg.ready_timeout = std::time::Duration::from_millis(300);
 
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -531,10 +616,11 @@ mod tests {
         symlink(dir.path().join("gone.sock"), &dangling).unwrap();
         symlink(dir.path().join("gone.sock"), &long).unwrap();
         for link in [&stale, &dangling, &long] {
-            let mut cfg = EnsureConfig::new(&binary, "linked-socket");
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(dir.path().join("daemon.log"));
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, "linked-socket");
             cfg.control_socket = Some(link.clone());
-            cfg.log_path = Some(dir.path().join("daemon.log"));
-            cfg.ready_timeout = std::time::Duration::from_millis(300);
 
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
@@ -555,9 +641,10 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::os::unix::fs::symlink(&socket, &link).unwrap();
         tokio::spawn(skew_at_hello(listener));
-        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "linked-daemon");
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "linked-daemon");
         cfg.control_socket = Some(link);
-        cfg.log_path = Some(dir.path().join("daemon.log"));
 
         let err = Ensure::new(cfg)
             .connect(1)
@@ -601,10 +688,11 @@ mod tests {
         let marker = dir.path().join("spawned");
         let script = format!("#!/bin/sh\necho x >> {}\nexit 1\n", marker.display());
         let binary = executable(dir.path(), &script);
-        let mut cfg = EnsureConfig::new(&binary, "refused-ping");
+        let mut spawn = SpawnConfig::new(&binary);
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        spawn.ready_timeout = std::time::Duration::from_millis(300);
+        let mut cfg = EnsureConfig::new(spawn, "refused-ping");
         cfg.control_socket = Some(socket);
-        cfg.log_path = Some(dir.path().join("daemon.log"));
-        cfg.ready_timeout = std::time::Duration::from_millis(300);
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("a refusal");
 
@@ -635,10 +723,11 @@ mod tests {
             dir.path().join("datamancerd\0"),
         ] {
             assert!(!binary.is_file());
-            let mut cfg = EnsureConfig::new(&binary, "no-file");
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(dir.path().join("daemon.log"));
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, "no-file");
             cfg.control_socket = Some(dir.path().join("control.sock"));
-            cfg.log_path = Some(dir.path().join("daemon.log"));
-            cfg.ready_timeout = std::time::Duration::from_millis(300);
             let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
             assert_eq!(
                 err,
@@ -658,9 +747,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control.sock");
         let binary = dir.path().join("no-such-datamancerd");
-        let mut cfg = EnsureConfig::new(&binary, "test-client");
+        let mut spawn = SpawnConfig::new(&binary);
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "test-client");
         cfg.control_socket = Some(socket.clone());
-        cfg.log_path = Some(dir.path().join("daemon.log"));
         let mut ensure = Ensure::new(cfg);
 
         let first = ensure.connect(1).await.expect_err("nothing to connect to");

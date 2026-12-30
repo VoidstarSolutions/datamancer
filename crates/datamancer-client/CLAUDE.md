@@ -123,7 +123,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   - `app/error.rs` maps a failed find-or-spawn to its cause and `retry`.
   - `faults::stands` is the list of I/O faults no attempt gets past.
   - `Iceoryx2ClientError::unconnected` and `connect_socket` say, for `Attach` and
-    `Ensure` alike, when the control endpoint is unusable.
+    `Ensure` alike, when the control endpoint is unusable and when no daemon runs
+    there.
   - `lifecycle::ensure_daemon` says when no daemon is started.
     `paths::control_socket_staging` is the rule for a path too long to bind,
     which `datamancerd` binds and validates by too.

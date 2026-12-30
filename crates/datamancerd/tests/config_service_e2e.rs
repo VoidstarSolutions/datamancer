@@ -120,7 +120,7 @@ fn control_socket_path(dir: &Path) -> PathBuf {
 }
 
 use datamancer_client::ClientError;
-use datamancer_client::app::{Applied, Ensure, EnsureConfig};
+use datamancer_client::app::{Applied, Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::codes::Code;
 use datamancer_client::spec::SubscriptionSpec;
 use datamancer_client::{Client as _, Connect as _, Link};
@@ -259,11 +259,12 @@ async fn config_service_enables_and_disables_a_provider_live() {
     let (config, socket) = write_config_no_providers(dir.path());
     let mut child = spawn_daemon(&config, &socket);
 
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "config-svc-e2e");
-    cfg.config_path = Some(config.clone());
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.config_path = Some(config.clone());
+    spawn.log_path = Some(dir.path().join("daemon.log"));
+    spawn.ready_timeout = Duration::from_secs(15);
+    let mut cfg = EnsureConfig::new(spawn, "config-svc-e2e");
     cfg.control_socket = Some(socket.clone());
-    cfg.log_path = Some(dir.path().join("daemon.log"));
-    cfg.ready_timeout = Duration::from_secs(15);
 
     let Link {
         client,
