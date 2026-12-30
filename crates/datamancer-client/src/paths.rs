@@ -44,6 +44,77 @@ pub fn default_control_socket() -> Option<PathBuf> {
     }
 }
 
+/// Where `datamancerd` first binds its control socket, before it links the
+/// socket into place. Not for other callers.
+#[cfg(unix)]
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSocketStaging {
+    /// The private directory: `.<name>.bind`, beside the control socket.
+    pub dir: PathBuf,
+    /// The socket in it: `s`.
+    pub socket: PathBuf,
+}
+
+/// Where `datamancerd` first binds its control socket for `path`. Not for other
+/// callers.
+///
+/// The staged socket's path is 8 bytes longer than `path`, so a `path` that
+/// itself fits a Unix socket address can still be one no daemon can bind.
+///
+/// # Arguments
+///
+/// * `path` - the control socket's path, as clients connect to it.
+///
+/// # Errors
+///
+/// [`InvalidInput`](std::io::ErrorKind::InvalidInput) when no daemon can bind
+/// a socket for `path`: it does not end in a file's name (it ends in `/`, say),
+/// or on macOS in one that is not UTF-8, or it or the staged socket's path does
+/// not fit a Unix socket address, whose length differs by platform.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn control_socket_staging(path: &std::path::Path) -> std::io::Result<ControlSocketStaging> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::net::SocketAddr;
+
+    let invalid = |why: String| Error::new(ErrorKind::InvalidInput, why);
+    let name = file_name_it_ends_in(path)?;
+    if cfg!(target_os = "macos") && name.to_str().is_none() {
+        return Err(invalid("its name is not UTF-8".to_string()));
+    }
+    let mut private = std::ffi::OsString::from(".");
+    private.push(name);
+    private.push(".bind");
+    let dir = path.with_file_name(private);
+    let socket = dir.join("s");
+    SocketAddr::from_pathname(path)
+        .map_err(|e| invalid(format!("it does not fit a socket address: {e}")))?;
+    SocketAddr::from_pathname(&socket).map_err(|e| {
+        invalid(format!(
+            "the private bind path {} does not fit a socket address: {e}",
+            socket.display()
+        ))
+    })?;
+    Ok(ControlSocketStaging { dir, socket })
+}
+
+/// The file's name `path` ends in, or `InvalidInput` when it ends in none (in
+/// `/`, say), which no socket can be at.
+#[cfg(unix)]
+pub(crate) fn file_name_it_ends_in(path: &std::path::Path) -> std::io::Result<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    path.file_name()
+        .filter(|name| path.as_os_str().as_bytes().ends_with(name.as_bytes()))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "it does not end in a file's name",
+            )
+        })
+}
+
 /// Default destination for a facade-spawned daemon's stdout/stderr:
 /// `<data dir>/datamancerd.log` (macOS `~/Library/Application
 /// Support/datamancer`, Linux `~/.local/share/datamancer`).
@@ -56,6 +127,48 @@ pub fn default_daemon_log() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_is_bound_in_a_private_directory_beside_it() {
+        let staging = control_socket_staging("/run/dm/control.sock".as_ref()).unwrap();
+        assert_eq!(staging.dir, PathBuf::from("/run/dm/.control.sock.bind"));
+        assert_eq!(
+            staging.socket,
+            PathBuf::from("/run/dm/.control.sock.bind/s")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_control_socket_that_no_daemon_can_bind_has_no_staging() {
+        let slashes = format!("/tmp/x{}", "/".repeat(200));
+        for path in [
+            "",
+            "/",
+            "/tmp/..",
+            "/tmp/a\0b",
+            slashes.as_str(),
+            "/tmp/c.sock/",
+            "/tmp/c.sock/.",
+        ] {
+            let err = control_socket_staging(path.as_ref()).expect_err(path);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{path:?}");
+        }
+    }
+
+    /// macOS makes no file of such a name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_control_socket_whose_name_is_not_utf8_has_no_staging() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = std::ffi::OsStr::from_bytes(b"/tmp/a\xff.sock");
+        let bound = std::os::unix::net::UnixListener::bind(path);
+        assert_eq!(bound.unwrap_err().raw_os_error(), Some(92), "EILSEQ");
+        let err = control_socket_staging(path.as_ref()).expect_err("no name");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn default_daemon_log_lives_in_the_data_dir() {

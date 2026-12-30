@@ -96,6 +96,11 @@ pub struct EnsureConfig {
     /// self-scaffolds on first run).
     pub config_path: Option<PathBuf>,
     /// Control socket. `None` = `crate::default_control_socket()`.
+    ///
+    /// On unix a path that ends in no file's name, or that no socket address can
+    /// hold, is refused. No daemon is started for a symlink, or for a path too
+    /// long for the daemon to bind, which the error names. One that answers there
+    /// all the same is connected to.
     pub control_socket: Option<PathBuf>,
     /// The name this client says `hello` with; unique among the daemon's live
     /// sessions.

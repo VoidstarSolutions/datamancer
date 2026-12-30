@@ -49,6 +49,8 @@ use crate::control::refusal_from_library_error;
 use datamancer::providers::runtime::wall_clock_ts;
 #[cfg(not(windows))]
 use datamancer::{Control, ControlKind, MarketEvent, QueryRequest};
+#[cfg(unix)]
+use datamancer_client::paths::{ControlSocketStaging, control_socket_staging};
 use datamancer_client::protocol::uds::control_line;
 // The specs and the query id are what [`SessionOp`] carries, on every platform.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
@@ -1261,9 +1263,9 @@ pub(crate) fn check_service_prefix(configured: &str) -> Result<()> {
     scoped_at(configured, latest, u32::MAX).map(drop)
 }
 
-/// Check that `path` is not empty and that both it and the private path
-/// [`bind_owner_only`] binds at first fit a Unix socket address, so boot
-/// binds a socket a client can find by its path.
+/// Check that `path` is not empty and that [`bind_owner_only`] can bind a
+/// socket for it, by the rule clients use ([`control_socket_staging`]), so
+/// boot binds a socket a client can find by its path.
 ///
 /// # Errors
 ///
@@ -1275,22 +1277,9 @@ pub(crate) fn check_admin_socket(path: &Path) -> Result<()> {
             "[server].admin_socket is empty".to_owned(),
         ));
     }
-    let invalid = |e: std::io::Error| {
+    control_socket_staging(path).map(drop).map_err(|e| {
         DaemonError::ConfigInvalid(format!("[server].admin_socket {}: {e}", path.display()))
-    };
-    std::os::unix::net::SocketAddr::from_pathname(path).map_err(invalid)?;
-    let BindPaths { staged, .. } = BindPaths::beside(path).map_err(invalid)?;
-    std::os::unix::net::SocketAddr::from_pathname(&staged)
-        .map(drop)
-        .map_err(|e| {
-            invalid(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "the private bind path {} does not fit: {e}",
-                    staged.display()
-                ),
-            ))
-        })
+    })
 }
 
 /// The prefix of a daemon process `pid` that booted at `booted_at`.
@@ -3122,41 +3111,10 @@ async fn publish_query_event(
     }
 }
 
-/// Where [`bind_owner_only`] binds the control socket before linking it to
-/// its path: a private directory beside it, `.<name>.bind`, and the socket
-/// in it, `s`. Boot and [`check_admin_socket`] both take it from here.
-#[cfg(unix)]
-struct BindPaths {
-    /// The private directory.
-    private: std::path::PathBuf,
-    /// The socket's first path, inside `private`.
-    staged: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl BindPaths {
-    /// The private paths for a control socket at `path`.
-    ///
-    /// # Errors
-    ///
-    /// [`std::io::ErrorKind::InvalidInput`] when `path` has no file name.
-    fn beside(path: &Path) -> std::io::Result<Self> {
-        let name = path.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path names no file")
-        })?;
-        let mut private_name = std::ffi::OsString::from(".");
-        private_name.push(name);
-        private_name.push(".bind");
-        let private = path.with_file_name(private_name);
-        let staged = private.join("s");
-        Ok(Self { private, staged })
-    }
-}
-
 /// Bind the control socket at `path`, owner-only (`0600`) from the first
 /// instant: it is bound and given its mode inside a private directory beside
-/// `path` (its [`BindPaths`]), then linked into place, which fails if `path`
-/// is taken. The directory `path` sits in is left as it is.
+/// `path` (see [`control_socket_staging`]), then linked into place, which
+/// fails if `path` is taken. The directory `path` sits in is left as it is.
 ///
 /// # Errors
 ///
@@ -3166,7 +3124,10 @@ impl BindPaths {
 #[cfg(unix)]
 fn bind_owner_only(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    let BindPaths { private, staged } = BindPaths::beside(path)?;
+    let ControlSocketStaging {
+        dir: private,
+        socket: staged,
+    } = control_socket_staging(path)?;
 
     clear_stale_bind_dir(&private, &staged)?;
     std::fs::DirBuilder::new().mode(0o700).create(&private)?;

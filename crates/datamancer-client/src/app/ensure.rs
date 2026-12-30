@@ -25,36 +25,29 @@ use crate::ws::{WsClient, WsConfig};
 ///
 /// # Failures
 ///
-/// A failed attempt is a [`ConnectError`]. Whether it is retried, by its
-/// [`ConnectCause`]:
+/// [`ConnectCause`] says what each failure means, and [`ConnectError::retry`]
+/// what to do next. What is particular to this way to connect:
 ///
-/// - [`ConnectCause::DaemonMissing`]: no daemon answers and
-///   [`EnsureConfig::daemon_binary`] names no file: nothing is at the path,
-///   or what is there is not a regular file (a directory, say). Not retried.
-/// - [`ConnectCause::VersionSkew`]: the daemon is of a version this client
-///   does not talk to. Not retried.
-/// - [`ConnectCause::NotReady`]: not retried when no socket or log path can
-///   be derived, when on unix the control socket's path is longer than a
-///   socket path can be, or when the daemon's log file cannot be opened (no
-///   daemon is started in any of these); retried when the spawned daemon is
-///   not ready within [`EnsureConfig::ready_timeout`].
-/// - [`ConnectCause::Refused`]: the daemon refused the session, or answered
-///   a `ping` with a refusal (no daemon is started because of it, and a wait
-///   for a spawned one ends). Retried as [`ConnectError::refused`] says.
-/// - [`ConnectCause::Transport`]: not retried when the binary is there and
-///   its spawn answers "not found" (its interpreter or loader is missing);
-///   retried when the spawn fails otherwise with the binary there, and when
-///   the connection fails, unless the client's own error says that no attempt
-///   gets past it.
-///
-/// `retry: true` says that another attempt may succeed, not that it will (a
-/// daemon that exits at once is retried, since a later start can differ), so
-/// a caller bounds or spaces its attempts.
+/// - A daemon is started only when none answers, and on unix none is if the
+///   control socket's path is a symlink ([`ConnectCause::NotRunning`]) or too
+///   long to bind ([`ConnectCause::EndpointUnusable`]). A daemon that answers
+///   there is connected to.
+/// - One that answers with a refusal is running, so none is started, and a wait
+///   for a started one ends: the attempt is a [`ConnectCause::Refused`].
+/// - A missing binary is final ([`ConnectCause::DaemonMissing`]). One that is
+///   there and cannot be run is a [`ConnectCause::Transport`], final only if what
+///   it needs to start (its interpreter or loader) is missing.
+/// - The log is opened before the binary is looked for, so with both at fault the
+///   log's is the one reported: a [`ConnectCause::NotReady`], and final.
+/// - A daemon that exits at once is retried, since a later start can differ, and
+///   is reported ([`ConnectCause::NotReady`]) only when
+///   [`EnsureConfig::ready_timeout`] is over.
 ///
 /// [`ConnectCause`]: crate::ConnectCause
 /// [`ConnectCause::DaemonMissing`]: crate::ConnectCause::DaemonMissing
-/// [`ConnectCause::VersionSkew`]: crate::ConnectCause::VersionSkew
+/// [`ConnectCause::EndpointUnusable`]: crate::ConnectCause::EndpointUnusable
 /// [`ConnectCause::NotReady`]: crate::ConnectCause::NotReady
+/// [`ConnectCause::NotRunning`]: crate::ConnectCause::NotRunning
 /// [`ConnectCause::Refused`]: crate::ConnectCause::Refused
 /// [`ConnectCause::Transport`]: crate::ConnectCause::Transport
 pub struct Ensure {
@@ -92,14 +85,6 @@ impl Connect for Ensure {
     }
 }
 
-/// The longest unix socket path, in bytes, that can be bound: the size of
-/// `sockaddr_un.sun_path` (104 on macOS and the BSDs, 108 on Linux, in each
-/// platform's `sys/un.h`) less one for the closing NUL.
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-const SOCKET_PATH_MAX: usize = 108 - 1;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const SOCKET_PATH_MAX: usize = 104 - 1;
-
 /// Find a running daemon at the (default or configured) control socket, or
 /// spawn `cfg.daemon_binary` detached and await readiness; then connect.
 async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle>, EnsureFailure> {
@@ -108,15 +93,6 @@ async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle
         .clone()
         .or_else(crate::default_control_socket)
         .ok_or(EnsureFailure::NoDefaultPath)?;
-    // Nothing can bind or answer at a longer path, so no ping is tried and
-    // no daemon started.
-    #[cfg(unix)]
-    if socket.as_os_str().as_encoded_bytes().len() > SOCKET_PATH_MAX {
-        return Err(EnsureFailure::SocketPathTooLong {
-            path: socket,
-            limit: SOCKET_PATH_MAX,
-        });
-    }
     let log_path = cfg
         .log_path
         .clone()
@@ -201,6 +177,14 @@ mod tests {
         Reply::pong(version, "file", datamancer_core::Switch::HostedWaiting)
     }
 
+    /// Answer a `ping` as a daemon of this client's version, and the `hello`
+    /// after it as one of version `999.0.0`.
+    async fn skew_at_hello(listener: tokio::net::UnixListener) {
+        answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
+        let welcome = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
+        answer_one(&listener, welcome).await;
+    }
+
     /// A daemon replaced by one of another version after it answered the
     /// `ping` is the same version skew as one the `ping` reports.
     #[tokio::test]
@@ -208,11 +192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(async move {
-            answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
-            let welcome = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
-            answer_one(&listener, welcome).await;
-        });
+        tokio::spawn(skew_at_hello(listener));
         let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "test-client");
         cfg.control_socket = Some(socket);
         cfg.log_path = Some(dir.path().join("daemon.log"));
@@ -281,30 +261,168 @@ mod tests {
         );
     }
 
-    /// No daemon can bind a socket path longer than the OS takes, so no
-    /// attempt at it can succeed.
+    /// The longest socket path a daemon can bind: the platform's
+    /// `sun_path` less its closing NUL and the 8 bytes the private path the
+    /// daemon binds at first is longer by.
+    const LONGEST_SOCKET: usize = if cfg!(target_os = "linux") { 99 } else { 95 };
+
+    /// No daemon can bind such a path, so none is started for it.
     #[tokio::test]
     async fn a_socket_path_too_long_to_bind_is_not_retried_and_spawns_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let marker = dir.path().join("spawned");
         let script = format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display());
         let binary = executable(dir.path(), &script);
-        let socket = dir.path().join("s".repeat(200));
-        let mut cfg = EnsureConfig::new(&binary, "long-socket");
-        cfg.control_socket = Some(socket.clone());
+        let room = |len: usize| len - dir.path().as_os_str().len() - 1;
+        let first_too_long = "s".repeat(room(LONGEST_SOCKET + 1));
+        let last_address = "s".repeat(room(LONGEST_SOCKET + 8));
+        let non_ascii = format!("{}é", "s".repeat(room(LONGEST_SOCKET) - 1));
+        let log = dir.path().join("daemon.log");
+        for name in [first_too_long, last_address, non_ascii] {
+            let socket = dir.path().join(name);
+            let mut cfg = EnsureConfig::new(&binary, "long-socket");
+            cfg.control_socket = Some(socket.clone());
+            cfg.log_path = Some(log.clone());
+            cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(!log.exists(), "a log was made: {err:?}");
+            assert!(!err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, reason }
+                    if *endpoint == socket && reason.contains("no daemon can bind it")),
+                "{err:?}"
+            );
+            assert!(!marker.exists(), "a daemon was spawned: {err:?}");
+        }
+    }
+
+    /// The daemon behind the link has bound a shorter path.
+    #[tokio::test]
+    async fn a_daemon_that_answers_at_a_path_too_long_to_bind_is_connected_to() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("real.sock");
+        let link = dir
+            .path()
+            .join("s".repeat(LONGEST_SOCKET - dir.path().as_os_str().len()));
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(skew_at_hello(listener));
+        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "long-link");
+        cfg.control_socket = Some(link);
         cfg.log_path = Some(dir.path().join("daemon.log"));
-        cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+        let err = Ensure::new(cfg)
+            .connect(1)
+            .await
+            .expect_err("a fake daemon");
+
+        assert!(
+            matches!(&err.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "999.0.0"),
+            "the session's own hello is answered: {err:?}"
+        );
+    }
+
+    /// Nothing can answer at such a path, nor bind it.
+    #[tokio::test]
+    async fn a_socket_path_that_is_no_address_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+        for socket in [
+            dir.path().join("s".repeat(200)),
+            dir.path().join("c.sock/"),
+            dir.path().join("c.sock/."),
+        ] {
+            let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "no-address");
+            cfg.control_socket = Some(socket.clone());
+            cfg.log_path = Some(log.clone());
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(!err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
+                    if *endpoint == socket),
+                "{err:?}"
+            );
+            assert!(!log.exists(), "a log was made: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_longest_socket_path_a_daemon_can_bind_is_looked_at() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let name = "s".repeat(LONGEST_SOCKET - dir.path().as_os_str().len() - 1);
+        let binary = dir.path().join("no-such-datamancerd");
+        let mut cfg = EnsureConfig::new(&binary, "longest-socket");
+        cfg.control_socket = Some(dir.path().join(name));
+        cfg.log_path = Some(dir.path().join("daemon.log"));
 
         let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
 
-        assert!(!err.retry, "{err:?}");
-        assert!(
-            matches!(&err.cause, ConnectCause::NotReady(text)
-                if text.contains(socket.to_str().unwrap())
-                    && text.contains(&SOCKET_PATH_MAX.to_string())),
-            "{err:?}"
+        assert_eq!(
+            err,
+            ConnectError::fatal(ConnectCause::DaemonMissing { binary })
         );
-        assert!(!marker.exists(), "a daemon was spawned");
+    }
+
+    /// The daemon does not bind a path that is a symlink, whatever it points
+    /// to, so none is started for one. The daemon behind it may come back.
+    #[tokio::test]
+    async fn a_socket_path_that_is_a_symlink_is_retried_and_spawns_nothing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let marker = dir.path().join("spawned");
+        let script = format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display());
+        let binary = executable(dir.path(), &script);
+        let too_long = "l".repeat(LONGEST_SOCKET - dir.path().as_os_str().len());
+        let [stale, dangling, long, socket] =
+            ["stale-link", "dangling-link", &too_long, "real.sock"]
+                .map(|name| dir.path().join(name));
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        symlink(&socket, &stale).unwrap();
+        symlink(dir.path().join("gone.sock"), &dangling).unwrap();
+        symlink(dir.path().join("gone.sock"), &long).unwrap();
+        for link in [&stale, &dangling, &long] {
+            let mut cfg = EnsureConfig::new(&binary, "linked-socket");
+            cfg.control_socket = Some(link.clone());
+            cfg.log_path = Some(dir.path().join("daemon.log"));
+            cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(!marker.exists(), "a daemon was spawned: {err:?}");
+            assert!(err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::NotRunning { endpoint, reason }
+                    if endpoint == link && reason.contains("symlink")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_answers_through_a_symlink_is_connected_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let [socket, link] = ["real.sock", "link.sock"].map(|name| dir.path().join(name));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        tokio::spawn(skew_at_hello(listener));
+        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "linked-daemon");
+        cfg.control_socket = Some(link);
+        cfg.log_path = Some(dir.path().join("daemon.log"));
+
+        let err = Ensure::new(cfg)
+            .connect(1)
+            .await
+            .expect_err("a fake daemon");
+
+        assert!(
+            matches!(&err.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "999.0.0"),
+            "the session's own hello is answered: {err:?}"
+        );
     }
 
     /// An endpoint that answers `ping` with a refusal is a running daemon:

@@ -437,24 +437,16 @@ for info in client.instruments(None).await?.instruments {
 A link to the daemon is obtained through the `Connect` trait (feature `feed`,
 which implies neither transport). `Connect::connect(attempt)` yields a `Link`:
 the session's `client`, its `events` stream, and `admin`, what that way of
-connecting adds. A failure is a `ConnectError`: its `cause` (`ConnectCause`:
-`DaemonMissing`, `VersionSkew`, `NotReady`, `Refused`, `Transport`) says what
-went wrong, and its `retry` says whether another attempt can succeed with
-nothing changed. The crate provides two:
+connecting adds. A failure is a `ConnectError`: its `cause`, a `ConnectCause`,
+says what went wrong, and its `retry` whether to try again. The crate provides
+two:
 
 - **`Attach<C>`** connects to a daemon that is already running and starts none.
   Its link carries no admin calls (`admin` is `()`). `Attach::new(config)` uses
   one config for every attempt; `Attach::with(|attempt| config)` builds one per
-  attempt. A client's own error decides its `retry` through
-  `Into<ConnectError>`: for `Iceoryx2Client` a version skew is not retried, for
-  `WsClient` a config that cannot be made into a request (a URL that does not
-  parse or cannot be used for a WebSocket, an auth token that is not a valid
-  header value) is not, nor is a daemon of another event-frame wire version,
-  which refuses the handshake with status 400 or answers it with no
-  subprotocol or with another than the client speaks
-  (`WsClientError::WireVersion`, a `VersionSkew` cause), nor one that refuses
-  the bearer token with status 401 (`WsClientError::Unauthorized`), and every
-  other failure is.
+  attempt. A daemon that is not running is retried; what is not (a version skew,
+  a refused token, an address that cannot be used) is on the `ConnectError`
+  conversion of each client's error.
 - **`Ensure`** (feature `app`, which implies `feed`, `iceoryx2` and `ws`, off by
   default; `ws` carries the data plane on Windows) is for consumer apps that
   don't want to hand-roll discovery: it finds a running `datamancerd` on the
@@ -504,7 +496,9 @@ What `Ensure` does on each `connect`:
 - **Connect-or-spawn.** It pings the control socket first; only on failure
   does it spawn `cfg.daemon_binary` (detached, stdio to
   `cfg.log_path` or the platform default) and poll `ping` until ready or
-  `cfg.ready_timeout` elapses.
+  `cfg.ready_timeout` elapses. On unix it spawns none when the socket's path is a
+  symlink, which no daemon binds: one that answers through it is used, and with
+  none answering the attempt fails as `NotRunning` and is retried.
 - **A lost spawn race is success.** If another process wins the
   single-instance daemon and this app's spawned child exits first, that's
   fine as long as a subsequent `ping` on the socket answers: the connect
@@ -514,17 +508,11 @@ What `Ensure` does on each `connect`:
   recovery is to call `connect` again, which looks for the daemon again and
   starts one if none answers. `close` on the client closes this session only,
   not the daemon; `AdminHandle::shutdown_daemon` stops the daemon.
-- **What is retried.** Not retried (`retry: false`): no socket or log path can
-  be derived, a control socket path too long for a unix socket, or the
-  daemon's log file cannot be opened (`NotReady`), no binary
-  at `cfg.daemon_binary` (`DaemonMissing`), a binary that is there and whose spawn answers "not found"
-  because its interpreter or loader is missing (`Transport`), a version skew,
-  and a refusal whose verdict is not `later` or `relink` (`Refused`: the
-  daemon's refusal of the session, or of a `ping`, which starts no daemon and
-  ends the wait for a spawned one). Retried: a spawn that
-  fails otherwise with the binary there and a failed connection (`Transport`), and a daemon not ready in time (`NotReady`, with what was seen
-  of it). `retry: true` says another attempt may succeed, not that it will, so
-  bound or space the attempts.
+- **What is retried.** Follow `ConnectError::retry`: `false` means that something
+  has to change first (a missing binary, a version skew, a socket path that
+  cannot be used), and `true` that another attempt may succeed, so space or bound
+  them. The rustdoc of `ConnectCause` says what each cause means, and the
+  *Failures* section of `Ensure`'s what `Ensure` does and does not start.
 - **Version-gated.** A connect fails with `ConnectCause::VersionSkew` unless
   the daemon's version is compatible with this crate's own
   (`CARGO_PKG_VERSION`): equal major version, and — while major is `0` —

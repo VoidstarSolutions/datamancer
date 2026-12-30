@@ -1761,7 +1761,7 @@ account_type = "paper"
             .last()
             .expect("a short path fits a socket address");
         let config = |path: String| format!("[provider]\n[server]\nadmin_socket = {path:?}\n");
-        assert!(is_invalid(&config(path_of(longest - 4))));
+        assert!(is_invalid(&config(path_of(longest - 7))));
         // `.<name>.bind/s` is 8 bytes longer, so 8 bytes under still binds.
         assert!(!is_invalid(&config(path_of(longest - 8))));
     }

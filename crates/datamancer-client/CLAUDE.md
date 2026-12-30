@@ -111,16 +111,17 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   (`app::platform`, `app::platform_windows`). A port is a `platform` module
   implementing the same seams, never a widened state machine in
   `lifecycle.rs`.
-- **What a failed find-or-spawn maps to is contract** (`app/error.rs`): no
-  path, on unix a control socket path too long to bind, a log file that cannot
-  be opened and no binary are not retried, nor is
-  a binary that is there and whose spawn answers "not found" (a fatal
-  `Transport`, decided where the spawner knows the path: `SpawnError::start`),
-  nor a version skew; a spawn that failed otherwise with the binary there, a
-  daemon not ready in time and a failed connection are. A `ping` answered
-  with a refusal (`PingFailure::Refused`, told apart at the `ControlEndpoint`
-  seam from one not answered) spawns nothing, ends a wait for a spawned
-  daemon, and is `ConnectError::refused` of that refusal. The `ping` reply
+- **What a failed attempt maps to is contract**, stated for callers on
+  `ConnectCause`'s variants, `ConnectError::retry` and `Ensure`'s *Failures*
+  section; change those with the code. Each thing is decided in one place:
+  - `app/error.rs` maps a failed find-or-spawn to its cause and `retry`.
+  - `lifecycle::ensure_daemon` says when no daemon is started.
+    `paths::control_socket_staging` is the rule for a path too long to bind,
+    which `datamancerd` binds and validates by too.
+  - `SpawnError::start` tells a missing binary from one that cannot be run.
+- **A `ping` answered with a refusal is a running daemon**
+  (`PingFailure::Refused`): it spawns nothing and ends a wait for a spawned
+  daemon. The reply to one that is not refused
   (`{"ok":true,"version":"…","credential_backend":"…","switch":{…}}`) is the
   daemon's control protocol, documented in `datamancerd/README.md`; this crate
   only consumes it.

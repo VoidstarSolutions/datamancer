@@ -60,14 +60,15 @@ pub(super) enum EnsureFailure {
          (no home/runtime dir); set EnsureConfig::control_socket/log_path explicitly"
     )]
     NoDefaultPath,
-    /// The control socket's path is longer than a unix socket path can be,
-    /// so no daemon can bind it and none was started.
+    /// No daemon can bind the control endpoint, so none was started.
     #[cfg(unix)]
-    #[error(
-        "the control socket path {path} is longer than the {limit} bytes a socket path can be",
-        path = path.display()
-    )]
-    SocketPathTooLong { path: PathBuf, limit: usize },
+    #[error("the control endpoint at {endpoint} cannot be used: {reason}", endpoint = endpoint.display())]
+    EndpointUnusable { endpoint: PathBuf, reason: String },
+    /// No daemon answers at the control endpoint, and `reason` says why none is
+    /// started.
+    #[cfg(unix)]
+    #[error("no daemon answers at {endpoint}: {reason}", endpoint = endpoint.display())]
+    NotRunning { endpoint: PathBuf, reason: String },
     /// The binary's path names no file.
     #[error("no daemon binary at {binary}", binary = binary.display())]
     BinaryMissing { binary: PathBuf },
@@ -142,8 +143,12 @@ impl From<EnsureFailure> for ConnectError {
                 Self::fatal(ConnectCause::NotReady(err.to_string()))
             }
             #[cfg(unix)]
-            EnsureFailure::SocketPathTooLong { .. } => {
-                Self::fatal(ConnectCause::NotReady(err.to_string()))
+            EnsureFailure::EndpointUnusable { endpoint, reason } => {
+                Self::fatal(ConnectCause::EndpointUnusable { endpoint, reason })
+            }
+            #[cfg(unix)]
+            EnsureFailure::NotRunning { endpoint, reason } => {
+                Self::retryable(ConnectCause::NotRunning { endpoint, reason })
             }
             EnsureFailure::BinaryMissing { binary } => {
                 Self::fatal(ConnectCause::DaemonMissing { binary })

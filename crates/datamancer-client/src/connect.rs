@@ -63,12 +63,9 @@ impl<C: Client, A> fmt::Debug for Link<C, A> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{cause}")]
 pub struct ConnectError {
-    /// Whether another attempt can succeed with nothing changed. `false`
-    /// means something has to change first: a binary installed, a version
-    /// matched, what the daemon refused put right. `true` says that another
-    /// attempt may succeed, not that it will (a daemon that exits at once is
-    /// retried, since a later start can differ), so a caller bounds or spaces
-    /// its attempts.
+    /// What a caller does next. On `true` it tries again, spacing or bounding
+    /// its attempts: the next may succeed, and need not. On `false` it stops,
+    /// since no attempt succeeds until what [`Self::cause`] tells of is put right.
     pub retry: bool,
     /// What went wrong.
     pub cause: ConnectCause,
@@ -116,14 +113,16 @@ impl ConnectError {
 /// What kept a [`Connect`] from yielding a link.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectCause {
-    /// There is no daemon to start.
+    /// No daemon answers, and the path of the binary to start names no file.
+    /// Never retried: install the binary there, or give its path.
     #[error("no daemon binary at {binary}", binary = binary.display())]
     DaemonMissing {
         /// Where the binary was looked for.
         binary: PathBuf,
     },
     /// The daemon and this client are of versions that do not talk: crate
-    /// versions, or over WebSocket event-frame wire versions.
+    /// versions, or over WebSocket event-frame wire versions. Never retried:
+    /// replace one of the two.
     #[error("daemon {daemon} cannot work with client {client}")]
     VersionSkew {
         /// The version the daemon speaks, as it answered; over WebSocket,
@@ -132,13 +131,43 @@ pub enum ConnectCause {
         /// The version this client speaks.
         client: String,
     },
-    /// The daemon did not become ready, or could not be looked for.
+    /// No daemon can be started for the control endpoint: on unix its path is too
+    /// long, say. Never retried: change the path.
+    ///
+    /// From [`Attach`] such a path is a [`Self::Transport`].
+    #[error("the control endpoint at {endpoint} cannot be used: {reason}", endpoint = endpoint.display())]
+    EndpointUnusable {
+        /// The control socket's path, or on Windows the pipe's name.
+        endpoint: PathBuf,
+        /// What is wrong with it, for a person to read.
+        reason: String,
+    },
+    /// No daemon answers at the control endpoint, and `Ensure` starts none: on
+    /// unix the control socket's path is a symlink, which no daemon binds.
+    /// Always retried: a daemon started by other means may answer.
+    ///
+    /// From [`Attach`] a daemon that is not running is a [`Self::Transport`].
+    #[error("no daemon answers at {endpoint}: {reason}", endpoint = endpoint.display())]
+    NotRunning {
+        /// The control socket's path, or on Windows the pipe's name.
+        endpoint: PathBuf,
+        /// How the look for a daemon failed, and why none is started, for a
+        /// person to read.
+        reason: String,
+    },
+    /// A started daemon is not ready in time, which is retried: it may be slow, or
+    /// have exited over something that passes. Never retried when no daemon was
+    /// started: the control socket or the daemon's log has no path here, or the
+    /// log cannot be opened.
     #[error("daemon not ready: {0}")]
     NotReady(String),
-    /// The daemon refused the session.
+    /// The daemon refused the session, and the [`Refusal`] says why. Retried as
+    /// [`ConnectError::refused`] says.
     #[error("{0}")]
     Refused(Refusal),
-    /// The connection failed.
+    /// The connection failed, or the daemon's binary is there and did not start.
+    /// Retried unless the fault is known to last until something changes: the URL
+    /// or the token cannot be used, say.
     #[error("{0}")]
     Transport(String),
 }
@@ -168,9 +197,8 @@ where
 
 /// Connects to a daemon that is already running, and starts none.
 ///
-/// Its link carries no admin calls. With no daemon to connect to, an attempt
-/// fails as the client's own error maps: for the crate's clients, a retryable
-/// [`ConnectCause::Transport`].
+/// Its link carries no admin calls. What a client's failures are reported as, and
+/// which are not retried, is on its error's `From` impl for [`ConnectError`].
 pub struct Attach<C: Client> {
     config: Box<dyn FnMut(u32) -> C::Config + Send>,
 }

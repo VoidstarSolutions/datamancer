@@ -141,7 +141,10 @@ pub(crate) trait DaemonSpawner {
 }
 
 /// Find a ready daemon on `socket` or spawn one and await readiness.
-/// Returns the daemon's hello (from `ping`).
+/// Returns the daemon's hello (from `ping`). On unix it spawns nothing for a
+/// `socket` that no daemon can bind: one with no daemon answering is
+/// [`EnsureFailure::NotRunning`] if it is a symlink, however long, and otherwise,
+/// if its path is too long, [`EnsureFailure::EndpointUnusable`].
 ///
 /// A spawned process exiting is **not** failure while the deadline holds:
 /// losing the single-instance race to another app's daemon that then answers
@@ -157,10 +160,27 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     cfg: &EnsureConfig,
     socket: &Path,
 ) -> Result<DaemonHello, EnsureFailure> {
-    match endpoint.ping(socket, PROBE_TIMEOUT).await {
+    #[cfg_attr(not(unix), expect(unused_variables))]
+    let unanswered = match endpoint.ping(socket, PROBE_TIMEOUT).await {
         Ok(hello) => return Ok(hello),
         Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
-        Err(PingFailure::Unanswered(_)) => {}
+        Err(PingFailure::Unanswered(reason)) => reason,
+    };
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(socket).is_ok_and(|there| there.is_symlink()) {
+        return Err(EnsureFailure::NotRunning {
+            endpoint: socket.to_path_buf(),
+            reason: format!(
+                "{unanswered}; none is started, since the path is a symlink, which no daemon binds"
+            ),
+        });
+    }
+    #[cfg(unix)]
+    if let Err(fault) = crate::paths::control_socket_staging(socket) {
+        return Err(EnsureFailure::EndpointUnusable {
+            endpoint: socket.to_path_buf(),
+            reason: format!("no daemon can bind it: {fault}"),
+        });
     }
     let mut proc_ = spawner
         .spawn(&cfg.daemon_binary, cfg.config_path.as_deref())
