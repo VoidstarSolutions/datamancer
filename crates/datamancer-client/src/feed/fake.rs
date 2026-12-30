@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use datamancer_core::{
     EventKind, HealthView, Instrument, InstrumentCatalog, InstrumentEntry, LiveScope, MarketEvent,
-    ProviderId, Subscribed, SubscriptionRef, SystemSnapshot, Timestamp,
+    Price, ProviderId, Quantity, Seq, Subscribed, SubscriptionRef, SystemSnapshot, Timestamp,
+    Trade,
 };
 use futures::Stream;
 use futures::channel::mpsc as events;
@@ -53,6 +54,23 @@ pub(super) fn backfill(symbol: &'static str) -> SubscriptionSpec {
     spec(symbol).with_backfill_from(Timestamp(1))
 }
 
+/// A spec for [`pair`] `A` that asks for a backfill from `from`.
+pub(super) fn backfill_from(from: i64) -> SubscriptionSpec {
+    spec("A").with_backfill_from(Timestamp(from))
+}
+
+/// A trade of `pair` at `source_ts`.
+pub(super) fn trade_at(pair: &SubscriptionRef, source_ts: i64) -> MarketEvent {
+    MarketEvent::Trade(Trade {
+        instrument: pair.instrument.clone(),
+        source_ts: Timestamp(source_ts),
+        rx_ts: Timestamp(6),
+        seq: Seq(1),
+        price: Price(1),
+        size: Quantity(1),
+    })
+}
+
 /// What an accepted subscribe opens.
 pub(super) fn opened() -> Subscribed {
     Subscribed::created(LiveScope::live())
@@ -92,6 +110,7 @@ struct Inner {
     health_failures: VecDeque<ClientError<ScriptedError>>,
     health_asks: usize,
     calls: Vec<&'static str>,
+    subscribe_refusals: VecDeque<Code>,
 }
 
 /// The handle a test drives the fake with. Clones share one script.
@@ -132,6 +151,7 @@ impl Script {
                 health_failures: VecDeque::new(),
                 health_asks: 0,
                 calls: Vec::new(),
+                subscribe_refusals: VecDeque::new(),
             })),
             streams_dropped: Arc::new(AtomicUsize::new(0)),
             events_read: Arc::new(AtomicUsize::new(0)),
@@ -211,6 +231,13 @@ impl Script {
         self.inner().health_asks
     }
 
+    /// The next subscribe not yet planned, on whichever link it is sent, is
+    /// refused with `code` and verdict `Refused`, and is not given to the
+    /// test to answer.
+    pub(super) fn refuse_next_subscribe(&self, code: Code) {
+        self.inner().subscribe_refusals.push_back(code);
+    }
+
     /// The lookup calls made, by name, over every link.
     pub(super) fn calls(&self) -> Vec<&'static str> {
         self.inner().calls.clone()
@@ -231,6 +258,7 @@ impl Script {
                 events: Mutex::new(Some(push)),
                 send,
                 sent: tokio::sync::Mutex::new(requests),
+                subscribes: Mutex::new(Vec::new()),
                 held: Mutex::new(BTreeSet::new()),
                 health: Mutex::new(None),
                 closed: AtomicBool::new(false),
@@ -308,6 +336,8 @@ struct Parts {
     events: Mutex<Option<events::UnboundedSender<MarketEvent>>>,
     send: mpsc::UnboundedSender<Sent>,
     sent: tokio::sync::Mutex<mpsc::UnboundedReceiver<Sent>>,
+    /// The spec of each subscribe the link's client was asked for, in order.
+    subscribes: Mutex<Vec<SubscriptionSpec>>,
     held: Mutex<BTreeSet<SubscriptionRef>>,
     health: Mutex<Option<Health>>,
     closed: AtomicBool,
@@ -366,6 +396,12 @@ impl ScriptedLink {
     pub(super) async fn next_request(&self) -> Sent {
         let mut sent = self.parts.sent.lock().await;
         sent.recv().await.expect("the link holds its own sender")
+    }
+
+    /// The spec of each subscribe the link's client was asked for, in order,
+    /// answered or not.
+    pub(super) fn subscribes(&self) -> Vec<SubscriptionSpec> {
+        locked(&self.parts.subscribes).clone()
     }
 
     /// The pairs the link's session holds.
@@ -501,6 +537,12 @@ impl Client for ScriptedClient {
     async fn subscribe(&self, spec: &SubscriptionSpec) -> Outcome<Subscribed> {
         let spec = spec.clone();
         let pair = pair_of(&spec);
+        locked(&self.link.parts.subscribes).push(spec.clone());
+        let refused = self.link.script.inner().subscribe_refusals.pop_front();
+        if let Some(code) = refused {
+            let refusal = Refusal::new(code, Verdict::Refused, "scripted");
+            return Err(ClientError::Refused(refusal));
+        }
         let subscribed = self.ask(|reply| Sent::Subscribe(spec, reply)).await?;
         locked(&self.link.parts.held).insert(pair);
         Ok(subscribed)
