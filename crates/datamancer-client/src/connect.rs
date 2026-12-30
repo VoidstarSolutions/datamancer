@@ -32,6 +32,11 @@ pub trait Connect: Send + 'static {
     ///
     /// [`ConnectError`], whose `retry` says whether another attempt can
     /// succeed with nothing changed.
+    ///
+    /// # Cancel safety
+    ///
+    /// A dropped call yields no link. A daemon it had started, as `Ensure` does,
+    /// goes on running, and the next call finds it.
     fn connect(
         &mut self,
         attempt: u32,
@@ -155,21 +160,65 @@ pub enum ConnectCause {
         /// person to read.
         reason: String,
     },
-    /// A started daemon is not ready in time, which is retried: it may be slow, or
-    /// have exited over something that passes. Never retried when no daemon was
-    /// started: the control socket or the daemon's log has no path here, or the
-    /// log cannot be opened.
+    /// The control socket or the daemon's log was given no path, and the
+    /// platform has no default for it here. Never retried: give the path in
+    /// `setting`.
+    #[error("no default path here: give one in {setting}")]
+    NoDefaultPath {
+        /// The setting to give.
+        setting: PathSetting,
+    },
+    /// The log that the daemon's output goes to cannot be opened, so no daemon
+    /// was started. Retried unless the fault is known to last: make the log one
+    /// that can be opened, or give another path.
+    #[error("the daemon log at {path} cannot be opened: {reason}", path = path.display())]
+    LogUnusable {
+        /// The log's path.
+        path: PathBuf,
+        /// What is wrong with it, for a person to read.
+        reason: String,
+    },
+    /// The daemon's binary is there and cannot be run. Retried unless the fault
+    /// is known to last: make the file one this process can execute, or give
+    /// another path.
+    #[error("the daemon binary at {binary} cannot be run: {reason}", binary = binary.display())]
+    BinaryUnusable {
+        /// The binary's path.
+        binary: PathBuf,
+        /// What is wrong with it, for a person to read.
+        reason: String,
+    },
+    /// A daemon was started and is not ready in time. Always retried: it may
+    /// be slow, or have exited over something that passes.
     #[error("daemon not ready: {0}")]
     NotReady(String),
     /// The daemon refused the session, and the [`Refusal`] says why. Retried as
     /// [`ConnectError::refused`] says.
     #[error("{0}")]
     Refused(Refusal),
-    /// The connection failed, or the daemon's binary is there and did not start.
-    /// Retried unless the fault is known to last until something changes: the URL
-    /// or the token cannot be used, say.
+    /// The connection failed. Retried unless the fault is known to last until
+    /// something changes: the URL or the token cannot be used, say.
     #[error("{0}")]
     Transport(String),
+}
+
+/// A path that `EnsureConfig` may leave to the platform's default. Displayed as
+/// the field that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSetting {
+    /// `EnsureConfig::control_socket`.
+    ControlSocket,
+    /// `EnsureConfig::log_path`.
+    DaemonLog,
+}
+
+impl fmt::Display for PathSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ControlSocket => "EnsureConfig::control_socket",
+            Self::DaemonLog => "EnsureConfig::log_path",
+        })
+    }
 }
 
 /// A failed [`Client::connect`], for a client whose own error says whether it

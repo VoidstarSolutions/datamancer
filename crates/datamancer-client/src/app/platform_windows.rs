@@ -69,15 +69,7 @@ impl ControlEndpoint for TokioEndpoint {
 /// Spawns the daemon **detached** (no inherited console, own process group),
 /// stdio appended to a log file — the daemon is a shared host service that
 /// must outlive the spawning app.
-pub(crate) struct ProcessSpawner {
-    log_path: PathBuf,
-}
-
-impl ProcessSpawner {
-    pub(crate) fn new(log_path: PathBuf) -> Self {
-        Self { log_path }
-    }
-}
+pub(crate) struct ProcessSpawner;
 
 pub(crate) struct WindowsDaemonProcess {
     child: Child,
@@ -92,8 +84,9 @@ impl DaemonSpawner for ProcessSpawner {
         &self,
         binary: &Path,
         config: Option<&Path>,
+        log_path: &Path,
     ) -> Result<WindowsDaemonProcess, SpawnError> {
-        let (stdout, stderr) = open_log(&self.log_path)?;
+        let (stdout, stderr) = open_log(log_path)?;
         let mut cmd = Command::new(binary);
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
@@ -107,7 +100,7 @@ impl DaemonSpawner for ProcessSpawner {
             .map_err(|source| SpawnError::start(binary, source))?;
         Ok(WindowsDaemonProcess {
             child,
-            log_path: self.log_path.clone(),
+            log_path: log_path.to_path_buf(),
             exited: None,
         })
     }

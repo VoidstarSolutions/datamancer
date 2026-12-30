@@ -6,7 +6,7 @@ use super::error::EnsureFailure;
 use super::lifecycle;
 use super::{AdminHandle, AppClient, EnsureConfig, check_version, platform};
 use crate::Client as _;
-use crate::connect::{Connect, ConnectError, Link};
+use crate::connect::{Connect, ConnectError, Link, PathSetting};
 #[cfg(not(windows))]
 use crate::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 #[cfg(windows)]
@@ -35,21 +35,22 @@ use crate::ws::{WsClient, WsConfig};
 /// - One that answers with a refusal is running, so none is started, and a wait
 ///   for a started one ends: the attempt is a [`ConnectCause::Refused`].
 /// - A missing binary is final ([`ConnectCause::DaemonMissing`]). One that is
-///   there and cannot be run is a [`ConnectCause::Transport`], final only if what
-///   it needs to start (its interpreter or loader) is missing.
+///   there and cannot be run ([`ConnectCause::BinaryUnusable`]) is final if the
+///   fault is known to last.
 /// - The log is opened before the binary is looked for, so with both at fault the
-///   log's is the one reported: a [`ConnectCause::NotReady`], and final.
+///   log's ([`ConnectCause::LogUnusable`]) is the one reported.
 /// - A daemon that exits at once is retried, since a later start can differ, and
 ///   is reported ([`ConnectCause::NotReady`]) only when
 ///   [`EnsureConfig::ready_timeout`] is over.
 ///
 /// [`ConnectCause`]: crate::ConnectCause
+/// [`ConnectCause::BinaryUnusable`]: crate::ConnectCause::BinaryUnusable
 /// [`ConnectCause::DaemonMissing`]: crate::ConnectCause::DaemonMissing
 /// [`ConnectCause::EndpointUnusable`]: crate::ConnectCause::EndpointUnusable
+/// [`ConnectCause::LogUnusable`]: crate::ConnectCause::LogUnusable
 /// [`ConnectCause::NotReady`]: crate::ConnectCause::NotReady
 /// [`ConnectCause::NotRunning`]: crate::ConnectCause::NotRunning
 /// [`ConnectCause::Refused`]: crate::ConnectCause::Refused
-/// [`ConnectCause::Transport`]: crate::ConnectCause::Transport
 pub struct Ensure {
     cfg: EnsureConfig,
 }
@@ -92,15 +93,12 @@ async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle
         .control_socket
         .clone()
         .or_else(crate::default_control_socket)
-        .ok_or(EnsureFailure::NoDefaultPath)?;
-    let log_path = cfg
-        .log_path
-        .clone()
-        .or_else(crate::paths::default_daemon_log)
-        .ok_or(EnsureFailure::NoDefaultPath)?;
+        .ok_or(EnsureFailure::NoDefaultPath {
+            setting: PathSetting::ControlSocket,
+        })?;
     let daemon_hello = lifecycle::ensure_daemon(
         &platform::TokioEndpoint,
-        &platform::ProcessSpawner::new(log_path),
+        &platform::ProcessSpawner,
         cfg,
         &socket,
     )
@@ -124,14 +122,19 @@ async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle
     // every privileged send, not a one-time probe.
     #[cfg(windows)]
     let (client, events, admin) = {
-        let admin = AdminHandle::over(PipeControlClient::connect(&socket).await?);
+        let pipe = PipeControlClient::connect(&socket)
+            .await
+            .map_err(EnsureFailure::AdminConnect)?;
+        let admin = AdminHandle::over(pipe);
         let url = cfg
             .ws_data_url
             .clone()
             .unwrap_or_else(|| super::DEFAULT_WS_DATA_ENDPOINT.to_string());
         let mut ws = WsConfig::new(url);
         ws.event_buffer = cfg.event_buffer;
-        let (client, events) = WsClient::connect(ws).await?;
+        let (client, events) = WsClient::connect(ws)
+            .await
+            .map_err(EnsureFailure::Connect)?;
         (client, events, admin)
     };
 
@@ -229,8 +232,105 @@ mod tests {
         );
         assert!(!err.retry, "{err:?}");
         assert!(
-            matches!(&err.cause, ConnectCause::NotReady(text)
-                if text.contains(log.to_str().unwrap())),
+            matches!(&err.cause, ConnectCause::LogUnusable { path, .. } if *path == log),
+            "{err:?}"
+        );
+    }
+
+    /// Each is a fault of the path itself: under a regular file, at two
+    /// depths, and a directory.
+    #[tokio::test]
+    async fn a_log_path_that_can_hold_no_file_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "not a directory").unwrap();
+        for log in [
+            plain.join("daemon.log"),
+            plain.join("logs/daemon.log"),
+            dir.path().to_path_buf(),
+        ] {
+            let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "log-path");
+            cfg.control_socket = Some(dir.path().join("control.sock"));
+            cfg.log_path = Some(log.clone());
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(!err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::LogUnusable { path, .. } if *path == log),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// Apple's file systems take only names that are UTF-8.
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn a_log_name_the_file_system_cannot_hold_is_not_retried() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EnsureConfig::new("/nonexistent/datamancerd", "log-name");
+        cfg.control_socket = Some(dir.path().join("control.sock"));
+        cfg.log_path = Some(dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff.log")));
+
+        let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+        assert!(!err.retry, "{err:?}");
+        assert!(
+            matches!(err.cause, ConnectCause::LogUnusable { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_symlink_loop_is_not_retried_as_the_log_or_as_the_binary() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| dir.path().join(name));
+        symlink(&one, &other).unwrap();
+        symlink(&other, &one).unwrap();
+        let sound_log = dir.path().join("daemon.log");
+        for (binary, log) in [
+            ("/bin/sh".into(), one.clone()),
+            ("/bin/sh".into(), one.join("daemon.log")),
+            (one.clone(), sound_log),
+        ] {
+            let mut cfg = EnsureConfig::new(&binary, "symlink-loop");
+            cfg.control_socket = Some(dir.path().join("control.sock"));
+            cfg.log_path = Some(log.clone());
+            cfg.ready_timeout = std::time::Duration::from_millis(300);
+
+            let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+            assert!(
+                !err.retry,
+                "{} {}: {err:?}",
+                binary.display(),
+                log.display()
+            );
+            assert!(err.to_string().contains("one"), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_that_may_not_be_executed_is_not_retried() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = executable(dir.path(), "#!/bin/sh\nexit 0\n");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut cfg = EnsureConfig::new(&binary, "not-executable");
+        cfg.control_socket = Some(dir.path().join("control.sock"));
+        cfg.log_path = Some(dir.path().join("daemon.log"));
+
+        let err = Ensure::new(cfg).connect(1).await.expect_err("no daemon");
+
+        assert!(!err.retry, "{err:?}");
+        assert!(
+            matches!(&err.cause, ConnectCause::BinaryUnusable { binary: named, .. }
+                if *named == binary),
             "{err:?}"
         );
     }
@@ -255,8 +355,8 @@ mod tests {
         );
         assert!(!err.retry, "{err:?}");
         assert!(
-            matches!(&err.cause, ConnectCause::Transport(text)
-                if text.contains(binary.to_str().unwrap()) && text.contains("cannot be run")),
+            matches!(&err.cause, ConnectCause::BinaryUnusable { binary: named, .. }
+                if *named == binary),
             "{err:?}"
         );
     }
@@ -481,8 +581,14 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         // Under a regular file; a directory; a bare name that is a directory of
-        // the working directory and is not on PATH.
-        for binary in [plain.join("datamancerd"), folder, "src".into()] {
+        // the working directory and is not on PATH; a name no file can have.
+        for binary in [
+            plain.join("datamancerd"),
+            folder,
+            "src".into(),
+            dir.path().join("d".repeat(300)),
+            dir.path().join("datamancerd\0"),
+        ] {
             assert!(!binary.is_file());
             let mut cfg = EnsureConfig::new(&binary, "no-file");
             cfg.control_socket = Some(dir.path().join("control.sock"));

@@ -55,18 +55,11 @@ impl ControlEndpoint for TokioEndpoint {
 /// Spawns the daemon **detached** (its own session via `process_group(0)`),
 /// stdio appended to a log file — the daemon is a shared host service that
 /// must outlive the spawning app.
-pub(crate) struct ProcessSpawner {
-    log_path: PathBuf,
-}
-
-impl ProcessSpawner {
-    pub(crate) fn new(log_path: PathBuf) -> Self {
-        Self { log_path }
-    }
-}
+pub(crate) struct ProcessSpawner;
 
 pub(crate) struct UnixDaemonProcess {
-    child: Child,
+    /// Held until it is dropped.
+    child: Option<Child>,
     log_path: PathBuf,
     exited: Option<ExitInfo>,
 }
@@ -74,8 +67,13 @@ pub(crate) struct UnixDaemonProcess {
 impl DaemonSpawner for ProcessSpawner {
     type Proc = UnixDaemonProcess;
 
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> Result<UnixDaemonProcess, SpawnError> {
-        let (stdout, stderr) = open_log(&self.log_path)?;
+    fn spawn(
+        &self,
+        binary: &Path,
+        config: Option<&Path>,
+        log_path: &Path,
+    ) -> Result<UnixDaemonProcess, SpawnError> {
+        let (stdout, stderr) = open_log(log_path)?;
         let mut cmd = Command::new(binary);
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
@@ -90,8 +88,8 @@ impl DaemonSpawner for ProcessSpawner {
             .spawn()
             .map_err(|source| SpawnError::start(binary, source))?;
         Ok(UnixDaemonProcess {
-            child,
-            log_path: self.log_path.clone(),
+            child: Some(child),
+            log_path: log_path.to_path_buf(),
             exited: None,
         })
     }
@@ -100,7 +98,8 @@ impl DaemonSpawner for ProcessSpawner {
 impl SpawnedDaemon for UnixDaemonProcess {
     fn poll_exit(&mut self) -> Option<ExitInfo> {
         if self.exited.is_none()
-            && let Ok(Some(status)) = self.child.try_wait()
+            && let Some(child) = &mut self.child
+            && let Ok(Some(status)) = child.try_wait()
         {
             self.exited = Some(ExitInfo {
                 status: status.code(),
@@ -108,6 +107,20 @@ impl SpawnedDaemon for UnixDaemonProcess {
             });
         }
         self.exited.clone()
+    }
+}
+
+impl Drop for UnixDaemonProcess {
+    /// Leave the daemon running, and a thread waiting for it: one that exits
+    /// stays in the process table until this process has waited for it.
+    fn drop(&mut self) {
+        if self.exited.is_none()
+            && let Some(mut child) = self.child.take()
+        {
+            let _ = std::thread::Builder::new()
+                .name("datamancerd-wait".to_string())
+                .spawn(move || child.wait());
+        }
     }
 }
 
@@ -235,10 +248,10 @@ mod tests {
     async fn spawner_detaches_logs_and_reports_exit_tail() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("d.log");
-        let spawner = ProcessSpawner::new(log.clone());
+        let spawner = ProcessSpawner;
         // `--config <path>` mirrors the real invocation; sh -c ignores it.
         let mut proc_ = spawner
-            .spawn(std::path::Path::new("/bin/sh"), None)
+            .spawn(std::path::Path::new("/bin/sh"), None, &log)
             .unwrap();
         // /bin/sh with no script exits immediately (status 0) — poll until it does.
         let exit = loop {
@@ -249,5 +262,54 @@ mod tests {
         };
         assert_eq!(exit.status, Some(0));
         assert!(log.exists(), "log file must be created");
+    }
+
+    /// A process that has exited keeps its place in the process table until
+    /// its parent waits for it.
+    #[tokio::test]
+    async fn a_daemon_no_longer_watched_leaves_no_process_behind_when_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_ = ProcessSpawner
+            .spawn(Path::new("/bin/sh"), None, &dir.path().join("d.log"))
+            .unwrap();
+        let pid = proc_.child.as_ref().unwrap().id().to_string();
+        drop(proc_);
+
+        let listed = || {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output();
+            String::from_utf8(ps.unwrap().stdout).unwrap()
+        };
+        let gone = async {
+            while !listed().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone)
+            .await
+            .unwrap_or_else(|_| panic!("still listed as {}", listed()));
+    }
+    /// Opening a pipe that nothing writes to any more waits for a writer.
+    #[test]
+    fn a_daemon_that_exited_is_let_go_without_a_look_at_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.fifo");
+        let made = Command::new("mkfifo").arg(&log).status().unwrap();
+        assert!(made.success());
+        let collected = log.clone();
+        std::thread::spawn(move || std::fs::read(collected));
+        let mut proc_ = ProcessSpawner
+            .spawn(Path::new("/bin/sh"), None, &log)
+            .unwrap();
+        proc_.child.as_mut().unwrap().wait().unwrap();
+
+        let (dropped, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(proc_);
+            let _ = dropped.send(());
+        });
+        seen.recv_timeout(Duration::from_secs(5))
+            .expect("the drop waits on the log");
     }
 }

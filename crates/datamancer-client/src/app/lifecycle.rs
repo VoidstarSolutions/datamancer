@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use crate::app::EnsureConfig;
 use crate::app::error::{EnsureFailure, Unready};
 use crate::codes::Refusal;
+use crate::connect::PathSetting;
 use crate::protocol::uds::Reply;
 
 /// Interval between readiness probes while awaiting a spawned daemon.
@@ -94,9 +95,9 @@ impl SpawnError {
     ///
     /// [`Self::Missing`] when the path names no file: something other than a
     /// regular file is there (a directory, say), whatever the fault, or
-    /// nothing is there and the fault says so too ("not found" or "not a
-    /// directory", the second for a path under a regular file). A dangling
-    /// symlink has nothing there.
+    /// nothing is there and the fault says so too ("not found", "not a
+    /// directory" for a path under a regular file, or a name no file can have).
+    /// A dangling symlink has nothing there.
     ///
     /// [`Self::Start`] otherwise: the file is there (a spawn also answers
     /// "not found" for one whose interpreter or loader is not), the path
@@ -104,9 +105,14 @@ impl SpawnError {
     /// the file missing), or nothing is there and the fault is of another
     /// kind.
     pub(crate) fn start(binary: &Path, source: std::io::Error) -> Self {
-        use std::io::ErrorKind::{NotADirectory, NotFound};
+        use std::io::ErrorKind::{InvalidFilename, InvalidInput, NotADirectory, NotFound};
 
-        let absent = |kind| matches!(kind, NotFound | NotADirectory);
+        let absent = |kind| {
+            matches!(
+                kind,
+                NotFound | NotADirectory | InvalidFilename | InvalidInput
+            )
+        };
         let names_no_file = match std::fs::metadata(binary) {
             Ok(found) => !found.is_file(),
             Err(look) => absent(look.kind()) && absent(source.kind()),
@@ -134,10 +140,15 @@ pub(crate) fn open_log(path: &Path) -> Result<(File, File), SpawnError> {
     })
 }
 
-/// Spawns the daemon binary, detached, stdio to a log file.
+/// Spawns the daemon binary, detached, stdio to the log file at `log_path`.
 pub(crate) trait DaemonSpawner {
     type Proc: SpawnedDaemon;
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> Result<Self::Proc, SpawnError>;
+    fn spawn(
+        &self,
+        binary: &Path,
+        config: Option<&Path>,
+        log_path: &Path,
+    ) -> Result<Self::Proc, SpawnError>;
 }
 
 /// Find a ready daemon on `socket` or spawn one and await readiness.
@@ -182,8 +193,15 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
             reason: format!("no daemon can bind it: {fault}"),
         });
     }
+    let log_path = cfg
+        .log_path
+        .clone()
+        .or_else(crate::paths::default_daemon_log)
+        .ok_or(EnsureFailure::NoDefaultPath {
+            setting: PathSetting::DaemonLog,
+        })?;
     let mut proc_ = spawner
-        .spawn(&cfg.daemon_binary, cfg.config_path.as_deref())
+        .spawn(&cfg.daemon_binary, cfg.config_path.as_deref(), &log_path)
         .map_err(|err| match err {
             SpawnError::Log { path, source } => EnsureFailure::LogUnusable { path, source },
             SpawnError::Missing => EnsureFailure::BinaryMissing {
@@ -233,6 +251,7 @@ mod tests {
     use super::*;
     use crate::app::EnsureConfig;
     use crate::codes::{Code, Verdict};
+    use crate::connect::ConnectError;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -310,7 +329,7 @@ mod tests {
     }
     impl DaemonSpawner for ScriptedSpawner {
         type Proc = ScriptedProc;
-        fn spawn(&self, _: &Path, _: Option<&Path>) -> Result<ScriptedProc, SpawnError> {
+        fn spawn(&self, _: &Path, _: Option<&Path>, _: &Path) -> Result<ScriptedProc, SpawnError> {
             self.spawned.fetch_add(1, Ordering::SeqCst);
             self.result
                 .lock()
@@ -457,19 +476,14 @@ mod tests {
         let err = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock"))
             .await
             .unwrap_err();
+        let err = ConnectError::from(err);
         // The rendered error message (the surface apps actually log) must
         // carry the reason too.
         assert!(
-            err.to_string().contains("connect refused (test)"),
+            err.to_string()
+                .contains("daemon unresponsive: connect refused (test)"),
             "rendered error should carry the ping-failure reason: {err}"
         );
-        match err {
-            EnsureFailure::ReadyTimeout {
-                diagnosis: Unready::Unresponsive { last_ping_failure },
-                ..
-            } => assert_eq!(last_ping_failure.as_deref(), Some("connect refused (test)")),
-            other => panic!("expected Unresponsive with reason, got {other:?}"),
-        }
     }
 
     #[tokio::test]

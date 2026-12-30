@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use crate::ClientError;
 use crate::codes::Refusal;
-use crate::connect::{ConnectCause, ConnectError};
+use crate::connect::{ConnectCause, ConnectError, PathSetting};
+use crate::faults::stands;
 #[cfg(not(windows))]
 use crate::iceoryx2::Iceoryx2ClientError;
 
@@ -50,47 +51,35 @@ impl std::fmt::Display for Unready {
     }
 }
 
-/// Failure to find-or-spawn-and-connect a daemon.
-#[derive(Debug, thiserror::Error)]
+/// Failure to find-or-spawn-and-connect a daemon. It is reported as the
+/// [`ConnectError`] it converts to, which holds the message.
+#[derive(Debug)]
 pub(super) enum EnsureFailure {
-    /// Neither set nor derivable: the control socket's path, or the daemon
-    /// log's. Both stem from the same no-home-dir condition.
-    #[error(
-        "no control-socket (or daemon-log) path: no platform default derivable \
-         (no home/runtime dir); set EnsureConfig::control_socket/log_path explicitly"
-    )]
-    NoDefaultPath,
+    /// The path that `setting` holds is neither set nor derivable, for want of a
+    /// home or runtime directory.
+    NoDefaultPath { setting: PathSetting },
     /// No daemon can bind the control endpoint, so none was started.
     #[cfg(unix)]
-    #[error("the control endpoint at {endpoint} cannot be used: {reason}", endpoint = endpoint.display())]
     EndpointUnusable { endpoint: PathBuf, reason: String },
     /// No daemon answers at the control endpoint, and `reason` says why none is
     /// started.
     #[cfg(unix)]
-    #[error("no daemon answers at {endpoint}: {reason}", endpoint = endpoint.display())]
     NotRunning { endpoint: PathBuf, reason: String },
     /// The binary's path names no file.
-    #[error("no daemon binary at {binary}", binary = binary.display())]
     BinaryMissing { binary: PathBuf },
     /// The binary is there and did not start.
-    #[error("the binary at {binary} cannot be run: {source}", binary = binary.display())]
     SpawnFailed {
         binary: PathBuf,
-        #[source]
         source: std::io::Error,
     },
     /// The log file the spawned daemon's output goes to cannot be prepared,
     /// so no daemon was started.
-    #[error("cannot open the daemon log at {path}: {source}", path = path.display())]
     LogUnusable {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
     /// The daemon at the control socket answered a `ping` with a refusal.
-    #[error("the daemon refused the ping: {0}")]
     Refused(Refusal),
-    #[error("daemon not ready within {timeout:?}: {diagnosis}")]
     ReadyTimeout {
         timeout: Duration,
         diagnosis: Unready,
@@ -98,7 +87,6 @@ pub(super) enum EnsureFailure {
     /// The daemon is of a version this client does not talk to, as its
     /// `ping` reports it or, off Windows, as the connection that follows
     /// does.
-    #[error("version skew: daemon {daemon} incompatible with client {client}")]
     VersionSkew {
         /// The version the daemon answered with.
         daemon: String,
@@ -110,17 +98,14 @@ pub(super) enum EnsureFailure {
     /// [`Self::VersionSkew`] instead; on Windows the hybrid's WS-loopback data
     /// client.
     #[cfg(not(windows))]
-    #[error(transparent)]
     Connect(ClientError<Iceoryx2ClientError>),
     #[cfg(windows)]
-    #[error(transparent)]
-    Connect(#[from] ClientError<crate::ws::WsClientError>),
+    Connect(ClientError<crate::ws::WsClientError>),
     /// The Windows hybrid's admin (named-pipe control) plane failed to connect.
     /// Distinct from [`Self::Connect`] (the WS data plane) — the two planes are
     /// independent connections on Windows.
     #[cfg(windows)]
-    #[error("admin control pipe connect failed: {0}")]
-    AdminConnect(#[from] crate::pipe_control::PipeControlError),
+    AdminConnect(crate::pipe_control::PipeControlError),
 }
 
 #[cfg(not(windows))]
@@ -138,9 +123,11 @@ impl From<ClientError<Iceoryx2ClientError>> for EnsureFailure {
 /// A failed find-or-spawn, retried as [`Ensure`](super::Ensure#failures) lists.
 impl From<EnsureFailure> for ConnectError {
     fn from(err: EnsureFailure) -> Self {
+        use std::io::ErrorKind::{AlreadyExists, NotFound};
+
         match err {
-            EnsureFailure::NoDefaultPath | EnsureFailure::LogUnusable { .. } => {
-                Self::fatal(ConnectCause::NotReady(err.to_string()))
+            EnsureFailure::NoDefaultPath { setting } => {
+                Self::fatal(ConnectCause::NoDefaultPath { setting })
             }
             #[cfg(unix)]
             EnsureFailure::EndpointUnusable { endpoint, reason } => {
@@ -150,19 +137,31 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::NotRunning { endpoint, reason } => {
                 Self::retryable(ConnectCause::NotRunning { endpoint, reason })
             }
+            // The log and its directory are created if missing: "already
+            // exists" is something other than a directory where the log's is
+            // to be, and "not found" on unix a dangling symlink. On Windows it
+            // is also a drive or a share that is away, which may come back.
+            EnsureFailure::LogUnusable { path, source } => Self {
+                retry: !(stands(&source)
+                    || source.kind() == AlreadyExists
+                    || (cfg!(unix) && source.kind() == NotFound)),
+                cause: ConnectCause::LogUnusable {
+                    path,
+                    reason: source.to_string(),
+                },
+            },
             EnsureFailure::BinaryMissing { binary } => {
                 Self::fatal(ConnectCause::DaemonMissing { binary })
             }
             // "Not found" with the binary there: what it needs to start (its
             // interpreter, its loader) is missing, and stays so on a retry.
-            EnsureFailure::SpawnFailed { ref source, .. }
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Self::fatal(ConnectCause::Transport(err.to_string()))
-            }
-            EnsureFailure::SpawnFailed { .. } => {
-                Self::retryable(ConnectCause::Transport(err.to_string()))
-            }
+            EnsureFailure::SpawnFailed { binary, source } => Self {
+                retry: !(stands(&source) || source.kind() == NotFound),
+                cause: ConnectCause::BinaryUnusable {
+                    binary,
+                    reason: source.to_string(),
+                },
+            },
             EnsureFailure::ReadyTimeout { timeout, diagnosis } => Self::retryable(
                 ConnectCause::NotReady(format!("{diagnosis}, waited {timeout:?}")),
             ),
@@ -172,9 +171,9 @@ impl From<EnsureFailure> for ConnectError {
             }
             EnsureFailure::Connect(err) => err.into(),
             #[cfg(windows)]
-            EnsureFailure::AdminConnect(_) => {
-                Self::retryable(ConnectCause::Transport(err.to_string()))
-            }
+            EnsureFailure::AdminConnect(err) => Self::retryable(ConnectCause::Transport(format!(
+                "admin control pipe connect failed: {err}"
+            ))),
         }
     }
 }
@@ -186,13 +185,6 @@ mod tests {
     use super::*;
     use crate::codes::{Code, Refusal, Verdict};
 
-    fn spawn_failed(kind: io::ErrorKind) -> EnsureFailure {
-        EnsureFailure::SpawnFailed {
-            binary: PathBuf::from("/bundle/datamancerd"),
-            source: io::Error::from(kind),
-        }
-    }
-
     fn refused(verdict: Verdict) -> (EnsureFailure, Refusal) {
         let refusal = Refusal::new(Code::DuplicateClient, verdict, "refused");
         (
@@ -203,9 +195,16 @@ mod tests {
 
     #[test]
     fn each_ensure_failure_maps_to_its_cause_and_retry() {
-        let no_path = ConnectError::from(EnsureFailure::NoDefaultPath);
-        assert!(!no_path.retry);
-        assert!(matches!(no_path.cause, ConnectCause::NotReady(_)));
+        let setting = PathSetting::DaemonLog;
+        let no_path = ConnectError::from(EnsureFailure::NoDefaultPath { setting });
+        assert_eq!(
+            no_path,
+            ConnectError::fatal(ConnectCause::NoDefaultPath { setting })
+        );
+        assert!(
+            no_path.to_string().contains("EnsureConfig::log_path"),
+            "{no_path}"
+        );
 
         assert_eq!(
             ConnectError::from(EnsureFailure::BinaryMissing {
@@ -214,34 +213,6 @@ mod tests {
             ConnectError::fatal(ConnectCause::DaemonMissing {
                 binary: PathBuf::from("/bundle/datamancerd"),
             })
-        );
-
-        let cannot_run = ConnectError::from(spawn_failed(io::ErrorKind::NotFound));
-        assert!(!cannot_run.retry);
-        assert!(
-            matches!(&cannot_run.cause, ConnectCause::Transport(text)
-                if text.contains("/bundle/datamancerd") && text.contains("cannot be run")),
-            "{cannot_run:?}"
-        );
-
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
-            let no_log = ConnectError::from(EnsureFailure::LogUnusable {
-                path: PathBuf::from("/logs/daemon.log"),
-                source: io::Error::from(kind),
-            });
-            assert!(!no_log.retry, "{no_log:?}");
-            assert!(
-                matches!(&no_log.cause, ConnectCause::NotReady(text)
-                    if text.contains("/logs/daemon.log") && text.contains(&io::Error::from(kind).to_string())),
-                "{no_log:?}"
-            );
-        }
-
-        let denied = ConnectError::from(spawn_failed(io::ErrorKind::PermissionDenied));
-        assert!(denied.retry);
-        assert!(
-            matches!(&denied.cause, ConnectCause::Transport(text) if text.contains("/bundle/datamancerd")),
-            "{denied:?}"
         );
 
         let slow = ConnectError::from(EnsureFailure::ReadyTimeout {
@@ -296,6 +267,90 @@ mod tests {
         let timed_out = ConnectError::from(EnsureFailure::Connect(ClientError::TimedOut));
         assert!(timed_out.retry);
         assert!(matches!(timed_out.cause, ConnectCause::Transport(_)));
+    }
+
+    /// Whether a log fault and a spawn fault, each of `source`, are retried.
+    fn retried(source: &dyn Fn() -> io::Error) -> [bool; 2] {
+        let no_log = ConnectError::from(EnsureFailure::LogUnusable {
+            path: PathBuf::from("/logs/daemon.log"),
+            source: source(),
+        });
+        assert_eq!(
+            no_log.cause,
+            ConnectCause::LogUnusable {
+                path: PathBuf::from("/logs/daemon.log"),
+                reason: source().to_string(),
+            }
+        );
+        let no_spawn = ConnectError::from(EnsureFailure::SpawnFailed {
+            binary: PathBuf::from("/bundle/datamancerd"),
+            source: source(),
+        });
+        assert_eq!(
+            no_spawn.cause,
+            ConnectCause::BinaryUnusable {
+                binary: PathBuf::from("/bundle/datamancerd"),
+                reason: source().to_string(),
+            }
+        );
+        [no_log.retry, no_spawn.retry]
+    }
+
+    #[test]
+    fn an_io_fault_is_retried_only_if_it_can_pass_by_itself() {
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::IsADirectory,
+            io::ErrorKind::ReadOnlyFilesystem,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidFilename,
+        ] {
+            assert_eq!(
+                retried(&|| io::Error::from(kind)),
+                [false, false],
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::ExecutableFileBusy,
+        ] {
+            assert_eq!(retried(&|| io::Error::from(kind)), [true, true], "{kind:?}");
+        }
+        // A share that cannot be reached is "not found" on Windows, and may
+        // come back.
+        assert_eq!(
+            retried(&|| io::Error::from(io::ErrorKind::NotFound)),
+            [cfg!(windows), false]
+        );
+    }
+
+    /// Faults of no stable kind, by the platform's own code.
+    #[test]
+    fn a_fault_of_no_stable_kind_is_retried_by_its_code() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (standing, passing) = ([6, 7, 8, 40, 80, 97], 24);
+        #[cfg(target_vendor = "apple")]
+        let (standing, passing) = ([6, 7, 8, 62, 85, 86, 88], 24);
+        #[cfg(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+        ))]
+        let (standing, passing) = ([6, 7, 8], 24);
+        #[cfg(windows)]
+        let (standing, passing) = ([193, 216, 740, 1260, 1921], 4);
+
+        for code in standing {
+            let fault = || io::Error::from_raw_os_error(code);
+            assert_eq!(retried(&fault), [false, false], "{}", fault());
+        }
+        // Out of file handles.
+        let fault = || io::Error::from_raw_os_error(passing);
+        assert_eq!(retried(&fault), [true, true], "{}", fault());
     }
 
     /// A skew the connect found, had it stayed inside the connect's error,

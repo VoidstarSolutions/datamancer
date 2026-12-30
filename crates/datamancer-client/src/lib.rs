@@ -28,6 +28,8 @@ pub mod app;
 pub mod codes;
 #[cfg(feature = "feed")]
 mod connect;
+#[cfg(feature = "app")]
+mod faults;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
 // Who holds each subscribed pair, for both clients.
@@ -55,7 +57,7 @@ pub mod ws;
 
 pub use client::Client;
 #[cfg(feature = "feed")]
-pub use connect::{Attach, Connect, ConnectCause, ConnectError, Link};
+pub use connect::{Attach, Connect, ConnectCause, ConnectError, Link, PathSetting};
 pub use datamancer_core::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use datamancer_core::{ModeFrom, Switch};
 pub use datamancer_provider::{Mode, ProviderCredentials, Secret, UnknownMode};
