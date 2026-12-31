@@ -1,7 +1,7 @@
 # datamancer-client
 
 Consumer-side surface for datamancerd: the shared control vocabulary
-(`spec`, `codes`, `protocol::{uds,ws}`) and, behind features `ws` /
+(`spec`, `codes`, `protocol::control`) and, behind features `ws` /
 `iceoryx2`, the two `Client` trait implementations.
 
 ## Invariants / stance
@@ -14,7 +14,7 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   = true`.
 - **Depends on `datamancer-core`, `datamancer-provider` (its `Mode`, which
   `set-mode` takes, and its `ProviderCredentials` and `Secret`, which the
-  credential ops take, re-exported at the root) + the transport crates only —
+  credential ops and `WsConfig::auth_token` take, re-exported at the root) + the transport crates only —
   never the `datamancer` orchestrator.** The orchestrator re-exports this crate
   (features `client-ws`/`client-iceoryx2`), not the reverse.
 - **The vocabulary is the operator contract.** JSON shapes and stable code
@@ -25,12 +25,13 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   compile-time choice. Runtime selection is a consumer-side enum, deferred.
 - **A client is one cloneable value.** `connect` returns it beside its event
   stream; every method takes `&self`, `close` included, and the clones share one
-  session. On iceoryx2 dropping the last clone ends the session; on WS only
-  `close` does.
+  session, which `close` ends and so does dropping the last clone.
 - **Two-layer errors.** Daemon rejections → `ClientError::Refused` with a
-  stable code and the daemon's verdict (identical across transports). A call
+  stable code and the daemon's verdict (identical across transports). A request
+  over `MAX_REQUEST_LINE`, which the daemon would end the connection over, the
+  client does not send: `ClientError::RequestTooLong`. A call
   left without an answer is `ClientError::Ended` (the connection has ended, and
-  why) or, on iceoryx2, `ClientError::TimedOut` (this call's limit). Only
+  why) or `ClientError::TimedOut` (this call's limit). Only
   transport failures are the per-impl `Error` type, `ClientError::Transport`: a
   WS call whose request could not be written fails so when the reader has not
   yet seen the connection end. The stream of a query that ended on a
@@ -42,24 +43,37 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   it (`iceoryx2/queries.rs`). It reports the link's end before it lets any
   caller or stream go. It reads on after `close` and after the last clone is
   dropped, until the daemon closes the connection or the time of one call is up.
+- **Two tasks own the WebSocket client's socket** (`ws/mod.rs`): `run_writer`
+  writes the requests, and `run_reader` reads every frame, reports the
+  `LinkStatus`, decides how the link ended and settles what an answer nobody
+  read left held, by the rules of the control task above. The reader never waits
+  for the event stream's consumer: replies, beats and health views come on the
+  same socket. Events pass to the stream through `ws/events.rs`, bounded by
+  `WsConfig::event_buffer`, and `ws/behind.rs` keeps what a pair is owed for
+  those that found no room. Both clients say `hello` by `hello.rs`.
 - **The figures are the daemon's.** The `hello` reply states the beat (1 s) and
   the answer bound (35 s); the client's limits derive from them: `Unresponsive`
   after three silent beats, a call, the wait on an ending session and a query
-  stream's wait to be told its end after the bound and three beats (38 s). WS
-  states neither, so its link has no heartbeat and its calls no limit.
+  stream's wait to be told its end after the bound and three beats (38 s).
+  `WsClient::connect` has no figures to go by yet, so it is limited by the
+  constants the daemon states them from (`protocol::control::{HEARTBEAT,
+  ANSWER_WITHIN}`); `Iceoryx2Client::connect` has no
+  limit.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
   `ControlKind::Gap`, with the losses no `Gap` reports, and every way the
   stream ends, listed in the `Iceoryx2Client` rustdoc, which is the contract.
-  WS: stream end. A session that is closed ends its stream with a terminal
-  `SessionClosing`, whichever side closed it: the stream reads on after `close`
-  and, on iceoryx2, after the last clone is dropped. A reader too slow for the
-  daemon's teardown can miss it; the rustdoc of each client has the exceptions.
-  A client never synthesizes events (`rx_ts` included); a feed adds the two
-  kinds its fold defines, each stamped with its own clock, and no data: a
-  pair's state (`Down { Link }`, `Down { Refused }`, or `Pending` for a pair
-  answered `already_so` whose last state read was an `Ended`), and
-  `Gap { span: None }` for a subscription it opens for a pair that was given
-  data.
+  WS: in-band `Gap` too, the daemon's and the client's own for events its buffer
+  had no room for, as the `WsConfig::event_buffer` rustdoc says. A session that
+  is closed ends its stream with a terminal `SessionClosing`, whichever side
+  closed it: the stream reads on after `close` and after the last clone is
+  dropped. A reader too slow for the daemon's teardown can miss it; the rustdoc
+  of each client has the exceptions. A client never synthesizes data (`rx_ts`
+  included), and the `Gap` of the WebSocket client's full buffer, stamped with
+  its own clock, is the one event a client makes; a feed adds the two kinds its
+  fold defines, each stamped with its own clock, and no data: a pair's state
+  (`Down { Link }`, `Down { Refused }`, or `Pending` for a pair answered
+  `already_so` whose last state read was an `Ended`), and `Gap { span: None }`
+  for a subscription it opens for a pair that was given data.
 - **TLS is opt-in, for the WebSocket client alone:** `ws-native-tls` (off by
   default, implied by no other feature) lets it dial a `wss://` proxy. So does a
   TLS feature of `tokio-tungstenite` that the app turns on itself, which is
@@ -84,9 +98,9 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   It needs `C::Error: Into<ConnectError>`, which is where a client says which
   of its own failures can be retried: `Iceoryx2ClientError::VersionSkew`,
   `Iceoryx2ClientError::EndpointUnusable`,
-  `WsClientError::Config`, `WsClientError::WireVersion` and
-  `WsClientError::Unauthorized` cannot. A new client error variant is classed
-  there.
+  `WsClientError::Config`, `WsClientError::WireVersion`,
+  `WsClientError::VersionSkew` and `WsClientError::Unauthorized` cannot. A new
+  client error variant is classed there.
 - **`app` implies `feed`, `iceoryx2` and `ws`; `Ensure` is same-host only, not
   a third transport.** Each `connect` runs find-or-spawn again and then
   connects `AppClient`: on **unix** one `Iceoryx2Client` carrying control (UDS)
@@ -95,9 +109,11 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   is not viable on Windows). On unix the `ws` code compiles but `Ensure` never
   touches it (every WS reference is `#[cfg(windows)]`). `AdminError` is the
   cfg-split error of the admin calls.
-- **`Ensure` names its client `{client_name}-{pid}-{attempt}`** off Windows,
-  so a caller that never repeats an attempt, as a feed does not, is never
-  refused `duplicate_client` for its own last session.
+- **`Ensure` names its client `{client_name}-{pid}-{attempt}`** on every
+  platform, so a caller that never repeats an attempt, as a feed does not, is
+  never refused `duplicate_client` for its own last session. A `client_name`
+  that could make a name the daemon refuses a remote client is refused before
+  a daemon is looked for, on every platform.
 - **`AdminHandle` holds the owner's calls and no others.** `health`,
   `set_mode`, `check_credentials`, `check_held_credentials`,
   `provider_status`, `set_credentials`, `get_credentials`,
@@ -109,16 +125,11 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   is a clone of the client, so it shares the session and keeps it open while
   held; on Windows it wraps the pipe behind a mutex, serves one admin call at
   a time, and goes on working after the data client's `close`.
-- **The daemon's version on Windows.** `WsClient::daemon_version()` is
-  `"unknown"`; the `ping` inside `Ensure` still gates the version, and
-  `AdminHandle::health` reports it.
 - **`watch_health()` is the data client's `Client::watch_health`**: async and
   fallible on every platform, asked of the daemon once per client, and
   returning a `HealthStream` that yields the newest view first, skips those it
-  is read too slowly for, and ends with the session. Its carrier is cfg-split:
-  **unix** is the iceoryx2 client's session, pushed when a provider's part of
-  the view or the switch changes; **Windows** is the WebSocket client, pushed
-  every diagnostics interval, changed or not.
+  is read too slowly for, and ends with the session. The daemon pushes a view
+  when a provider's part of it or the switch changes, on either transport.
 - **Platform seams are internal traits, not a public abstraction.**
   `ControlEndpoint` and `DaemonSpawner` (`app::lifecycle`) isolate the
   find-or-spawn state machine from the platform's endpoint and spawner
@@ -133,6 +144,8 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   - `Iceoryx2ClientError::unconnected` and `connect_socket` say, for `Attach` and
     `Ensure` alike, when the control endpoint is unusable and when no daemon runs
     there.
+  - `ensure::check_client_name` refuses a client name that a daemon could,
+    before anything else.
   - `lifecycle::ensure_daemon` says when no daemon is started.
     `paths::control_socket_staging` is the rule for a path too long to bind,
     which `datamancerd` binds and validates by too.
@@ -305,11 +318,12 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   Uncounted data leaves the resume point where it was, so the next link's
   backfill starts after the last counted event, or as the spec was given:
   it repeats and skips none of what the daemon served. A created backfill
-  is not the whole history when the daemon tells a `Gap` inside it (a
-  failed fetch, an overflow): the backfill goes on after the hole, its data
-  counts, the resume point moves past the hole, and no later backfill goes
-  back for it. The consumer was given that `Gap`. A spec with no backfill
-  has no resume point to move and is sent as given whatever counts.
+  is not the whole history when a `Gap` is told inside it (by the daemon for a
+  failed fetch or an overflow, by the WebSocket client for its full buffer):
+  the backfill goes on after the hole, its data counts, the resume point moves
+  past the hole, and no later backfill goes back for it. The consumer was given
+  that `Gap`. A spec with no backfill has no resume point to move and is sent
+  as given whatever counts.
 - **A dropped `FeedEvents` marks the slots gone** (its `Drop`). From then the
   task takes each link's stream itself, reads and discards its events through
   the fold, notes an `Ended` for a wanted pair the same way, and fills no
