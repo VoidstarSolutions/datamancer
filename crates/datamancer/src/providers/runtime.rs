@@ -62,6 +62,7 @@ pub enum SettingsSource<T> {
 /// in either case, so a `select!` arm on it needs no guard.
 ///
 /// [`changed`]: Self::changed
+#[derive(Clone)]
 pub(crate) struct Watched<T>(pub(crate) Option<watch::Receiver<T>>);
 
 impl<T> Watched<T> {
@@ -140,38 +141,31 @@ impl<T> Watched<T> {
 pub(crate) enum WatchRead<V, W = V> {
     /// A value; the watch has a receiver while the sender can still change
     /// it, and none for a static source.
-    Value {
-        #[cfg_attr(
-            not(any(test, feature = "provider-alpaca")),
-            expect(dead_code, reason = "only the Alpaca providers read this")
-        )]
-        value: V,
-        rx: Watched<Option<W>>,
-    },
+    Value { value: V, rx: Watched<Option<W>> },
     /// No value yet, and the watch that delivers one.
     Empty(Watched<Option<W>>),
 }
 
 impl<V, W> WatchRead<V, W> {
-    /// The watch alone, for a reader that takes its value elsewhere.
-    pub(crate) fn into_watch(self) -> Watched<Option<W>> {
+    /// The value, if there is one, and the watch.
+    pub(crate) fn split(self) -> (Option<V>, Watched<Option<W>>) {
         match self {
-            Self::Value { rx, .. } | Self::Empty(rx) => rx,
+            Self::Value { value, rx } => (Some(value), rx),
+            Self::Empty(rx) => (None, rx),
         }
     }
 }
 
 /// Read `rx` for one connect. The value and the seen-marker come from one
 /// `borrow_and_update` on a clone of `rx`, so the watch handed back reports
-/// exactly the changes that land after this read. A sender that is gone can
+/// exactly the changes that land after this read. A sender already gone can
 /// change nothing more, so the watch then has no receiver, as a static
 /// source's does, and a wait on it never ends.
 pub(crate) fn read_watch<T: Clone>(rx: &watch::Receiver<Option<T>>) -> WatchRead<T> {
     let mut rx = rx.clone();
+    let gone = rx.has_changed().is_err();
     let value = rx.borrow_and_update().clone();
-    // With the value just marked seen, `has_changed` errs only when the
-    // sender is gone.
-    let rx = Watched(rx.has_changed().is_ok().then_some(rx));
+    let rx = Watched((!gone).then_some(rx));
     match value {
         Some(value) => WatchRead::Value { value, rx },
         None => WatchRead::Empty(rx),
@@ -481,7 +475,7 @@ mod tests {
     fn static_source_is_always_enabled() {
         let src = SettingsSource::Static(7_u32);
         assert_eq!(src.current(), Some(7));
-        assert!(src.read().into_watch().0.is_none());
+        assert!(src.read().split().1.0.is_none());
     }
 
     #[test]
@@ -500,7 +494,7 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let src = SettingsSource::Watch(rx);
         tx.send(Some(1_u32)).unwrap();
-        let mut watched = src.read().into_watch();
+        let mut watched = src.read().split().1;
         assert!(!watched.take_change(), "a send before the read is seen");
         tx.send(Some(2)).unwrap();
         assert!(watched.take_change());
@@ -513,7 +507,7 @@ mod tests {
     fn take_change_reports_a_last_value_once_the_sender_goes() {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let src = SettingsSource::Watch(rx);
-        let mut watched = src.read().into_watch();
+        let mut watched = src.read().split().1;
         tx.send(Some(1_u32)).unwrap();
         drop(tx);
         assert!(watched.take_change());
@@ -540,7 +534,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         for iteration in 0..20_000 {
             let (tx, rx) = tokio::sync::watch::channel(Some(0_u32));
-            let mut watched = SettingsSource::Watch(rx).read().into_watch();
+            let mut watched = SettingsSource::Watch(rx).read().split().1;
             let sent = Arc::new(AtomicBool::new(false));
             let start = Arc::new(Barrier::new(2));
             let writer = {
@@ -570,14 +564,55 @@ mod tests {
         }
     }
 
+    /// A last value the sender leaves while a read runs is either the value
+    /// read or a change the watch reports. Cloning the value lines the sender
+    /// up with the read.
+    #[test]
+    fn a_read_never_loses_the_last_value_of_a_sender_that_goes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static READING: AtomicUsize = AtomicUsize::new(0);
+
+        struct Sent(usize);
+        impl Clone for Sent {
+            fn clone(&self) -> Self {
+                READING.fetch_add(1, SeqCst);
+                Self(self.0)
+            }
+        }
+
+        let (senders, sending) = std::sync::mpsc::sync_channel(64);
+        let (mut reads, mut lost) = (0, 0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for (n, tx) in sending.into_iter().enumerate() {
+                    let tx: tokio::sync::watch::Sender<Option<Sent>> = tx;
+                    while READING.load(SeqCst) <= n {
+                        std::hint::spin_loop();
+                    }
+                    tx.send_replace(Some(Sent(1)));
+                }
+            });
+            while std::time::Instant::now() < until {
+                reads += 1;
+                let (tx, rx) = tokio::sync::watch::channel(Some(Sent(0)));
+                let gone = rx.clone();
+                senders.send(tx).unwrap();
+                let (read, mut watched) = super::read_watch(&rx).split();
+                while gone.has_changed().is_ok() {
+                    std::hint::spin_loop();
+                }
+                let newest = read.is_some_and(|read| read.0 == 1);
+                lost += usize::from(!newest && !watched.take_change());
+            }
+            drop(senders);
+        });
+        assert_eq!(lost, 0, "of {reads} reads");
+    }
+
     #[test]
     fn take_change_ignores_static_sources() {
-        assert!(
-            !SettingsSource::Static(1_u32)
-                .read()
-                .into_watch()
-                .take_change()
-        );
+        assert!(!SettingsSource::Static(1_u32).read().split().1.take_change());
     }
 
     /// A value the sender left comes first, then its going, once; after that

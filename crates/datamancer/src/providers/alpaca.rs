@@ -48,6 +48,27 @@
 //! the link up and is tried again on the same backoff schedule until it
 //! applies.
 //!
+//! # Failed REST calls
+//!
+//! A history fetch, a latest value, the listing and a lookup are REST calls.
+//! What Alpaca answers one that fails decides its error:
+//!
+//! - `401`: [`Error::Unauthenticated`]. It parks nothing and leaves
+//!   [`Provider::credential_standing`] and the source's
+//!   [`Refusals`](crate::Refusals) as they were, since the host it asked may
+//!   not be the stream's.
+//! - `400` or `404`: [`Error::ProviderRefused`].
+//! - Any other failure of a call that had a key to use, one with no answer
+//!   included: [`Error::Provider`]. That includes `422` and `403`. Alpaca
+//!   has answered a request for data with each when the data was too recent
+//!   for the key's plan: the same request succeeds once the data has aged. It
+//!   does not document why it would answer the listing or a lookup with a
+//!   `403`.
+//!
+//! When the key or the settings were set while the call was in flight, to the
+//! same value or another, any failure is [`Error::Provider`], since the answer
+//! may not be to what the next call will send.
+//!
 //! # Rejected credentials
 //!
 //! - Credentials rejected at connect, on the hub's own re-subscribe after a
@@ -121,15 +142,14 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, ShapedHandle, StreamedKind,
-    SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts, venue_error,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, Rest, RestCall,
+    ShapedHandle, StreamedKind, SymbolCache, SymbolLists, alpaca_event_ts, to_alpaca_ts,
+    venue_error,
 };
-use super::credentials::{
-    AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
-};
+use super::credentials::{AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
 use super::key_check::{KeyCheck, ShownReason, UnreachableCause, unsendable};
-use super::runtime::{SettingsSource, Watched, wall_clock_ts};
+use super::runtime::{SettingsSource, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// Stable provider identifier for the Alpaca-backed provider.
@@ -349,75 +369,6 @@ impl Default for AlpacaProviderConfig {
     }
 }
 
-/// REST clients rebuilt whenever the credential source changes (watch
-/// bump) — cheap relative to REST call frequency, and `has_changed` makes
-/// the common path a no-op.
-#[derive(Clone)]
-struct RestClients {
-    /// Market-data REST client. `None` when disabled or without credentials.
-    market_data: Option<MarketDataClient>,
-    /// Trading API client, used for the reference-data surface (asset
-    /// catalog). `None` when disabled or without credentials.
-    trading: Option<TradingClient>,
-    /// Whether the settings read these clients were built from found the
-    /// provider enabled.
-    enabled: bool,
-}
-
-impl RestClients {
-    /// The market-data client, or the refusal this snapshot decides.
-    fn market_data(self) -> Result<MarketDataClient> {
-        self.market_data
-            .ok_or_else(|| super::runtime::no_rest_client(PROVIDER_ID, self.enabled))
-    }
-
-    /// The trading client, or the refusal this snapshot decides.
-    fn trading(self) -> Result<TradingClient> {
-        self.trading
-            .ok_or_else(|| super::runtime::no_rest_client(PROVIDER_ID, self.enabled))
-    }
-}
-
-fn build_rest(cfg: &AlpacaProviderConfig) -> RestClients {
-    let Some(settings) = cfg.settings.current() else {
-        return RestClients {
-            market_data: None,
-            trading: None,
-            enabled: false,
-        };
-    };
-    let (market_data, trading) = match cfg.credentials.current() {
-        Resolved::Env => (
-            MarketDataClient::new(settings.account_type).ok(),
-            TradingClient::new(settings.account_type).ok(),
-        ),
-        Resolved::Creds(c) => {
-            let key = c.to_api_key();
-            (
-                MarketDataClient::new_with_credentials(settings.account_type, key.clone()).ok(),
-                TradingClient::new_with_credentials(settings.account_type, key).ok(),
-            )
-        }
-        Resolved::Missing => (None, None),
-    };
-    RestClients {
-        market_data,
-        trading,
-        enabled: true,
-    }
-}
-
-/// [`RestClients`] plus the cached credential-watch receiver used to detect
-/// when they need rebuilding. One `std::sync::Mutex` (never held across an
-/// await) guards both so the check-and-rebuild is atomic.
-struct RestState {
-    clients: RestClients,
-    /// The credentials watch; a change on it is a rebuild trigger.
-    cred_rx: Watched<Option<AlpacaCredentials>>,
-    /// The settings watch; a change on it is a rebuild trigger.
-    settings_rx: Watched<Option<AlpacaSettings>>,
-}
-
 /// Alpaca-backed [`Provider`].
 ///
 /// A time Alpaca's client cannot parse fails the whole frame or response
@@ -427,7 +378,7 @@ struct RestState {
 /// [reconnects](crate::providers::alpaca#reconnect).
 pub struct AlpacaProvider {
     cfg: AlpacaProviderConfig,
-    rest: std::sync::Mutex<RestState>,
+    rest: Rest<AlpacaSettings>,
     /// The one hub task behind every live session (see the module docs);
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
@@ -441,43 +392,9 @@ impl AlpacaProvider {
     /// or in tests where the env vars are not set.
     #[must_use]
     pub fn new(cfg: AlpacaProviderConfig) -> Self {
-        // Ordering invariant — receiver before build: a rotation after
-        // capture triggers rebuild; before capture is included in the build.
-        // (Capturing after building would mark an in-between rotation seen
-        // while the cached clients are stale.) Applies to both the
-        // credentials and the settings receiver.
-        let cred_rx = cfg.credentials.read().into_watch();
-        let settings_rx = cfg.settings.read().into_watch();
-        let rest = std::sync::Mutex::new(RestState {
-            clients: build_rest(&cfg),
-            cred_rx,
-            settings_rx,
+        let rest = Rest::new(PROVIDER_ID, &cfg.credentials, &cfg.settings, |s| {
+            s.account_type
         });
-        Self::assemble(cfg, rest)
-    }
-
-    /// Construct with an explicit market-data REST client. Useful in tests.
-    /// The trading client is still resolved from the configured credential
-    /// source.
-    #[must_use]
-    pub fn with_rest(cfg: AlpacaProviderConfig, rest: MarketDataClient) -> Self {
-        // Ordering invariant — receiver before build: a rotation after
-        // capture triggers rebuild; before capture is included in the build.
-        let cred_rx = cfg.credentials.read().into_watch();
-        let settings_rx = cfg.settings.read().into_watch();
-        let mut clients = build_rest(&cfg);
-        clients.market_data = Some(rest);
-        let rest = std::sync::Mutex::new(RestState {
-            clients,
-            cred_rx,
-            settings_rx,
-        });
-        Self::assemble(cfg, rest)
-    }
-
-    /// `cfg` and its REST state, with the hub that records how it judges the
-    /// credentials in the provider's own standing.
-    fn assemble(cfg: AlpacaProviderConfig, rest: std::sync::Mutex<RestState>) -> Self {
         let standing = KeyStanding::default();
         Self {
             hub: hub_slot(
@@ -490,25 +407,22 @@ impl AlpacaProvider {
         }
     }
 
+    /// Construct with an explicit market-data REST client. Useful in tests.
+    /// The trading client is still resolved from the configured credential
+    /// source.
+    #[must_use]
+    pub fn with_rest(cfg: AlpacaProviderConfig, rest: MarketDataClient) -> Self {
+        let mut provider = Self::new(cfg);
+        provider.rest = provider.rest.with_market_data(rest);
+        provider
+    }
+
     /// The REST feed a historical fetch queries now: the current settings'
     /// explicit history feed, else the one the stream feed implies (see
     /// [`history_feed`]).
     fn resolved_history_feed(&self) -> RestFeed {
         let explicit = self.cfg.settings.current().and_then(|s| s.history_feed);
         history_feed(explicit, self.cfg.stream_feed)
-    }
-
-    /// Current REST clients, rebuilt first if the credential or settings
-    /// source changed since the last call. Cloning out of the mutex keeps
-    /// the guard from crossing an await (the clients are cheaply cloneable
-    /// handles).
-    fn rest_clients(&self) -> RestClients {
-        let mut state = self.rest.lock().expect("REST client state poisoned");
-        let changed = state.cred_rx.take_change() | state.settings_rx.take_change();
-        if changed {
-            state.clients = build_rest(&self.cfg);
-        }
-        state.clients.clone()
     }
 }
 
@@ -613,12 +527,12 @@ impl Provider for AlpacaProvider {
                 message: Feed::Stock.refusal(request.instrument.symbol()),
             });
         };
-        let rest = self.rest_clients().market_data()?;
+        let (rest, call) = self.rest.market_data()?;
         // The REST client above is `None` whenever the settings are, so a
         // missing value here is unreachable; fall back to the default rule
         // rather than fail a fetch the client would otherwise serve.
         let feed = self.resolved_history_feed();
-        fetch_history_via(&rest, symbol, &request, sink, feed).await
+        fetch_history_via(&rest, call, symbol, &request, sink, feed).await
     }
 
     async fn latest(
@@ -638,21 +552,18 @@ impl Provider for AlpacaProvider {
         let Some(symbol) = AlpacaSymbol::stock(instrument.symbol()) else {
             return Ok(None);
         };
-        let rest = self.rest_clients().market_data()?;
+        let (rest, call) = self.rest.market_data()?;
         let snap = rest
             .stock_snapshot(symbol.as_str())
             .feed(feed)
             .execute()
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("stock_snapshot: {e}"),
-            })?;
+            .map_err(|e| call.failed("stock_snapshot", &e))?;
         Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts()))
     }
 
     async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
-        let trading = self.rest_clients().trading()?;
+        let (trading, call) = self.rest.trading()?;
         // Filter at the API edge: status=Active + class=UsEquity is what
         // Alpaca's `/v2/assets` understands; we still re-filter on
         // `tradable` because inactive-but-listed rows occasionally slip
@@ -663,10 +574,7 @@ impl Provider for AlpacaProvider {
             .asset_class(AlpacaAssetClass::UsEquity)
             .execute()
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("list_assets: {e}"),
-            })?;
+            .map_err(|e| call.failed("list_assets", &e))?;
         Ok(assets_to_rows(&assets))
     }
 
@@ -674,14 +582,11 @@ impl Provider for AlpacaProvider {
         let Some(symbol) = AlpacaSymbol::stock(instrument.symbol()) else {
             return Ok(None);
         };
-        let trading = self.rest_clients().trading()?;
+        let (trading, call) = self.rest.trading()?;
         let asset = trading
             .get_asset(symbol.as_str())
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("get_asset({}): {e}", symbol.as_str()),
-            })?;
+            .map_err(|e| call.failed(&format!("get_asset({})", symbol.as_str()), &e))?;
         Ok(lookup_metadata(instrument, &asset))
     }
 }
@@ -1086,6 +991,7 @@ fn bars_request<'a>(
 
 async fn fetch_history_via(
     rest: &MarketDataClient,
+    call: RestCall<AlpacaSettings>,
     symbol: AlpacaSymbol<'_>,
     request: &HistoryRequest,
     sink: mpsc::Sender<ProviderData>,
@@ -1099,10 +1005,7 @@ async fn fetch_history_via(
             let trades = trades_request(rest, symbol, from, to, feed)
                 .execute()
                 .await
-                .map_err(|e| Error::Provider {
-                    provider: PROVIDER_ID,
-                    message: format!("stock_trades: {e}"),
-                })?;
+                .map_err(|e| call.failed("stock_trades", &e))?;
             for trade in trades
                 .iter()
                 .filter_map(|t| rest_trade_to_trade(t, &request.instrument, rx))
@@ -1116,10 +1019,7 @@ async fn fetch_history_via(
             let quotes = quotes_request(rest, symbol, from, to, feed)
                 .execute()
                 .await
-                .map_err(|e| Error::Provider {
-                    provider: PROVIDER_ID,
-                    message: format!("stock_quotes: {e}"),
-                })?;
+                .map_err(|e| call.failed("stock_quotes", &e))?;
             for quote in quotes
                 .iter()
                 .filter_map(|q| rest_quote_to_quote(q, &request.instrument, rx))
@@ -1155,10 +1055,7 @@ async fn fetch_history_via(
             )
             .execute()
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("stock_bars: {e}"),
-            })?;
+            .map_err(|e| call.failed("stock_bars", &e))?;
             for bar in bars
                 .iter()
                 .filter_map(|b| rest_bar_to_bar(b, &request.instrument, interval, rx))
@@ -1899,29 +1796,6 @@ pub(super) mod tests {
                 "fetch_history({symbol}): {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_rest_refusal_is_decided_from_one_snapshot() {
-        let (settings_tx, settings_rx) = tokio::sync::watch::channel(None);
-        let (_creds_tx, creds_rx) = tokio::sync::watch::channel(None);
-        let p = AlpacaProvider::new(AlpacaProviderConfig {
-            settings: SettingsSource::Watch(settings_rx),
-            credentials: CredentialsSource::watch(creds_rx),
-            ..Default::default()
-        });
-
-        let disabled = p.rest_clients();
-        settings_tx.send(Some(AlpacaSettings::default())).unwrap();
-        let err = disabled.trading().expect_err("taken while disabled");
-        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
-
-        let enabled = p.rest_clients();
-        settings_tx.send(None).unwrap();
-        let err = enabled
-            .market_data()
-            .expect_err("taken without credentials");
-        assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     }
 
     #[tokio::test]

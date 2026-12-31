@@ -1068,8 +1068,9 @@ asked. Every instrument's provider is resolved and checked before any is
 asked, so an unknown provider anywhere in a mixed request wins, then a
 disabled one anywhere; otherwise the first instrument, in request order,
 whose lookup fails names the error. That reply carries the code of the
-provider's error (usually `provider`) and a message that names the
-instrument by its key, then gives the provider's error:
+provider's error (such as `provider`, `provider_refused` or `unauthenticated`)
+and a message that names the instrument by its key, then gives the provider's
+error:
 `lookup of alpaca:AAPL failed: provider alpaca: …`. Like `instruments`, it
 is an **ungated** read op and, because it awaits a live provider REST call, is
 dispatched off the single-actor control loop as `instruments` is. The reply is a list of `InstrumentEntry`

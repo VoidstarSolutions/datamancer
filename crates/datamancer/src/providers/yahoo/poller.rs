@@ -565,7 +565,7 @@ impl Poller {
     ) -> Self {
         Self {
             client,
-            watch: settings.read().into_watch(),
+            watch: settings.read().split().1,
             settings,
             commands,
             owners: BTreeMap::new(),
