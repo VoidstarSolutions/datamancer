@@ -15,14 +15,14 @@ use datamancer_provider::Secret;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[cfg(feature = "scripted-provider")]
 use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
-    Adjustment, AlpacaCredentials, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
-    PersistenceOptions, ProviderId, Timestamp,
+    Adjustment, Datamancer, EventKind, Instrument, LiveScope, PersistenceOptions, ProviderId,
+    Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
 };
@@ -122,6 +122,10 @@ pub struct ProviderConfig {
     #[cfg(feature = "scripted-provider")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripted: Option<ScriptedSettings>,
+    /// The tests' own brokerage; no built daemon has it.
+    #[cfg(test)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) solo: Option<crate::solo::SoloSection>,
 }
 
 /// Alpaca equities provider section.
@@ -1595,9 +1599,7 @@ impl Config {
     }
 
     /// Build the full daemon runtime: construct every compiled-in provider
-    /// (parked unless enabled, each wired to its credential source from
-    /// `sources`, keyed by provider id — a missing entry falls back to the
-    /// legacy env source), open the cache + tap log, assemble the
+    /// (parked unless enabled, each wired to its own credential source), open the cache + tap log, assemble the
     /// [`Datamancer`], and retain the tap-log `Arc` so the shutdown path can
     /// flush it (the builder takes ownership, so the handle must be cloned
     /// out here).
@@ -1605,11 +1607,7 @@ impl Config {
     /// # Errors
     ///
     /// Propagates storage-open and builder errors as [`DaemonError`].
-    pub async fn build_runtime(
-        self,
-        sources: &HashMap<ProviderId, CredentialsSource<AlpacaCredentials>>,
-        seeds: ProviderSeeds,
-    ) -> Result<BuiltRuntime> {
+    pub async fn build_runtime(self, seeds: ProviderSeeds) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
             .resume_buffer_events(self.session.resume_buffer_events)
             .max_client_backfill(Duration::from_secs(
@@ -1631,8 +1629,7 @@ impl Config {
         // `[provider.*]` section is enablement, applied through the watch —
         // not through conditional construction.
         for seed in seeds {
-            let credentials = sources.get(&seed.id()).cloned().unwrap_or_default();
-            builder = builder.provider(seed.build(credentials));
+            builder = builder.provider(seed.build());
         }
 
         if let Some(cache_cfg) = &self.cache {

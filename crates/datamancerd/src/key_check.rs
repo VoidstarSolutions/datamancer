@@ -7,19 +7,16 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use datamancer::ProviderKey as _;
-use datamancer::providers::AccountType;
-use datamancer::providers::alpaca;
 use datamancer::providers::key_check::KeyCheck;
 use datamancer::providers::runtime::wall_clock_ts;
-use datamancer::{AlpacaCredentials, KeyIdentity, Refusals};
+use datamancer::{KeyIdentity, Refusals};
 use datamancer_client::protocol::control::{
     BrokerageStatus, Check, EntryStatus, Held, Judged, Reason,
 };
 use datamancer_core::{HealthView, ProviderHealth, ProviderId, ProviderState, Timestamp};
 use datamancer_provider::{Mode, ProviderCredentials};
 
-use crate::brokerage::{self, BrokerageId};
+use crate::brokerage::{self, BrokerageId, BrokerageKey, KeyFault};
 use crate::config::Config;
 use crate::config_hub::ConfigHub;
 use crate::control::{Code, Reply, refuse};
@@ -148,13 +145,9 @@ pub(crate) async fn check_credentials(
     credentials: Option<ProviderCredentials>,
     hub: &CredentialHub,
 ) -> Reply {
-    check_with(
-        brokerage,
-        mode,
-        credentials,
-        hub,
-        |account_type, key| async move { alpaca::check_key(account_type, &key).await },
-    )
+    check_with(brokerage, mode, credentials, hub, |mode, key| {
+        key.check(mode)
+    })
     .await
 }
 
@@ -168,7 +161,7 @@ async fn check_with<F, Fut>(
     check: F,
 ) -> Reply
 where
-    F: FnOnce(AccountType, AlpacaCredentials) -> Fut,
+    F: FnOnce(Mode, BrokerageKey) -> Fut,
     Fut: Future<Output = KeyCheck>,
 {
     let Some(brokerage) = BrokerageId::from_wire(&brokerage) else {
@@ -177,23 +170,28 @@ where
             format!("no brokerage {:?}", brokerage.as_str()),
         );
     };
-    let (held_id, key) = match credentials {
-        Some(credentials) => match AlpacaCredentials::from_credentials(&credentials) {
-            Some(key) => (None, key),
-            None => return refuse(Code::BadRequest, "alpaca takes an api_key_pair"),
+    let checks_held = credentials.is_none();
+    let key = match credentials {
+        Some(credentials) => match brokerage.key(&credentials) {
+            Ok(key) => key,
+            Err(KeyFault::WrongShape { takes }) => {
+                return Reply::refused(brokerage.wrong_shape(takes));
+            }
+            Err(KeyFault::Unsendable { why }) => {
+                let result = Check::unsendable(Reason::new(&why.to_string()));
+                log_checked(&brokerage, &result);
+                return Reply::checked(result);
+            }
         },
         None => match brokerage.key_of(|entry| hub.held_credentials(entry)) {
-            Some(key) => (Some(key.key_id.clone()), key),
+            Some(key) => key,
             None => return Reply::checked(Check::nothing_held()),
         },
     };
-    let account_type = match mode {
-        Mode::Paper => AccountType::Paper,
-        Mode::Live => AccountType::Live,
-    };
-    let identity = KeyIdentity::of(&key);
+    let identity = key.identity();
+    let key_id = key.key_id().map(str::to_owned);
     let sent = wall_clock_ts();
-    let (result, answer) = match tokio::time::timeout(DEADLINE, check(account_type, key)).await {
+    let (result, answer) = match tokio::time::timeout(DEADLINE, check(mode, key)).await {
         Err(_elapsed) => (Check::past_deadline(), None),
         Ok(KeyCheck::Accepted) => (Check::accepted(), Some(Answer::Accepted)),
         Ok(KeyCheck::Rejected { reason }) => (
@@ -221,19 +219,22 @@ where
             &held,
         );
     }
+    log_checked(&brokerage, &result);
+    if !checks_held {
+        return Reply::checked(result);
+    }
+    let held_by = brokerage
+        .entries()
+        .iter()
+        .filter(|entry| hub.held(entry).is_some_and(|key| key.identity == identity))
+        .cloned()
+        .collect();
+    Reply::checked(result.of_held_key(key_id, held_by))
+}
+
+/// Log what a check of `brokerage`'s key came to.
+fn log_checked(brokerage: &BrokerageId, result: &Check) {
     tracing::info!(brokerage = %brokerage.id(), outcome = ?result.outcome(), "key checked");
-    Reply::checked(match held_id {
-        Some(id) => {
-            let held_by = brokerage
-                .entries()
-                .iter()
-                .filter(|entry| hub.held(entry).is_some_and(|key| key.identity == identity))
-                .cloned()
-                .collect();
-            result.of_held_key(Some(id), held_by)
-        }
-        None => result,
-    })
 }
 
 /// The identities of the keys `brokerage`'s entries hold now.
@@ -300,9 +301,7 @@ fn status_rows(
                             .as_ref()
                             .is_some_and(|held| held.identity == judged.identity)
                     });
-                    let held = row
-                        .held
-                        .map(|key| Held::new(Some(key.key_id), row.environment));
+                    let held = row.held.map(|key| Held::new(key.key_id, row.environment));
                     let entry = EntryStatus::new(row.entry.clone(), held, row.state, row.detail);
                     if holds_judged {
                         entry.holding_the_judged_key()
@@ -312,12 +311,9 @@ fn status_rows(
                 })
                 .collect();
             match judged {
-                Some((key, answer)) => BrokerageStatus::judged(
-                    brokerage.id().clone(),
-                    Some(key.key_id),
-                    answer,
-                    entries,
-                ),
+                Some((key, answer)) => {
+                    BrokerageStatus::judged(brokerage.id().clone(), key.key_id, answer, entries)
+                }
                 None => BrokerageStatus::no_key(brokerage.id().clone(), entries),
             }
         })
@@ -390,8 +386,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use datamancer::ProviderKey;
-    use datamancer::providers::AccountType;
+    use datamancer::providers::credentials::ProviderKey;
     use datamancer::providers::key_check::{KeyCheck, ShownReason, UnreachableCause, unsendable};
     use datamancer::providers::{alpaca, alpaca_crypto};
     use datamancer::{AlpacaCredentials, KeyIdentity};
@@ -402,14 +397,12 @@ mod tests {
     use datamancer_provider::{Mode, ProviderCredentials, Secret};
 
     use super::{Answer, check_with};
-    use crate::brokerage::BrokerageId;
+    use crate::brokerage::{AlpacaBrokerage, BrokerageId, BrokerageKey};
     use crate::credentials::CredentialHub;
+    use crate::credentials::tests::file_store;
 
     fn hub(dir: &tempfile::TempDir) -> CredentialHub {
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ));
-        CredentialHub::with_store(store, &[alpaca::PROVIDER_ID, alpaca_crypto::PROVIDER_ID]).0
+        CredentialHub::with_store(file_store(dir)).0
     }
 
     fn pair(key_id: &str, secret: &str) -> ProviderCredentials {
@@ -419,17 +412,17 @@ mod tests {
         }
     }
 
+    fn check_of(reply: &Reply) -> &Check {
+        reply
+            .check()
+            .unwrap_or_else(|| panic!("a check: {reply:?}"))
+    }
+
     /// What a check answers for a key `given` holds that it never sends.
     fn never_sent<K: ProviderKey>(given: &ProviderCredentials) -> KeyCheck {
         let key = K::from_credentials(given).expect("the key's own shape");
         let why = unsendable(&key).expect("a key never sent");
         KeyCheck::Unsendable { why }
-    }
-
-    fn check_of(reply: &Reply) -> &Check {
-        reply
-            .check()
-            .unwrap_or_else(|| panic!("a check: {reply:?}"))
     }
 
     /// The held key the check `reply` answers judged.
@@ -446,11 +439,11 @@ mod tests {
     /// A checker that records what it was asked and answers `answer`.
     fn answering(
         answer: KeyCheck,
-        asked: &Arc<Mutex<Vec<(AccountType, AlpacaCredentials)>>>,
-    ) -> impl FnOnce(AccountType, AlpacaCredentials) -> std::future::Ready<KeyCheck> {
+        asked: &Arc<Mutex<Vec<(Mode, BrokerageKey)>>>,
+    ) -> impl FnOnce(Mode, BrokerageKey) -> std::future::Ready<KeyCheck> {
         let asked = Arc::clone(asked);
-        move |account_type, credentials| {
-            asked.lock().unwrap().push((account_type, credentials));
+        move |mode, key| {
+            asked.lock().unwrap().push((mode, key));
             std::future::ready(answer)
         }
     }
@@ -532,8 +525,9 @@ mod tests {
         .await;
         assert_eq!(check_of(&reply), &Check::accepted());
         let asked = asked.lock().unwrap();
-        let (account_type, credentials) = &asked[0];
-        assert_eq!(*account_type, AccountType::Live);
+        let (mode, key) = &asked[0];
+        let credentials = key.of::<AlpacaBrokerage>().expect("alpaca's key");
+        assert_eq!(*mode, Mode::Live);
         assert_eq!(
             (credentials.key_id.as_str(), credentials.secret.expose()),
             ("AK1", "s3")
@@ -578,8 +572,8 @@ mod tests {
             "names the key it judged"
         );
         let asked = asked.lock().unwrap();
-        assert_eq!(asked[0].0, AccountType::Paper);
-        assert_eq!(asked[0].1.key_id, "PKHELD");
+        assert_eq!(asked[0].0, Mode::Paper);
+        assert_eq!(asked[0].1.key_id(), Some("PKHELD"));
     }
 
     #[tokio::test]
@@ -860,7 +854,9 @@ mod tests {
                 serde_json::to_value(&rows).unwrap(),
                 serde_json::json!([{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[
                     {"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},
-                    {"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}])
+                    {"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]},
+                    {"brokerage":"solo","keys":"none","entries":[
+                    {"entry":"solo","held":null,"state":"disabled","detail":null}]}])
             );
         }
 

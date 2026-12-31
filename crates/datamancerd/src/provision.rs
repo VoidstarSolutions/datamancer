@@ -7,13 +7,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datamancer::ProviderKey as _;
-use datamancer::{AlpacaCredentials, ProviderId};
+use datamancer::ProviderId;
 use datamancer_client::protocol::control::BrokerageProvision;
 use datamancer_provider::Mode;
 
-use crate::brokerage::{self, BrokerageId};
-use crate::config::{AlpacaCryptoSection, AlpacaSection, HistoryFeedCfg, ProviderConfig};
+use crate::brokerage::{self, BrokerageId, BrokerageKey, KeyFault};
+use crate::config::ProviderConfig;
 use crate::config_hub::{ConfigHub, ProvisionKeys};
 use crate::control::{Code, Refusal, Reply, refusal};
 use crate::credentials::CredentialHub;
@@ -21,15 +20,10 @@ use crate::credentials::CredentialHub;
 /// The brokerages a `provision` lists, by id.
 pub(crate) type Brokerages = BTreeMap<ProviderId, BrokerageProvision>;
 
-/// Alpaca's one option, and its values.
-const DATA_PLAN: &str = "data_plan";
-const BASIC: &str = "basic";
-const ALGO_TRADER_PLUS: &str = "algo_trader_plus";
-
 /// A checked `provision`: the sections to run and each listed brokerage's key.
 struct Plan {
     sections: ProviderConfig,
-    keys: Vec<(BrokerageId, AlpacaCredentials)>,
+    keys: Vec<(BrokerageId, BrokerageKey)>,
 }
 
 /// Answer `provision`: check the whole request, apply it, and answer the
@@ -87,56 +81,28 @@ fn plan(mode: Mode, brokerages: &Brokerages) -> Result<Plan, Refusal> {
                 format!("no brokerage {:?}", id.as_str()),
             ));
         };
-        let Some(key) = AlpacaCredentials::from_credentials(&given.credentials) else {
-            return Err(refusal(Code::BadRequest, "alpaca takes an api_key_pair"));
-        };
-        if let Some(cause) = datamancer::providers::key_check::unsendable(&key) {
-            return Err(refusal(Code::KeyUnsendable, cause.to_string()));
-        }
-        plan.sections.alpaca = Some(AlpacaSection {
-            account_type: mode.into(),
-            history_feed: Some(history_feed(&given.options)?),
-        });
-        plan.sections.alpaca_crypto = Some(AlpacaCryptoSection {
-            account_type: mode.into(),
-            venue: crate::config::CryptoVenueCfg::default(),
-        });
+        let key = brokerage
+            .key(&given.credentials)
+            .map_err(|fault| match fault {
+                KeyFault::WrongShape { takes } => brokerage.wrong_shape(takes),
+                KeyFault::Unsendable { why } => refusal(Code::KeyUnsendable, why.to_string()),
+            })?;
+        brokerage.provision(mode, &given.options, &mut plan.sections)?;
         plan.keys.push((brokerage, key));
     }
     Ok(plan)
 }
 
-/// The history feed Alpaca's `options` choose: always named, so `basic` never
-/// asks for SIP.
-fn history_feed(options: &BTreeMap<String, String>) -> Result<HistoryFeedCfg, Refusal> {
-    if let Some(unknown) = options.keys().find(|name| *name != DATA_PLAN) {
-        return Err(refusal(
-            Code::UnknownConfigField,
-            format!("alpaca has no option {unknown:?}"),
-        ));
-    }
-    match options.get(DATA_PLAN).map(String::as_str) {
-        None | Some(BASIC) => Ok(HistoryFeedCfg::Iex),
-        Some(ALGO_TRADER_PLUS) => Ok(HistoryFeedCfg::Sip),
-        Some(_) => Err(refusal(
-            Code::BadRequest,
-            format!("{DATA_PLAN} is {BASIC} or {ALGO_TRADER_PLUS}"),
-        )),
-    }
-}
-
 /// The plan's keys, put on the credential hub's watches.
 struct Keys {
     hub: Arc<CredentialHub>,
-    keys: Vec<(BrokerageId, AlpacaCredentials)>,
+    keys: Vec<(BrokerageId, BrokerageKey)>,
 }
 
 impl ProvisionKeys for Keys {
     fn give(&self) {
-        for (brokerage, key) in &self.keys {
-            for entry in brokerage.entries() {
-                self.hub.give(entry, key);
-            }
+        for (_, key) in &self.keys {
+            self.hub.give(key);
         }
     }
 
@@ -154,17 +120,19 @@ impl ProvisionKeys for Keys {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashMap;
 
     use datamancer::providers::{AccountType, AlpacaHistoryFeed, alpaca, alpaca_crypto};
-    use datamancer::{CredentialsSource, KeyIdentity};
+    use datamancer::{AlpacaCredentials, KeyIdentity, ProviderKey as _};
     use datamancer_core::Switch;
     use datamancer_provider::{ProviderCredentials, Secret};
 
     use super::*;
     use crate::config::Config;
+    use crate::credentials::tests::file_store;
     use crate::mode_file::{ModeFile, ModeSource};
-    use crate::provider_entries::{AlpacaCryptoEntry, AlpacaEntry, ProviderSeeds, settings_rx};
+    use crate::provider_entries::{
+        AlpacaCryptoEntry, AlpacaEntry, ProviderSeeds, keys_rx, settings_rx,
+    };
 
     const SECRET: &str = "s3cret-value";
 
@@ -173,7 +141,6 @@ mod tests {
     struct Daemon {
         hub: Arc<CredentialHub>,
         config_hub: Arc<ConfigHub>,
-        sources: HashMap<ProviderId, CredentialsSource<AlpacaCredentials>>,
         seeds: ProviderSeeds,
         dm: datamancer::Datamancer,
         dir: tempfile::TempDir,
@@ -190,16 +157,11 @@ mod tests {
 
         fn start(hosted: bool, config: &str, opened: &Cell<u32>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let ids = crate::config::compiled_provider_ids();
             let open = || {
                 opened.set(opened.get() + 1);
-                Ok(datamancer_credentials::CredentialStore::with_backend(
-                    Box::new(datamancer_credentials::FileBackend::new(
-                        dir.path().join("c.json"),
-                    )),
-                ))
+                Ok(file_store(&dir))
             };
-            let (hub, sources) = CredentialHub::bootstrap(hosted, open, &ids, &[]).unwrap();
+            let (hub, sourced) = CredentialHub::bootstrap(hosted, open, &[]).unwrap();
             let config = Config::parse(config).unwrap();
             let path = dir.path().join("config.toml");
             config.seed(&path).unwrap();
@@ -208,11 +170,10 @@ mod tests {
             } else {
                 ModeFile::in_dir(dir.path()).into()
             };
-            let (config_hub, seeds) = ConfigHub::bootstrap(config, path, mode);
+            let (config_hub, seeds) = ConfigHub::bootstrap(config, path, mode, sourced);
             Self {
                 hub,
                 config_hub,
-                sources,
                 seeds,
                 dm: datamancer::Datamancer::builder().build().unwrap(),
                 dir,
@@ -226,18 +187,13 @@ mod tests {
             reply
         }
 
-        fn keys(
-            &self,
-            entry: &ProviderId,
-        ) -> tokio::sync::watch::Receiver<Option<AlpacaCredentials>> {
-            match &self.sources[entry] {
-                CredentialsSource::Watch { keys, .. } => keys.clone(),
-                other => panic!("expected a watch: {other:?}"),
-            }
+        /// The stock entry's key watch.
+        fn stock_keys(&self) -> tokio::sync::watch::Receiver<Option<AlpacaCredentials>> {
+            keys_rx::<AlpacaEntry>(&self.seeds)
         }
 
         fn held(&self, entry: &ProviderId) -> Option<String> {
-            self.hub.held(entry).map(|key| key.key_id)
+            self.hub.held(entry).and_then(|key| key.key_id)
         }
 
         /// The account type and history feed the stock entry runs with.
@@ -268,15 +224,25 @@ mod tests {
     }
 
     fn alpaca_with(credentials: ProviderCredentials, options: &[(&str, &str)]) -> Brokerages {
+        listing(alpaca::PROVIDER_ID, credentials, options)
+    }
+
+    fn listing(
+        id: ProviderId,
+        credentials: ProviderCredentials,
+        options: &[(&str, &str)],
+    ) -> Brokerages {
         let options = options
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        [(
-            alpaca::PROVIDER_ID,
-            BrokerageProvision::new(credentials, options),
-        )]
-        .into()
+        [(id, BrokerageProvision::new(credentials, options))].into()
+    }
+
+    /// `one`'s brokerages and `other`'s in one request.
+    fn both(mut one: Brokerages, other: Brokerages) -> Brokerages {
+        one.extend(other);
+        one
     }
 
     #[tokio::test]
@@ -332,16 +298,12 @@ mod tests {
         let daemon = Daemon::hosted("");
         let given = alpaca_with(pair("AK1"), &[("data_plan", "algo_trader_plus")]);
         assert!(daemon.provision(Mode::Paper, given).await.is_ok());
-        let mut keys = daemon.keys(&alpaca::PROVIDER_ID);
+        let mut keys = daemon.stock_keys();
         keys.mark_unchanged();
-        let entry_id = [(
-            alpaca_crypto::PROVIDER_ID,
-            BrokerageProvision::new(pair("AK2"), BTreeMap::new()),
-        )];
-        let mut beside_a_good_one = alpaca_with(pair("AK2"), &[]);
-        beside_a_good_one.insert(
-            ProviderId::from_static("schwab"),
-            BrokerageProvision::new(pair("AK2"), BTreeMap::new()),
+        let entry_id = listing(alpaca_crypto::PROVIDER_ID, pair("AK2"), &[]);
+        let beside_a_good_one = both(
+            alpaca_with(pair("AK2"), &[]),
+            listing(ProviderId::from_static("schwab"), pair("AK2"), &[]),
         );
         let gateway = ProviderCredentials::Gateway {
             host: "127.0.0.1".into(),
@@ -355,7 +317,7 @@ mod tests {
                 Code::ModeMismatch,
             ),
             (Mode::Live, Brokerages::new(), Code::ModeMismatch),
-            (Mode::Paper, entry_id.into(), Code::UnknownProvider),
+            (Mode::Paper, entry_id, Code::UnknownProvider),
             (Mode::Paper, beside_a_good_one, Code::UnknownProvider),
             (
                 Mode::Paper,
@@ -391,7 +353,7 @@ mod tests {
         let daemon = Daemon::hosted("");
         let given = || alpaca_with(pair("AK1"), &[]);
         assert!(daemon.provision(Mode::Paper, given()).await.is_ok());
-        let mut keys = daemon.keys(&alpaca::PROVIDER_ID);
+        let mut keys = daemon.stock_keys();
         keys.mark_unchanged();
         assert!(daemon.provision(Mode::Paper, given()).await.is_ok());
         assert!(!keys.has_changed().unwrap(), "a working stream was dropped");

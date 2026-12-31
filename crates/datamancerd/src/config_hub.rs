@@ -22,7 +22,7 @@ use crate::config_class::restart_divergence;
 use crate::control::{Code, Refusal, Reply, Verdict, outcome_unknown, refuse};
 use crate::error::Result;
 use crate::mode_file;
-use crate::provider_entries::{ProviderSeeds, SettingsSlot, entries, find, start};
+use crate::provider_entries::{ProviderSeeds, SettingsSlot, SourcedEntries, entries, find, start};
 
 #[cfg(feature = "web-ui")]
 mod web;
@@ -66,7 +66,8 @@ impl ConfigHub {
     /// Seed one settings watch per compiled-in provider from the boot
     /// config (section present => enabled, absent => disabled), read the
     /// switch from an owner's mode file (paper by default when there is
-    /// none), and return the seeds for `build_runtime`.
+    /// none), and return the seeds for `build_runtime`. `sourced` is every
+    /// entry as the credential hub started it.
     ///
     /// With a launcher for its mode the daemon is hosted: the config's
     /// sections for providers that take a brokerage's key are left out of what
@@ -76,12 +77,13 @@ impl ConfigHub {
         mut config: Config,
         path: PathBuf,
         mode: impl Into<mode_file::ModeSource>,
+        sourced: SourcedEntries,
     ) -> (Arc<Self>, ProviderSeeds) {
         let switch = locked::SwitchKeeper::new(mode.into());
         if switch.is_hosted() {
             clear_keyed(&mut config.provider);
         }
-        let (slots, seeds) = start(&config.provider);
+        let (slots, seeds) = start(sourced, &config.provider);
         let hub = Self {
             path,
             boot: config.clone(),
@@ -96,6 +98,17 @@ impl ConfigHub {
             switch,
         };
         (Arc::new(hub), seeds)
+    }
+
+    /// [`bootstrap`](Self::bootstrap) over entries none of which is ever
+    /// given a key.
+    #[cfg(test)]
+    pub(crate) fn unkeyed(
+        config: Config,
+        path: PathBuf,
+        mode: impl Into<mode_file::ModeSource>,
+    ) -> (Arc<Self>, ProviderSeeds) {
+        Self::bootstrap(config, path, mode, SourcedEntries::unkeyed())
     }
 
     /// Whether `config` takes a restart to take effect in full: a Cold field
@@ -746,7 +759,7 @@ pub(crate) mod tests {
             let config = Config::parse("[provider]\n").expect("parse");
             let path = dir.path().join("config.toml");
             config.seed(&path).expect("seed file");
-            (ConfigHub::bootstrap(config, path, mode_file).0, dir)
+            (ConfigHub::unkeyed(config, path, mode_file).0, dir)
         }
 
         #[tokio::test]
@@ -895,7 +908,7 @@ pub(crate) mod tests {
         let config = Config::parse(toml).expect("parse");
         config.seed(&path).expect("seed file");
         let (hub, seeds) =
-            ConfigHub::bootstrap(config, path.clone(), mode_file::ModeFile::beside(&path));
+            ConfigHub::unkeyed(config, path.clone(), mode_file::ModeFile::beside(&path));
         (hub, seeds, dir)
     }
 
@@ -1189,6 +1202,8 @@ pub(crate) mod tests {
                 settings_rx::<crate::scripted::ScriptedEntry>(&seeds),
             )
             .await,
+            reached::<crate::solo::SoloEntry>(&hub, settings_rx::<crate::solo::SoloEntry>(&seeds))
+                .await,
         ];
         assert_eq!(listed, crate::config::compiled_provider_ids());
     }
@@ -1424,7 +1439,7 @@ always_on = true
 
         let config = Config::parse("[provider]\n").expect("parse");
         let (hub, seeds) =
-            ConfigHub::bootstrap(config, bad_path, mode_file::ModeFile::in_dir(dir.path()));
+            ConfigHub::unkeyed(config, bad_path, mode_file::ModeFile::in_dir(dir.path()));
         let rx = settings_rx::<AlpacaEntry>(&seeds);
 
         let reply = hub
@@ -1570,9 +1585,7 @@ always_on = true
             .into_iter()
             .find(|s| s.id() == alpaca::PROVIDER_ID)
             .expect("alpaca seed");
-        // A watched key never given, so none comes from the environment.
-        let (_keys, keys) = watch::channel(None);
-        let provider = seed.build(datamancer::CredentialsSource::watch(keys));
+        let provider = seed.build();
         let instrument = datamancer::Instrument::from_static(alpaca::PROVIDER_ID, "AAPL");
         let latest = || provider.latest(&instrument, datamancer::EventKind::Trade);
         let disabled = latest().await;
@@ -1612,7 +1625,7 @@ always_on = true
             .into_iter()
             .find(|s| s.id() == crate::scripted::PROVIDER_ID)
             .expect("scripted seed");
-        let provider = seed.build(datamancer::CredentialsSource::default());
+        let provider = seed.build();
         let instrument = datamancer::Instrument::from_static(crate::scripted::PROVIDER_ID, "AAPL");
         let disabled = provider
             .latest(&instrument, datamancer::EventKind::Trade)

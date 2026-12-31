@@ -16,19 +16,21 @@ use datamancer::providers::{
     AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
 use datamancer::{AlpacaCredentials, CredentialsSource, ProviderId};
-use datamancer_provider::Mode;
+use datamancer_provider::{Mode, ProviderCredentials};
 use tokio::sync::watch;
 
+use crate::brokerage::{AlpacaBrokerage, AnyBrokerage, Keyed};
 use crate::config::{AlpacaCryptoSection, AlpacaSection, ProviderConfig};
+use crate::credentials::KeySlot;
 use crate::error::Result;
 
 /// One compiled-in provider, described at the type level.
 pub(crate) trait DaemonProvider: 'static {
     /// The id the provider registers via `Provider::id()`.
     const ID: ProviderId;
-    /// The brokerage whose key this entry holds, or `None` (the default)
-    /// for an entry that takes no brokerage's key.
-    const BROKERAGE: Option<ProviderId> = None;
+    /// The [`Brokerage`](crate::brokerage::Brokerage) whose key this entry
+    /// holds, or `Keyless` for an entry that takes no key.
+    type Keyed: Keyed;
     /// The provider's `[provider.*]` config section.
     type Section: Clone + serde::de::DeserializeOwned + serde::Serialize;
     /// The runtime settings the provider is built from.
@@ -62,16 +64,19 @@ pub(crate) trait DaemonProvider: 'static {
     /// Construct the provider, wired to its settings and credential sources.
     fn build(
         settings: SettingsSource<Self::Settings>,
-        credentials: CredentialsSource<AlpacaCredentials>,
+        credentials: CredentialsSource<KeyOf<Self>>,
     ) -> Box<dyn datamancer::Provider>;
 }
+
+/// The key type entry `P`'s provider reads.
+pub(crate) type KeyOf<P> = <<P as DaemonProvider>::Keyed as Keyed>::Key;
 
 /// Object-safe view of a [`DaemonProvider`] for the entry list.
 pub(crate) trait ProviderEntry: Send + Sync {
     /// The provider id.
     fn id(&self) -> ProviderId;
     /// The brokerage whose key the entry holds, if it takes one.
-    fn brokerage(&self) -> Option<ProviderId>;
+    fn brokerage(&self) -> Option<&'static dyn AnyBrokerage>;
     /// The environment the entry's section names for its key, when the
     /// section is present and names one.
     fn environment(&self, p: &ProviderConfig) -> Option<Mode>;
@@ -98,10 +103,26 @@ pub(crate) trait ProviderEntry: Send + Sync {
     /// Make the provider's section in `to` what it is in `from`, absent
     /// included.
     fn copy(&self, from: &ProviderConfig, to: &mut ProviderConfig);
-    /// Create the provider's settings watch, seeded from `p`: the slot the
-    /// hub keeps and the seed the runtime builds the provider from.
-    fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>);
+    /// Create the entry's key watch from what the store holds for it: the
+    /// slot the credential hub keeps, `None` for an entry that takes no key,
+    /// and the entry with its credential source.
+    fn start_key(
+        &self,
+        stored: Option<&ProviderCredentials>,
+    ) -> (Option<Box<dyn KeySlot>>, Box<dyn SourcedEntry>);
 }
+
+/// An entry whose credential source is made and whose settings watch is not.
+pub(crate) trait SourcedEntry: Any + Send {
+    /// Create the provider's settings watch, seeded from `p`: the slot the
+    /// config hub keeps and the seed the runtime builds the provider from.
+    fn start(self: Box<Self>, p: &ProviderConfig)
+    -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>);
+}
+
+/// Every compiled-in entry with its credential source, in list order. Built
+/// only by the credential hub, for the config hub to [`start`].
+pub(crate) struct SourcedEntries(pub(crate) Vec<Box<dyn SourcedEntry>>);
 
 /// The hub's end of one provider's settings watch.
 pub(crate) trait SettingsSlot: Send + Sync {
@@ -111,15 +132,14 @@ pub(crate) trait SettingsSlot: Send + Sync {
     fn apply(&self, p: &ProviderConfig);
 }
 
-/// The runtime's end of one provider's settings watch, consumed to build it.
+/// The runtime's end of one provider's settings and key watches, consumed to
+/// build it.
 pub(crate) trait ProviderSeed: Any + Send {
-    /// The provider id.
+    /// The provider id, for a test that picks one seed.
+    #[cfg(test)]
     fn id(&self) -> ProviderId;
-    /// Build the provider on its watch and `credentials`.
-    fn build(
-        self: Box<Self>,
-        credentials: CredentialsSource<AlpacaCredentials>,
-    ) -> Box<dyn datamancer::Provider>;
+    /// Build the provider on its two watches.
+    fn build(self: Box<Self>) -> Box<dyn datamancer::Provider>;
 }
 
 /// The seeds for every compiled-in provider, in list order. Built only by
@@ -135,10 +155,13 @@ impl IntoIterator for ProviderSeeds {
     }
 }
 
-/// Start every compiled-in provider's settings watch from `p`: the hub's
-/// slots and the runtime's seeds, one each per entry, in list order.
-pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, ProviderSeeds) {
-    let (slots, seeds) = entries(p).iter().map(|e| e.start(p)).unzip();
+/// Start the settings watch of each of `sourced` from `p`: the hub's slots
+/// and the runtime's seeds, one each per entry, in list order.
+pub(crate) fn start(
+    sourced: SourcedEntries,
+    p: &ProviderConfig,
+) -> (Vec<Box<dyn SettingsSlot>>, ProviderSeeds) {
+    let (slots, seeds) = sourced.0.into_iter().map(|e| e.start(p)).unzip();
     (slots, ProviderSeeds(seeds))
 }
 
@@ -148,14 +171,67 @@ pub(crate) fn start(p: &ProviderConfig) -> (Vec<Box<dyn SettingsSlot>>, Provider
 pub(crate) fn settings_rx<P: DaemonProvider>(
     seeds: &ProviderSeeds,
 ) -> watch::Receiver<Option<P::Settings>> {
+    seed_of::<P>(seeds).rx.clone()
+}
+
+/// The key watch the provider built from `P`'s seed reads.
+#[cfg(test)]
+pub(crate) fn keys_rx<P: DaemonProvider>(
+    seeds: &ProviderSeeds,
+) -> watch::Receiver<Option<KeyOf<P>>> {
+    keys_of(&source_of::<P>(seeds))
+}
+
+/// The credential source the provider built from `P`'s seed is given.
+#[cfg(test)]
+pub(crate) fn source_of<P: DaemonProvider>(seeds: &ProviderSeeds) -> CredentialsSource<KeyOf<P>> {
+    seed_of::<P>(seeds).source.clone()
+}
+
+#[cfg(test)]
+fn seed_of<P: DaemonProvider>(seeds: &ProviderSeeds) -> &Seed<P> {
     let seed = seeds
         .0
         .iter()
         .find(|s| s.id() == P::ID)
         .unwrap_or_else(|| panic!("no seed for {}", P::ID));
     let seed: &dyn Any = seed.as_ref();
-    let seed = seed.downcast_ref::<Seed<P>>().expect("the seed of its id");
-    seed.rx.clone()
+    seed.downcast_ref().expect("the seed of its id")
+}
+
+/// The watch `source` reads.
+#[cfg(test)]
+fn keys_of<K: Clone>(source: &CredentialsSource<K>) -> watch::Receiver<Option<K>> {
+    match source {
+        CredentialsSource::Watch { keys, .. } => keys.clone(),
+        other => panic!("the daemon gives a watch: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+impl SourcedEntries {
+    /// Every entry, none of which is ever given a key.
+    pub(crate) fn unkeyed() -> Self {
+        crate::credentials::CredentialHub::without_store().1
+    }
+
+    /// Entry `P`'s credential source.
+    pub(crate) fn source<P: DaemonProvider>(&self) -> CredentialsSource<KeyOf<P>> {
+        self.0
+            .iter()
+            .find_map(|entry| {
+                let entry: &dyn Any = entry.as_ref();
+                entry.downcast_ref::<Sourced<P>>()
+            })
+            .unwrap_or_else(|| panic!("no entry {}", P::ID))
+            .source
+            .clone()
+    }
+
+    /// The key watch entry `P`'s source reads.
+    pub(crate) fn keys<P: DaemonProvider>(&self) -> watch::Receiver<Option<KeyOf<P>>> {
+        keys_of(&self.source::<P>())
+    }
 }
 
 /// Alpaca equities.
@@ -163,7 +239,7 @@ pub(crate) struct AlpacaEntry;
 
 impl DaemonProvider for AlpacaEntry {
     const ID: ProviderId = alpaca::PROVIDER_ID;
-    const BROKERAGE: Option<ProviderId> = Some(alpaca::PROVIDER_ID);
+    type Keyed = AlpacaBrokerage;
     type Section = AlpacaSection;
     type Settings = AlpacaSettings;
 
@@ -203,7 +279,7 @@ pub(crate) struct AlpacaCryptoEntry;
 
 impl DaemonProvider for AlpacaCryptoEntry {
     const ID: ProviderId = alpaca_crypto::PROVIDER_ID;
-    const BROKERAGE: Option<ProviderId> = Some(alpaca::PROVIDER_ID);
+    type Keyed = AlpacaBrokerage;
     type Section = AlpacaCryptoSection;
     type Settings = AlpacaCryptoSettings;
 
@@ -246,8 +322,8 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
         P::ID
     }
 
-    fn brokerage(&self) -> Option<ProviderId> {
-        P::BROKERAGE
+    fn brokerage(&self) -> Option<&'static dyn AnyBrokerage> {
+        P::Keyed::brokerage()
     }
 
     fn environment(&self, p: &ProviderConfig) -> Option<Mode> {
@@ -279,9 +355,31 @@ impl<P: DaemonProvider> ProviderEntry for Entry<P> {
         *P::section_mut(to) = P::section(from).cloned();
     }
 
-    fn start(&self, p: &ProviderConfig) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {
+    fn start_key(
+        &self,
+        stored: Option<&ProviderCredentials>,
+    ) -> (Option<Box<dyn KeySlot>>, Box<dyn SourcedEntry>) {
+        let (slot, source) = P::Keyed::start(&P::ID, stored);
+        (slot, Box::new(Sourced::<P> { source }))
+    }
+}
+
+/// `P` with its credential source.
+struct Sourced<P: DaemonProvider> {
+    source: CredentialsSource<KeyOf<P>>,
+}
+
+impl<P: DaemonProvider> SourcedEntry for Sourced<P> {
+    fn start(
+        self: Box<Self>,
+        p: &ProviderConfig,
+    ) -> (Box<dyn SettingsSlot>, Box<dyn ProviderSeed>) {
         let (tx, rx) = watch::channel(P::section(p).map(P::settings));
-        (Box::new(Slot::<P> { tx }), Box::new(Seed::<P> { rx }))
+        let source = self.source;
+        (
+            Box::new(Slot::<P> { tx }),
+            Box::new(Seed::<P> { rx, source }),
+        )
     }
 }
 
@@ -303,21 +401,21 @@ impl<P: DaemonProvider> SettingsSlot for Slot<P> {
     }
 }
 
-/// The receiver half of a provider's settings watch.
+/// The receiver half of a provider's settings watch, and its credential
+/// source.
 struct Seed<P: DaemonProvider> {
     rx: watch::Receiver<Option<P::Settings>>,
+    source: CredentialsSource<KeyOf<P>>,
 }
 
 impl<P: DaemonProvider> ProviderSeed for Seed<P> {
+    #[cfg(test)]
     fn id(&self) -> ProviderId {
         P::ID
     }
 
-    fn build(
-        self: Box<Self>,
-        credentials: CredentialsSource<AlpacaCredentials>,
-    ) -> Box<dyn datamancer::Provider> {
-        P::build(SettingsSource::Watch(self.rx), credentials)
+    fn build(self: Box<Self>) -> Box<dyn datamancer::Provider> {
+        P::build(SettingsSource::Watch(self.rx), self.source)
     }
 }
 
@@ -340,12 +438,16 @@ pub(crate) fn entries(p: &ProviderConfig) -> Vec<Box<dyn ProviderEntry>> {
         alpaca_crypto,
         #[cfg(feature = "scripted-provider")]
         scripted,
+        #[cfg(test)]
+        solo,
     } = p;
     vec![
         entry::<AlpacaEntry>(alpaca.as_ref()),
         entry::<AlpacaCryptoEntry>(alpaca_crypto.as_ref()),
         #[cfg(feature = "scripted-provider")]
         entry::<crate::scripted::ScriptedEntry>(scripted.as_ref()),
+        #[cfg(test)]
+        entry::<crate::solo::SoloEntry>(solo.as_ref()),
     ]
 }
 
@@ -365,6 +467,7 @@ mod tests {
             alpaca_crypto::PROVIDER_ID,
             #[cfg(feature = "scripted-provider")]
             crate::scripted::PROVIDER_ID,
+            crate::solo::PROVIDER_ID,
         ];
         assert_eq!(ids, expected);
         assert_eq!(crate::config::compiled_provider_ids(), expected);

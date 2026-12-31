@@ -348,7 +348,7 @@ mod tests {
     /// [`hub_at`], with the seeds a test reads the settings watches through.
     fn booted_at(path: PathBuf, boot: Config) -> (Arc<ConfigHub>, ProviderSeeds) {
         let mode_file = crate::mode_file::ModeFile::beside(&path);
-        crate::config_hub::ConfigHub::bootstrap(boot, path, mode_file)
+        crate::config_hub::ConfigHub::unkeyed(boot, path, mode_file)
     }
 
     /// A config file seeded with `text`, in a directory that lives as long as

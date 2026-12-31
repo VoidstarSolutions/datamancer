@@ -50,10 +50,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use datamancer::CredentialsSource;
 use datamancer::providers::SettingsSource;
 use datamancer::providers::runtime::wall_clock_ts;
-use datamancer::{AlpacaCredentials, CredentialsSource};
 
+use crate::brokerage::{Keyless, NoKey};
 use crate::config::ProviderConfig;
 use crate::error::DaemonError;
 use crate::provider_entries::DaemonProvider;
@@ -472,6 +473,7 @@ pub(crate) struct ScriptedEntry;
 
 impl DaemonProvider for ScriptedEntry {
     const ID: ProviderId = PROVIDER_ID;
+    type Keyed = Keyless;
     type Section = ScriptedSettings;
     type Settings = ScriptedSettings;
 
@@ -498,7 +500,7 @@ impl DaemonProvider for ScriptedEntry {
 
     fn build(
         settings: SettingsSource<ScriptedSettings>,
-        _credentials: CredentialsSource<AlpacaCredentials>,
+        _credentials: CredentialsSource<NoKey>,
     ) -> Box<dyn Provider> {
         Box::new(ScriptedProvider::new(settings))
     }

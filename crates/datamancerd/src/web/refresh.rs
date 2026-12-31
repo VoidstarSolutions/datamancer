@@ -186,7 +186,7 @@ mod tests {
         let boot =
             crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n").unwrap();
         boot.seed(&path).unwrap();
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (hub, _seeds) = crate::config_hub::ConfigHub::unkeyed(
             boot,
             path.clone(),
             crate::mode_file::ModeFile::beside(&path),
