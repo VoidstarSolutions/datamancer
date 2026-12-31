@@ -17,6 +17,8 @@ pub mod credentials;
 mod delivery;
 #[cfg(feature = "provider-alpaca")]
 mod hub;
+#[cfg(feature = "provider-alpaca")]
+pub mod key_check;
 #[cfg(any(feature = "provider-alpaca", feature = "provider-yahoo"))]
 pub mod runtime;
 #[cfg(feature = "provider-yahoo")]

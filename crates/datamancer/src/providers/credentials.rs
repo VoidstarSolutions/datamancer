@@ -140,7 +140,9 @@ impl Shape for ApiKeyShape {
 
 /// The parts of a key of any shape, each secret one marked as such by its
 /// type. Everything told of a key without its provider's help is worked out
-/// from these: its [`KeyIdentity`] and its public id.
+/// from these: its [`KeyIdentity`], whether it can be sent
+/// ([`unsendable`](super::key_check::unsendable)), its public id and what of
+/// a refusal is safe to show.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub enum KeyParts<'a> {

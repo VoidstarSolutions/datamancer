@@ -90,7 +90,7 @@ fn plan(mode: Mode, brokerages: &Brokerages) -> Result<Plan, Refusal> {
         let Some(key) = AlpacaCredentials::from_credentials(&given.credentials) else {
             return Err(refusal(Code::BadRequest, "alpaca takes an api_key_pair"));
         };
-        if let Some(cause) = datamancer::providers::alpaca::unsendable(&key) {
+        if let Some(cause) = datamancer::providers::key_check::unsendable(&key) {
             return Err(refusal(Code::KeyUnsendable, cause.to_string()));
         }
         plan.sections.alpaca = Some(AlpacaSection {

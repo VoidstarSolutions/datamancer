@@ -128,6 +128,7 @@ use super::credentials::{
     AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
 };
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
+use super::key_check::{KeyCheck, ShownReason, UnreachableCause, unsendable};
 use super::runtime::{SettingsSource, Watched, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
@@ -2610,166 +2611,20 @@ pub(super) mod tests {
     }
 }
 
-/// What one key check against Alpaca's trading host came to: one closed
-/// set, so a caller maps every outcome and a new one is a compile error,
-/// never a silent fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyCheck {
-    /// The trading host accepted the key for the account type.
-    Accepted,
-    /// The trading host refused the key (HTTP 401 or 403).
-    Rejected {
-        /// Why the host refused it, made safe to show (see [`ShownReason`]).
-        reason: ShownReason,
-    },
-    /// The key cannot work and was never sent, for the [`UnsendableCause`]
-    /// it gives.
-    Unsendable {
-        /// Why. Names no part of the key.
-        cause: UnsendableCause,
-    },
-    /// The host could not be reached or did not take the request: a network
-    /// or TLS failure, a 429, a 5xx or another status.
-    Unreachable {
-        /// Why the host did not take the request.
-        cause: UnreachableCause,
-    },
-}
-
-/// Why a key was refused, made safe to show: the provider's response body
-/// with no control or default-ignorable character and no quote of the key's
-/// secret, which is masked wherever the body held it; or, for a body longer
-/// than [`MAX_REFUSAL_BODY_BYTES`] or one whose cleaning failed, datamancer's
-/// own sentence saying so, with nothing of the body.
-/// Only the check that sent the key builds one, so the text is safe whoever
-/// reads it. The body it comes from is bounded; the text is not, since
-/// masking can lengthen it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShownReason(String);
-
-impl ShownReason {
-    /// `body` redacted against `secret`, as [`redact`] does.
-    fn redacted(body: &str, secret: &str) -> Self {
-        Self(redact(body, secret))
-    }
-
-    /// `text` taken as already safe to show. For a test that fakes a check;
-    /// behind the off-by-default `test-support` feature.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn for_tests(text: impl Into<String>) -> Self {
-        Self(text.into())
-    }
-
-    /// The text to show.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The text cut to at most `max_chars` characters, never inside a JSON
-    /// escape (`\n`, `\u003C`, a surrogate pair), so every reading of what
-    /// is left is the start of a reading of the whole text and quotes the
-    /// secret no more than the whole does. A cut inside an escape would
-    /// leave its backslash bare, reading as text the whole never held.
-    ///
-    /// # Arguments
-    ///
-    /// - `max_chars`: the most characters to keep.
-    #[must_use]
-    pub fn cut(&self, max_chars: usize) -> &str {
-        let limit = self
-            .0
-            .char_indices()
-            .nth(max_chars)
-            .map_or(self.0.len(), |(at, _)| at);
-        let end = decoded_spans(&self.0)
-            .map(|(_, _, end)| end)
-            .take_while(|&end| end <= limit)
-            .last()
-            .unwrap_or(0);
-        &self.0[..end]
-    }
-}
-
-/// Why a key check could not reach Alpaca's trading host, or the host did
-/// not take the request. Shown as one word, such as `rate_limited`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UnreachableCause {
-    /// A network or TLS failure: the request was not answered.
-    Network,
-    /// HTTP 429.
-    RateLimited,
-    /// An HTTP 5xx.
-    ProviderError,
-    /// Another status that says nothing about the key.
-    UnexpectedStatus,
-    /// Any other failure of the request.
-    Other,
-}
-
-impl std::fmt::Display for UnreachableCause {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Network => "network",
-            Self::RateLimited => "rate_limited",
-            Self::ProviderError => "provider_error",
-            Self::UnexpectedStatus => "unexpected_status",
-            Self::Other => "other",
-        })
-    }
-}
-
-/// Why a key cannot be a brokerage's key, so a check never sends it. Shown as
-/// a sentence that names no part of the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UnsendableCause {
-    /// Its id or secret is longer than [`MAX_KEY_BYTES`].
-    TooLong,
-    /// Its id or secret is blank: only spaces and tabs, or nothing.
-    Blank,
-    /// Its id or secret starts or ends with a space or tab: a header carries
-    /// the key trimmed and the stream's JSON auth does not, so a check could
-    /// accept a key the stream then refuses.
-    EdgeWhitespace,
-    /// It holds a character no brokerage's key holds, anything but visible
-    /// ASCII, a space or a tab: a pasted line break, a non-ASCII letter.
-    Character,
-}
-
-impl std::fmt::Display for UnsendableCause {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooLong => write!(
-                f,
-                "a key id or secret longer than {MAX_KEY_BYTES} bytes is no brokerage's key"
-            ),
-            Self::Blank => f.write_str("the key id or secret is blank"),
-            Self::EdgeWhitespace => f.write_str(
-                "the key id or secret starts or ends with a space or tab, which no brokerage's key does",
-            ),
-            Self::Character => f.write_str(
-                "the key holds a character no brokerage's key holds, such as a line break",
-            ),
-        }
-    }
-}
-
 /// Check `credentials` against Alpaca's trading host for `account_type` with
 /// one read-only request (the account), on a client made for this check
 /// alone. Never a stream connect: Alpaca takes one market-data socket per
 /// key, so a second would knock a running provider off.
 ///
-/// A key that cannot be a brokerage's key, for an [`UnsendableCause`], is
-/// [`Unsendable`](KeyCheck::Unsendable) without a request.
+/// A key that cannot be a brokerage's key is
+/// [`Unsendable`](KeyCheck::Unsendable) without a request, as
+/// [`unsendable`] judges it. A caller that keeps a key asks that first, so it
+/// never keeps one no check would send.
 ///
 /// The check sets no deadline of its own; a caller that needs one wraps it in
 /// a timeout. Dropping the check's future returns at once, and the work it
 /// leaves behind is bounded: it cleans no refusal body longer than
-/// [`MAX_REFUSAL_BODY_BYTES`].
+/// [`MAX_REFUSAL_BODY_BYTES`](super::key_check::MAX_REFUSAL_BODY_BYTES).
 ///
 /// # Arguments
 ///
@@ -2779,10 +2634,10 @@ impl std::fmt::Display for UnsendableCause {
 /// # Panics
 ///
 /// When it sends the key outside a Tokio runtime with its IO driver enabled.
-/// A key it does not send, for an [`UnsendableCause`], needs no runtime.
+/// A key it does not send needs no runtime.
 pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredentials) -> KeyCheck {
-    if let Some(cause) = unsendable(credentials) {
-        return KeyCheck::Unsendable { cause };
+    if let Some(why) = unsendable(credentials) {
+        return KeyCheck::Unsendable { why };
     }
     let checked = match TradingClient::new_with_credentials(account_type, credentials.to_api_key())
     {
@@ -2792,10 +2647,10 @@ pub async fn check_key(account_type: AccountType, credentials: &AlpacaCredential
     match checked {
         Ok(()) => KeyCheck::Accepted,
         Err(error) if is_refusal(&error) => {
-            let secret = credentials.secret.clone();
-            judge_refusal_off_task(move || classify(&error, secret.expose())).await
+            let credentials = credentials.clone();
+            judge_refusal_off_task(move || classify(&error, &credentials)).await
         }
-        Err(error) => classify(&error, credentials.secret.expose()),
+        Err(error) => classify(&error, credentials),
     }
 }
 
@@ -2819,76 +2674,22 @@ async fn judge_refusal_off_task(judge: impl FnOnce() -> KeyCheck + Send + 'stati
     tokio::task::spawn_blocking(judge)
         .await
         .unwrap_or_else(|_| KeyCheck::Rejected {
-            reason: ShownReason("the refusal's words could not be shown".to_owned()),
+            reason: ShownReason::unshown(),
         })
 }
 
-/// The longest key id or secret, in bytes, a check sends. No brokerage
-/// issues one near this long.
-pub const MAX_KEY_BYTES: usize = 1024;
-
-/// The first [`UnsendableCause`], in that enum's order, that holds for
-/// `credentials`, or `None` when [`check_key`] would send the key. A caller
-/// that keeps a key checks it here first, so it never keeps one no check
-/// would send.
-///
-/// # Arguments
-///
-/// - `credentials`: the key to judge.
-#[must_use]
-pub fn unsendable(credentials: &AlpacaCredentials) -> Option<UnsendableCause> {
-    let parts = [credentials.key_id.as_str(), credentials.secret.expose()];
-    if parts.iter().any(|part| part.len() > MAX_KEY_BYTES) {
-        Some(UnsendableCause::TooLong)
-    } else if parts
-        .iter()
-        .any(|part| part.trim_matches([' ', '\t']).is_empty())
-    {
-        // Also why a blank secret is never sent: `redact` leaves tabs out of
-        // every reading of a reply, so it could not find one quoted there.
-        Some(UnsendableCause::Blank)
-    } else if parts
-        .iter()
-        .any(|part| part.starts_with([' ', '\t']) || part.ends_with([' ', '\t']))
-    {
-        Some(UnsendableCause::EdgeWhitespace)
-    } else if parts.iter().any(|part| !sendable(part)) {
-        Some(UnsendableCause::Character)
-    } else {
-        None
-    }
-}
-
-/// Whether `text` is sent: visible ASCII, spaces and tabs, the characters a
-/// brokerage's key is made of. Anything else is a paste gone wrong: a line
-/// break fails the request before it is sent, and a non-ASCII letter, which
-/// a header may still carry, is in no brokerage's key.
-fn sendable(text: &str) -> bool {
-    text.chars().all(|c| c == '\t' || (' '..='~').contains(&c))
-}
-
-/// The longest refusal body, in bytes, a check cleans and shows. A longer
-/// one is neither cleaned nor shown: the [`Rejected`](KeyCheck::Rejected)
-/// reason says it was too long.
-pub const MAX_REFUSAL_BODY_BYTES: usize = 64 * 1024;
-
-/// What a trading-host request's error says about the key, `secret`
+/// What a trading-host request's error says about `credentials`, the secret
 /// redacted from a refusal's body, and a body past
-/// [`MAX_REFUSAL_BODY_BYTES`] not shown at all. A decode error comes only
+/// [`MAX_REFUSAL_BODY_BYTES`](super::key_check::MAX_REFUSAL_BODY_BYTES) not
+/// shown at all. A decode error comes only
 /// after a success status, so the key was accepted.
-fn classify(error: &oxidized_alpaca::Error, secret: &str) -> KeyCheck {
+fn classify(error: &oxidized_alpaca::Error, credentials: &AlpacaCredentials) -> KeyCheck {
     match error {
         oxidized_alpaca::Error::ApiError {
             status: 401 | 403,
             body,
         } => KeyCheck::Rejected {
-            reason: if body.len() > MAX_REFUSAL_BODY_BYTES {
-                ShownReason(format!(
-                    "the refusal's body was longer than {MAX_REFUSAL_BODY_BYTES} bytes"
-                ))
-            } else {
-                ShownReason::redacted(body, secret)
-            },
+            reason: ShownReason::of_refusal(body, credentials),
         },
         oxidized_alpaca::Error::ApiError { status: 429, .. } => {
             unreachable(UnreachableCause::RateLimited)
@@ -2907,247 +2708,18 @@ fn unreachable(cause: UnreachableCause) -> KeyCheck {
     KeyCheck::Unreachable { cause }
 }
 
-/// `body` fit to pass on: every control and default-ignorable character
-/// removed, then `secret` replaced by `********` wherever the rest quotes
-/// it, quotes that overlap replaced as one. For a secret holding a `*`, as it
-/// stands or read as JSON, the placeholder is eight of the first character
-/// it holds in neither reading (`•`, U+2022, when it can), so it never
-/// spells the secret with the text beside it. A secret that itself reads
-/// as JSON (holding text such as `\u0041`) is also sought as it reads, in
-/// the decoded reading, so a quote that writes some of it as it stands and
-/// some as escapes is found. A quote is found in two
-/// readings of that text, as it stands and decoded as JSON (`\/`, `\"`,
-/// `\u003C` or `\u003c`, a surrogate pair), so a secret split by an unseen
-/// character, or written as an escape that one split, is found whole: the
-/// readings are of the very text the reason keeps. Each reading is
-/// searched once for every quote, overlapping ones included, in time
-/// linear in its length and the secret's.
-///
-/// Cutting a quote can leave text that reads as one where none was (a
-/// quote cut from inside an escape leaves its backslash bare), so the pass
-/// repeats until it finds nothing. Each pass that finds a quote turns text
-/// the secret could be read from into placeholder, which no reading of the
-/// secret holds, so the passes end.
-fn redact(body: &str, secret: &str) -> String {
-    let mut reason = body.to_owned();
-    loop {
-        let again = redact_once(&reason, secret);
-        if again == reason {
-            return reason;
-        }
-        reason = again;
-    }
-}
-
-/// One pass of [`redact`].
-fn redact_once(body: &str, secret: &str) -> String {
-    let visible: String = body.chars().filter(|c| !is_unseen(*c)).collect();
-    let wanted: Vec<char> = secret.chars().filter(|c| !is_unseen(*c)).collect();
-    if wanted.is_empty() {
-        return visible;
-    }
-    let wanted_as_json = Reading::decoded(secret).chars;
-    // Eight of a character neither reading of the secret holds, so the
-    // placeholder never joins the text beside it into a quote: `*`, else
-    // `•`, else the first such character from U+25A0 on. A secret holds
-    // finitely many characters, so one is always found.
-    let placeholder = ['*', '\u{2022}']
-        .into_iter()
-        .chain('\u{25A0}'..=char::MAX)
-        .find(|c| !wanted.contains(c) && !wanted_as_json.contains(c))
-        .map_or_else(String::new, |c| c.to_string().repeat(8));
-    let as_json = Reading::decoded(&visible);
-    let mut quotes: Vec<_> = Reading::literal(&visible).quotes_of(&wanted).collect();
-    quotes.extend(as_json.quotes_of(&wanted));
-    if !wanted_as_json.is_empty() && wanted_as_json != wanted {
-        quotes.extend(as_json.quotes_of(&wanted_as_json));
-    }
-    quotes.sort_unstable();
-    let mut redacted = String::with_capacity(visible.len());
-    let mut at = 0;
-    for (start, end) in quotes {
-        if start < at {
-            at = at.max(end);
-            continue;
-        }
-        redacted.push_str(&visible[at..start]);
-        redacted.push_str(&placeholder);
-        at = end;
-    }
-    redacted.push_str(&visible[at..]);
-    redacted
-}
-
-/// A reading of a body: the characters it reads as, unseen ones left out,
-/// and for each the span of the body it was read from.
-struct Reading {
-    chars: Vec<char>,
-    /// Per character of `chars`: the start and end of the body it was read
-    /// from.
-    spans: Vec<(usize, usize)>,
-}
-
-impl Reading {
-    /// The body as it stands.
-    fn literal(body: &str) -> Self {
-        let mut reading = Self::empty(body.len());
-        for (at, c) in body.char_indices() {
-            reading.push(c, at, at + c.len_utf8());
-        }
-        reading
-    }
-
-    /// The body with each JSON escape read as the character it stands
-    /// for; a backslash that starts no escape reads as itself.
-    fn decoded(body: &str) -> Self {
-        let mut reading = Self::empty(body.len());
-        for (read, start, end) in decoded_spans(body) {
-            reading.push(read, start, end);
-        }
-        reading
-    }
-
-    fn empty(capacity: usize) -> Self {
-        Self {
-            chars: Vec::with_capacity(capacity),
-            spans: Vec::with_capacity(capacity),
-        }
-    }
-
-    fn push(&mut self, c: char, start: usize, end: usize) {
-        if !is_unseen(c) {
-            self.spans.push((start, end));
-            self.chars.push(c);
-        }
-    }
-
-    /// The span of the body each quote of `wanted` was read from, left to
-    /// right, overlapping ones included.
-    fn quotes_of<'a>(&'a self, wanted: &'a [char]) -> impl Iterator<Item = (usize, usize)> + 'a {
-        occurrences(&self.chars, wanted)
-            .into_iter()
-            .map(move |first| (self.spans[first].0, self.spans[first + wanted.len() - 1].1))
-    }
-}
-
-/// Where `pattern` (not empty) starts in `text`, every occurrence,
-/// overlapping ones included: Knuth, Morris and Pratt's search, linear in
-/// the two lengths.
-fn occurrences(text: &[char], pattern: &[char]) -> Vec<usize> {
-    let mut border = vec![0; pattern.len()];
-    let mut matched = 0;
-    for (at, c) in pattern.iter().enumerate().skip(1) {
-        while matched > 0 && *c != pattern[matched] {
-            matched = border[matched - 1];
-        }
-        if *c == pattern[matched] {
-            matched += 1;
-        }
-        border[at] = matched;
-    }
-    let mut found = Vec::new();
-    matched = 0;
-    for (at, c) in text.iter().enumerate() {
-        while matched > 0 && *c != pattern[matched] {
-            matched = border[matched - 1];
-        }
-        if *c == pattern[matched] {
-            matched += 1;
-        }
-        if matched == pattern.len() {
-            found.push(at + 1 - matched);
-            matched = border[matched - 1];
-        }
-    }
-    found
-}
-
-/// Each character `body` reads as with every JSON escape read as the
-/// character it stands for, and the start and end of the span it was read
-/// from; a backslash that starts no escape reads as itself.
-fn decoded_spans(body: &str) -> impl Iterator<Item = (char, usize, usize)> + '_ {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let c = body[at..].chars().next()?;
-        let (read, len) = escape_at(&body[at..]).unwrap_or((c, c.len_utf8()));
-        let start = at;
-        at += len;
-        Some((read, start, at))
-    })
-}
-
-/// The character a JSON escape at the start of `text` stands for, and the
-/// escape's length: a short one (`\/`, `\n`) or `\u` with four hex digits
-/// of either case, a pair of them for a character beyond the basic plane.
-fn escape_at(text: &str) -> Option<(char, usize)> {
-    let escape = text.strip_prefix('\\')?;
-    let short = match escape.chars().next()? {
-        '"' => Some('"'),
-        '\\' => Some('\\'),
-        '/' => Some('/'),
-        'b' => Some('\u{8}'),
-        'f' => Some('\u{c}'),
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        _ => None,
-    };
-    if let Some(c) = short {
-        return Some((c, 2));
-    }
-    let unit = |at: usize| -> Option<u16> {
-        let hex = text.get(at..)?.strip_prefix("\\u")?.get(..4)?;
-        if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            u16::from_str_radix(hex, 16).ok()
-        } else {
-            None
-        }
-    };
-    let high = unit(0)?;
-    if let Some(c) = char::from_u32(u32::from(high)) {
-        return Some((c, 6));
-    }
-    let low = unit(6)?;
-    let c = char::decode_utf16([high, low]).next()?.ok()?;
-    Some((c, 12))
-}
-
-/// Whether `c` is left out of a reason: a control or default-ignorable
-/// character, which renders as nothing or moves the text, so a reason
-/// holding one can read as other text.
-fn is_unseen(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            u32::from(c),
-            0x00AD
-                | 0x034F
-                | 0x061C
-                | 0x115F..=0x1160
-                | 0x17B4..=0x17B5
-                | 0x180B..=0x180F
-                | 0x200B..=0x200F
-                | 0x202A..=0x202E
-                | 0x2060..=0x206F
-                | 0x3164
-                | 0xFE00..=0xFE0F
-                | 0xFEFF
-                | 0xFFA0
-                | 0xFFF0..=0xFFF8
-                | 0x1BCA0..=0x1BCA3
-                | 0x1D173..=0x1D17A
-                | 0xE0000..=0xE0FFF
-        )
-}
-
 #[cfg(test)]
 mod key_check_tests {
     use datamancer_provider::Secret;
     use oxidized_alpaca::AccountType;
 
     use super::{
-        AlpacaCredentials, KeyCheck, MAX_KEY_BYTES, MAX_REFUSAL_BODY_BYTES, ShownReason,
-        UnreachableCause, UnsendableCause, check_key, classify, judge_refusal_off_task, redact,
+        AlpacaCredentials, KeyCheck, UnreachableCause, check_key, classify, judge_refusal_off_task,
         unsendable,
+    };
+    use crate::providers::credentials::tests::pair;
+    use crate::providers::key_check::{
+        MAX_KEY_BYTES, MAX_REFUSAL_BODY_BYTES, Unsendable, UnsendableCause,
     };
 
     #[test]
@@ -3157,184 +2729,15 @@ mod key_check_tests {
             secret: Secret::new("bad\n".to_owned()),
         };
         let checked = futures::FutureExt::now_or_never(check_key(AccountType::Paper, &credentials));
-        assert_eq!(
-            checked,
-            Some(KeyCheck::Unsendable {
-                cause: UnsendableCause::Character
-            })
-        );
+        let why = unsendable(&credentials).expect("never sent");
+        assert_eq!(why.cause(), UnsendableCause::Character);
+        assert_eq!(checked, Some(KeyCheck::Unsendable { why }));
     }
 
     #[tokio::test]
     async fn a_refusal_whose_cleaning_fails_stays_a_refusal() {
         let judged = judge_refusal_off_task(|| panic!("cleaning failed")).await;
-        assert_eq!(
-            judged,
-            KeyCheck::Rejected {
-                reason: ShownReason("the refusal's words could not be shown".to_owned())
-            }
-        );
-    }
-
-    #[test]
-    fn the_reason_cut_to_its_bound_still_quotes_no_secret() {
-        // Visible ASCII, so `unsendable` lets it be sent.
-        let secret = "Zq9/Kp2Lm7X\\";
-        let quoted = r"Zq9\/Kp2Lm7X\";
-        let filler = "x".repeat(200 - quoted.chars().count());
-        let body = format!("{filler}{quoted}n is not valid");
-        let reason = ShownReason::redacted(&body, secret);
-        assert_eq!(reason.as_str(), body, "the whole body quotes no secret");
-        let cut = reason.cut(200);
-        assert!(cut.chars().count() <= 200);
-        assert!(
-            !cut.ends_with(quoted),
-            "the cut stops short of the escape: {cut}"
-        );
-        assert_eq!(
-            redact(cut, secret),
-            cut,
-            "the sent reason quotes the secret: {cut:?}"
-        );
-    }
-
-    #[test]
-    fn a_secret_quoted_with_any_json_escape_is_redacted() {
-        for (secret, quoted) in [
-            ("Zq9/Kp2Lm7Xw", r"Zq9\/Kp2Lm7Xw"),
-            ("Zq9<Kp2Lm7Xw", r"Zq9\u003CKp2Lm7Xw"),
-            ("Zq9Kp2Lm7Xw", r"\u005aq9Kp2Lm7Xw"),
-        ] {
-            let body = format!(r#"{{"message":"secret {quoted} is not valid"}}"#);
-            let redacted = redact(&body, secret);
-            assert!(!redacted.contains("Kp2Lm7Xw"), "{redacted}");
-            assert!(redacted.contains("********"), "{redacted}");
-        }
-    }
-
-    #[test]
-    fn a_secret_of_backslashes_is_redacted_in_bounded_time() {
-        let secret = "\\".repeat(48);
-        let started = std::time::Instant::now();
-        let redacted = redact(&"\\".repeat(4096), &secret);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert!(!redacted.contains(&secret), "{redacted}");
-    }
-
-    #[test]
-    fn a_secret_and_body_of_backslashes_are_redacted_in_bounded_time() {
-        let started = std::time::Instant::now();
-        let _ = redact(&"\\".repeat(20_000), &format!("{}X", "\\".repeat(1023)));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn controls_and_invisible_characters_are_removed() {
-        assert_eq!(
-            redact("bad\u{0} key\n\u{200B}id\u{FEFF}\u{AD}\u{E0041}", "s3"),
-            "bad keyid"
-        );
-    }
-
-    #[test]
-    fn a_secret_split_by_an_invisible_character_is_redacted() {
-        let secret = "Zq9Kp2Lm7XwAb3Cd4Ef5Gh6Ij7Kl8Mn9Op0Qr1St";
-        let split = format!("{}\u{200B}{}", &secret[..1], &secret[1..]);
-        let reason = redact(&format!("{}x{}", split.repeat(16), split), secret);
-        assert!(!reason.contains(&secret[1..]), "{reason}");
-        assert_eq!(reason, format!("{}x********", "********".repeat(16)));
-        let reason = redact("bad key AK1 s3\u{200B}cr\n3t", "s3cr3t");
-        assert_eq!(reason, "bad key AK1 ********");
-    }
-
-    #[test]
-    fn a_secret_that_reads_as_json_is_found_however_its_quote_mixes_forms() {
-        let secret = "\\u0041Kp2Lm7Xw";
-        let reason = redact("bad secret \\u0041\\u004bp2Lm7Xw", secret);
-        assert_eq!(reason, "bad secret ********");
-    }
-
-    #[test]
-    fn the_placeholder_never_spells_a_secret_holding_a_star() {
-        let secret = "Kp2Lm*";
-        let reason = redact("bad secret Kp2LmKp2Lm*", secret);
-        assert!(!reason.contains(secret), "{reason}");
-        assert_eq!(redact(&reason, secret), reason);
-    }
-
-    #[test]
-    fn the_placeholder_never_spells_a_secret_read_as_json() {
-        let secret = "*\\u2022";
-        let reason = redact(&format!("bad secret *{secret}"), secret);
-        assert_eq!(redact(&reason, secret), reason, "{reason:?}");
-    }
-
-    #[test]
-    fn a_quote_cut_from_an_escape_leaves_no_quote_in_the_reason() {
-        let secret = "n/\\";
-        let reason = redact("n\\u200B/\\n/\\", secret);
-        assert_eq!(redact(&reason, secret), reason, "{reason:?}");
-    }
-
-    #[test]
-    fn a_quote_overlapping_another_is_redacted() {
-        assert_eq!(
-            redact("bad secret XabcXabcX", "XabcX"),
-            "bad secret ********"
-        );
-    }
-
-    #[test]
-    fn an_escape_split_by_an_unseen_character_is_redacted() {
-        let secret = "Zq9Kp2Lm7Xw";
-        for body in [
-            "secret Zq9\\\u{200B}u004bp2Lm7Xw is not valid",
-            "secret Zq9\\u00\u{AD}4bp2Lm7Xw is not valid",
-        ] {
-            assert_eq!(
-                redact(body, secret),
-                "secret ******** is not valid",
-                "{body:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_secret_split_at_any_point_leaves_no_part_of_it() {
-        let secret = "SECRETabcdefghijklmnopqrstuvwxyz0123456789";
-        let reason = redact(
-            &format!("{}SE\u{200B}{}", "x".repeat(190), &secret[2..]),
-            secret,
-        );
-        assert_eq!(reason, format!("{}********", "x".repeat(190)));
-    }
-
-    #[test]
-    fn a_secret_of_stars_is_redacted_in_linear_time() {
-        let started = std::time::Instant::now();
-        let redacted = redact(&format!("bad secret {}", "*".repeat(4096)), "*");
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert_eq!(redacted.chars().count(), "bad secret ".len() + 4096 * 8);
-        assert!(!redacted.contains('*'), "{redacted}");
-    }
-
-    #[test]
-    fn a_secret_quoted_escaped_in_a_json_body_is_redacted() {
-        for (secret, quoted) in [
-            (r#"Ab"Cd/Ef12"#, r#"Ab\"Cd/Ef12"#),
-            (r"Ab\Cd/Ef12", r"Ab\\Cd/Ef12"),
-            ("Ab\tCd/Ef12", r"Ab\tCd/Ef12"),
-            ("Ab&Cd<Ef>12", r"Ab\u0026Cd\u003cEf\u003e12"),
-        ] {
-            let body = format!(r#"{{"message":"invalid secret {quoted}"}}"#);
-            let reason = redact(&body, secret);
-            assert!(!reason.contains(quoted), "{secret:?} survives: {reason}");
-            assert!(reason.contains("********"), "{reason}");
-        }
+        assert_eq!(shown(&judged), "the refusal's words could not be shown");
     }
 
     fn api_error(status: u16, body: &str) -> oxidized_alpaca::Error {
@@ -3342,6 +2745,14 @@ mod key_check_tests {
             status,
             body: body.to_owned(),
         }
+    }
+
+    fn key() -> AlpacaCredentials {
+        pair("AK", "s3cr3t")
+    }
+
+    fn cause_of(key: &AlpacaCredentials) -> Option<UnsendableCause> {
+        unsendable(key).map(Unsendable::cause)
     }
 
     fn shown(checked: &KeyCheck) -> &str {
@@ -3354,7 +2765,7 @@ mod key_check_tests {
     #[test]
     fn a_401_or_403_is_rejected_with_the_body() {
         for status in [401, 403] {
-            let checked = classify(&api_error(status, r#"{"message":"forbidden."}"#), "s3cr3t");
+            let checked = classify(&api_error(status, r#"{"message":"forbidden."}"#), &key());
             assert_eq!(shown(&checked), r#"{"message":"forbidden."}"#, "{status}");
         }
     }
@@ -3365,7 +2776,7 @@ mod key_check_tests {
     #[test]
     fn a_refusal_body_past_the_bound_is_not_shown() {
         let body = format!("bad key s3cr3t {}", "x".repeat(MAX_REFUSAL_BODY_BYTES));
-        let checked = classify(&api_error(401, &body), "s3cr3t");
+        let checked = classify(&api_error(401, &body), &key());
         assert_eq!(
             shown(&checked),
             format!("the refusal's body was longer than {MAX_REFUSAL_BODY_BYTES} bytes")
@@ -3374,7 +2785,7 @@ mod key_check_tests {
 
     #[test]
     fn a_refusal_is_shown_only_redacted() {
-        let checked = classify(&api_error(401, "bad key s3cr3t\n"), "s3cr3t");
+        let checked = classify(&api_error(401, "bad key s3cr3t\n"), &key());
         assert_eq!(shown(&checked), "bad key ********");
     }
 
@@ -3387,23 +2798,10 @@ mod key_check_tests {
             (404, UnreachableCause::UnexpectedStatus),
         ] {
             assert_eq!(
-                classify(&api_error(status, "busy"), "s3cr3t"),
+                classify(&api_error(status, "busy"), &key()),
                 KeyCheck::Unreachable { cause },
                 "{status}"
             );
-        }
-    }
-
-    #[test]
-    fn a_cause_shows_as_one_word() {
-        for (cause, word) in [
-            (UnreachableCause::Network, "network"),
-            (UnreachableCause::RateLimited, "rate_limited"),
-            (UnreachableCause::ProviderError, "provider_error"),
-            (UnreachableCause::UnexpectedStatus, "unexpected_status"),
-            (UnreachableCause::Other, "other"),
-        ] {
-            assert_eq!(cause.to_string(), word);
         }
     }
 
@@ -3416,7 +2814,7 @@ mod key_check_tests {
             .expect_err("nothing listens on port 1");
         let error = oxidized_alpaca::Error::ReqwestSend(refused.into());
         assert_eq!(
-            classify(&error, "s3cr3t"),
+            classify(&error, &key()),
             KeyCheck::Unreachable {
                 cause: UnreachableCause::Network
             }
@@ -3433,7 +2831,7 @@ mod key_check_tests {
                 key_id,
                 secret: Secret::new(secret),
             };
-            assert_eq!(unsendable(&key), Some(UnsendableCause::TooLong));
+            assert_eq!(cause_of(&key), Some(UnsendableCause::TooLong));
         }
         let longest = AlpacaCredentials {
             key_id: "a".repeat(MAX_KEY_BYTES),
@@ -3444,22 +2842,20 @@ mod key_check_tests {
 
     #[test]
     fn each_cause_reads_as_a_sentence_naming_no_part_of_the_key() {
-        assert_eq!(
-            UnsendableCause::TooLong.to_string(),
-            format!("a key id or secret longer than {MAX_KEY_BYTES} bytes is no brokerage's key")
-        );
-        let pasted = AlpacaCredentials {
-            key_id: "AK1".to_owned(),
-            secret: Secret::new("s3cr3t\n".to_owned()),
-        };
-        assert_eq!(unsendable(&pasted), Some(UnsendableCause::Character));
-        for cause in [
-            UnsendableCause::TooLong,
-            UnsendableCause::Blank,
-            UnsendableCause::EdgeWhitespace,
-            UnsendableCause::Character,
+        for (key_id, secret, cause) in [
+            (
+                "AK1",
+                "s3cr3t".repeat(MAX_KEY_BYTES),
+                UnsendableCause::TooLong,
+            ),
+            (" ", "s3cr3t".to_owned(), UnsendableCause::Blank),
+            ("AK1", "s3cr3t ".to_owned(), UnsendableCause::EdgeWhitespace),
+            ("AK1", "s3cr3t\n".to_owned(), UnsendableCause::Character),
         ] {
-            assert!(!cause.to_string().contains("s3cr3t"));
+            let why = unsendable(&pair(key_id, &secret)).expect("never sent");
+            assert_eq!(why.cause(), cause);
+            let sentence = why.to_string();
+            assert!(!sentence.contains("s3cr3t") && !sentence.contains("AK1"));
         }
     }
 
@@ -3492,7 +2888,7 @@ mod key_check_tests {
             .await
             .expect_err("not json");
         let error = oxidized_alpaca::Error::ReqwestDeserialize(undecodable.into());
-        assert_eq!(classify(&error, "s3cr3t"), KeyCheck::Accepted);
+        assert_eq!(classify(&error, &key()), KeyCheck::Accepted);
     }
 
     #[test]
@@ -3504,7 +2900,7 @@ mod key_check_tests {
                 key_id: key_id.to_owned(),
                 secret: Secret::new(secret.to_owned()),
             };
-            assert_eq!(unsendable(&key), Some(UnsendableCause::Blank), "{key_id:?}");
+            assert_eq!(cause_of(&key), Some(UnsendableCause::Blank), "{key_id:?}");
         }
     }
 
@@ -3523,7 +2919,7 @@ mod key_check_tests {
                 secret: Secret::new(secret.to_owned()),
             };
             assert_eq!(
-                unsendable(&key),
+                cause_of(&key),
                 Some(UnsendableCause::EdgeWhitespace),
                 "{key_id:?}"
             );
@@ -3533,15 +2929,6 @@ mod key_check_tests {
             secret: Secret::new("sec ret".to_owned()),
         };
         assert_eq!(unsendable(&inner), None);
-    }
-
-    #[test]
-    fn a_body_that_quotes_the_secret_is_redacted() {
-        assert_eq!(
-            redact("bad secret s3cr3t for AK1 (s3cr3t)", "s3cr3t"),
-            "bad secret ******** for AK1 (********)"
-        );
-        assert_eq!(redact("no secret\n here", ""), "no secret here");
     }
 
     #[tokio::test]

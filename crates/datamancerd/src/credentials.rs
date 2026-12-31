@@ -129,7 +129,7 @@ fn backend_error(e: &CredentialError) -> Reply {
 /// starts its entry keyless rather than reaching a provider. Boot's own copy
 /// of the rule `set-credentials` refuses by.
 fn sendable_at_boot(provider: &ProviderId, creds: AlpacaCredentials) -> Option<AlpacaCredentials> {
-    match datamancer::providers::alpaca::unsendable(&creds) {
+    match datamancer::providers::key_check::unsendable(&creds) {
         None => Some(creds),
         Some(cause) => {
             tracing::warn!(
@@ -354,7 +354,7 @@ impl CredentialHub {
                 ),
             );
         };
-        if let Some(cause) = datamancer::providers::alpaca::unsendable(&alpaca) {
+        if let Some(cause) = datamancer::providers::key_check::unsendable(&alpaca) {
             return refuse(Code::KeyUnsendable, cause.to_string());
         }
         self.persist_then_apply(

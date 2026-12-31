@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use datamancer::ProviderKey as _;
 use datamancer::providers::AccountType;
-use datamancer::providers::alpaca::{self, KeyCheck};
+use datamancer::providers::alpaca;
+use datamancer::providers::key_check::KeyCheck;
 use datamancer::providers::runtime::wall_clock_ts;
 use datamancer::{AlpacaCredentials, KeyIdentity, Refusals};
 use datamancer_client::protocol::control::{
@@ -199,8 +200,8 @@ where
             Check::rejected(Reason::new(reason.cut(Reason::MAX_CHARS))),
             Some(Answer::Refused),
         ),
-        Ok(KeyCheck::Unsendable { cause }) => {
-            (Check::unsendable(Reason::new(&cause.to_string())), None)
+        Ok(KeyCheck::Unsendable { why }) => {
+            (Check::unsendable(Reason::new(&why.to_string())), None)
         }
         Ok(KeyCheck::Unreachable { cause }) => {
             tracing::info!(brokerage = %brokerage.id(), %cause, "key check could not reach the provider");
@@ -386,8 +387,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use datamancer::ProviderKey;
     use datamancer::providers::AccountType;
-    use datamancer::providers::alpaca::{KeyCheck, ShownReason, UnreachableCause, UnsendableCause};
+    use datamancer::providers::key_check::{KeyCheck, ShownReason, UnreachableCause, unsendable};
     use datamancer::providers::{alpaca, alpaca_crypto};
     use datamancer::{AlpacaCredentials, KeyIdentity};
     use datamancer_client::codes::Code;
@@ -412,6 +414,13 @@ mod tests {
             key_id: key_id.to_owned(),
             secret: Secret::new(secret.to_owned()),
         }
+    }
+
+    /// What a check answers for a key `given` holds that it never sends.
+    fn never_sent<K: ProviderKey>(given: &ProviderCredentials) -> KeyCheck {
+        let key = K::from_credentials(given).expect("the key's own shape");
+        let why = unsendable(&key).expect("a key never sent");
+        KeyCheck::Unsendable { why }
     }
 
     fn check_of(reply: &Reply) -> &Check {
@@ -604,9 +613,7 @@ mod tests {
             Some(pair("AK1", "s3\n")),
             &hub,
             answering(
-                KeyCheck::Unsendable {
-                    cause: UnsendableCause::Character,
-                },
+                never_sent::<AlpacaCredentials>(&pair("AK1", "s3\n")),
                 &asked,
             ),
         )
@@ -616,7 +623,7 @@ mod tests {
         assert_eq!(check.code(), Some(CheckCode::KeyUnsendable));
         assert_eq!(
             check.reason(),
-            Some(UnsendableCause::Character.to_string().as_str())
+            Some("the key holds a character no brokerage's key holds, such as a line break")
         );
         assert_eq!(
             check.key_id(),
@@ -766,10 +773,10 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use datamancer::providers::alpaca::{KeyCheck, ShownReason, UnsendableCause};
+        use datamancer::providers::key_check::{KeyCheck, ShownReason};
 
         use super::super::{Answer, LastCheck, check_with, held_keys, status_rows, wall_clock_ts};
-        use super::{alpaca_brokerage, answering, hub, pair};
+        use super::{alpaca_brokerage, answering, hub, never_sent, pair};
         use crate::config::Config;
         use crate::credentials::CredentialHub;
 
@@ -1316,9 +1323,7 @@ mod tests {
             let keys = || status_rows(&hub, &paper_alpaca(), &[])[0].keys();
             let unsendable = |hub| {
                 check_with(alpaca::PROVIDER_ID, Mode::Paper, None, hub, |_, _| {
-                    std::future::ready(KeyCheck::Unsendable {
-                        cause: UnsendableCause::Character,
-                    })
+                    std::future::ready(never_sent::<AlpacaCredentials>(&pair("AK1", "s\n")))
                 })
             };
             let _ = unsendable(&hub).await;
