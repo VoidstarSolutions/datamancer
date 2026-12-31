@@ -8,7 +8,9 @@
 //! answering behind it, the daemon answering while a subscribe waits for a
 //! cold provider, a client's stream ending when its daemon is killed or shut
 //! down, a client's link ending though a credential call hangs, a shutdown a
-//! client asks for on its own connection, and, with
+//! client asks for on its own connection, a feed that outlives its daemon and
+//! one that subscribes a refused pair again when its provider is configured,
+//! and, with
 //! feature `ws`, the backfill seam over WS, a stream read to its end behind a
 //! WS `close` and `capabilities` asked by instrument over both transports. The daemon runs with
 //! `[provider.scripted]` as its only provider, a credential store in the
@@ -2657,6 +2659,306 @@ async fn a_killed_daemon_ends_the_link_lost() {
         .await
         .expect("the link ends");
     assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
+}
+
+/// How long a feed test waits for the feed to tell one thing.
+const FEED_WAIT: Duration = Duration::from_secs(15);
+
+/// A feed's handle and events, over an [`Ensure`](datamancer_client::app::Ensure)
+/// that finds `daemon` and can start none.
+fn open_feed(
+    daemon: &Daemon,
+    dir: &Path,
+    name: &str,
+) -> (
+    datamancer_client::feed::Feed<datamancer_client::app::Ensure>,
+    datamancer_client::feed::FeedEvents,
+) {
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
+
+    let mut spawn = SpawnConfig::new("/nonexistent");
+    spawn.log_path = Some(dir.join("ensure.log"));
+    let mut cfg = EnsureConfig::new(spawn, name);
+    cfg.control_socket = Some(daemon.socket().to_path_buf());
+    datamancer_client::feed::Feed::open(
+        Ensure::new(cfg),
+        datamancer_client::feed::FeedPolicy::default(),
+    )
+}
+
+/// The scripted `AAPL` trades pair, and a pure-live spec for it.
+fn feed_pair() -> (
+    datamancer_core::SubscriptionRef,
+    datamancer_client::spec::SubscriptionSpec,
+) {
+    let instrument: datamancer_core::Instrument = "scripted:AAPL".parse().expect("an instrument");
+    let kind = datamancer_core::EventKind::Trade;
+    let pair = datamancer_core::SubscriptionRef {
+        instrument: instrument.clone(),
+        kind,
+    };
+    (
+        pair,
+        datamancer_client::spec::SubscriptionSpec::new(instrument, kind),
+    )
+}
+
+/// Read `events` until one is `wanted`, and give it back. Panics, naming
+/// `what`, when the feed tells no such thing within [`FEED_WAIT`] or ends.
+async fn feed_tells(
+    events: &mut datamancer_client::feed::FeedEvents,
+    what: &str,
+    mut wanted: impl FnMut(&datamancer_client::feed::FeedEvent) -> bool,
+) -> datamancer_client::feed::FeedEvent {
+    use futures::StreamExt as _;
+
+    let told = async {
+        loop {
+            let event = events.next().await;
+            let event = event.unwrap_or_else(|| panic!("the feed ended before: {what}"));
+            if wanted(&event) {
+                return event;
+            }
+        }
+    };
+    tokio::time::timeout(FEED_WAIT, told)
+        .await
+        .unwrap_or_else(|_| panic!("the feed never told: {what}"))
+}
+
+/// Whether `event` is `pair`'s state, one that `reads` holds for.
+fn is_pair_state(
+    event: &datamancer_client::feed::FeedEvent,
+    pair: &datamancer_core::SubscriptionRef,
+    reads: impl Fn(datamancer_core::SubscriptionState) -> bool,
+) -> bool {
+    matches!(
+        event,
+        datamancer_client::feed::FeedEvent::Market(MarketEvent::Control(control))
+            if matches!(
+                &control.kind,
+                ControlKind::Stream { subscription, state } if subscription == pair && reads(*state)
+            )
+    )
+}
+
+/// Whether `event` is a trade.
+fn is_trade(event: &datamancer_client::feed::FeedEvent) -> bool {
+    matches!(
+        event,
+        datamancer_client::feed::FeedEvent::Market(MarketEvent::Trade(_))
+    )
+}
+
+/// A feed whose daemon is killed tells its pair down for the link, and on
+/// the next daemon's link subscribes the pair again by itself: the pair
+/// comes up and its trades flow, with no second `subscribe`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_feed_survives_a_daemon_restart() {
+    use datamancer_client::ConnectCause;
+    use datamancer_client::feed::{FeedEvent, LinkState};
+    use datamancer_core::{DownCause, SubscriptionState};
+
+    const SCRIPTED: &str = "latest = false\nlive_interval_ms = 5\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    let socket = daemon.socket().to_path_buf();
+    let (feed, mut events) = open_feed(&daemon, dir.path(), "feed-restart");
+    let (pair, spec) = feed_pair();
+
+    let answer = feed.subscribe(spec);
+    let subscribed = tokio::time::timeout(FEED_WAIT, answer).await;
+    subscribed
+        .expect("an answer")
+        .expect("the pair is accepted");
+    let up = |epoch| move |event: &FeedEvent| matches!(event, FeedEvent::Link(LinkState::Up { epoch: told, .. }) if *told == epoch);
+    let is_up = |state| matches!(state, SubscriptionState::Up { .. });
+    feed_tells(&mut events, "link 1 up", up(1)).await;
+    feed_tells(&mut events, "the pair up", |event| {
+        is_pair_state(event, &pair, is_up)
+    })
+    .await;
+    feed_tells(&mut events, "a trade", is_trade).await;
+
+    daemon.kill_abruptly();
+    drop(daemon);
+    // With no daemon and none to start, the feed waits to be asked. The two
+    // come in either order.
+    let (mut down, mut failed) = (false, false);
+    feed_tells(
+        &mut events,
+        "the pair down for the link and no daemon",
+        |event| {
+            let link = SubscriptionState::Down {
+                cause: DownCause::Link,
+            };
+            down |= is_pair_state(event, &pair, |state| state == link);
+            failed |= matches!(
+                event,
+                FeedEvent::Link(LinkState::Failed {
+                    cause: ConnectCause::DaemonMissing { .. }
+                })
+            );
+            down && failed
+        },
+    )
+    .await;
+    assert!(feed.lookup().is_err(), "a lookup with no link up");
+
+    std::fs::remove_file(&socket).expect("the killed daemon's socket");
+    let _daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    feed.retry();
+    feed_tells(&mut events, "link 2 up", up(2)).await;
+    feed_tells(&mut events, "the pair up on link 2", |event| {
+        is_pair_state(event, &pair, is_up)
+    })
+    .await;
+    feed_tells(&mut events, "a trade on link 2", is_trade).await;
+
+    tokio::time::timeout(FEED_WAIT, feed.close())
+        .await
+        .expect("the feed closes");
+}
+
+/// A pair the daemon refuses because its provider is disabled is asked for
+/// again when the provider's state changes in health: configuring the
+/// provider through the feed's admin value brings the pair up, with no
+/// second `subscribe`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_feed_resubscribes_after_its_provider_is_configured() {
+    use datamancer_client::feed::{FeedEvent, NoAnswer};
+    use datamancer_core::{DownCause, ProviderId, ProviderState, SubscriptionState};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 5\n", "");
+    let (feed, mut events) = open_feed(&daemon, dir.path(), "feed-configured");
+    let (pair, spec) = feed_pair();
+    let scripted = ProviderId::from_static("scripted");
+    let provider_is = |state| {
+        let scripted = scripted.clone();
+        move |event: &FeedEvent| {
+            matches!(event, FeedEvent::Provider(health)
+                if health.provider == scripted && health.state == state)
+        }
+    };
+    feed_tells(&mut events, "a link up", |event| {
+        matches!(event, FeedEvent::Link(_)) && feed.admin().is_ok()
+    })
+    .await;
+
+    let admin = feed.admin().expect("a link is up");
+    let removed = tokio::time::timeout(FEED_WAIT, admin.remove_provider(&scripted)).await;
+    removed.expect("an answer").expect("remove-provider");
+    feed_tells(
+        &mut events,
+        "the provider disabled",
+        provider_is(ProviderState::Disabled),
+    )
+    .await;
+
+    let answer = feed.subscribe(spec);
+    let refused = tokio::time::timeout(FEED_WAIT, answer).await;
+    let Err(NoAnswer::Refused(refusal)) = refused.expect("an answer") else {
+        panic!("a disabled provider's pair was accepted");
+    };
+    assert_eq!(refusal.code, Code::ProviderDisabled, "{refusal:?}");
+    assert_eq!(refusal.verdict, Verdict::Refused, "{refusal:?}");
+    feed_tells(&mut events, "the refusal", |event| {
+        matches!(event, FeedEvent::Subscription { pair: told, answer: Err(reason) }
+            if *told == pair && *reason == refusal)
+    })
+    .await;
+    feed_tells(&mut events, "the pair down as refused", |event| {
+        is_pair_state(event, &pair, |state| {
+            state
+                == SubscriptionState::Down {
+                    cause: DownCause::Refused,
+                }
+        })
+    })
+    .await;
+
+    let settings = serde_json::json!({"latest": false, "live_interval_ms": 5});
+    let configured =
+        tokio::time::timeout(FEED_WAIT, admin.configure_provider(&scripted, settings)).await;
+    configured.expect("an answer").expect("configure-provider");
+    drop(admin);
+    feed_tells(&mut events, "the pair accepted", |event| {
+        matches!(event, FeedEvent::Subscription { pair: told, answer: Ok(_) } if *told == pair)
+    })
+    .await;
+    feed_tells(&mut events, "a trade", is_trade).await;
+
+    tokio::time::timeout(FEED_WAIT, feed.close())
+        .await
+        .expect("the feed closes");
+}
+
+/// A pair its provider refuses for good, the only one asked of that
+/// provider, with an open that lasts longer than the daemon's health tick:
+/// the provider reads `Connecting` while the open is in flight and `Idle`
+/// once it is refused, so each ask of the feed moves the provider's state.
+/// The feed asks again for those moves no sooner than the pair's backoff
+/// after each refusal, so the opens thin out: about six in the time watched,
+/// where one per move is sixteen.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_pair_refused_for_good_is_asked_again_on_its_backoff_by_the_health_its_own_ask_moved() {
+    use datamancer_client::feed::{FeedEvent, NoAnswer};
+    use datamancer_core::ProviderId;
+    use futures::StreamExt as _;
+
+    /// How long the feed is watched after the first refusal.
+    const WATCH: Duration = Duration::from_secs(24);
+    /// The most opens of the pair in that time, the first included.
+    const MOST_OPENS: u64 = 8;
+    const SCRIPTED: &str =
+        "latest = false\nconnect_delay_ms = 1500\nfailing_live_symbol = \"AAPL\"\n";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    let (feed, mut events) = open_feed(&daemon, dir.path(), "feed-refused");
+    let (_, spec) = feed_pair();
+    let scripted = ProviderId::from_static("scripted");
+
+    let answer = feed.subscribe(spec);
+    let refused = tokio::time::timeout(FEED_WAIT, answer).await;
+    let Err(NoAnswer::Refused(refusal)) = refused.expect("an answer") else {
+        panic!("the failing symbol was accepted");
+    };
+    assert_eq!(refusal.code, Code::ProviderRefused, "{refusal:?}");
+    assert_eq!(refusal.verdict, Verdict::Refused, "{refusal:?}");
+
+    // Nothing changes from here on but what the feed's own asks move.
+    let mut states = Vec::new();
+    let watching = async {
+        while let Some(event) = events.next().await {
+            if let FeedEvent::Provider(health) = event
+                && health.provider == scripted
+            {
+                states.push(health.state);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(WATCH, watching).await;
+    let lookup = feed.lookup().expect("a link is up");
+    let snapshot = tokio::time::timeout(FEED_WAIT, lookup.snapshot()).await;
+    let snapshot = snapshot.expect("an answer").expect("a snapshot");
+    let mut providers = snapshot.providers.iter();
+    let provider = providers
+        .find(|provider| provider.provider == scripted)
+        .expect("the scripted provider");
+    let opens = provider.live_starts;
+    tokio::time::timeout(FEED_WAIT, feed.close())
+        .await
+        .expect("the feed closes");
+    assert!(
+        (2..=MOST_OPENS).contains(&opens),
+        "a pair refused for good was opened {opens} times in {WATCH:?}; \
+         the provider's states told meanwhile: {states:?}"
+    );
 }
 
 /// A spec for scripted trades of `symbol` over the window of [`trade_query`].

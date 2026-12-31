@@ -98,8 +98,10 @@ pub struct EnsureConfig {
     /// long for the daemon to bind, which the error names. One that answers there
     /// all the same is connected to.
     pub control_socket: Option<PathBuf>,
-    /// The name this client says `hello` with; unique among the daemon's live
-    /// sessions.
+    /// What this client's name starts with. Off Windows each connect says
+    /// `hello` as `{client_name}-{pid}-{attempt}`, with this process's id and
+    /// the attempt [`Connect::connect`](crate::Connect::connect) was given,
+    /// and the daemon refuses a name one of its live sessions has.
     pub client_name: String,
     /// Forwarded to the iceoryx2 client (idle poll sleep).
     pub poll_interval: Duration,

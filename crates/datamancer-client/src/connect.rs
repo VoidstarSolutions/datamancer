@@ -26,7 +26,9 @@ pub trait Connect: Send + 'static {
     ///
     /// # Arguments
     ///
-    /// - `attempt`: which try this is, counted from 1 by the caller.
+    /// - `attempt`: which try this is, counted from 1 by the caller. A
+    ///   [`Feed`](crate::feed::Feed) passes a count that starts at 1 and never
+    ///   repeats in the feed's life, so a `Connect` may build a name from it.
     ///
     /// # Errors
     ///
@@ -261,6 +263,12 @@ impl<C: Client> fmt::Debug for Attach<C> {
 
 impl<C: Client> Attach<C> {
     /// Connect with `config` on every attempt.
+    ///
+    /// Every link's client then has the one name `config` gives it. A caller
+    /// that connects again while the daemon still holds its last session, as
+    /// a feed does after a lost link, is refused that name until the daemon
+    /// lets the session go; [`with`](Self::with) builds a config, and so a
+    /// name, for each attempt.
     ///
     /// # Arguments
     ///

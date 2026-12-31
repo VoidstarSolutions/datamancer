@@ -19,7 +19,12 @@ use crate::ws::{WsClient, WsConfig};
 /// [`AdminHandle`]. With no [`EnsureConfig::spawn`] it spawns none.
 ///
 /// Every [`connect`](Connect::connect) looks for the daemon again, so a
-/// daemon that has died is started again. The spawn is detached and
+/// daemon that has died is started again. Off Windows each names its client
+/// `{client_name}-{pid}-{attempt}`: [`EnsureConfig::client_name`], this
+/// process's id and the attempt it was given. A caller that never repeats an
+/// attempt, as a [`Feed`](crate::feed::Feed) does not, so gives every link a name
+/// of its own, and a link made while the daemon still holds the last one's
+/// session is not refused as its duplicate. The spawn is detached and
 /// unsupervised: the daemon is a host service that outlives the app that
 /// started it, and losing a spawn race to another app's daemon is success.
 ///
@@ -85,15 +90,23 @@ impl Connect for Ensure {
 
     async fn connect(
         &mut self,
-        _attempt: u32,
+        attempt: u32,
     ) -> Result<Link<AppClient, AdminHandle>, ConnectError> {
-        Ok(find_or_spawn(&self.cfg).await?)
+        Ok(find_or_spawn(&self.cfg, attempt).await?)
     }
 }
 
 /// Find a running daemon at the (default or configured) control socket, or
-/// start one as `cfg.spawn` says, detached, and await readiness; then connect.
-async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle>, EnsureFailure> {
+/// start one as `cfg.spawn` says, detached, and await readiness; then connect, off
+/// Windows under a name that ends in this process's id and `attempt`.
+async fn find_or_spawn(
+    cfg: &EnsureConfig,
+    #[cfg_attr(
+        windows,
+        expect(unused_variables, reason = "the WebSocket data client has no name")
+    )]
+    attempt: u32,
+) -> Result<Link<AppClient, AdminHandle>, EnsureFailure> {
     let socket = cfg
         .control_socket
         .clone()
@@ -112,7 +125,8 @@ async fn find_or_spawn(cfg: &EnsureConfig) -> Result<Link<AppClient, AdminHandle
 
     #[cfg(not(windows))]
     let (client, events, admin) = {
-        let mut shm = Iceoryx2Config::new(socket, cfg.client_name.clone());
+        let name = format!("{}-{}-{attempt}", cfg.client_name, std::process::id());
+        let mut shm = Iceoryx2Config::new(socket, name);
         shm.poll_interval = cfg.poll_interval;
         shm.event_buffer = cfg.event_buffer;
         let (client, events) = Iceoryx2Client::connect(shm).await?;
@@ -157,11 +171,11 @@ mod tests {
     use super::super::SpawnConfig;
     use super::*;
     use crate::ConnectCause;
-    use crate::protocol::uds::{Reply, RequestFrame};
+    use crate::protocol::uds::{Reply, Request, RequestFrame};
 
     /// Answer the first request of the next connection to `listener` with
-    /// `answer`.
-    async fn answer_one(listener: &tokio::net::UnixListener, answer: Reply) {
+    /// `answer`, and give the request back.
+    async fn answer_one(listener: &tokio::net::UnixListener, answer: Reply) -> Request {
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
         let line = BufReader::new(read).lines().next_line().await.unwrap();
@@ -169,6 +183,7 @@ mod tests {
         let mut reply = serde_json::to_vec(&answer.with_id(request.id)).unwrap();
         reply.push(b'\n');
         write.write_all(&reply).await.unwrap();
+        request.request
     }
 
     /// Write `script` as an executable `datamancerd` in `dir`.
@@ -255,6 +270,44 @@ mod tests {
                 client: env!("CARGO_PKG_VERSION").into(),
             })
         );
+    }
+
+    /// Each connect says `hello` under a name of its own, so that a link
+    /// made while the daemon still holds the last one's session is not
+    /// refused as its duplicate.
+    #[tokio::test]
+    async fn each_connect_names_its_client_by_the_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (said, mut hellos) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
+                let welcome = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
+                if let Request::Hello { client } = answer_one(&listener, welcome).await {
+                    let _ = said.send(client);
+                }
+            }
+        });
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "test-client");
+        cfg.control_socket = Some(socket);
+        let mut ensure = Ensure::new(cfg);
+
+        let pid = std::process::id();
+        for attempt in [1, 2, 7] {
+            let err = ensure.connect(attempt).await.expect_err("a version skew");
+            assert!(
+                matches!(err.cause, ConnectCause::VersionSkew { .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                hellos.recv().await,
+                Some(format!("test-client-{pid}-{attempt}"))
+            );
+        }
     }
 
     #[tokio::test]
