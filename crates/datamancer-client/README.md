@@ -672,15 +672,19 @@ admin.clear_credentials(&alpaca).await?;
   nothing. Each answers a `protocol::control::Check`: an
   `Outcome` (`Accepted`, `Rejected`, `Unreachable`, `NothingHeld`, or
   `Unknown` for one this build does not know), a stable code and the
-  provider's bounded reason, and for a check of the held key that key's id
-  (`Check::key_id`); `Check::kind` reads the outcome and code as one
+  provider's bounded reason, and for a check of the held key alone
+  `Check::held`: that key's id, when it has one, and the entries holding it,
+  empty when the key was replaced meanwhile;
+  `Check::kind` reads the outcome and code as one
   `CheckKind` to match. The daemon ends a check within 10 seconds. The key
   is the same `ProviderCredentials` that `set_credentials` takes, so a key
   checked can be saved as it is.
 - **`provider_status`** answers one `protocol::control::BrokerageStatus` per
   brokerage: whether its key was accepted (`Keys`) and one `EntryStatus`
-  per entry, with the key it holds (`Held`: key id and environment), its
-  state and its detail. The full contracts are in `datamancerd/README.md`.
+  per entry, with the key it holds (`Held`: key id and environment; the key
+  id is absent for a key with none, the environment when the entry names
+  none), its state and its detail. The full contracts are in
+  `datamancerd/README.md`.
 - All six are **same-host/UDS-only** (they round-trip over the same
   control socket as `ping`/`snapshot`/…) and **peer-cred gated** on the
   daemon side — an unprivileged caller's request is rejected with

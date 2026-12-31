@@ -879,7 +879,9 @@ With or without a session (shown without, so with no `id`):
 The credential ops and `configure-provider`/`remove-provider` carry
 `provider` as a provider id: one that is not well formed fails the request's
 decode and is answered `bad_request`; a well-formed id no provider owns is
-`unknown_provider`.
+`unknown_provider`. The `credentials` of `set-credentials`,
+`check-credentials` and `provision` are one of the
+[credential shapes](#credential-shapes).
 
 `snapshot` reads the cache catalog, which can wait on the disk; the daemon
 answers other requests meanwhile. A `snapshot` asked while another is reading
@@ -1317,12 +1319,12 @@ switch.
 
 Both ops are **UDS-only** and **gated** like the credential ops
 (`permission_denied` for another uid): one takes keys and the other names
-key ids. Both name a **brokerage**, what a key belongs to, in a field called
-`brokerage`, apart from the other ops' `provider`, a datamancer entry. One
-Alpaca key pair serves both Alpaca entries, so today there is one
-brokerage, `alpaca`, whose entries are `alpaca` and `alpaca-crypto`. A
-brokerage the daemon does not have, an entry id such as `alpaca-crypto`
-included, is `unknown_provider`.
+the public ids of keys. Both name a **brokerage**, what a key belongs to, in
+a field called `brokerage`, apart from the other ops' `provider`, a
+datamancer entry. One Alpaca key pair serves both Alpaca entries, so today
+there is one brokerage, `alpaca`, whose entries are `alpaca` and
+`alpaca-crypto`. A brokerage the daemon does not have, an entry id such as
+`alpaca-crypto` included, is `unknown_provider`.
 
 `check-credentials` checks a key against its brokerage for `mode`
 (`paper` or `live`), whatever mode the daemon runs in. Nothing is stored or
@@ -1341,13 +1343,15 @@ since Alpaca takes one market-data socket per key.
 
 - `credentials` is optional (absent or `null`). Without it the daemon checks
   the key its brokerage's entries hold, the key the first entry holding one
-  was last given, and the reply's `key_id` names that key (never its
-  secret) and `held_by` the entries holding that very key, id and secret,
-  since the brokerage's entries can hold different keys, even under one
-  id. A check of a given key carries neither.
-- Credentials of a shape the brokerage does not take (a `gateway` for
-  Alpaca) are `bad_request`. A decode failure names the field, never its
-  value.
+  was last given; the reply's `key_id` names that key (never its secret)
+  and is absent for a single `api_key`, and `held_by` names the entries
+  holding that very key, since the brokerage's entries can hold different
+  keys, even under one id. `held_by` is `[]` when that key was replaced or
+  cleared while the check ran. A check of a given key carries neither field.
+- Credentials of a shape the brokerage does not take (an `api_key` or a
+  `gateway` for Alpaca) are `bad_request`, naming the shape it takes
+  (`alpaca takes an api_key_pair`). A decode failure names the field, never
+  its value.
 - **The check ends within 10 seconds.** A provider that has not answered
   by then gives the outcome `unreachable` with code `deadline`. A refusal
   body longer than 64 KiB is neither cleaned nor shown (its `reason` says it
@@ -1359,8 +1363,8 @@ since Alpaca takes one market-data socket per key.
 | `outcome` | `code` | When |
 |---|---|---|
 | `accepted` | — | The provider accepted the key for `mode`. |
-| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, in the reply read with its JSON escapes decoded, or split by a control or default-ignorable character. |
-| `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
+| `rejected` | `key_rejected` | The provider refused it (HTTP 401 or 403). `reason` carries the provider's words (for an `api_key`, which is all secret, a refusal body over 64 KiB, or one that could not be cleaned, only a sentence saying so): at most 200 characters (`Reason::MAX_CHARS` in the client vocabulary), control and default-ignorable characters removed, and the key's secret replaced by `********` (for a secret holding a `*`, eight of a character it does not hold, `•` when it can) wherever it was quoted: as it stands, in the reply read with its JSON escapes decoded, or split by a control or default-ignorable character. |
+| `rejected` | `key_unsendable` | The key was never sent: it holds a character no brokerage's key holds (anything but visible ASCII, a space or a tab: a pasted line break, a non-ASCII letter), or its id or secret (for an `api_key`, the key) is blank (only spaces and tabs), starts or ends with a space or tab, or is longer than 1024 bytes. `reason` says which, and names no part of the key. Pasting the key again may fix it, where a refused key needs a new one. |
 | `unreachable` | `provider_unreachable` | A network or TLS failure, a 429, a 5xx or another status. |
 | `unreachable` | `deadline` | No answer within 10 seconds. |
 | `nothing_held` | `nothing_held` | No key given, and the brokerage's entries hold none. |
@@ -1384,24 +1388,27 @@ so no entry's state is merged into another's.
 - `held` is the key the entry was last given, which is the key it uses, or
   `null` when it holds none. It is read from the running daemon, never from
   the credential store, and a key appears here once `set-credentials`
-  answers. `key_id` is the key's public name; `environment` is its entry's
-  `account_type`, absent for an entry with no config section; on a hosted
-  daemon it is the provisioned mode. It is the key's, named apart from the
-  daemon's own switch `mode`.
+  answers. `key_id` is the key's public name, absent for a single
+  `api_key`, which has none. `environment` is its entry's `account_type`,
+  absent for an entry with no config section and for one whose key serves
+  both modes; on a hosted daemon it is the provisioned mode, for an entry
+  that has one. It is the key's, named apart from the daemon's own switch
+  `mode`. A held key with neither field is `{}`, not `null`.
 - `state` and `detail` are the entry's, as `health` reports them; an entry
   that is not running reads `disabled`.
 - `keys` says whether the brokerage's key was accepted, judged on the key
   the first entry holding one holds; the row's `key_id` names that key, and
-  is absent when no entry holds one. Each sub-row holding that very key
-  (id and secret) says `"judged":true`; pair sub-rows with the row by it,
-  never by `key_id`, which two entries can share with different secrets.
-  An entry holding another key is judged by nothing on the row; its own
-  `held` names its key:
+  is absent when no entry holds one or the key is a single `api_key`. Each
+  sub-row holding that very key says `"judged":true`; pair sub-rows with the
+  row by it, never by `key_id`, which two entries can share with different
+  secrets. An entry holding another key is judged by nothing on the row; its
+  own `held` describes the key it holds, with no `key_id` for a single
+  `api_key`.
 
 | `keys` | When |
 |---|---|
 | `none` | No entry holds a key. |
-| `accepted` | An entry holding the key is connected; or, with none connected, the last `check-credentials` of that same key (id and secret) in the environment of the first entry holding it whose section names one (any mode when none does) was accepted and came after any refusal of it by a holding entry's stream since the key was last given or connected. |
+| `accepted` | An entry holding the key is connected; or, with none connected, the last `check-credentials` of that same key in the environment of the first entry holding it whose section names one (any mode when none does) was accepted and came after any refusal of it by a holding entry's stream since the key was last given or connected. |
 | `rejected` | With none connected, a holding entry's stream refused that same key since it was last given or connected and no check of it came later; or that check was refused by the provider (`key_rejected`). A check that never sent the key (`key_unsendable`), or did not reach the provider, leaves `keys` as it was. |
 | `unchecked` | Nothing has shown yet whether the key is taken. |
 
@@ -1450,7 +1457,7 @@ credential ops.
 |---|---|---|
 | `mode` | yes | `paper` or `live`. The first `provision` sets it; each later one must repeat it. |
 | `brokerages` | yes | An object keyed by brokerage id. Those listed are the ones enabled; one not listed is disabled and its key dropped. `{}` is valid and sets only the mode. |
-| `brokerages.*.credentials` | yes | The key, in the shape `check-credentials` takes. One Alpaca pair feeds both `alpaca` and `alpaca-crypto`, on the account `mode` names. |
+| `brokerages.*.credentials` | yes | The key, in the one [shape](#credential-shapes) its brokerage takes. One Alpaca pair feeds both `alpaca` and `alpaca-crypto`, on the account `mode` names. |
 | `brokerages.*.options` | no | An object; an absent option takes its default. |
 
 Options of `alpaca`:
@@ -1479,8 +1486,9 @@ Options of `alpaca`:
   provider is disabled, so a subscribe to it is `provider_disabled` (verdict
   `refused`) and nothing retries it: the consumer watches health
   (`watch-health`) and subscribes once the provider is no longer `disabled`.
-- **No secret comes back.** The reply names key ids only, and no log line,
-  error or refusal message quotes a secret.
+- **No secret comes back.** The reply names a key by its public id alone,
+  and one with no public id not at all; no log line, error or refusal
+  message quotes a secret.
 
 | Refusal `code` | Verdict | When |
 |---|---|---|
@@ -1526,8 +1534,9 @@ read -r KEY_ID && read -rs SECRET && printf '%s\n%s\n' "$KEY_ID" "$SECRET" |
 ```
 
 It connects to the default control socket, or the one given by
-`--socket <path>`, and starts no daemon. The store holds one pair per
-provider, and the provider's `account_type` selects the endpoints.
+`--socket <path>`, and starts no daemon. The example stores key pairs only.
+The store holds one credential per provider, and the provider's
+`account_type` selects the endpoints.
 
 - **Cleared from memory.** A line on the control connection can carry a
   secret. The daemon clears each request line it reads and each reply line it
@@ -1542,6 +1551,9 @@ provider, and the provider's `account_type` selects the endpoints.
   `"secret-service"`, `"credential-manager"`, `"file"`). Setting the `DATAMANCER_CREDENTIALS_FILE`
   env var forces the file backend at that path — a testing/ops escape hatch
   (see `datamancer-credentials/README.md`), not a supported config surface.
+  A key the daemon cannot read there, such as one of a shape a newer daemon
+  stored, leaves every other provider's key usable, and `set-credentials` or
+  `clear-credentials` for its provider replaces or removes it.
 - **Local-control-only, same-user gated.** The three credential ops are
   answered **only** on the local control surface (UDS/named pipe); a WebSocket
   peer is refused each of them `permission_denied`. Same-user enforcement
@@ -1603,7 +1615,8 @@ provider, and the provider's `account_type` selects the endpoints.
   the stored value, so it is exactly what `set-credentials` persisted.
 - **An unreadable entry.** When the store fails to read a provider's entry at
   startup, the daemon logs a warning with the store's error and the provider
-  starts unprovisioned.
+  starts unprovisioned. So does one whose stored entry is of a shape it does
+  not take.
 - **No credentials at start.** With no usable entry in the store, the
   provider starts **parked**: it emits no connectivity control, REST-backed
   ops (`instruments`, historical fetch) fail provider-unavailable, and live
@@ -1616,6 +1629,33 @@ provider, and the provider's `account_type` selects the endpoints.
   to put the file fallback and bootstrap fails fast with a
   `credential store: …` error. Give the service a `HOME` (or a
   secret-service).
+
+### Credential shapes
+
+`credentials` is an object tagged by `type`:
+
+```text
+{"type":"api_key_pair","key_id":"AK…","secret":"…"}
+{"type":"api_key","key":"db-…"}
+```
+
+`api_key_pair` is a key id, which is public, and its secret. `api_key` is one
+key, all of it secret: it has no public id, so no reply carries a `key_id`
+for it, and only `get-credentials` returns it. A `gateway` shape (host, port,
+client id) is reserved, and no provider takes it.
+
+A provider takes one shape. No shipped provider takes an `api_key`: `alpaca`
+and `alpaca-crypto` take an `api_key_pair`.
+
+- `set-credentials` with another shape is `bad_request`, naming the shape the
+  provider takes (`provider "alpaca" takes an api_key_pair credential`), and
+  stores nothing. `check-credentials` and `provision` refuse one the same way,
+  naming the brokerage.
+- `set-credentials` for a provider that takes no key is `bad_request`
+  (`provider "…" takes no credentials`). Only the scripted test provider is
+  one (`yahoo` needs no key, and the daemon does not serve it).
+- `check-credentials` and `provision` require `mode` whatever the shape, also
+  for a brokerage whose one key serves both modes.
 
 ## Config service
 

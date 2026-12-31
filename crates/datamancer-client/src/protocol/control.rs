@@ -1042,9 +1042,35 @@ fn read_reason<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<Rea
     Ok(Option::<String>::deserialize(reader)?.and_then(|text| Reason::new(&text)))
 }
 
+/// The held key a [`Check`] judged, as [`Check::held`] gives it. It may have
+/// been replaced or cleared during the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedHeld<'a> {
+    key_id: Option<&'a str>,
+    held_by: &'a [datamancer_core::ProviderId],
+}
+
+impl<'a> CheckedHeld<'a> {
+    /// The key's id (never its secret), or `None` for a key with no public
+    /// id, such as a single secret API key.
+    #[must_use]
+    pub fn key_id(self) -> Option<&'a str> {
+        self.key_id
+    }
+
+    /// The entries still holding that very key (the whole key, not only its
+    /// id), so a reader matches the check to entries by key, never by key
+    /// id. Empty when the key was replaced or cleared during the check, and
+    /// from a daemon that does not send it.
+    #[must_use]
+    pub fn held_by(self) -> &'a [datamancer_core::ProviderId] {
+        self.held_by
+    }
+}
+
 /// The result of a `check-credentials` check: its [`Outcome`], the
 /// [`CheckCode`] beside it, for a rejection its [`Reason`], and for a check
-/// of the held key that key's id.
+/// of the held key that key's id, when it has one, and the entries holding it.
 ///
 /// Built by one constructor per way a check ends, so a check built here
 /// never pairs an outcome with another outcome's code. One read off the
@@ -1064,8 +1090,10 @@ pub struct Check {
     reason: Option<Reason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    held_by: Vec<datamancer_core::ProviderId>,
+    /// `Some`, even when empty, for a check of the held key, so one whose key
+    /// no entry holds any more is still told from a check of a given key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_by: Option<Vec<datamancer_core::ProviderId>>,
 }
 
 impl Check {
@@ -1124,23 +1152,28 @@ impl Check {
 
     /// This check, of the key the brokerage's entries hold, naming that
     /// key's id and the entries holding it, since the brokerage's entries
-    /// can hold different keys. A check that found
+    /// can hold different keys. A key with no public id, such as a single
+    /// secret API key, is named by its entries alone. [`held`](Self::held)
+    /// gives the key from then on, even with no id and no entry left holding
+    /// it. A check that found
     /// [nothing held](Self::nothing_held) checked no key, so it stays as it
     /// is and names none.
     ///
     /// # Arguments
     ///
-    /// - `key_id`: the held key's id (never its secret).
-    /// - `held_by`: the entries holding that very key, id and secret.
+    /// - `key_id`: the held key's id (never its secret), or `None` for a key
+    ///   with no public id.
+    /// - `held_by`: the entries holding that very key (the whole key, not only
+    ///   its id); empty when it was replaced or cleared during the check.
     #[must_use]
     pub fn of_held_key(
         mut self,
-        key_id: impl Into<String>,
+        key_id: Option<String>,
         held_by: Vec<datamancer_core::ProviderId>,
     ) -> Self {
         if self.outcome != Outcome::NothingHeld {
-            self.key_id = Some(key_id.into());
-            self.held_by = held_by;
+            self.key_id = key_id;
+            self.held_by = Some(held_by);
         }
         self
     }
@@ -1151,7 +1184,7 @@ impl Check {
             code,
             reason,
             key_id: None,
-            held_by: Vec::new(),
+            held_by: None,
         }
     }
 
@@ -1173,21 +1206,16 @@ impl Check {
         self.reason.as_ref().map(Reason::as_str)
     }
 
-    /// For a check of the key the brokerage's entries hold, the id of the
-    /// key it judged; `None` for a check of a given key, and from a daemon
-    /// that does not send it.
+    /// The key judged, for a check of the key the brokerage's entries held
+    /// when it began; `None` for a check of a given key and for one that
+    /// found nothing held.
     #[must_use]
-    pub fn key_id(&self) -> Option<&str> {
-        self.key_id.as_deref()
-    }
-
-    /// For a check of the key the brokerage's entries hold, the entries
-    /// holding that very key (id and secret), so a reader matches the check
-    /// to entries by key, never by key id; empty for a check of a given key,
-    /// and from a daemon that does not send it.
-    #[must_use]
-    pub fn held_by(&self) -> &[datamancer_core::ProviderId] {
-        &self.held_by
+    pub fn held(&self) -> Option<CheckedHeld<'_>> {
+        let names_a_key = self.key_id.is_some() || self.held_by.is_some();
+        (names_a_key && self.outcome != Outcome::NothingHeld).then(|| CheckedHeld {
+            key_id: self.key_id.as_deref(),
+            held_by: self.held_by.as_deref().unwrap_or_default(),
+        })
     }
 
     /// The check as one value: its outcome and code read together, so a
@@ -1241,10 +1269,10 @@ pub enum CheckKind<'a> {
     },
 }
 
-/// Whether a brokerage's key was accepted: a judgement of the one key the
-/// row's [`key_id`](BrokerageStatus::key_id) names. How the daemon reaches
-/// it, from streams and `check-credentials`, is its control protocol's
-/// `provider-status` section. A text this build does not know reads
+/// Whether a brokerage's key was accepted: a judgement of one key, which the
+/// row's [`key_id`](BrokerageStatus::key_id) names when it has a public id.
+/// How the daemon reaches it, from streams and `check-credentials`, is its
+/// control protocol's `provider-status` section. A text this build does not know reads
 /// [`Unknown`](Self::Unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1328,20 +1356,21 @@ impl BrokerageStatus {
     /// # Arguments
     ///
     /// - `brokerage`: the brokerage.
-    /// - `key_id`: the id of the key judged (never its secret).
+    /// - `key_id`: the id of the key judged (never its secret), or `None` for
+    ///   a key with no public id; the judgement stands without it.
     /// - `judged`: whether that key was accepted.
     /// - `entries`: one sub-row per datamancer entry of the brokerage.
     #[must_use]
     pub fn judged(
         brokerage: datamancer_core::ProviderId,
-        key_id: impl Into<String>,
+        key_id: Option<String>,
         judged: Judged,
         entries: Vec<EntryStatus>,
     ) -> Self {
         Self {
             brokerage,
             keys: judged.into(),
-            key_id: Some(key_id.into()),
+            key_id,
             entries,
         }
     }
@@ -1361,8 +1390,10 @@ impl BrokerageStatus {
     /// The id of the key [`keys`](Self::keys) judged; which key that is, the
     /// daemon's control protocol says. An entry holding another key is
     /// judged by nothing on this row; its own sub-row names its key.
-    /// `None` when no entry holds a key, and from a daemon older than this
-    /// field.
+    /// `None` when no entry holds a key, when the judged key has no public
+    /// id ([`keys`](Self::keys) still judges it, and each sub-row's
+    /// [`holds_judged_key`](EntryStatus::holds_judged_key) says who holds
+    /// it), and from a daemon older than this field.
     #[must_use]
     pub fn key_id(&self) -> Option<&str> {
         self.key_id.as_deref()
@@ -1436,8 +1467,8 @@ impl EntryStatus {
         }
     }
 
-    /// This sub-row, of an entry holding the key its row judged: the same
-    /// key, id and secret, not only the same id.
+    /// This sub-row, of an entry holding the key its row judged: the whole
+    /// key, not only its id.
     #[must_use]
     pub fn holding_the_judged_key(mut self) -> Self {
         self.judged = true;
@@ -3137,7 +3168,7 @@ pub(crate) mod tests {
                 ),
                 (
                     Check::accepted().of_held_key(
-                        "AKHELD",
+                        Some("AKHELD".into()),
                         vec![datamancer_core::ProviderId::from_static("alpaca")],
                     ),
                     r#"{"outcome":"accepted","key_id":"AKHELD","held_by":["alpaca"]}"#,
@@ -3263,7 +3294,8 @@ pub(crate) mod tests {
         fn a_row_takes_its_judgement_and_key_together() {
             let none = BrokerageStatus::no_key(alpaca(), vec![]);
             assert_eq!((none.keys(), none.key_id()), (Keys::NoKey, None));
-            let judged = BrokerageStatus::judged(alpaca(), "AK1", Judged::Rejected, vec![]);
+            let judged =
+                BrokerageStatus::judged(alpaca(), Some("AK1".into()), Judged::Rejected, vec![]);
             assert_eq!(
                 (judged.keys(), judged.key_id()),
                 (Keys::Rejected, Some("AK1"))
@@ -3273,11 +3305,60 @@ pub(crate) mod tests {
         #[test]
         fn a_check_that_found_nothing_held_names_no_key() {
             let alpaca = || vec![datamancer_core::ProviderId::from_static("alpaca")];
-            let nothing = Check::nothing_held().of_held_key("AK1", alpaca());
-            assert_eq!((nothing.key_id(), nothing.held_by()), (None, &[][..]));
-            let accepted = Check::accepted().of_held_key("AK1", alpaca());
-            assert_eq!(accepted.key_id(), Some("AK1"));
-            assert_eq!(accepted.held_by(), alpaca());
+            let nothing = Check::nothing_held().of_held_key(Some("AK1".into()), alpaca());
+            assert_eq!(nothing.held(), None);
+            let accepted = Check::accepted().of_held_key(Some("AK1".into()), alpaca());
+            let held = accepted.held().expect("a held key");
+            assert_eq!(held.key_id(), Some("AK1"));
+            assert_eq!(held.held_by(), alpaca());
+        }
+
+        #[test]
+        fn nothing_held_off_the_wire_names_no_key() {
+            for json in [
+                r#"{"outcome":"nothing_held","code":"nothing_held","held_by":[]}"#,
+                r#"{"outcome":"nothing_held","code":"nothing_held","key_id":"AK1","held_by":["alpaca"]}"#,
+            ] {
+                let check: Check = serde_json::from_str(json).unwrap();
+                assert_eq!(check.held(), None, "{json}");
+            }
+        }
+
+        #[test]
+        fn a_held_key_without_an_id_names_none() {
+            let check = Check::accepted().of_held_key(None, vec![alpaca()]);
+            let held = check.held().expect("a held key");
+            assert_eq!(held.key_id(), None);
+            assert_eq!(held.held_by(), [alpaca()]);
+            assert_eq!(check.kind(), CheckKind::Accepted);
+            let json = serde_json::to_string(&check).unwrap();
+            assert_eq!(json, r#"{"outcome":"accepted","held_by":["alpaca"]}"#);
+            assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), check);
+        }
+
+        #[test]
+        fn a_held_key_no_entry_holds_any_more_is_not_a_given_one() {
+            let check = Check::accepted().of_held_key(None, vec![]);
+            let held = check.held().expect("a held key");
+            assert_eq!((held.key_id(), held.held_by()), (None, &[][..]));
+            let json = serde_json::to_string(&check).unwrap();
+            assert_eq!(json, r#"{"outcome":"accepted","held_by":[]}"#);
+            assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), check);
+
+            assert_eq!(Check::accepted().held(), None);
+            assert_eq!(Check::nothing_held().of_held_key(None, vec![]).held(), None);
+        }
+
+        #[test]
+        fn a_judged_key_without_an_id_names_none() {
+            let row = BrokerageStatus::judged(alpaca(), None, Judged::Rejected, vec![]);
+            assert_eq!((row.keys(), row.key_id()), (Keys::Rejected, None));
+            let json = serde_json::to_string(&row).unwrap();
+            assert_eq!(
+                json,
+                r#"{"brokerage":"alpaca","keys":"rejected","entries":[]}"#
+            );
+            assert_eq!(serde_json::from_str::<BrokerageStatus>(&json).unwrap(), row);
         }
 
         #[test]
@@ -3312,7 +3393,7 @@ pub(crate) mod tests {
             let json = r#"{"ok":true,"switch":{"state":"hosted","mode":"paper"},"brokerages":[{"brokerage":"alpaca","keys":"accepted","key_id":"AK1","entries":[{"entry":"alpaca","held":{"key_id":"AK1","environment":"paper"},"state":"connected","detail":null,"judged":true},{"entry":"alpaca-crypto","held":null,"state":"unauthenticated","detail":"waiting for credentials"}]}]}"#;
             let status = vec![BrokerageStatus::judged(
                 alpaca(),
-                "AK1",
+                Some("AK1".into()),
                 Judged::Accepted,
                 vec![
                     EntryStatus::new(

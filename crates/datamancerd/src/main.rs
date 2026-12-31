@@ -45,6 +45,8 @@ mod scripted;
 mod server;
 mod shutdown;
 mod single_instance;
+#[cfg(test)]
+mod solo;
 #[cfg(feature = "web-ui")]
 mod web;
 #[cfg(windows)]

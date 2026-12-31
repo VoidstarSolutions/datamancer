@@ -1486,19 +1486,17 @@ impl Server {
         // channels for every compiled-in provider (so set-credentials works
         // before a provider is enabled).
         let configured = config.keyed_providers();
-        let all_ids = crate::config::compiled_provider_ids();
-        let (hub, sources) = CredentialHub::bootstrap(
+        let (hub, sourced) = CredentialHub::bootstrap(
             matches!(mode, ModeSource::Launcher),
             datamancer_credentials::CredentialStore::open_default,
-            &all_ids,
             &configured,
         )?;
         let hub_backend = hub.backend_name();
 
         let (config_hub, seeds) =
-            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path, mode);
+            crate::config_hub::ConfigHub::bootstrap(config.clone(), config_path, mode, sourced);
 
-        let built = config.build_runtime(&sources, seeds).await?;
+        let built = config.build_runtime(seeds).await?;
         let dm = built.datamancer;
         let tap_log = built.tap_log;
 
@@ -7915,9 +7913,8 @@ pub(crate) mod tests {
         credentials: impl datamancer_credentials::CredentialBackend + 'static,
     ) -> Backends {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(credentials));
-        let (hub, _sources) =
-            CredentialHub::with_store(store, &[datamancer::providers::alpaca::PROVIDER_ID]);
-        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (hub, _sourced) = CredentialHub::with_store(store);
+        let (config_hub, _seeds) = crate::config_hub::ConfigHub::unkeyed(
             Config::parse("").expect("empty config parses to defaults"),
             dir.join("config.toml"),
             crate::mode_file::ModeFile::in_dir(dir),
@@ -7931,14 +7928,14 @@ pub(crate) mod tests {
 
     async fn runtime_for(config: &Config) -> (Datamancer, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (_hub, seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (_hub, seeds) = crate::config_hub::ConfigHub::unkeyed(
             config.clone(),
             dir.path().join("config.toml"),
             crate::mode_file::ModeFile::in_dir(dir.path()),
         );
         let dm = config
             .clone()
-            .build_runtime(&std::collections::HashMap::new(), seeds)
+            .build_runtime(seeds)
             .await
             .expect("runtime")
             .datamancer;
@@ -8068,7 +8065,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stamped_health_carries_the_switch() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (config_hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (config_hub, _seeds) = crate::config_hub::ConfigHub::unkeyed(
             Config::parse("").expect("parse"),
             dir.path().join("config.toml"),
             crate::mode_file::ModeFile::in_dir(dir.path()),
@@ -11542,7 +11539,7 @@ always_on = true
         let hub = Arc::clone(&backends.hub);
         let in_use = || {
             hub.held(&datamancer::providers::alpaca::PROVIDER_ID)
-                .map(|key| key.key_id)
+                .and_then(|key| key.key_id)
         };
         let streams = tokio::io::duplex(8192);
         let mut conn = spawn_connection_with(streams, dir, backends.clone(), Peer::owner());

@@ -202,8 +202,9 @@ surface:
 ```
 
 Credentials hot-apply to running providers. `ProviderCredentials` is tagged per provider
-*shape*, not a universal key/secret pair — `api_key_pair` today, with a secret-free
-`gateway` shape (host / port / client id) reserved for companion-process providers.
+*shape*, not a universal key/secret pair: `api_key_pair` or a single `api_key`, with a
+secret-free `gateway` shape (host / port / client id) reserved for companion-process
+providers. A provider takes one shape; no shipped provider takes an `api_key`.
 
 The store is the daemon's only source of keys: it reads none from its environment. To
 store a key pair in a running daemon without putting it on a command line, use the
@@ -218,7 +219,7 @@ read -r KEY_ID && read -rs SECRET && printf '%s\n%s\n' "$KEY_ID" "$SECRET" |
 
 The last argument names the environment the key belongs to. The pair is first checked for
 it, with one read-only request to the provider, and is stored only if accepted. The store
-holds one pair per provider, and the provider's `account_type` selects the endpoints.
+holds one credential per provider, and the provider's `account_type` selects the endpoints.
 
 ### Clients
 

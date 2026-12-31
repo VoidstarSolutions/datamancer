@@ -189,7 +189,7 @@ mod tests {
         boot.seed(&path).expect("seed config");
         // Leak the tempdir so the file outlives the helper (test-only).
         std::mem::forget(dir);
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (hub, _seeds) = crate::config_hub::ConfigHub::unkeyed(
             boot,
             path.clone(),
             crate::mode_file::ModeFile::beside(&path),
@@ -305,7 +305,7 @@ mod tests {
         let boot = crate::config::Config::parse("[provider.alpaca]\naccount_type = \"paper\"\n")
             .expect("parse");
         boot.seed(&path).expect("seed config");
-        let (hub, _seeds) = crate::config_hub::ConfigHub::bootstrap(
+        let (hub, _seeds) = crate::config_hub::ConfigHub::unkeyed(
             boot.clone(),
             path.clone(),
             crate::mode_file::ModeFile::beside(&path),

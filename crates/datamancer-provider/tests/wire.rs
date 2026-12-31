@@ -103,6 +103,69 @@ fn credentials_match_the_wire() {
     }
 }
 
+const SINGLE: &str = r#"{"type":"api_key","key":"db-s3cret"}"#;
+
+fn single() -> ProviderCredentials {
+    ProviderCredentials::ApiKey {
+        key: secret("db-s3cret"),
+    }
+}
+
+#[test]
+fn an_api_key_matches_the_wire() {
+    assert_eq!(read(SINGLE).expect(SINGLE), single());
+    assert_eq!(serde_json::to_string(&single()).expect("json"), SINGLE);
+    assert_eq!(single().key_id(), None);
+}
+
+#[test]
+fn an_api_key_reads_whatever_surrounds_it() {
+    for json in [
+        r#"{"key":"db-s3cret","type":"api_key"}"#,
+        r#"{"type":"api_key","key":"db-s3cret","added_later":{"a":[1]}}"#,
+        r#"{"type":"api_key","secret":7,"key_id":null,"port":"x","key":"db-s3cret"}"#,
+        r#"{"secret":"other","key":"db-s3cret","type":"api_key"}"#,
+    ] {
+        assert_eq!(read(json).expect(json), single());
+    }
+}
+
+#[test]
+fn a_foreign_key_after_type_is_skipped() {
+    for (base, own) in [(PAIR, pair()), (GATEWAY, gateway())] {
+        let json = format!(r#"{},"key":7}}"#, base.trim_end_matches('}'));
+        assert_eq!(read(&json).map_err(|e| e.to_string()), Ok(own), "{json}");
+    }
+}
+
+#[test]
+fn a_bad_api_key_is_refused_without_quoting_it() {
+    for json in [
+        r#"{"type":"api_key"}"#,
+        r#"{"type":"api_key","key":8675309}"#,
+        r#"{"type":"api_key","key":null}"#,
+        r#"{"type":"api_key","key":["db-s3cret"]}"#,
+        r#"{"type":"api_key","key":"db-s3cret","key":"db-s3cret"}"#,
+        r#"{"type":"api_key","secret":"db-s3cret"}"#,
+        r#"{"type":"api_key_pair","key_id":"AK","key":"db-s3cret"}"#,
+    ] {
+        let error = read(json).expect_err(json);
+        let told = format!("{error}\n{error:?}");
+        assert!(
+            !told.contains("s3cret") && !told.contains("8675309"),
+            "{json} -> {told}"
+        );
+    }
+}
+
+#[test]
+fn an_api_key_debug_shows_nothing_of_it() {
+    let shown = format!("{0:?}\n{0:#?}", single());
+    for part in ["db-", "s3cret"] {
+        assert!(!shown.contains(part), "{shown}");
+    }
+}
+
 #[test]
 fn key_id_is_readable() {
     assert_eq!(pair().key_id(), Some("AKID"));
@@ -345,7 +408,7 @@ fn a_secret_given_as_a_char_is_refused_in_credentials_as_alone() {
 
 #[test]
 fn credentials_round_trip_through_toml() {
-    for credentials in [pair(), gateway()] {
+    for credentials in [pair(), single(), gateway()] {
         let text = toml::to_string(&credentials).unwrap();
         assert_eq!(
             toml::from_str::<ProviderCredentials>(&text).unwrap(),

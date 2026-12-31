@@ -119,6 +119,12 @@ pub async fn provision_paper(socket: &Path, provider: &str) {
 )]
 static PREFIX_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// `path` as a TOML string, quoted and escaped.
+#[allow(dead_code, reason = "not every suite writes its own config")]
+pub fn toml_path(path: &Path) -> String {
+    toml::Value::from(path.to_str().expect("a UTF-8 path")).to_string()
+}
+
 /// A `[server].service_prefix` no other daemon of this test process uses.
 #[cfg(unix)]
 #[allow(

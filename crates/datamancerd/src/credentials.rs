@@ -1,19 +1,24 @@
-//! The daemon-side credential broker: one store, one watch channel per
-//! configured provider, stable-coded replies. Ops run off-actor (blocking
-//! store I/O behind `spawn_blocking`) and are peer-cred gated same-uid.
+//! The daemon-side credential broker: one store, one key watch per provider,
+//! each of its brokerage's own key type, stable-coded replies. Ops run
+//! off-actor (blocking store I/O behind `spawn_blocking`) and are peer-cred
+//! gated same-uid.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
+use datamancer::providers::credentials::KeyParts;
+use datamancer::{CredentialsSource, KeyIdentity, ProviderId, Refusals};
 use datamancer_credentials::{CredentialError, CredentialStore};
 use datamancer_provider::ProviderCredentials;
 use tokio::sync::watch;
 
+use crate::brokerage::{self, Brokerage, BrokerageKey, KeyFault};
+use crate::config::ProviderConfig;
 use crate::config_hub::hosted;
 use crate::control::{Code, Reply, outcome_unknown, refuse};
 use crate::error::{DaemonError, Result};
 use crate::key_check::KeyChecks;
+use crate::provider_entries::{self, SourcedEntries};
 
 /// Who a connection's peer is: the one decision behind the credential,
 /// config-mutation and `shutdown` ops, and behind what a remote peer may ask.
@@ -93,25 +98,163 @@ impl Peer {
     }
 }
 
-/// The broker: the daemon-owned [`CredentialStore`] plus one watch sender per
-/// configured provider (the hot-apply seam — providers hold the receivers).
+/// The hub's end of one entry's key watch, whatever its key's type.
+pub(crate) trait KeySlot: Send + Sync {
+    /// Read `given` as the entry's key, to be put on the watch by the call
+    /// returned, which wakes the provider whatever the watch held.
+    ///
+    /// # Errors
+    ///
+    /// The [`KeyFault`] that keeps `given` from being the entry's key.
+    fn stage(
+        &self,
+        given: &ProviderCredentials,
+    ) -> std::result::Result<Box<dyn FnOnce() + Send + '_>, KeyFault>;
+
+    /// Take the key off the watch, waking the provider whether or not it
+    /// held one.
+    fn clear(&self);
+
+    /// See [`CredentialHub::give`]. A slot passes over another brokerage's
+    /// key.
+    fn give(&self, key: &BrokerageKey);
+
+    /// Take the key off the watch, if it holds one.
+    fn withdraw(&self);
+
+    /// See [`CredentialHub::held`].
+    fn held(&self) -> Option<HeldKey>;
+
+    /// See [`CredentialHub::held_credentials`].
+    fn held_credentials(&self) -> Option<BrokerageKey>;
+
+    /// See [`CredentialHub::refusals`].
+    fn refusals(&self) -> &Refusals;
+}
+
+/// The sender half of the key watch of one of `B`'s entries.
+struct Slot<B: Brokerage> {
+    tx: watch::Sender<Option<B::Key>>,
+    refusals: Refusals,
+}
+
+impl<B: Brokerage> KeySlot for Slot<B> {
+    fn stage(
+        &self,
+        given: &ProviderCredentials,
+    ) -> std::result::Result<Box<dyn FnOnce() + Send + '_>, KeyFault> {
+        let key = brokerage::read::<B>(given)?;
+        Ok(Box::new(move || {
+            self.tx.send_replace(Some(key));
+        }))
+    }
+
+    fn clear(&self) {
+        self.tx.send_replace(None);
+    }
+
+    fn give(&self, key: &BrokerageKey) {
+        let Some(key) = key.of::<B>() else {
+            return;
+        };
+        let identity = KeyIdentity::of(key);
+        let refused = self.refusals.refused_at(&identity).is_some();
+        self.tx.send_if_modified(|held| {
+            let same = held.as_ref().map(KeyIdentity::of) == Some(identity);
+            if !same {
+                *held = Some(key.clone());
+            }
+            !same || refused
+        });
+    }
+
+    fn withdraw(&self) {
+        self.tx.send_if_modified(|held| held.take().is_some());
+    }
+
+    fn held(&self) -> Option<HeldKey> {
+        self.tx.borrow().as_ref().map(|key| HeldKey {
+            key_id: KeyParts::of(key).key_id().map(str::to_owned),
+            identity: KeyIdentity::of(key),
+        })
+    }
+
+    fn held_credentials(&self) -> Option<BrokerageKey> {
+        self.tx.borrow().clone().map(BrokerageKey::taken::<B>)
+    }
+
+    fn refusals(&self) -> &Refusals {
+        &self.refusals
+    }
+}
+
+/// Start the key watch of `entry`, one of `B`'s, on the key `stored` holds:
+/// the hub's slot and the provider's source. Stored credentials
+/// `set-credentials` would refuse start the entry keyless, with a warning
+/// naming `entry` and why (never the key), rather than reaching a provider.
+pub(crate) fn start<B: Brokerage>(
+    entry: &ProviderId,
+    stored: Option<&ProviderCredentials>,
+) -> (Box<dyn KeySlot>, CredentialsSource<B::Key>) {
+    let seed = stored.and_then(|stored| match brokerage::read::<B>(stored) {
+        Ok(key) => Some(key),
+        Err(KeyFault::WrongShape { .. }) => {
+            tracing::warn!(
+                provider = %entry,
+                "the store holds credentials of another shape for this provider; provider \
+                 starts unprovisioned"
+            );
+            None
+        }
+        Err(KeyFault::Unsendable { why }) => {
+            tracing::warn!(
+                provider = %entry,
+                cause = %why,
+                "a stored key no check would send was left out at start; provider starts \
+                 unprovisioned"
+            );
+            None
+        }
+    });
+    let (tx, keys) = watch::channel(seed);
+    let refusals = Refusals::new();
+    let source = CredentialsSource::Watch {
+        keys,
+        refusals: refusals.clone(),
+    };
+    (Box::new(Slot::<B> { tx, refusals }), source)
+}
+
+/// What `store` holds for `provider`; `None`, with a warning, for an entry
+/// it cannot read.
+fn read_stored(store: &CredentialStore, provider: &ProviderId) -> Option<ProviderCredentials> {
+    store.get(provider.as_str()).unwrap_or_else(|e| {
+        tracing::warn!(
+            provider = %provider,
+            error = %e,
+            "credential store read failed at bootstrap; provider starts unprovisioned"
+        );
+        None
+    })
+}
+
+/// The broker: the daemon-owned [`CredentialStore`] plus one [`KeySlot`] per
+/// provider (the hot-apply seam — providers hold the receivers).
 pub(crate) struct CredentialHub {
     /// `None` on a hosted daemon, which opens no store: its launcher gives it
     /// its keys, kept on the watches alone.
     store: Option<Arc<CredentialStore>>,
-    senders: HashMap<ProviderId, watch::Sender<Option<AlpacaCredentials>>>,
-    /// Per-provider op serialization (same keys as `senders`). `set` and
+    /// Each provider's slot; `None` for one that takes no key.
+    slots: HashMap<ProviderId, Option<Box<dyn KeySlot>>>,
+    /// Per-provider op serialization (same keys as `slots`). `set` and
     /// `clear` hold the provider's lock across the store write **and** the
-    /// watch `send_replace`, so concurrent mutations for one provider can't
+    /// change to the watch, so concurrent mutations for one provider can't
     /// interleave persist and apply (store ending on B while the live watch
     /// ends on A). `get` stays lock-free: it is a single atomic-enough store
     /// read and never touches the watch.
     locks: HashMap<ProviderId, tokio::sync::Mutex<()>>,
     /// Each brokerage's last decisive `check-credentials` check.
     checks: KeyChecks,
-    /// Each provider's record of when its stream last refused each key, shared
-    /// with the provider through its credential source.
-    refusals: HashMap<ProviderId, Refusals>,
 }
 
 /// A store failure as a stable-coded reply. `CredentialError` messages carry
@@ -120,113 +263,64 @@ fn backend_error(e: &CredentialError) -> Reply {
     refuse(Code::CredentialBackendUnavailable, e.to_string())
 }
 
-/// `creds` if a check would send them, else `None` with a warning naming
-/// `provider` and why (never the key): a stored key no check would send
-/// starts its entry keyless rather than reaching a provider. Boot's own copy
-/// of the rule `set-credentials` refuses by.
-fn sendable_at_boot(provider: &ProviderId, creds: AlpacaCredentials) -> Option<AlpacaCredentials> {
-    match datamancer::providers::alpaca::unsendable(&creds) {
-        None => Some(creds),
-        Some(cause) => {
-            tracing::warn!(
-                provider = %provider,
-                %cause,
-                "a stored key no check would send was left out at start; provider starts \
-                 unprovisioned"
-            );
-            None
-        }
-    }
-}
-
-/// A key an entry holds, without its secret: its public id and its
-/// identity.
+/// A key an entry holds, without its secret: its public id, if it has one,
+/// and its identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldKey {
-    pub(crate) key_id: String,
+    pub(crate) key_id: Option<String>,
     pub(crate) identity: KeyIdentity,
 }
 
 impl CredentialHub {
-    /// One watch channel per provider id, seeded from the store: `Some` when
-    /// it holds a key a check would send, else `None`, an entry it cannot
-    /// read included. Returns the hub and the per-provider
-    /// [`CredentialsSource`] map for `build_runtime`.
+    /// One key watch for each compiled-in provider, seeded from the store:
+    /// `Some` when it holds a key a check would send, else `None`, an entry
+    /// it cannot read included. Returns the hub and the entries with their
+    /// credential sources, for the config hub.
     ///
     /// Store reads here are blocking; this runs at boot (and in tests),
     /// before the async control surface exists.
-    pub(crate) fn with_store(
-        store: CredentialStore,
-        provider_ids: &[ProviderId],
-    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
-        Self::over(Some(store), provider_ids)
+    pub(crate) fn with_store(store: CredentialStore) -> (Self, SourcedEntries) {
+        Self::over(Some(store))
     }
 
-    /// [`with_store`](Self::with_store), or with no store every watch seeded
+    /// [`with_store`](Self::with_store) with no store, every watch seeded
     /// `None`.
-    fn over(
-        store: Option<CredentialStore>,
-        provider_ids: &[ProviderId],
-    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
-        let mut senders = HashMap::new();
+    pub(crate) fn without_store() -> (Self, SourcedEntries) {
+        Self::over(None)
+    }
+
+    fn over(store: Option<CredentialStore>) -> (Self, SourcedEntries) {
+        let mut slots = HashMap::new();
         let mut locks = HashMap::new();
-        let mut sources = HashMap::new();
-        let mut refusals = HashMap::new();
-        for id in provider_ids {
-            locks.insert(id.clone(), tokio::sync::Mutex::new(()));
-            let seed = match store.as_ref().map_or(Ok(None), |s| s.get(id.as_str())) {
-                Ok(stored) => stored
-                    .as_ref()
-                    .and_then(|stored| {
-                        AlpacaCredentials::from_credentials(stored).or_else(|| {
-                            tracing::warn!(
-                                provider = %id,
-                                "the store holds credentials of another shape for this \
-                                 provider; provider starts unprovisioned"
-                            );
-                            None
-                        })
-                    })
-                    .and_then(|creds| sendable_at_boot(id, creds)),
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %id,
-                        error = %e,
-                        "credential store read failed at bootstrap; provider starts \
-                         unprovisioned"
-                    );
-                    None
-                }
-            };
-            let (tx, keys) = watch::channel(seed);
-            let refused = Refusals::new();
-            senders.insert(id.clone(), tx);
-            sources.insert(
-                id.clone(),
-                CredentialsSource::Watch {
-                    keys,
-                    refusals: refused.clone(),
-                },
-            );
-            refusals.insert(id.clone(), refused);
+        let mut sourced = Vec::new();
+        for entry in provider_entries::entries(&ProviderConfig::default()) {
+            let id = entry.id();
+            // Nothing is read for an entry that takes no key.
+            let stored = store
+                .as_ref()
+                .filter(|_| entry.brokerage().is_some())
+                .and_then(|store| read_stored(store, &id));
+            let (slot, entry) = entry.start_key(stored.as_ref());
+            slots.insert(id.clone(), slot);
+            sourced.push(entry);
+            locks.insert(id, tokio::sync::Mutex::new(()));
         }
         (
             Self {
                 store: store.map(Arc::new),
-                senders,
+                slots,
                 locks,
                 checks: KeyChecks::default(),
-                refusals,
             },
-            sources,
+            SourcedEntries(sourced),
         )
     }
 
     /// Open the platform-default store and seed one watch channel per
-    /// **compiled-in** provider (`all_ids`), so `set-credentials` works
-    /// before a provider is enabled. The store is the only source: a
-    /// provider with no usable entry parks until `set-credentials`, and each
-    /// of the `configured` ones says in the log which way it started.
+    /// **compiled-in** provider, so `set-credentials` works before a
+    /// provider is enabled. The store is the only source: a provider with no
+    /// usable entry parks until `set-credentials`, and each of the
+    /// `configured` ones says in the log which way it started.
     ///
     /// `open` opens the store. A `hosted` daemon never calls it, and starts
     /// every provider without a key.
@@ -237,19 +331,18 @@ impl CredentialHub {
     pub(crate) fn bootstrap(
         hosted: bool,
         open: impl FnOnce() -> std::result::Result<CredentialStore, CredentialError>,
-        all_ids: &[ProviderId],
         configured: &[ProviderId],
-    ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
+    ) -> Result<(Arc<Self>, SourcedEntries)> {
         if hosted {
             tracing::info!("hosted start: waiting for the launcher's mode and keys");
-            let (hub, sources) = Self::over(None, all_ids);
-            return Ok((Arc::new(hub), sources));
+            let (hub, sourced) = Self::without_store();
+            return Ok((Arc::new(hub), sourced));
         }
         let store = open().map_err(DaemonError::CredentialStore)?;
         tracing::info!(backend = store.backend_name(), "credential store opened");
-        let (hub, sources) = Self::with_store(store, all_ids);
+        let (hub, sourced) = Self::with_store(store);
         hub.log_start(configured);
-        Ok((Arc::new(hub), sources))
+        Ok((Arc::new(hub), sourced))
     }
 
     /// Say for each `configured` provider whether it starts with a key.
@@ -271,27 +364,27 @@ impl CredentialHub {
     /// which is the key the provider uses; `None` when it holds none or is
     /// not a provider here. Copies no secret. Never reads the store.
     pub(crate) fn held(&self, provider: &ProviderId) -> Option<HeldKey> {
-        self.senders.get(provider).and_then(|sender| {
-            sender.borrow().as_ref().map(|key| HeldKey {
-                key_id: key.key_id.clone(),
-                identity: KeyIdentity::of(key),
-            })
-        })
+        self.slot(provider)?.held()
+    }
+
+    /// `provider`'s slot; `None` when it takes no key or is not a provider
+    /// here.
+    fn slot(&self, provider: &ProviderId) -> Option<&dyn KeySlot> {
+        self.slots.get(provider)?.as_deref()
     }
 
     /// The key `provider`'s watch was last given, secret and all, for a
     /// check that sends it; `None` when it holds none or is not a provider
     /// here. Never reads the store.
-    pub(crate) fn held_credentials(&self, provider: &ProviderId) -> Option<AlpacaCredentials> {
-        self.senders
-            .get(provider)
-            .and_then(|sender| sender.borrow().clone())
+    pub(crate) fn held_credentials(&self, provider: &ProviderId) -> Option<BrokerageKey> {
+        self.slot(provider)?.held_credentials()
     }
 
-    /// The record of when `provider`'s stream last refused each key; `None`
-    /// when it is not a provider here.
+    /// The record of when `provider`'s stream last refused each key, shared
+    /// with the provider through its credential source; `None` when it takes
+    /// no key or is not a provider here.
     pub(crate) fn refusals(&self, provider: &ProviderId) -> Option<&Refusals> {
-        self.refusals.get(provider)
+        Some(self.slot(provider)?.refusals())
     }
 
     /// Each brokerage's last decisive `check-credentials` check.
@@ -305,29 +398,20 @@ impl CredentialHub {
         self.store.as_ref().map_or("none", |s| s.backend_name())
     }
 
-    /// Put `key` on `provider`'s watch, stored nowhere. The key it already
-    /// holds is given again only when the provider's stream refused it, so
-    /// repeating a key never drops a working stream.
-    pub(crate) fn give(&self, provider: &ProviderId, key: &AlpacaCredentials) {
-        let identity = KeyIdentity::of(key);
-        let refused = self
-            .refusals(provider)
-            .is_some_and(|refusals| refusals.refused_at(&identity).is_some());
-        if let Some(sender) = self.senders.get(provider) {
-            sender.send_if_modified(|held| {
-                let same = held.as_ref().map(KeyIdentity::of) == Some(identity);
-                if !same {
-                    *held = Some(key.clone());
-                }
-                !same || refused
-            });
+    /// Put `key` on the watch of each of its brokerage's entries, stored
+    /// nowhere. The key an entry already holds is given again only when that
+    /// provider's stream refused it, so repeating a key never drops a working
+    /// stream.
+    pub(crate) fn give(&self, key: &BrokerageKey) {
+        for slot in self.slots.values().flatten() {
+            slot.give(key);
         }
     }
 
     /// Take the key off `provider`'s watch, if it holds one.
     pub(crate) fn withdraw(&self, provider: &ProviderId) {
-        if let Some(sender) = self.senders.get(provider) {
-            sender.send_if_modified(|held| held.take().is_some());
+        if let Some(slot) = self.slot(provider) {
+            slot.withdraw();
         }
     }
 
@@ -338,27 +422,36 @@ impl CredentialHub {
         let Some(store) = &self.store else {
             return hosted("set-credentials");
         };
-        let Some(sender) = self.senders.get(provider) else {
+        let Some(slot) = self.slots.get(provider) else {
             return unknown_provider(provider);
         };
-        let Some(alpaca) = AlpacaCredentials::from_credentials(&creds) else {
+        let Some(slot) = slot else {
             return refuse(
                 Code::BadRequest,
-                format!(
-                    "provider {:?} takes an api_key_pair credential",
-                    provider.as_str()
-                ),
+                format!("provider {:?} takes no credentials", provider.as_str()),
             );
         };
-        if let Some(cause) = datamancer::providers::alpaca::unsendable(&alpaca) {
-            return refuse(Code::KeyUnsendable, cause.to_string());
-        }
+        let apply = match slot.stage(&creds) {
+            Ok(apply) => apply,
+            Err(KeyFault::WrongShape { takes }) => {
+                return refuse(
+                    Code::BadRequest,
+                    format!(
+                        "provider {:?} takes an {} credential",
+                        provider.as_str(),
+                        takes.name()
+                    ),
+                );
+            }
+            Err(KeyFault::Unsendable { why }) => {
+                return refuse(Code::KeyUnsendable, why.to_string());
+            }
+        };
         self.persist_then_apply(
             provider,
             store,
-            sender,
             move |store, id| store.set(id, &creds),
-            Some(alpaca),
+            apply,
             "credentials stored and hot-applied",
         )
         .await
@@ -372,7 +465,7 @@ impl CredentialHub {
         let Some(store) = &self.store else {
             return hosted("get-credentials");
         };
-        if !self.senders.contains_key(provider) {
+        if !self.slots.contains_key(provider) {
             return unknown_provider(provider);
         }
         let store = Arc::clone(store);
@@ -394,15 +487,18 @@ impl CredentialHub {
         let Some(store) = &self.store else {
             return hosted("clear-credentials");
         };
-        let Some(sender) = self.senders.get(provider) else {
+        let Some(slot) = self.slots.get(provider) else {
             return unknown_provider(provider);
         };
         self.persist_then_apply(
             provider,
             store,
-            sender,
             CredentialStore::clear,
-            None,
+            || {
+                if let Some(slot) = slot {
+                    slot.clear();
+                }
+            },
             "stored credentials cleared and withdrawn from the running provider",
         )
         .await
@@ -410,20 +506,19 @@ impl CredentialHub {
 
     /// The persist-then-apply step `set` and `clear` share: under the
     /// provider's lock, run `persist` on the store off-actor and, only once
-    /// it succeeds, send `apply` on the provider's watch. The lock spans both
-    /// halves so concurrent mutations for one provider cannot leave the store
-    /// on one value and the live watch on another. When the store's task ends
-    /// without a result, whether it wrote is not known: nothing is sent on the
-    /// watch, and the refusal is [`outcome_unknown`].
+    /// it succeeds, call `apply`, which changes the provider's watch. The lock
+    /// spans both halves so concurrent mutations for one provider cannot leave
+    /// the store on one value and the live watch on another. When the store's
+    /// task ends without a result, whether it wrote is not known: nothing is
+    /// sent on the watch, and the refusal is [`outcome_unknown`].
     async fn persist_then_apply(
         &self,
         provider: &ProviderId,
         store: &Arc<CredentialStore>,
-        sender: &watch::Sender<Option<AlpacaCredentials>>,
         persist: impl FnOnce(&CredentialStore, &str) -> std::result::Result<(), CredentialError>
         + Send
         + 'static,
-        apply: Option<AlpacaCredentials>,
+        apply: impl FnOnce() + Send,
         applied: &'static str,
     ) -> Reply {
         let _op_guard = self.locks[provider].lock().await;
@@ -431,7 +526,7 @@ impl CredentialHub {
         let id = provider.clone();
         match tokio::task::spawn_blocking(move || persist(&store, id.as_str())).await {
             Ok(Ok(())) => {
-                sender.send_replace(apply);
+                apply();
                 tracing::info!(%provider, "{applied}");
                 Reply::ok()
             }
@@ -449,10 +544,14 @@ fn unknown_provider(provider: &ProviderId) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use datamancer::providers::alpaca;
+    use datamancer::providers::{SettingsSource, alpaca};
     use datamancer_provider::{ProviderCredentials, Secret};
+
+    use crate::brokerage::{self, BrokerageId};
+    use crate::provider_entries::AlpacaEntry;
+    use crate::solo::{self, SoloEntry, SoloProvider};
 
     // The peer-cred gate is Unix-only (Windows uses the pipe owner DACL).
     #[cfg(unix)]
@@ -466,14 +565,9 @@ mod tests {
         assert!(!Peer::remote().is_owner());
     }
 
-    /// A hub for alpaca alone over a file store in `dir`.
-    fn file_hub(
-        dir: &tempfile::TempDir,
-    ) -> (CredentialHub, HashMap<ProviderId, CredentialsSource>) {
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ));
-        CredentialHub::with_store(store, &[alpaca::PROVIDER_ID])
+    /// A hub over a file store in `dir`.
+    fn file_hub(dir: &tempfile::TempDir) -> (CredentialHub, SourcedEntries) {
+        CredentialHub::with_store(file_store(dir))
     }
 
     #[tokio::test]
@@ -481,11 +575,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (hub, sources) = file_hub(&dir);
         // Watch seeded None: nothing is stored yet.
-        let src = sources.get(&alpaca::PROVIDER_ID).unwrap().clone();
-        let mut rx = match &src {
-            datamancer::CredentialsSource::Watch { keys, .. } => keys.clone(),
-            other => panic!("expected Watch source, got {other:?}"),
-        };
+        let mut rx = sources.keys::<AlpacaEntry>();
         assert!(rx.borrow().is_none());
 
         let creds = ProviderCredentials::ApiKeyPair {
@@ -557,12 +647,8 @@ mod tests {
     #[tokio::test]
     async fn hub_clear_that_fails_to_persist_leaves_the_watch_alone() {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(ClearFails));
-        let (hub, sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
-        let datamancer::CredentialsSource::Watch { keys: mut rx, .. } =
-            sources[&alpaca::PROVIDER_ID].clone()
-        else {
-            panic!("expected a Watch source");
-        };
+        let (hub, sources) = CredentialHub::with_store(store);
+        let mut rx = sources.keys::<AlpacaEntry>();
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
             secret: Secret::new("s".to_string()),
@@ -589,11 +675,7 @@ mod tests {
     async fn hub_set_refuses_a_key_no_check_would_send() {
         let dir = tempfile::tempdir().unwrap();
         let (hub, sources) = file_hub(&dir);
-        let datamancer::CredentialsSource::Watch { keys: rx, .. } =
-            sources[&alpaca::PROVIDER_ID].clone()
-        else {
-            panic!("expected a Watch source");
-        };
+        let rx = sources.keys::<AlpacaEntry>();
         let creds = ProviderCredentials::ApiKeyPair {
             key_id: "AKID".to_string(),
             secret: Secret::new("s3cret\n".to_string()),
@@ -614,29 +696,23 @@ mod tests {
     #[test]
     fn a_stored_key_no_check_would_send_seeds_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ))
-        .set(
-            alpaca::PROVIDER_ID.as_str(),
-            &ProviderCredentials::ApiKeyPair {
-                key_id: "AKID".to_string(),
-                secret: Secret::new("s3cret\n".to_string()),
-            },
-        )
-        .unwrap();
+        file_store(&dir)
+            .set(
+                alpaca::PROVIDER_ID.as_str(),
+                &ProviderCredentials::ApiKeyPair {
+                    key_id: "AKID".to_string(),
+                    secret: Secret::new("s3cret\n".to_string()),
+                },
+            )
+            .unwrap();
         let (_hub, sources) = file_hub(&dir);
-        let datamancer::CredentialsSource::Watch { keys: rx, .. } =
-            sources[&alpaca::PROVIDER_ID].clone()
-        else {
-            panic!("expected a Watch source");
-        };
+        let rx = sources.keys::<AlpacaEntry>();
         assert!(rx.borrow().is_none(), "no provider is given the key");
     }
 
     /// A subscriber for [`with_captured`](datamancer::test_support::with_captured)
     /// and a reader of what it was given.
-    fn log_capture() -> (
+    pub(crate) fn log_capture() -> (
         impl tracing::Subscriber + Send + Sync + 'static,
         impl Fn() -> String,
     ) {
@@ -684,12 +760,10 @@ mod tests {
     fn an_unreadable_store_entry_yields_no_credentials() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("c.json"), "not json").unwrap();
-        let store_error = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ))
-        .get(alpaca::PROVIDER_ID.as_str())
-        .expect_err("the entry is unreadable")
-        .to_string();
+        let store_error = file_store(&dir)
+            .get(alpaca::PROVIDER_ID.as_str())
+            .expect_err("the entry is unreadable")
+            .to_string();
         let (subscriber, logged) = log_capture();
         let hub = datamancer::test_support::with_captured(subscriber, || file_hub(&dir).0);
         assert_eq!(hub.held(&alpaca::PROVIDER_ID), None);
@@ -697,6 +771,7 @@ mod tests {
         let failed: Vec<_> = logs
             .lines()
             .filter(|line| line.contains("credential store read failed"))
+            .filter(|line| line.contains("provider=alpaca "))
             .collect();
         assert_eq!(failed.len(), 1, "{logs}");
         assert!(failed[0].contains("WARN"), "{logs}");
@@ -710,9 +785,7 @@ mod tests {
     fn a_stored_entry_of_another_shape_is_logged_as_unprovisioned() {
         let (subscriber, logged) = log_capture();
         let dir = tempfile::tempdir().unwrap();
-        let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
-            datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
-        ));
+        let store = file_store(&dir);
         store
             .set(
                 alpaca::PROVIDER_ID.as_str(),
@@ -724,7 +797,7 @@ mod tests {
             )
             .unwrap();
         let hub = datamancer::test_support::with_captured(subscriber, || {
-            let (hub, _sources) = CredentialHub::with_store(store, &[alpaca::PROVIDER_ID]);
+            let (hub, _sources) = CredentialHub::with_store(store);
             hub.log_start(&[alpaca::PROVIDER_ID]);
             hub
         });
@@ -759,5 +832,212 @@ mod tests {
             hub.set(&alpaca::PROVIDER_ID, gateway).await.code(),
             Some(Code::BadRequest)
         );
+    }
+
+    /// A file store in `dir`.
+    pub(crate) fn file_store(dir: &tempfile::TempDir) -> CredentialStore {
+        CredentialStore::with_backend(Box::new(datamancer_credentials::FileBackend::new(
+            dir.path().join("c.json"),
+        )))
+    }
+
+    /// The solo provider built on its source in `seeds`.
+    fn solo_provider(seeds: &SourcedEntries) -> SoloProvider {
+        let settings = SettingsSource::Watch(watch::channel(None).1);
+        SoloProvider::new(settings, seeds.source::<SoloEntry>())
+    }
+
+    pub(crate) fn single(key: &str) -> ProviderCredentials {
+        ProviderCredentials::ApiKey {
+            key: Secret::new(key.to_owned()),
+        }
+    }
+
+    fn pair(key_id: &str) -> ProviderCredentials {
+        ProviderCredentials::ApiKeyPair {
+            key_id: key_id.to_owned(),
+            secret: Secret::new("s3cret".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_key_is_seeded_set_rotated_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        file_store(&dir).set("solo", &single("stored")).unwrap();
+        let (hub, seeds) = file_hub(&dir);
+        let provider = solo_provider(&seeds);
+        assert_eq!(provider.given(), ["stored"]);
+
+        assert!(hub.set(&solo::PROVIDER_ID, single("first")).await.is_ok());
+        assert_eq!(provider.given(), ["stored", "first"]);
+        let first = hub.held(&solo::PROVIDER_ID).expect("held");
+        assert_eq!(first.key_id, None, "no part of it is public");
+        assert!(!format!("{first:?}").contains("first"), "{first:?}");
+
+        assert!(hub.set(&solo::PROVIDER_ID, single("second")).await.is_ok());
+        let second = hub.held(&solo::PROVIDER_ID).expect("held");
+        assert_ne!(first.identity, second.identity);
+        assert_eq!(
+            hub.get(&solo::PROVIDER_ID).await.credentials(),
+            Some(&single("second"))
+        );
+
+        assert!(provider.given().ends_with(&["second".to_owned()]));
+        assert!(hub.clear(&solo::PROVIDER_ID).await.is_ok());
+        assert_eq!(provider.given(), ["stored", "first", "second", ""]);
+        assert_eq!(hub.held(&solo::PROVIDER_ID), None);
+        assert_eq!(hub.get(&solo::PROVIDER_ID).await.credentials(), None);
+        assert_eq!(
+            hub.held(&alpaca::PROVIDER_ID),
+            None,
+            "alpaca saw none of it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_shape_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _seeds) = file_hub(&dir);
+        for (entry, given, says) in [
+            (
+                solo::PROVIDER_ID,
+                pair("AK1"),
+                r#"provider "solo" takes an api_key credential"#,
+            ),
+            (
+                alpaca::PROVIDER_ID,
+                single("s3cret"),
+                r#"provider "alpaca" takes an api_key_pair credential"#,
+            ),
+        ] {
+            let reply = hub.set(&entry, given).await;
+            assert_eq!(reply.code(), Some(Code::BadRequest));
+            assert_eq!(reply.message(), Some(says));
+            assert_eq!(hub.held(&entry), None);
+            assert_eq!(hub.get(&entry).await.credentials(), None, "stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsendable_single_key_is_refused_in_its_own_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _seeds) = file_hub(&dir);
+        let reply = hub.set(&solo::PROVIDER_ID, single("s3cret\n")).await;
+        assert_eq!(reply.code(), Some(Code::KeyUnsendable));
+        assert_eq!(
+            reply.message(),
+            Some("the API key holds a character no provider's key holds, such as a line break")
+        );
+        assert_eq!(hub.held(&solo::PROVIDER_ID), None);
+        assert_eq!(hub.get(&solo::PROVIDER_ID).await.credentials(), None);
+    }
+
+    #[test]
+    fn a_stored_key_of_another_shape_is_left_out_at_start() {
+        for (wrong, right, good) in [
+            (alpaca::PROVIDER_ID, solo::PROVIDER_ID, single("s3cret")),
+            (solo::PROVIDER_ID, alpaca::PROVIDER_ID, pair("AK1")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = file_store(&dir);
+            store.set(wrong.as_str(), &good).unwrap();
+            store.set(right.as_str(), &good).unwrap();
+            let (subscriber, logged) = log_capture();
+            let (hub, _seeds) =
+                datamancer::test_support::with_captured(subscriber, || file_hub(&dir));
+            assert_eq!(hub.held(&wrong), None, "{wrong}");
+            assert!(hub.held(&right).is_some(), "{right}");
+            let logs = logged();
+            assert!(
+                logs.contains("another shape") && logs.contains(wrong.as_str()),
+                "{logs}"
+            );
+            assert!(!logs.contains("s3cret"), "{logs}");
+        }
+    }
+
+    #[cfg(feature = "scripted-provider")]
+    #[tokio::test]
+    async fn an_entry_that_takes_no_key_refuses_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::scripted::PROVIDER_ID;
+        let (hub, _seeds) = file_hub(&dir);
+        for given in [single("s3cret"), pair("AK1")] {
+            let reply = hub.set(&id, given).await;
+            assert_eq!(reply.code(), Some(Code::BadRequest));
+            assert_eq!(
+                reply.message(),
+                Some(r#"provider "scripted" takes no credentials"#)
+            );
+        }
+        assert_eq!(hub.held(&id), None);
+        assert_eq!(hub.get(&id).await.credentials(), None, "stored");
+    }
+
+    #[test]
+    fn giving_a_refused_single_key_again_wakes_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, seeds) = file_hub(&dir);
+        let provider = solo_provider(&seeds);
+        let key = BrokerageId::from_wire(&solo::PROVIDER_ID)
+            .expect("solo")
+            .key(&single("s3cret"))
+            .expect("a key");
+        hub.give(&key);
+        assert_eq!(provider.given(), ["", "s3cret"]);
+        hub.give(&key);
+        assert_eq!(
+            provider.given(),
+            ["", "s3cret"],
+            "a key that works is not given again"
+        );
+        hub.refusals(&solo::PROVIDER_ID)
+            .expect("solo")
+            .record_for_tests(key.identity(), datamancer_core::Timestamp(1));
+        hub.give(&key);
+        assert_eq!(
+            provider.given(),
+            ["", "s3cret", "s3cret"],
+            "a refused key is tried again"
+        );
+    }
+
+    #[test]
+    fn entries_of_one_brokerage_share_its_key_type() {
+        let ids = crate::config::compiled_provider_ids();
+        for brokerage in brokerage::all() {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, _seeds) = file_hub(&dir);
+            let key = [pair("AK1"), single("s3cret")]
+                .iter()
+                .find_map(|given| brokerage.key(given).ok())
+                .expect("it takes one of the shapes");
+            hub.give(&key);
+            for id in &ids {
+                assert_eq!(
+                    hub.held(id).map(|held| held.identity),
+                    brokerage.entries().contains(id).then(|| key.identity()),
+                    "{id} given {:?}'s key",
+                    brokerage.id()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seed_reaches_the_provider_built_for_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, sourced) = file_hub(&dir);
+        let solo = crate::provider_entries::start(sourced, &ProviderConfig::default())
+            .1
+            .into_iter()
+            .find(|seed| seed.id() == solo::PROVIDER_ID)
+            .expect("solo's seed")
+            .build();
+        let instrument = datamancer::Instrument::from_static(solo::PROVIDER_ID, "X");
+        let latest = || solo.latest(&instrument, datamancer::EventKind::Trade);
+        assert!(latest().await.is_err(), "no key yet");
+        assert!(hub.set(&solo::PROVIDER_ID, single("s3cret")).await.is_ok());
+        assert!(latest().await.is_ok(), "the built provider was given it");
     }
 }

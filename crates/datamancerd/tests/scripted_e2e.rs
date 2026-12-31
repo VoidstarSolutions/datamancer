@@ -4246,9 +4246,9 @@ fn a_ws_port_already_taken_refuses_boot() {
     std::fs::write(
         &config_path,
         format!(
-            "[provider.scripted]\n\n[server]\nadmin_socket = \"{}\"\nservice_prefix = \"{}\"\n\n\
+            "[provider.scripted]\n\n[server]\nadmin_socket = {}\nservice_prefix = \"{}\"\n\n\
              [ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n",
-            dir.path().join("admin.sock").display(),
+            common::toml_path(&dir.path().join("admin.sock")),
             common::unique_prefix(),
         ),
     )
@@ -4278,6 +4278,45 @@ fn a_ws_port_already_taken_refuses_boot() {
     assert!(!status.success(), "{said}");
     assert!(said.contains(&port.to_string()), "{said}");
     drop(taken);
+}
+
+/// The unit tests' own brokerage, `solo`, is in no built daemon: a config
+/// naming its section is refused as any unknown key is.
+#[test]
+#[ignore = "spawns the daemon, which takes the single-instance lock"]
+fn a_config_naming_the_unit_tests_brokerage_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("datamancerd.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[provider.solo]\n\n[server]\nadmin_socket = {}\nservice_prefix = \"{}\"\n",
+            common::toml_path(&dir.path().join("admin.sock")),
+            common::unique_prefix(),
+        ),
+    )
+    .expect("write config");
+    let out_path = dir.path().join("daemon.out");
+    let mut child = common::daemon_command(&config_path)
+        .stdout(std::fs::File::create(&out_path).expect("stdout file"))
+        .spawn()
+        .expect("spawn datamancerd");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the daemon runs with a [provider.solo] section");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let said = std::fs::read_to_string(&out_path).expect("stdout");
+    assert!(!status.success(), "{said}");
+    assert!(said.contains("failed to parse config"), "{said}");
+    assert!(said.contains("is TOML but not a daemon config"), "{said}");
 }
 
 /// The owner's `set-mode` shows on `ping` and in health at once, and a

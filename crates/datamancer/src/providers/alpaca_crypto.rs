@@ -204,7 +204,11 @@ pub struct AlpacaCryptoProviderConfig {
     /// Where this provider's credentials come from. This — not the
     /// `DatamancerBuilder` — is the library's credential-source API (spec
     /// decision 9); the builder consumes providers already constructed.
-    pub credentials: CredentialsSource,
+    ///
+    /// [`CredentialsSource::Env`] reads `ALPACA_PAPER_API_KEY_ID` and
+    /// `ALPACA_PAPER_API_SECRET_KEY`, or `ALPACA_LIVE_API_KEY_ID` and
+    /// `ALPACA_LIVE_API_SECRET_KEY`, as the settings' `account_type` says.
+    pub credentials: CredentialsSource<AlpacaCredentials>,
 }
 
 impl Default for AlpacaCryptoProviderConfig {
@@ -485,13 +489,14 @@ impl CryptoConnector {
 
 impl Connector for CryptoConnector {
     const PROVIDER_ID: ProviderId = PROVIDER_ID;
+    type Key = AlpacaCredentials;
     type Settings = AlpacaCryptoSettings;
     type Upstream = AlpacaUpstream<StreamingCryptoClient>;
 
     async fn connect(
         &self,
         settings: &AlpacaCryptoSettings,
-        credentials: PresentCredentials,
+        credentials: PresentCredentials<AlpacaCredentials>,
     ) -> std::result::Result<AlpacaUpstream<StreamingCryptoClient>, oxidized_alpaca::Error> {
         let feed = match settings.venue {
             AlpacaCryptoVenue::Us => CryptoFeed::Us,

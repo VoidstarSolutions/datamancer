@@ -296,10 +296,14 @@ sources rather than being fixed at build time:
   provider *disabled* without tearing it down, so enabling or disabling it is a settings
   hot-apply rather than a restart. This is what `datamancerd`'s `configure-provider` /
   `remove-provider` ops drive.
-- `CredentialsSource` — `Env` (the deprecated legacy `ALPACA_*` variables), `Static`, or
-  `Watch`. `datamancerd` wires `Watch` to its credential broker (`datamancer-credentials`:
-  OS keychain / secret-service with a locked-down file fallback), so `set-credentials`
-  hot-applies to a running provider.
+- `CredentialsSource<K>`, over the provider's own credential type (a `ProviderKey`, such as
+  `AlpacaCredentials`) — `Env` (for Alpaca, the deprecated legacy `ALPACA_*` variables),
+  `Static`, or `Watch`. `datamancerd` wires `Watch` to its credential broker
+  (`datamancer-credentials`: OS keychain / secret-service with a locked-down file fallback),
+  so `set-credentials` hot-applies to a running provider. A `ProviderKey` names
+  its shape as a type (`ApiKeyPairShape` or `ApiKeyShape`, in `providers::credentials`),
+  which fixes the credentials it is read from, its parts and which of them is secret; no
+  shipped provider takes a single API key.
 
 Keeping these on the provider rather than on the builder is deliberate: the orchestrator
 never gains a credential-source API, and a provider crate stays depending on
