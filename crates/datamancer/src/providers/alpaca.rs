@@ -57,7 +57,9 @@
 //!   [`Provider::credential_standing`] and the source's
 //!   [`Refusals`](crate::Refusals) as they were, since the host it asked may
 //!   not be the stream's.
-//! - `400` or `404`: [`Error::ProviderRefused`].
+//! - `400` or `404`: [`Error::ProviderRefused`]. A lookup, or a stock's
+//!   latest value, answered `404` does not fail: Alpaca does not list the
+//!   symbol, or has no data for it, and the answer is `None`.
 //! - Any other failure of a call that had a key to use, one with no answer
 //!   included: [`Error::Provider`]. That includes `422` and `403`. Alpaca
 //!   has answered a request for data with each when the data was too recent
@@ -557,9 +559,11 @@ impl Provider for AlpacaProvider {
             .stock_snapshot(symbol.as_str())
             .feed(feed)
             .execute()
-            .await
-            .map_err(|e| call.failed("stock_snapshot", &e))?;
-        Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts()))
+            .await;
+        match snap {
+            Ok(snap) => Ok(snapshot_to_event(&snap, instrument, kind, wall_clock_ts())),
+            Err(e) => call.found_nothing_or_failed("stock_snapshot", &e),
+        }
     }
 
     async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
@@ -583,11 +587,10 @@ impl Provider for AlpacaProvider {
             return Ok(None);
         };
         let (trading, call) = self.rest.trading()?;
-        let asset = trading
-            .get_asset(symbol.as_str())
-            .await
-            .map_err(|e| call.failed(&format!("get_asset({})", symbol.as_str()), &e))?;
-        Ok(lookup_metadata(instrument, &asset))
+        match trading.get_asset(symbol.as_str()).await {
+            Ok(asset) => Ok(lookup_metadata(instrument, &asset)),
+            Err(e) => call.lookup_failed(symbol, &e),
+        }
     }
 }
 

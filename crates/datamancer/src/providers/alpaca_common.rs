@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datamancer_core::{
-    BarInterval, CloseOutcome, EventKind, Instrument, LiveHandle, LiveSubscription,
-    MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
+    BarInterval, CloseOutcome, EventKind, Instrument, InstrumentMetadata, LiveHandle,
+    LiveSubscription, MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError,
+    Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::{StreamError, StreamErrorCode};
@@ -166,6 +167,29 @@ impl<S: Clone> RestCall<S> {
             Some(400 | 404) => datamancer_core::Error::ProviderRefused { provider, message },
             _ => datamancer_core::Error::Provider { provider, message },
         }
+    }
+
+    /// As [`failed`](Self::failed), for a call a 404 answers: Alpaca has nothing
+    /// of the name asked for.
+    pub(super) fn found_nothing_or_failed<T>(
+        self,
+        name: &str,
+        error: &oxidized_alpaca::Error,
+    ) -> Result<Option<T>> {
+        let not_found = matches!(error, oxidized_alpaca::Error::ApiError { status: 404, .. });
+        match self.failed(name, error) {
+            datamancer_core::Error::ProviderRefused { .. } if not_found => Ok(None),
+            error => Err(error),
+        }
+    }
+
+    /// The failure of the `get_asset` of `symbol`.
+    pub(super) fn lookup_failed(
+        self,
+        symbol: AlpacaSymbol<'_>,
+        error: &oxidized_alpaca::Error,
+    ) -> Result<Option<InstrumentMetadata>> {
+        self.found_nothing_or_failed(&format!("get_asset({})", symbol.as_str()), error)
     }
 }
 
@@ -1154,6 +1178,38 @@ pub(super) mod tests {
                 "{status}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_lookup_of_an_instrument_alpaca_does_not_list_resolves_nothing() {
+        let found =
+            call().lookup_failed(AlpacaSymbol("X"), &api_error(404, "asset not found for X"));
+        assert!(matches!(found, Ok(None)), "{found:?}");
+    }
+
+    #[test]
+    fn a_lookup_not_found_under_settings_since_changed_is_a_fault() {
+        let (settings, watched) = tokio::sync::watch::channel(Some("paper"));
+        let call = call_from(
+            &CredentialsSource::Static(key("only")),
+            &SettingsSource::Watch(watched),
+        );
+        settings.send(Some("live")).expect("the source is watching");
+
+        let found = call.lookup_failed(AlpacaSymbol("X"), &api_error(404, "asset not found for X"));
+        assert!(
+            matches!(found, Err(datamancer_core::Error::Provider { .. })),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_fails_otherwise_says_why() {
+        let found = call().lookup_failed(AlpacaSymbol("X"), &api_error(401, "unauthorized."));
+        assert!(
+            matches!(found, Err(datamancer_core::Error::Unauthenticated { .. })),
+            "{found:?}"
+        );
     }
 
     #[test]

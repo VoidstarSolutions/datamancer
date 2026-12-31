@@ -465,6 +465,55 @@ async fn a_key_replaced_during_a_rest_call_is_not_called_rejected() {
     );
 }
 
+/// Alpaca answers a snapshot it does not have with a 404, for a symbol it lists
+/// as for one it does not.
+#[tokio::test]
+#[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn a_symbol_without_a_snapshot_has_no_latest_value() {
+    let provider = AlpacaProvider::new(AlpacaProviderConfig::default());
+    let instrument = Instrument::from_static(ProviderId::from_static("alpaca"), "ZZZZQ");
+    let latest = provider.latest(&instrument, EventKind::Trade).await;
+    assert!(matches!(latest, Ok(None)), "{latest:?}");
+}
+
+/// A symbol Alpaca does not list is no error: nothing resolves for it, and the
+/// others of the request still do.
+#[tokio::test]
+#[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn an_unlisted_symbol_does_not_fail_a_lookup() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(AlpacaProvider::new(
+            AlpacaProviderConfig::default(),
+        )))
+        .provider(Box::new(AlpacaCryptoProvider::new(
+            AlpacaCryptoProviderConfig::default(),
+        )))
+        .build()
+        .unwrap();
+    let stock = ProviderId::from_static("alpaca");
+    let crypto = ProviderId::from_static("alpaca-crypto");
+    let asked = [
+        Instrument::from_static(stock.clone(), "ZZZZQ"),
+        Instrument::from_static(stock, "AAPL"),
+        Instrument::from_static(crypto.clone(), "ZZZ/USD"),
+        Instrument::from_static(crypto, "BTC/USD"),
+    ];
+    let entries = dm.instrument_capabilities(&asked).await.expect("a lookup");
+    let classes: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.metadata.asset_class)
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            None,
+            Some(AssetClass::Equity),
+            None,
+            Some(AssetClass::Crypto)
+        ]
+    );
+}
+
 /// History smoke test on the free data plan: daily AAPL bars for a window
 /// ending **now**. With no feed named, Alpaca defaults to SIP and a free plan
 /// answers `403 subscription does not permit querying recent SIP data` for

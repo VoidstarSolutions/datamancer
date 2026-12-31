@@ -360,11 +360,10 @@ impl Provider for AlpacaCryptoProvider {
             return Ok(None);
         };
         let (trading, call) = self.rest.trading()?;
-        let asset = trading
-            .get_asset(symbol.as_str())
-            .await
-            .map_err(|e| call.failed(&format!("get_asset({})", symbol.as_str()), &e))?;
-        Ok(lookup_metadata(instrument, &asset))
+        match trading.get_asset(symbol.as_str()).await {
+            Ok(asset) => Ok(lookup_metadata(instrument, &asset)),
+            Err(e) => call.lookup_failed(symbol, &e),
+        }
     }
 }
 
