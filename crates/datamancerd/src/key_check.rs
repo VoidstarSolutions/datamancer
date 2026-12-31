@@ -1494,4 +1494,188 @@ mod tests {
             assert_eq!(held(&hub).as_deref(), Some("AK2"));
         }
     }
+
+    /// Solo's single key, checked beside Alpaca's pair.
+    mod single_key {
+        use std::sync::Arc;
+
+        use datamancer::providers::key_check::KeyCheck;
+        use datamancer_client::codes::Code;
+        use datamancer_client::protocol::control::{CheckCode, CheckedHeld, Keys, Outcome, Reply};
+        use datamancer_provider::Mode;
+
+        use super::super::{Answer, check_credentials, check_with, provider_status};
+        use super::{answering, check_of, held_of, hub, never_sent, pair};
+        use crate::brokerage::BrokerageId;
+        use crate::config::Config;
+        use crate::config_hub::ConfigHub;
+        use crate::credentials::tests::{log_capture, single};
+        use crate::mode_file::ModeFile;
+        use crate::solo;
+
+        const UNSENDABLE: &str =
+            "the API key holds a character no provider's key holds, such as a line break";
+
+        fn solo_brokerage() -> BrokerageId {
+            BrokerageId::from_wire(&solo::PROVIDER_ID).expect("in the table")
+        }
+
+        /// The outcome, code and reason `reply` gives, having asserted that
+        /// it shows no key: each key here holds `s3cret`.
+        fn said(reply: &Reply) -> (Outcome, Option<CheckCode>, Option<&str>) {
+            let shown = format!("{reply:?}{}", serde_json::to_string(reply).unwrap());
+            assert!(!shown.contains("s3cret"), "{shown}");
+            let check = check_of(reply);
+            let key_id = check.held().and_then(CheckedHeld::key_id);
+            assert_eq!(key_id, None, "no part of it is public");
+            (check.outcome(), check.code(), check.reason())
+        }
+
+        #[tokio::test]
+        async fn a_single_key_is_checked() {
+            // That a reason shows no part of it is proved by the library's
+            // `no_part_of_a_quoted_single_key_is_shown`.
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let (subscriber, logged) = log_capture();
+            let _captured = datamancer::test_support::capture(subscriber);
+            let check = |given| check_credentials(solo::PROVIDER_ID, Mode::Live, given, &hub);
+            let last = || hub.key_checks().last(&solo_brokerage()).map(|l| l.answer);
+
+            let accepted = (Outcome::Accepted, None, None);
+            let rejected = (
+                Outcome::Rejected,
+                Some(CheckCode::KeyRejected),
+                Some("no such key"),
+            );
+            for (key, says, answer) in [
+                ("db-s3cret", accepted, Answer::Accepted),
+                ("reject-s3cret", rejected, Answer::Refused),
+            ] {
+                let given = check(Some(single(key))).await;
+                assert_eq!(said(&given), says);
+                assert_eq!(check_of(&given).held(), None);
+                assert_eq!(last(), Some(answer));
+
+                assert!(hub.set(&solo::PROVIDER_ID, single(key)).await.is_ok());
+                let held = check(None).await;
+                assert_eq!(said(&held), says);
+                assert_eq!(held_of(&held).held_by(), [solo::PROVIDER_ID]);
+                assert_eq!(last(), Some(answer));
+            }
+
+            let unsendable = (
+                Outcome::Rejected,
+                Some(CheckCode::KeyUnsendable),
+                Some(UNSENDABLE),
+            );
+            let given = check(Some(single("db-s3cret\n"))).await;
+            assert_eq!(said(&given), unsendable);
+
+            let shape = check(Some(pair("AK1", "db-s3cret"))).await;
+            assert_eq!(shape.code(), Some(Code::BadRequest));
+            assert_eq!(shape.message(), Some("solo takes an api_key"));
+
+            let logs = logged();
+            assert_eq!(logs.matches("key checked").count(), 5, "{logs}");
+            assert!(!logs.contains("s3cret"), "{logs}");
+        }
+
+        /// A held key replaced while its check runs is held by no entry when
+        /// the answer comes, and has no public id to be known by, so the
+        /// reply still says it is of the held key.
+        #[tokio::test]
+        async fn a_held_check_overtaken_by_a_rotation_does_not_read_as_a_given_keys() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let set = async |key| hub.set(&solo::PROVIDER_ID, single(key)).await;
+            assert!(set("db-s3cret").await.is_ok());
+            let overtaken = check_with(solo::PROVIDER_ID, Mode::Paper, None, &hub, |_, _| async {
+                assert!(set("db-s3cret-2").await.is_ok());
+                KeyCheck::Accepted
+            })
+            .await;
+            let given = check_with(
+                solo::PROVIDER_ID,
+                Mode::Paper,
+                Some(single("db-s3cret")),
+                &hub,
+                answering(KeyCheck::Accepted, &Arc::default()),
+            )
+            .await;
+            assert_eq!(said(&overtaken), said(&given));
+            assert!(held_of(&overtaken).held_by().is_empty());
+            assert_eq!(check_of(&given).held(), None);
+        }
+
+        #[tokio::test]
+        async fn a_check_that_never_sent_a_single_key_says_so_in_its_own_words() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let key = || single("db-s3cret");
+            assert!(hub.set(&solo::PROVIDER_ID, key()).await.is_ok());
+            for given in [Some(key()), None] {
+                let unsendable = never_sent::<solo::SoloKey>(&single("db-s3cret\n"));
+                let reply = check_with(
+                    solo::PROVIDER_ID,
+                    Mode::Paper,
+                    given,
+                    &hub,
+                    answering(unsendable, &Arc::default()),
+                )
+                .await;
+                assert_eq!(
+                    said(&reply),
+                    (
+                        Outcome::Rejected,
+                        Some(CheckCode::KeyUnsendable),
+                        Some(UNSENDABLE)
+                    )
+                );
+            }
+            assert_eq!(hub.key_checks().last(&solo_brokerage()), None);
+        }
+
+        #[tokio::test]
+        async fn a_single_keys_check_counts_in_either_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub(&dir);
+            let (config_hub, _seeds) = ConfigHub::unkeyed(
+                Config::parse("[provider.solo]\n").expect("parse"),
+                dir.path().join("config.toml"),
+                ModeFile::in_dir(dir.path()),
+            );
+            let dm = datamancer::Datamancer::builder().build().unwrap();
+            let solo_row = async || {
+                let status = provider_status(&hub, &config_hub, &dm).await;
+                let row = status
+                    .brokerages()
+                    .expect("rows")
+                    .iter()
+                    .find(|row| *row.brokerage() == solo::PROVIDER_ID)
+                    .expect("solo's row")
+                    .clone();
+                assert_eq!(row.key_id(), None);
+                let held = row.entries()[0].held().expect("held");
+                assert_eq!((held.key_id(), held.environment()), (None, None));
+                row.keys()
+            };
+
+            for (key, keys) in [
+                ("db-s3cret", Keys::Accepted),
+                ("reject-s3cret", Keys::Rejected),
+            ] {
+                for (checked_in, then) in [(Mode::Paper, Mode::Live), (Mode::Live, Mode::Paper)] {
+                    let key = format!("{key}-{}", checked_in.as_str());
+                    assert!(hub.set(&solo::PROVIDER_ID, single(&key)).await.is_ok());
+                    config_hub.set_mode(checked_in).await.expect("kept");
+                    assert_eq!(solo_row().await, Keys::Unchecked);
+                    check_credentials(solo::PROVIDER_ID, checked_in, None, &hub).await;
+                    assert_eq!(solo_row().await, keys);
+                    config_hub.set_mode(then).await.expect("kept");
+                    assert_eq!(solo_row().await, keys, "checked in {checked_in:?}");
+                }
+            }
+        }
+    }
 }

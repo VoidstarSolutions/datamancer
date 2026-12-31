@@ -4290,7 +4290,7 @@ fn a_config_naming_the_unit_tests_brokerage_is_refused() {
     std::fs::write(
         &config_path,
         format!(
-            "[provider.solo]\n\n[server]\nadmin_socket = \"{}\"\nservice_prefix = \"{}\"\n",
+            "[provider.solo]\n\n[server]\nadmin_socket = '{}'\nservice_prefix = \"{}\"\n",
             dir.path().join("admin.sock").display(),
             common::unique_prefix(),
         ),
