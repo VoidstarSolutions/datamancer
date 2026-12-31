@@ -230,7 +230,7 @@ where
                 .filter(|entry| hub.held(entry).is_some_and(|key| key.identity == identity))
                 .cloned()
                 .collect();
-            result.of_held_key(id, held_by)
+            result.of_held_key(Some(id), held_by)
         }
         None => result,
     })
@@ -312,9 +312,12 @@ fn status_rows(
                 })
                 .collect();
             match judged {
-                Some((key, answer)) => {
-                    BrokerageStatus::judged(brokerage.id().clone(), key.key_id, answer, entries)
-                }
+                Some((key, answer)) => BrokerageStatus::judged(
+                    brokerage.id().clone(),
+                    Some(key.key_id),
+                    answer,
+                    entries,
+                ),
                 None => BrokerageStatus::no_key(brokerage.id().clone(), entries),
             }
         })
@@ -394,7 +397,7 @@ mod tests {
     use datamancer::{AlpacaCredentials, KeyIdentity};
     use datamancer_client::codes::Code;
     use datamancer_client::protocol::control::CheckCode;
-    use datamancer_client::protocol::control::{Check, Outcome, Reply};
+    use datamancer_client::protocol::control::{Check, CheckedHeld, Outcome, Reply};
     use datamancer_core::ProviderId;
     use datamancer_provider::{Mode, ProviderCredentials, Secret};
 
@@ -427,6 +430,13 @@ mod tests {
         reply
             .check()
             .unwrap_or_else(|| panic!("a check: {reply:?}"))
+    }
+
+    /// The held key the check `reply` answers judged.
+    fn held_of(reply: &Reply) -> CheckedHeld<'_> {
+        check_of(reply)
+            .held()
+            .unwrap_or_else(|| panic!("a check of the held key: {reply:?}"))
     }
 
     fn alpaca_brokerage() -> BrokerageId {
@@ -563,7 +573,7 @@ mod tests {
         .await;
         assert_eq!(check_of(&reply).outcome(), Outcome::Accepted);
         assert_eq!(
-            check_of(&reply).key_id(),
+            held_of(&reply).key_id(),
             Some("PKHELD"),
             "names the key it judged"
         );
@@ -596,7 +606,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            check_of(&reply).held_by(),
+            held_of(&reply).held_by(),
             [alpaca::PROVIDER_ID],
             "the same id with another secret is another key"
         );
@@ -625,11 +635,7 @@ mod tests {
             check.reason(),
             Some("the key holds a character no brokerage's key holds, such as a line break")
         );
-        assert_eq!(
-            check.key_id(),
-            None,
-            "a given key's caller knows it already"
-        );
+        assert_eq!(check.held(), None, "a given key's caller knows it already");
     }
 
     #[tokio::test]
