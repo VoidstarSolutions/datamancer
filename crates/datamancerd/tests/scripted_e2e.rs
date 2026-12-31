@@ -8,9 +8,10 @@
 //! answering behind it, the daemon answering while a subscribe waits for a
 //! cold provider, a client's stream ending when its daemon is killed or shut
 //! down, a client's link ending though a credential call hangs, a shutdown a
-//! client asks for on its own connection, a feed that outlives its daemon and
+//! client asks for on its own connection, a feed that outlives its daemon,
 //! one that subscribes a refused pair again when its provider is configured,
-//! and, with
+//! one whose backfill takes up across a restart where its data stopped and
+//! one whose daemon stalls past the feed's unresponsive limit, and, with
 //! feature `ws`, the backfill seam over WS, a stream read to its end behind a
 //! WS `close` and `capabilities` asked by instrument over both transports. The daemon runs with
 //! `[provider.scripted]` as its only provider, a credential store in the
@@ -2742,6 +2743,21 @@ fn is_pair_state(
     )
 }
 
+/// Whether `event` is a gap of `pair` whose span is not known.
+fn is_gap_with_no_span(
+    event: &datamancer_client::feed::FeedEvent,
+    pair: &datamancer_core::SubscriptionRef,
+) -> bool {
+    matches!(
+        event,
+        datamancer_client::feed::FeedEvent::Market(MarketEvent::Control(control))
+            if matches!(
+                &control.kind,
+                ControlKind::Gap { subscription, span: None } if subscription == pair
+            )
+    )
+}
+
 /// Whether `event` is a trade.
 fn is_trade(event: &datamancer_client::feed::FeedEvent) -> bool {
     matches!(
@@ -2815,6 +2831,332 @@ async fn a_feed_survives_a_daemon_restart() {
     })
     .await;
     feed_tells(&mut events, "a trade on link 2", is_trade).await;
+
+    tokio::time::timeout(FEED_WAIT, feed.close())
+        .await
+        .expect("the feed closes");
+}
+
+/// The `source_ts` of `event`, when it is a trade.
+fn trade_source_ts(event: &datamancer_client::feed::FeedEvent) -> Option<i64> {
+    match event {
+        datamancer_client::feed::FeedEvent::Market(MarketEvent::Trade(trade)) => {
+            Some(trade.source_ts.0)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `event` tells link `epoch` up and responsive.
+fn is_link_up(event: &datamancer_client::feed::FeedEvent, epoch: u32) -> bool {
+    use datamancer_client::feed::{FeedEvent, LinkState};
+
+    matches!(
+        event,
+        FeedEvent::Link(LinkState::Up { epoch: told, responsive: true, .. }) if *told == epoch
+    )
+}
+
+/// A feed whose pair backfills takes its data up on the next daemon's link
+/// where it stopped: the pair is told a gap with no span before any data of
+/// the new subscription, and the answer told for the pair says the backfill
+/// starts 1 ns after the last trade the feed gave.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_feed_backfills_across_a_restart() {
+    use datamancer_client::ConnectCause;
+    use datamancer_client::feed::{FeedEvent, LinkState};
+    use datamancer_core::Timestamp;
+
+    const SCRIPTED: &str =
+        "latest = false\nhistory_prints = 5\nhistory_delay_ms = 50\nlive_interval_ms = 20\n";
+    const HISTORY_PRINTS: usize = 5;
+    const HOUR: i64 = 3_600_000_000_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    let socket = daemon.socket().to_path_buf();
+    let (feed, mut events) = open_feed(&daemon, dir.path(), "feed-backfill");
+    let (pair, spec) = feed_pair();
+
+    let asked = now_nanos();
+    let answer = feed.subscribe(spec.with_backfill_from(Timestamp(asked - HOUR)));
+    let subscribed = tokio::time::timeout(FEED_WAIT, answer).await;
+    subscribed
+        .expect("an answer")
+        .expect("the pair is accepted");
+    // Every trade given moves where the backfill is taken up.
+    let mut last = None;
+    let mut history = false;
+    feed_tells(&mut events, "history, then a live trade", |event| {
+        let given = trade_source_ts(event);
+        last = given.or(last);
+        history |= given.is_some_and(|at| at < asked);
+        history && given.is_some_and(|at| at >= asked)
+    })
+    .await;
+
+    daemon.kill_abruptly();
+    drop(daemon);
+    // The link's tail is read out before the feed tells that no daemon is
+    // there, so `last` is then the last trade given on link 1.
+    feed_tells(&mut events, "no daemon", |event| {
+        last = trade_source_ts(event).or(last);
+        matches!(
+            event,
+            FeedEvent::Link(LinkState::Failed {
+                cause: ConnectCause::DaemonMissing { .. }
+            })
+        )
+    })
+    .await;
+    let last = last.expect("a trade was given");
+
+    std::fs::remove_file(&socket).expect("the killed daemon's socket");
+    let _daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    feed.retry();
+    feed_tells(&mut events, "link 2 up", |event| is_link_up(event, 2)).await;
+    // Everything told on link 2, until the pair's answer, a state of it that
+    // is not down, the whole replay and as many live trades were told.
+    let mut told = Vec::new();
+    let (mut answered, mut state, mut replayed, mut live) = (false, false, 0, 0);
+    feed_tells(
+        &mut events,
+        "the replay's answer, state and data",
+        |event| {
+            match event {
+                FeedEvent::Subscription { .. } => answered = true,
+                FeedEvent::Market(MarketEvent::Trade(given)) if given.price.to_f64() < 100.0 => {
+                    replayed += 1;
+                }
+                FeedEvent::Market(MarketEvent::Trade(_)) => live += 1,
+                _ => state |= is_pair_state(event, &pair, is_not_down),
+            }
+            told.push(event.clone());
+            answered && state && replayed >= HISTORY_PRINTS && live >= HISTORY_PRINTS
+        },
+    )
+    .await;
+    assert_replay_after(&told, &pair, last);
+
+    tokio::time::timeout(FEED_WAIT, feed.close())
+        .await
+        .expect("the feed closes");
+}
+
+/// Whether `state` is any but a `Down`.
+fn is_not_down(state: datamancer_core::SubscriptionState) -> bool {
+    !matches!(state, datamancer_core::SubscriptionState::Down { .. })
+}
+
+/// Check what a link `told` of `pair`, whose backfill it took up after the
+/// trade at `last`, the last one given before: one answer, of a backfill
+/// that starts 1 ns after `last`; one gap for the pair in all of `told`,
+/// with no span, before any trade; and the provider's whole replay first,
+/// in order, starting where it was asked.
+fn assert_replay_after(
+    told: &[datamancer_client::feed::FeedEvent],
+    pair: &datamancer_core::SubscriptionRef,
+    last: i64,
+) {
+    use datamancer_client::feed::{FeedEvent, Held};
+    use datamancer_core::Timestamp;
+
+    let at = |wanted: &dyn Fn(&FeedEvent) -> bool| -> Vec<usize> {
+        let found = told.iter().enumerate().filter(|(_, event)| wanted(event));
+        found.map(|(at, _)| at).collect()
+    };
+    let from = told.iter().filter_map(|event| match event {
+        FeedEvent::Subscription {
+            answer: Ok(Held::Opened(opened)),
+            ..
+        } => Some(opened.session_scope().backfill_from()),
+        FeedEvent::Subscription { answer, .. } => {
+            panic!("not a subscribe that opened: {answer:?}")
+        }
+        _ => None,
+    });
+    let from: Vec<_> = from.collect();
+    let next = Timestamp(last + 1);
+    assert_eq!(from, [Some(next)], "1 ns after the last given");
+
+    let is_gap = |event: &FeedEvent| {
+        matches!(
+            event,
+            FeedEvent::Market(MarketEvent::Control(control))
+                if matches!(&control.kind, ControlKind::Gap { .. })
+        )
+    };
+    let (gaps, trades) = (at(&is_gap), at(&is_trade));
+    assert_eq!(gaps.len(), 1, "one gap for the subscription: {told:#?}");
+    assert!(is_gap_with_no_span(&told[gaps[0]], pair), "{told:#?}");
+    assert!(
+        gaps[0] < trades[0],
+        "the gap goes before the data: {told:#?}"
+    );
+    // The gap follows the state, unless data was read before the answer.
+    let states = at(&|event| is_pair_state(event, pair, is_not_down));
+    assert!(states[0] < gaps[0] || trades[0] < states[0], "{told:#?}");
+
+    // The provider serves five prints for the range it is asked, priced 1.0
+    // to 5.0, the first at the start of the range; its live trades are
+    // priced from 100.0.
+    let given = told.iter().filter_map(|event| match event {
+        FeedEvent::Market(MarketEvent::Trade(given)) => {
+            Some((given.source_ts.0, given.price.to_f64()))
+        }
+        _ => None,
+    });
+    let given: Vec<(i64, f64)> = given.collect();
+    assert_eq!(given[0].0, last + 1, "the replay starts where it was asked");
+    let replay: Vec<f64> = given.iter().map(|given| given.1).take(5).collect();
+    assert_eq!(
+        replay,
+        [1.0, 2.0, 3.0, 4.0, 5.0],
+        "the whole replay, in order"
+    );
+    assert!(
+        given.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "market time goes on: {given:?}"
+    );
+}
+
+/// Sends the daemon `SIGCONT` when dropped, so that a test that froze it
+/// leaves it running however the test ends.
+struct Frozen(rustix::process::Pid);
+
+impl Frozen {
+    /// Freeze `daemon`'s process with `SIGSTOP`.
+    fn stop(daemon: &Daemon) -> Self {
+        let pid = i32::try_from(daemon.pid()).expect("a pid");
+        let pid = rustix::process::Pid::from_raw(pid).expect("a pid above zero");
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP).expect("SIGSTOP");
+        Self(pid)
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::CONT);
+    }
+}
+
+/// A daemon frozen past the feed's unresponsive limit is given up on: the
+/// feed ends its link and connects again. Once the daemon runs again the
+/// feed's next link comes up, and the pair comes up on it within the
+/// daemon's limit for a pair's turn at its provider, with no second
+/// `subscribe`: its first trade there follows a gap with no span, since the
+/// pair was given data on the link before.
+///
+/// Prints how long the pair took to come up, as the feed's consumer reads
+/// it, and how much of that it read `Pending`. Those times are a report and
+/// not a check: the test does not show that the daemon still held the last
+/// link's session when the next link came up, nor that the pair waited for
+/// that session's turn at the provider, nor that it read `Pending` at all.
+/// It does not bound the time below the limit either.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_relink_to_a_stalled_daemon_measures_time_in_pending() {
+    use datamancer_client::feed::{FeedEvent, LinkState};
+    use datamancer_core::SubscriptionState;
+    use futures::StreamExt as _;
+
+    const SCRIPTED: &str = "latest = false\nlive_interval_ms = 5\n";
+    // The feed gives an unresponsive link up 10 s after it tells it so.
+    const PAST_THE_LIMIT: Duration = Duration::from_secs(12);
+    // The link given up is read out before the next is told: its stream
+    // ends once the daemon runs again and closes its session.
+    const RELINKED_WITHIN: Duration = Duration::from_mins(1);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_scripted_daemon(dir.path(), SCRIPTED, "");
+    let (feed, mut events) = open_feed(&daemon, dir.path(), "feed-stall");
+    let (pair, spec) = feed_pair();
+    let is_up = |state| matches!(state, SubscriptionState::Up { .. });
+
+    drop(feed.subscribe(spec));
+    feed_tells(&mut events, "link 1 up", |event| is_link_up(event, 1)).await;
+    feed_tells(&mut events, "the pair up", |event| {
+        is_pair_state(event, &pair, is_up)
+    })
+    .await;
+    feed_tells(&mut events, "a trade", is_trade).await;
+
+    // The link's stream does not end while its daemon is frozen, and the
+    // feed tells nothing past it until it does: the test waits the limit
+    // out by the clock.
+    let frozen = Frozen::stop(&daemon);
+    feed_tells(&mut events, "the link unresponsive", |event| {
+        matches!(
+            event,
+            FeedEvent::Link(LinkState::Up {
+                responsive: false,
+                ..
+            })
+        )
+    })
+    .await;
+    tokio::time::sleep(PAST_THE_LIMIT).await;
+    drop(frozen);
+    let resumed_at = Instant::now();
+
+    // A connect that found the daemon frozen may have failed for good: the
+    // feed is asked to try again whenever it says so.
+    let relinked = async {
+        loop {
+            match events.next().await.expect("the feed goes on") {
+                FeedEvent::Link(LinkState::Failed { .. }) => feed.retry(),
+                FeedEvent::Link(LinkState::Up { epoch, .. }) if epoch > 1 => return Instant::now(),
+                _ => {}
+            }
+        }
+    };
+    let up_at = tokio::time::timeout(RELINKED_WITHIN, relinked)
+        .await
+        .expect("a link comes up once the daemon runs");
+    // The last link was read out before this one was told up: every trade
+    // from here on is this link's.
+    let (mut pending_at, mut gaps, mut early) = (None, 0, false);
+    let flowing = async {
+        loop {
+            let event = events.next().await.expect("the feed goes on");
+            if is_pair_state(&event, &pair, |state| state == SubscriptionState::Pending) {
+                pending_at = pending_at.or(Some(Instant::now()));
+            }
+            gaps += u32::from(is_gap_with_no_span(&event, &pair));
+            early |= is_trade(&event);
+            if is_pair_state(&event, &pair, is_up) {
+                return Instant::now();
+            }
+        }
+    };
+    let flowing_at = tokio::time::timeout(datamancer::LIVE_TURN_LIMIT, flowing)
+        .await
+        .expect("the pair leaves Pending within the limit for a pair's turn");
+    println!(
+        "relink to a stalled daemon: the pair read up {:?} after the new link was told up \
+         ({} of it in Pending), {:?} after the daemon ran again",
+        flowing_at.duration_since(up_at),
+        pending_at.map_or_else(
+            || "none".to_owned(),
+            |at| format!("{:?}", flowing_at.duration_since(at))
+        ),
+        flowing_at.duration_since(resumed_at),
+    );
+    // A trade read before the pair's answer has its gap before it; one that
+    // follows the state has the gap between the two.
+    assert!(
+        !early || gaps > 0,
+        "a trade of the link with no gap before it"
+    );
+    feed_tells(&mut events, "a trade on the next link", |event| {
+        if is_trade(event) {
+            return true;
+        }
+        gaps += u32::from(is_gap_with_no_span(event, &pair));
+        false
+    })
+    .await;
+    assert!(gaps > 0, "the pair's first trade on the link follows a gap");
+    println!("relink to a stalled daemon: {gaps} gap(s) before the first trade");
 
     tokio::time::timeout(FEED_WAIT, feed.close())
         .await

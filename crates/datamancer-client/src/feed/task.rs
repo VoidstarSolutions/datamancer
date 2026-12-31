@@ -581,7 +581,10 @@ impl Life {
 
         let mut kept = Kept::new(epoch, client, &self.policy, unread);
         kept.ask_health();
-        let effects = self.wanted.link_up();
+        let effects = {
+            let slots = lock(&self.shared);
+            self.wanted.link_up(|pair| slots.resume_point(pair))
+        };
         self.act(&mut kept, effects);
         let noted = Arc::clone(&self.noted);
         let mut silent_until = None;
@@ -761,8 +764,11 @@ impl Life {
         let mut slots = lock(&self.shared);
         for effect in effects {
             match effect {
-                Effect::Unanswered(pair) => slots.fold.acceptance(&pair, Acceptance::Unanswered),
+                Effect::Unanswered(pair) => slots.fold.asked(&pair),
+                Effect::AskEnded { pair, end } => slots.fold.ask_ended(&pair, end),
+                Effect::FirstHeld(pair) => slots.fold.first_held(&pair),
                 Effect::Accepted(pair) => slots.accepted(&pair),
+                Effect::Joined(pair) => slots.joined(&pair),
                 Effect::AlreadyHeld(pair) => slots.already_held(&pair),
                 Effect::NotAccepted(pair) => slots.fold.acceptance(&pair, Acceptance::NotAccepted),
                 Effect::LetGo(pair) => slots.fold.drop_pair(&pair),
@@ -793,7 +799,7 @@ mod tests {
 
     use datamancer_core::{
         CacheSnapshot, ConnectionState, Control, ControlKind, DownCause, EventKind, HealthView,
-        Instrument, MarketDataState, MarketEvent, Price, ProviderHealth, ProviderId,
+        Instrument, LiveScope, MarketDataState, MarketEvent, Price, ProviderHealth, ProviderId,
         ProviderSnapshot, ProviderState, Quantity, Seq, Subscribed, SubscriptionRef,
         SubscriptionState, SystemSnapshot, Timestamp, Trade,
     };
@@ -806,8 +812,8 @@ mod tests {
     use crate::codes::{Code, Refusal, Verdict};
     use crate::connect::{ConnectCause, ConnectError};
     use crate::feed::fake::{
-        Reply, Script, ScriptedConnect, ScriptedLink, Sent, VERSION, backfill, held_opened,
-        instrument, opened, pair, refusal, spec,
+        Reply, Script, ScriptedConnect, ScriptedLink, Sent, VERSION, backfill, backfill_from,
+        held_opened, instrument, opened, pair, refusal, spec,
     };
     use crate::feed::{
         Answer, Feed, FeedEvent, FeedEvents, FeedPolicy, Held, LinkState, NoAnswer, Unlinked,
@@ -1398,7 +1404,7 @@ mod tests {
         assert_eq!(
             [first, second],
             [spec("A"), backfill("B")],
-            "each with its spec as given"
+            "no data was given: each is sent as it was given"
         );
 
         let told = told_now(&mut events).await;
@@ -3232,5 +3238,913 @@ mod tests {
         b.1.ok(opened());
         assert!(ends(&mut events).await, "the events end");
         assert!(script.link(1).closed(), "the link's client is closed");
+    }
+
+    /// What a consumer reads of pair `A` on the link's stream.
+    #[derive(Debug, PartialEq)]
+    enum Read {
+        State(SubscriptionState),
+        /// A gap whose span is not known.
+        Gap,
+        /// A trade, by its `source_ts`.
+        Data(i64),
+    }
+
+    /// The market events among `told`, in order.
+    fn reads(told: &[FeedEvent]) -> Vec<Read> {
+        let read = |event: &FeedEvent| match event {
+            FeedEvent::Market(MarketEvent::Control(Control { kind, .. })) => match kind {
+                ControlKind::Stream { state, .. } => Some(Read::State(*state)),
+                ControlKind::Gap { span: None, .. } => Some(Read::Gap),
+                other => panic!("not read here: {other:?}"),
+            },
+            FeedEvent::Market(MarketEvent::Trade(trade)) => Some(Read::Data(trade.source_ts.0)),
+            _ => None,
+        };
+        told.iter().filter_map(read).collect()
+    }
+
+    /// A trade of pair `A` at `source_ts`.
+    fn trade_at(source_ts: i64) -> MarketEvent {
+        crate::feed::fake::trade_at(&pair("A"), source_ts)
+    }
+
+    /// What an accepted subscribe of [`backfill_from`] opens.
+    fn backfill_opened(from: i64) -> Subscribed {
+        Subscribed::created(LiveScope::backfill(Timestamp(from)))
+    }
+
+    /// Accept the next request of link `number`, which is the subscribe of
+    /// pair `A`'s backfill from `from`.
+    async fn accept_backfill(script: &Script, number: u32, from: i64) {
+        let (sent, reply) = subscribe_sent(script, number).await;
+        assert_eq!(sent, backfill_from(from));
+        reply.ok(backfill_opened(from));
+    }
+
+    /// A feed whose pair `A` backfills from 10 on link 1 and was given a
+    /// trade at 250, everything told so far read.
+    async fn backfilling(script: &Script) -> (Feed<ScriptedConnect>, FeedEvents) {
+        let (feed, mut events) = open(script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(backfill_from(10)));
+        accept_backfill(script, 1, 10).await;
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(250));
+        let told = told_now(&mut events).await;
+        assert_eq!(reads(&told).last(), Some(&Read::Data(250)));
+        (feed, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_feed_replays_a_backfill_on_the_next_link() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 251).await;
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(300)
+            ],
+            "the pair's state, the gap, then the subscription's data"
+        );
+        assert_eq!(
+            answers(&told),
+            [(pair("A"), Ok(Held::Opened(backfill_opened(251))))],
+            "where the replay started is told"
+        );
+        assert_eq!(script.link(2).subscribes(), [backfill_from(251)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_feed_whose_events_are_not_read_replays_from_the_same_point() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 251).await;
+        script.link(2).push(told("A", REALTIME));
+        script.link(2).push(trade_at(300));
+        settle().await;
+        script.link(2).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 3, 251).await;
+        assert_eq!(
+            script.link(3).subscribes(),
+            [backfill_from(251)],
+            "nothing was given on link 2"
+        );
+
+        script.link(3).push(told("A", SubscriptionState::Pending));
+        script.link(3).push(trade_at(400));
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(400)
+            ],
+            "one gap, and link 2's stream is dropped unread"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_feed_whose_events_are_dropped_replays_as_given() {
+        let script = Script::new();
+        let (feed, events) = open(&script);
+        drop(events);
+        drop(feed.subscribe(backfill_from(10)));
+        accept_backfill(&script, 1, 10).await;
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(250));
+        settle().await;
+        assert_eq!(script.events_read(), 2, "read by the feed, given to nobody");
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 10).await;
+        assert_eq!(script.link(2).subscribes(), [backfill_from(10)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tail_read_late_is_replayed() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).push(trade_at(260));
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 251).await;
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(260));
+        script.link(2).push(trade_at(300));
+
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::Data(260),
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(260),
+                Read::Data(300)
+            ],
+            "given once from the tail, and again by the replay"
+        );
+        assert_eq!(
+            script.link(2).subscribes(),
+            [backfill_from(251)],
+            "the point the feed had when the link came up"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_refused_as_too_old_goes_live_and_tells_its_answer() {
+        for code in [Code::BackfillTooOld, Code::BackfillNotInPast] {
+            let script = Script::new();
+            let (_feed, mut events) = backfilling(&script).await;
+
+            script.refuse_next_subscribe(code);
+            script.link(1).end(LinkEnd::lost("the test hung up"));
+            let started = Instant::now();
+            let (sent, reply) = subscribe_sent(&script, 2).await;
+            assert_eq!(sent, spec("A").without_seed(), "{code:?}");
+            assert_eq!(started.elapsed(), ms(1), "at once: no step of the backoff");
+            let live = Subscribed::created(LiveScope::unseeded());
+            reply.ok(live);
+            script.link(2).push(told("A", SubscriptionState::Pending));
+            script.link(2).push(trade_at(300));
+
+            let told = told_now(&mut events).await;
+            assert_eq!(
+                answers(&told),
+                [(pair("A"), Ok(Held::Opened(live)))],
+                "{code:?}: the refusal is no answer"
+            );
+            assert_eq!(
+                reads(&told),
+                [
+                    Read::State(SubscriptionState::Pending),
+                    Read::Gap,
+                    Read::Data(300)
+                ]
+            );
+            assert_eq!(
+                script.link(2).subscribes(),
+                [backfill_from(251), spec("A").without_seed()]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_that_timed_out_and_took_effect_on_a_new_link_tells_the_gap() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (_, reply) = subscribe_sent(&script, 2).await;
+        reply.fail(ClientError::TimedOut);
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251), "the spec settled for the link");
+        reply.refuse(refusal(Verdict::AlreadySo));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(300)
+            ],
+            "the link's session started empty: a subscription was opened"
+        );
+        assert_eq!(answers(&told), [], "the answer told for the spec stands");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_pair_asked_again_on_its_link_and_already_held_is_told_no_gap() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).push(told("A", SubscriptionState::Ended));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(SubscriptionState::Ended)]
+        );
+        let (sent, reply) = subscribe_sent(&script, 1).await;
+        assert_eq!(sent, backfill_from(10), "the spec settled for the link");
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(300));
+        reply.refuse(refusal(Verdict::AlreadySo));
+
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(SubscriptionState::Pending),
+                Read::State(REALTIME),
+                Read::Data(300)
+            ],
+            "the subscription that was read goes on"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_read_before_the_answer_follows_the_gap_and_the_state_follows_the_answer() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(DOWN_REFUSED), Read::Gap, Read::Data(300)],
+            "no answer yet: the pair reads so, and the gap goes before the data"
+        );
+
+        reply.ok(backfill_opened(251));
+        script.link(2).push(trade_at(301));
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [Read::State(SubscriptionState::Pending), Read::Data(301)],
+            "the state follows the answer, with no second gap"
+        );
+        assert_eq!(
+            answers(&told),
+            [(pair("A"), Ok(Held::Opened(backfill_opened(251))))]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trade_sharing_the_last_given_source_ts_is_not_replayed() {
+        // Two trades at 250 and one at 300 in the provider's history; link 1
+        // was lost after the first at 250 was given. The daemon replays what
+        // is at or after the start it is sent.
+        let history = [250_i64, 250, 300];
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251), "1 ns after the last given");
+        let from = sent.scope.backfill_from().expect("a backfill");
+        reply.ok(Subscribed::created(sent.scope));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        for at in history.into_iter().filter(|at| *at >= from.0) {
+            script.link(2).push(trade_at(at));
+        }
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(300)
+            ],
+            "the second trade at 250 is not replayed, and nothing later is skipped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_specs_data_read_late_is_not_the_new_specs() {
+        let script = Script::new();
+        let (feed, mut events) = feed_holding(&script, &["A"]).await;
+        let link = script.link(1);
+        link.push(told("A", REALTIME));
+        assert_eq!(last_state(&mut events).await, Some(REALTIME));
+
+        // A live trade of the old spec, not read yet.
+        link.push(trade_at(1_000));
+        let answer = feed.subscribe(backfill_from(500));
+        let (_, reply) = unsubscribe_sent(&script, 1).await;
+        reply.ok(());
+        accept_backfill(&script, 1, 500).await;
+        assert_eq!(
+            resolved(answer).await,
+            Ok(Held::Opened(backfill_opened(500)))
+        );
+        // The consumer catches up: the old spec's trade. None of the
+        // backfill's history has arrived when the link is lost.
+        let told = told_now(&mut events).await;
+        assert_eq!(reads(&told), [Read::Data(1_000)]);
+        link.end(LinkEnd::lost("the test hung up"));
+
+        let (sent, _reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(
+            sent,
+            backfill_from(500),
+            "nothing of the backfill from 500 was given"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_specs_data_counts_once_the_replaced_subscriptions_ended_is_read() {
+        let script = Script::new();
+        let (feed, mut events) = feed_holding(&script, &["A"]).await;
+        let link = script.link(1);
+        link.push(trade_at(1_000));
+        drop(feed.subscribe(backfill_from(500)));
+        let (_, reply) = unsubscribe_sent(&script, 1).await;
+        link.push(told("A", SubscriptionState::Ended));
+        reply.ok(());
+        accept_backfill(&script, 1, 500).await;
+        link.push(told("A", SubscriptionState::Pending));
+        link.push(trade_at(600));
+
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [
+                Read::Data(1_000),
+                Read::State(SubscriptionState::Ended),
+                Read::State(SubscriptionState::Pending),
+                Read::Data(600)
+            ]
+        );
+        link.end(LinkEnd::lost("the test hung up"));
+        let (sent, _reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(601), "after the backfill's own trade");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_of_a_replaced_spec_that_had_no_answer_is_not_the_new_specs() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(spec("A")));
+        // The subscribe takes effect, and its answer is lost.
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.fail(ClientError::TimedOut);
+        script.link(1).push(trade_at(1_000));
+
+        let answer = feed.subscribe(backfill_from(500));
+        let (_, reply) = unsubscribe_sent(&script, 1).await;
+        reply.ok(());
+        accept_backfill(&script, 1, 500).await;
+        assert_eq!(
+            resolved(answer).await,
+            Ok(Held::Opened(backfill_opened(500)))
+        );
+        let told = told_now(&mut events).await;
+        assert!(reads(&told).contains(&Read::Data(1_000)), "{told:?}");
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, _reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tail_of_a_link_that_held_a_replaced_spec_is_not_the_new_specs() {
+        let script = Script::new();
+        let (feed, mut events) = feed_holding(&script, &["A"]).await;
+        script.link(1).push(trade_at(1_000));
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+
+        // Link 2 holds the old spec, then the new one, before the consumer
+        // reads link 1's tail.
+        subscribe_sent(&script, 2).await.1.ok(opened());
+        let answer = feed.subscribe(backfill_from(500));
+        let (_, reply) = unsubscribe_sent(&script, 2).await;
+        reply.ok(());
+        accept_backfill(&script, 2, 500).await;
+        assert_eq!(
+            resolved(answer).await,
+            Ok(Held::Opened(backfill_opened(500)))
+        );
+        let told = told_now(&mut events).await;
+        assert_eq!(reads(&told).first(), Some(&Read::Data(1_000)), "{told:?}");
+        script.link(2).end(LinkEnd::lost("the test hung up"));
+        let (sent, _reply) = subscribe_sent(&script, 3).await;
+        assert_eq!(sent, backfill_from(500), "link 1 gave the old spec's data");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_after_an_ended_that_timed_out_and_took_effect_tells_the_gap() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).push(told("A", SubscriptionState::Ended));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(SubscriptionState::Ended)]
+        );
+        // The subscribe opens a new subscription, and its answer is lost.
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.fail(ClientError::TimedOut);
+        script.link(1).push(told("A", SubscriptionState::Pending));
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(900));
+        let mut told = told_now(&mut events).await;
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.refuse(refusal(Verdict::AlreadySo));
+        told.extend(told_now(&mut events).await);
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(DOWN_REFUSED),
+                Read::Data(900),
+                Read::State(REALTIME),
+                Read::Gap
+            ],
+            "the subscription is known by its answer, and the gap follows the state"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_so_after_a_stale_ended_and_a_subscribe_left_unanswered_tells_a_spare_gap() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        // The `Ended` closed no subscription the session holds, and the
+        // subscribe that follows it opens nothing: its answer is lost.
+        script.link(1).push(told("A", SubscriptionState::Ended));
+        told_now(&mut events).await;
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.fail(ClientError::TimedOut);
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(900));
+        let mut told = told_now(&mut events).await;
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.refuse(refusal(Verdict::AlreadySo));
+        told.extend(told_now(&mut events).await);
+        assert_eq!(
+            reads(&told),
+            [
+                Read::State(DOWN_REFUSED),
+                Read::Data(900),
+                Read::State(REALTIME),
+                Read::Gap
+            ],
+            "the stream reads as it does when the subscribe opened a subscription"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_subscription_on_a_link_whose_first_was_read_unanswered_tells_its_gap() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        // On link 2 a subscribe takes effect with its answer lost, and the
+        // daemon ends the subscription it opened.
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (_, reply) = subscribe_sent(&script, 2).await;
+        reply.fail(ClientError::TimedOut);
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+        script.link(2).push(told("A", SubscriptionState::Ended));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(DOWN_REFUSED), Read::Gap, Read::Data(300)],
+            "the first subscription of link 2"
+        );
+
+        // The ask made again is accepted: a second subscription.
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        reply.ok(Subscribed::created(sent.scope));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(500));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [
+                Read::State(SubscriptionState::Ended),
+                Read::Gap,
+                Read::State(SubscriptionState::Pending),
+                Read::Data(500)
+            ],
+            "the first one's end, read before the answer, then the second's gap"
+        );
+    }
+
+    /// A backfill refused for where it starts was answered: the live
+    /// subscription asked in its place, read before its own acceptance, is
+    /// the one accepted, and tells the one gap.
+    #[tokio::test(start_paused = true)]
+    async fn the_fall_back_to_live_tells_one_gap_for_its_subscription() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+        script.refuse_next_subscribe(Code::BackfillTooOld);
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, spec("A").without_seed());
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+        let mut all = told_now(&mut events).await;
+        assert_eq!(
+            reads(&all),
+            [Read::State(DOWN_REFUSED), Read::Gap, Read::Data(300)],
+            "as on a link with no fall-back"
+        );
+        reply.ok(Subscribed::created(LiveScope::unseeded()));
+        script.link(2).push(trade_at(301));
+        all.extend(told_now(&mut events).await);
+        let gaps = reads(&all).iter().filter(|r| **r == Read::Gap).count();
+        assert_eq!(gaps, 1, "one subscription on link 2: {:?}", reads(&all));
+    }
+
+    /// A subscribe accepted for a spec that was replaced while it was in
+    /// flight was answered: `AlreadySo` for the spec that took its place
+    /// tells no gap.
+    #[tokio::test(start_paused = true)]
+    async fn already_so_after_a_subscribe_answered_for_a_replaced_spec_tells_no_gap() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(spec("A")));
+        let (_, first) = subscribe_sent(&script, 1).await;
+        // Replaced while in flight; the first subscribe is then answered.
+        drop(feed.subscribe(backfill_from(10)));
+        settle().await;
+        first.ok(opened());
+        let (_, unsubscribe) = unsubscribe_sent(&script, 1).await;
+        unsubscribe.ok(());
+        accept_backfill(&script, 1, 10).await;
+        settle().await;
+        // The replaced subscription's end, then the new one's state and data.
+        script.link(1).push(told("A", SubscriptionState::Ended));
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(100));
+        let mut all = told_now(&mut events).await;
+        assert_eq!(reads(&all).last(), Some(&Read::Data(100)));
+        // The `Ended` read is asked about: the daemon holds the pair.
+        let (sent, reply) = subscribe_sent(&script, 1).await;
+        assert_eq!(sent, backfill_from(10));
+        reply.refuse(refusal(Verdict::AlreadySo));
+        script.link(1).push(trade_at(101));
+        all.extend(told_now(&mut events).await);
+        assert!(
+            !reads(&all).contains(&Read::Gap),
+            "every subscribe was answered, and one subscription goes on: {:?}",
+            reads(&all)
+        );
+    }
+
+    /// A pair subscribed, unsubscribed and subscribed again before its first
+    /// answer is held by the subscribe sent first. Its data moves no resume
+    /// point on that link, and is data the pair was given: the next link's
+    /// subscription tells the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_pair_wanted_again_before_its_first_answer_is_told_the_gap_on_the_next_link() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(spec("A")));
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        feed.unsubscribe(&pair("A"));
+        drop(feed.subscribe(spec("A")));
+        settle().await;
+        reply.ok(opened());
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(100));
+        script.link(1).push(trade_at(200));
+        let first = told_now(&mut events).await;
+        assert_eq!(reads(&first).last(), Some(&Read::Data(200)));
+        assert_eq!(script.link(1).subscribes().len(), 1, "one subscription");
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (_, reply) = subscribe_sent(&script, 2).await;
+        reply.ok(opened());
+        script.link(2).push(told("A", REALTIME));
+        script.link(2).push(trade_at(900));
+        let second = told_now(&mut events).await;
+        assert!(
+            reads(&second).contains(&Read::Gap),
+            "no gap between 200 and 900: {:?}",
+            reads(&second)
+        );
+    }
+
+    /// The daemon does not order a subscribe's answer against the stream:
+    /// data of the subscription the pair's first subscribe opened is read
+    /// before the feed's task has the answer. It is data the pair was
+    /// given: the next link's subscription tells the gap.
+    #[tokio::test(start_paused = true)]
+    async fn data_read_before_the_first_answer_earns_the_next_links_gap() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(spec("A")));
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(100));
+        script.link(1).push(trade_at(110));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(DOWN_REFUSED), Read::Data(100), Read::Data(110)],
+            "no answer yet, and no data before it: no gap"
+        );
+        reply.ok(opened());
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(REALTIME)],
+            "the subscription that was read goes on"
+        );
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (_, reply) = subscribe_sent(&script, 2).await;
+        reply.ok(opened());
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(300));
+        let second = told_now(&mut events).await;
+        assert!(
+            reads(&second).ends_with(&[
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(300)
+            ]),
+            "no gap between 110 and 300: {:?}",
+            reads(&second)
+        );
+    }
+
+    /// A backfill's data read before its first answer is not known to be of
+    /// a subscription the daemon created for it: the next link is sent the
+    /// backfill as it was given, which repeats and skips nothing, and its
+    /// subscription tells the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_backfills_data_read_before_its_first_answer_earns_the_gap_and_moves_no_resume_point()
+    {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(backfill_from(10)));
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(100));
+        script.link(1).push(trade_at(110));
+        let first = told_now(&mut events).await;
+        assert_eq!(reads(&first).last(), Some(&Read::Data(110)));
+        reply.ok(backfill_opened(10));
+        told_now(&mut events).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(10), "as it was given");
+        reply.ok(backfill_opened(10));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(100));
+        let second = told_now(&mut events).await;
+        assert!(
+            reads(&second).ends_with(&[
+                Read::State(SubscriptionState::Pending),
+                Read::Gap,
+                Read::Data(100)
+            ]),
+            "the pair was given data, and is told no gap: {:?}",
+            reads(&second)
+        );
+    }
+
+    /// A spec takes another's place on one link, and data of the
+    /// subscription its subscribe opened is read before the answer. That
+    /// data is the pair's: the next link's subscription tells the gap, and
+    /// is sent the backfill as it was given.
+    #[tokio::test(start_paused = true)]
+    async fn data_of_a_replacing_spec_read_before_its_answer_earns_the_next_links_gap() {
+        let script = Script::new();
+        let (feed, mut events) = feed_holding(&script, &["A"]).await;
+        let link = script.link(1);
+        link.push(told("A", REALTIME));
+        assert_eq!(last_state(&mut events).await, Some(REALTIME));
+
+        drop(feed.subscribe(backfill_from(500)));
+        let (_, reply) = unsubscribe_sent(&script, 1).await;
+        link.push(told("A", SubscriptionState::Ended));
+        reply.ok(());
+        let (sent, reply) = subscribe_sent(&script, 1).await;
+        assert_eq!(sent, backfill_from(500));
+        // The stream runs ahead of the answer.
+        link.push(told("A", SubscriptionState::Pending));
+        link.push(trade_at(600));
+        let ahead = told_now(&mut events).await;
+        assert_eq!(reads(&ahead).last(), Some(&Read::Data(600)));
+        reply.ok(backfill_opened(500));
+        assert_eq!(
+            reads(&told_now(&mut events).await),
+            [Read::State(SubscriptionState::Pending), Read::Gap],
+            "the feed cannot tell that data from the replaced subscription's: a spare gap"
+        );
+
+        link.end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(500), "as it was given");
+        reply.ok(backfill_opened(500));
+        script.link(2).push(told("A", SubscriptionState::Pending));
+        script.link(2).push(trade_at(600));
+        let second = told_now(&mut events).await;
+        assert!(
+            reads(&second).ends_with(&[Read::Gap, Read::Data(600)]),
+            "the pair was given data, and is told no gap: {:?}",
+            reads(&second)
+        );
+    }
+
+    /// A spec equal to the backfill the feed sent in the wanted spec's
+    /// place on the link is another spec: it is asked of the daemon as
+    /// given, and its answer resolves.
+    #[tokio::test(start_paused = true)]
+    async fn a_spec_equal_to_the_backfill_sent_for_the_wanted_one_is_asked_and_answered() {
+        let script = Script::new();
+        let (feed, mut events) = backfilling(&script).await;
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 251).await;
+        told_now(&mut events).await;
+
+        let answer = feed.subscribe(backfill_from(251));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251), "as it was given");
+        reply.refuse(refusal(Verdict::AlreadySo));
+        assert_eq!(resolved(answer).await, Ok(Held::Already));
+        let told = told_now(&mut events).await;
+        assert_eq!(answers(&told), [(pair("A"), Ok(Held::Already))]);
+        assert!(
+            !reads(&told).contains(&Read::Gap),
+            "one subscription goes on"
+        );
+    }
+
+    /// The same for a spec equal to the live subscription a refused
+    /// backfill fell back to.
+    #[tokio::test(start_paused = true)]
+    async fn a_spec_equal_to_the_live_one_a_backfill_fell_back_to_is_asked_and_answered() {
+        let script = Script::new();
+        let (feed, mut events) = backfilling(&script).await;
+        script.refuse_next_subscribe(Code::BackfillTooOld);
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, spec("A").without_seed());
+        reply.ok(Subscribed::created(LiveScope::unseeded()));
+        told_now(&mut events).await;
+
+        let answer = feed.subscribe(spec("A").without_seed());
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, spec("A").without_seed());
+        reply.refuse(refusal(Verdict::AlreadySo));
+        assert_eq!(resolved(answer).await, Ok(Held::Already));
+        let told = told_now(&mut events).await;
+        assert_eq!(answers(&told), [(pair("A"), Ok(Held::Already))]);
+    }
+
+    /// The daemon serves a pair by one shared session whose scope its
+    /// creator set. A backfill that joins a session another client holds
+    /// is served no history of its own, so the data given there moves no
+    /// resume point: the next link is sent the backfill from the last data
+    /// of a subscription the daemon created for the feed.
+    #[tokio::test(start_paused = true)]
+    async fn data_given_on_a_joined_subscription_leaves_the_backfill_to_start_where_it_did() {
+        let script = Script::new();
+        let (_feed, mut events) = backfilling(&script).await;
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251));
+        // Another client's session holds the pair, live: the subscribe joins.
+        let joined = Subscribed::joined(LiveScope::live());
+        assert_eq!(joined.history_from(), None, "no history is served");
+        reply.ok(joined);
+        script.link(2).push(told("A", REALTIME));
+        script.link(2).push(trade_at(900));
+        let told = told_now(&mut events).await;
+        assert_eq!(
+            reads(&told),
+            [Read::Gap, Read::Data(900)],
+            "given, with its gap: nothing between 250 and 900 is"
+        );
+        assert_eq!(
+            answers(&told),
+            [(pair("A"), Ok(Held::Opened(joined)))],
+            "what the subscribe opened is told"
+        );
+
+        script.link(2).end(LinkEnd::lost("the test hung up"));
+        let (sent, _reply) = subscribe_sent(&script, 3).await;
+        assert_eq!(
+            sent,
+            backfill_from(251),
+            "nothing between 250 and 900 was given: the backfill starts before it"
+        );
+    }
+
+    /// The same when the spec's first answer is a join: no event of the
+    /// history it asks for was given, and the next link is sent it as given.
+    #[tokio::test(start_paused = true)]
+    async fn a_backfill_first_held_by_a_join_is_sent_as_given_on_the_next_link() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+        drop(feed.subscribe(backfill_from(10)));
+        let (sent, reply) = subscribe_sent(&script, 1).await;
+        assert_eq!(sent, backfill_from(10));
+        reply.ok(Subscribed::joined(LiveScope::live()));
+        script.link(1).push(told("A", REALTIME));
+        script.link(1).push(trade_at(900));
+        let joined = told_now(&mut events).await;
+        assert_eq!(reads(&joined), [Read::State(REALTIME), Read::Data(900)]);
+
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(
+            sent,
+            backfill_from(10),
+            "no event of the history from 10 was given"
+        );
+        // The daemon creates it here: its data is the spec's own.
+        reply.ok(backfill_opened(10));
+        script.link(2).push(told("A", REALTIME));
+        script.link(2).push(trade_at(40));
+        let created = told_now(&mut events).await;
+        assert_eq!(
+            reads(&created),
+            [Read::Gap, Read::Data(40)],
+            "the joined subscription's data is data the pair was given"
+        );
+        script.link(2).end(LinkEnd::lost("the test hung up"));
+        let (sent, _reply) = subscribe_sent(&script, 3).await;
+        assert_eq!(sent, backfill_from(41), "after the created one's data");
+    }
+
+    /// The equal spec is asked as given only while the daemon is known to
+    /// hold the pair with the spec sent. A pair that read an `Ended` and
+    /// waits to be asked again may or may not be held: the equal spec takes
+    /// the wanted one's place as any other does, by an unsubscribe first.
+    #[tokio::test(start_paused = true)]
+    async fn a_spec_equal_to_the_one_sent_wanted_after_an_ended_is_unsubscribed_then_subscribed() {
+        let script = Script::new();
+        let (feed, mut events) = backfilling(&script).await;
+        script.link(1).end(LinkEnd::lost("the test hung up"));
+        accept_backfill(&script, 2, 251).await;
+        script.link(2).push(told("A", SubscriptionState::Ended));
+        assert_eq!(
+            last_state(&mut events).await,
+            Some(SubscriptionState::Ended)
+        );
+        settle().await;
+        assert!(nothing_sent(&script.link(2)), "the pair waits its backoff");
+
+        let answer = feed.subscribe(backfill_from(251));
+        let (sent, reply) = unsubscribe_sent(&script, 2).await;
+        assert_eq!(
+            sent,
+            UnsubscribeSpec::new(instrument("A"), EventKind::Trade),
+            "the daemon may hold the pair with the spec sent"
+        );
+        reply.ok(());
+        let (sent, reply) = subscribe_sent(&script, 2).await;
+        assert_eq!(sent, backfill_from(251), "as it was given");
+        reply.ok(backfill_opened(251));
+        assert_eq!(
+            resolved(answer).await,
+            Ok(Held::Opened(backfill_opened(251))),
+            "the answer is the new subscription's"
+        );
     }
 }

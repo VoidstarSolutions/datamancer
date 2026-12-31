@@ -175,6 +175,11 @@ impl Daemon {
         self.guard.control_endpoint()
     }
 
+    /// The daemon's process id, for a test that signals it directly.
+    pub fn pid(&self) -> u32 {
+        self.guard.id()
+    }
+
     /// Simulate a crash; see [`DaemonGuard::kill_abruptly`]. Dropping the
     /// daemon afterwards releases the suite lock.
     pub fn kill_abruptly(&mut self) {

@@ -20,12 +20,12 @@ use std::task::{Context, Poll, Waker};
 
 use datamancer_core::{
     Control, ControlKind, MarketEvent, ProviderHealth, ProviderId, SubscriptionRef,
-    SubscriptionState,
+    SubscriptionState, Timestamp,
 };
 use futures::Stream;
 use tokio::sync::Notify;
 
-use super::fold::{Acceptance, Fold, LinkReads};
+use super::fold::{Acceptance, AskEnd, Fold, LinkReads};
 use super::{FeedEvent, Held, LinkState};
 use crate::codes::Refusal;
 
@@ -122,7 +122,7 @@ impl Slots {
     ) -> Option<Events> {
         self.daemon_ended.clear();
         self.providers.clear();
-        self.fold.new_link();
+        self.fold.new_link(link);
         self.fold.link(LinkReads::Up);
         self.tell_link(state.clone());
         if self.gone {
@@ -147,9 +147,17 @@ impl Slots {
     /// Pass an event of the current link through the fold: the event to
     /// forward, if any. An accepted pair an `Ended` is read for is noted for
     /// the task, whichever subscription of the pair it closed.
+    ///
+    /// Once the consumer's stream is dropped nothing is forwarded: the event
+    /// is read for the state it records alone, and is data given to nobody.
     pub(super) fn read(&mut self, event: MarketEvent) -> Option<MarketEvent> {
         let ended = ended_pair(&event);
-        let forwarded = self.fold.event(event);
+        let forwarded = if self.gone {
+            self.fold.discard(event);
+            None
+        } else {
+            self.fold.event(event)
+        };
         if let Some(pair) = ended {
             self.note_if_ended(&pair);
         }
@@ -210,9 +218,11 @@ impl Slots {
         }
     }
 
-    /// `pair`'s spec has no answer: one not yet told was another spec's.
+    /// `pair`'s spec has no answer: one not yet told was another spec's, and
+    /// so is the data given for the pair.
     pub(super) fn unanswer(&mut self, pair: &SubscriptionRef) {
         self.answers.remove(pair);
+        self.fold.another_spec(pair);
     }
 
     /// A provider's health on the current link is `health`, in place of any
@@ -226,21 +236,52 @@ impl Slots {
         self.wake();
     }
 
-    /// `pair`'s subscribe is accepted on the current link. A pair whose
-    /// stream the daemon ended before the acceptance was known is noted for
-    /// the task as one that ended.
+    /// `pair`'s subscribe is accepted on the current link, and the daemon
+    /// created the subscription for the spec it was sent: a pair the
+    /// consumer was given data for is owed a gap, unless a state of that
+    /// subscription was read before this answer and the gap is owed since,
+    /// and the subscription's data is the spec's. A pair whose stream the
+    /// daemon ended before the acceptance was known is noted for the task
+    /// as one that ended.
     pub(super) fn accepted(&mut self, pair: &SubscriptionRef) {
+        self.opened(pair, AskEnd::Created);
+    }
+
+    /// `pair`'s subscribe is accepted on the current link, and joined a
+    /// session already open: what [`accepted`](Self::accepted) does, but
+    /// that the subscription's data is not known to be the spec's, and
+    /// moves no resume point.
+    pub(super) fn joined(&mut self, pair: &SubscriptionRef) {
+        self.opened(pair, AskEnd::Opened);
+    }
+
+    /// `pair`'s subscribe is accepted on the current link, and ended as
+    /// `end` says.
+    fn opened(&mut self, pair: &SubscriptionRef, end: AskEnd) {
+        self.fold.ask_ended(pair, end);
         self.fold.acceptance(pair, Acceptance::Accepted);
         self.note_if_ended(pair);
     }
 
     /// `pair`'s subscribe is answered that the session holds the pair
-    /// already. An `Ended` read before the ask is not noted again: the pair
-    /// does not read it. One read since the ask is noted as
-    /// [`accepted`](Self::accepted) notes it.
+    /// already. No subscription was opened and no gap is owed when the link
+    /// held the pair before and no subscribe of the pair on the link was
+    /// left without an answer; when this is the first known of the pair on
+    /// the link, or a subscribe of the pair was left without an answer, such
+    /// a subscribe may have opened one, and a pair the consumer was given
+    /// data for is owed a gap. An `Ended` read before
+    /// the ask is not noted again: the pair does not read it. One read since
+    /// the ask is noted as [`accepted`](Self::accepted) notes it.
     pub(super) fn already_held(&mut self, pair: &SubscriptionRef) {
         self.fold.already_held(pair);
         self.note_if_ended(pair);
+    }
+
+    /// The `source_ts` of the last data event the consumer was given for
+    /// `pair` from a subscription the daemon created for the pair's spec,
+    /// if it was given any once the daemon had held that spec.
+    pub(super) fn resume_point(&self, pair: &SubscriptionRef) -> Option<Timestamp> {
+        self.fold.resume_point(pair)
     }
 
     /// `pair` is not wanted: it is told and owed nothing further.
@@ -290,8 +331,8 @@ impl Slots {
     }
 
     /// The next thing the feed says of its own, by precedence: the link's
-    /// state, then a pair's answer, then a provider's health, then a pair's
-    /// state the fold owes.
+    /// state, then a pair's answer, then a provider's health, then a gap or
+    /// a pair's state the fold owes.
     fn next_said(&mut self) -> Option<FeedEvent> {
         if let Some(state) = self.link.take() {
             return Some(FeedEvent::Link(state));
@@ -333,8 +374,17 @@ fn ended_pair(event: &MarketEvent) -> Option<SubscriptionRef> {
 /// - **What the feed says of its own** is a latest value: the link's state,
 ///   the daemon's answer for each pair, each provider's health and the state
 ///   the feed adds for a pair. One that is not read before a newer one
-///   replaces it is never told. All of it is told before the link's next
+///   replaces it is never told. A gap the feed adds is told once. All of it is told before the link's next
 ///   event, in that order.
+/// - **The gap of a subscription the feed opens** goes with the first thing
+///   of that subscription this gives, as [the module](super#the-gap) says:
+///   straight after the pair's state, or straight before a data event that
+///   is read from the link before any state of the subscription is given,
+///   with the pair's state between the two when its answer is known
+///   between them.
+/// - **A data event counts as given when this yields it.** That event's
+///   `source_ts` is where a backfill of its pair is
+///   [taken up](super#the-spec-that-is-sent) on the next link.
 /// - **A link's events follow its `Up`.** An event of a link is told only
 ///   after a [`LinkState::Up`] with that link's `epoch`. [`LinkState`] is a
 ///   latest value, so the `Up` of a link that has ended before this comes to
@@ -373,9 +423,11 @@ pub struct FeedEvents {
     shared: Shared,
     /// The stream being read.
     current: Option<LinkEvents>,
-    /// An event read from an ended link's stream, which is told next: the
-    /// link's `Up` went before it.
-    held: Option<MarketEvent>,
+    /// An event read from the current stream and not yet passed through the
+    /// fold: what goes before it was told, and it is next of the stream's.
+    /// It is a data event whose gap was told, or the first event told of an
+    /// ended link, whose `Up` was told. It is not given until it is yielded.
+    unread: Option<MarketEvent>,
 }
 
 impl FeedEvents {
@@ -384,7 +436,7 @@ impl FeedEvents {
         Self {
             shared,
             current: None,
-            held: None,
+            unread: None,
         }
     }
 
@@ -415,6 +467,11 @@ impl FeedEvents {
             if live && let Some(said) = slots.next_said() {
                 return Some(Poll::Ready(Some(said)));
             }
+        } else if let Some(gap) = slots.fold.gap() {
+            // The state it follows was given before the link ended: it goes
+            // before the tail, which may hold the data it tells the loss
+            // before.
+            return Some(Poll::Ready(Some(FeedEvent::Market(gap))));
         }
         if !slots
             .waker
@@ -449,9 +506,6 @@ impl Stream for FeedEvents {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FeedEvent>> {
         let this = self.get_mut();
-        if let Some(event) = this.held.take() {
-            return Poll::Ready(Some(FeedEvent::Market(event)));
-        }
         loop {
             if let Some(poll) = this.before_the_stream(cx) {
                 return poll;
@@ -459,7 +513,11 @@ impl Stream for FeedEvents {
             let Some(current) = &mut this.current else {
                 continue;
             };
-            let event = match Pin::new(&mut current.events).poll_next(cx) {
+            let unread = this.unread.take();
+            let event = match unread.map_or_else(
+                || Pin::new(&mut current.events).poll_next(cx),
+                |event| Poll::Ready(Some(event)),
+            ) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     this.current = None;
@@ -469,18 +527,25 @@ impl Stream for FeedEvents {
             };
             let mut slots = lock(&this.shared);
             let forwarded = if slots.ended(current.link) {
-                slots.fold.late(event)
+                // An ended link the consumer was never told up: its `Up`
+                // goes before the first event told of it, which is given
+                // when it is yielded.
+                if slots.fold.late_forwards(&event)
+                    && let Some(up) = current.up.take()
+                {
+                    this.unread = Some(event);
+                    return Poll::Ready(Some(FeedEvent::Link(up)));
+                }
+                slots.fold.late(current.link, event)
+            } else if let Some(gap) = slots.fold.gap_before(&event) {
+                this.unread = Some(event);
+                return Poll::Ready(Some(FeedEvent::Market(gap)));
             } else {
                 slots.read(event)
             };
             let Some(event) = forwarded else {
                 continue;
             };
-            // An ended link the consumer was never told up: its `Up` first.
-            if let Some(up) = current.up.take() {
-                this.held = Some(event);
-                return Poll::Ready(Some(FeedEvent::Link(up)));
-            }
             return Poll::Ready(Some(FeedEvent::Market(event)));
         }
     }
@@ -498,7 +563,7 @@ mod tests {
     use super::{FeedEvents, Shared, Slots, lock};
     use crate::codes::{Code, Refusal, Verdict};
     use crate::feed::fold::{Acceptance, Fold};
-    use crate::feed::{FeedEvent, LinkState};
+    use crate::feed::{FeedEvent, LinkState, fake};
 
     const STAMP: Timestamp = Timestamp(77);
 
@@ -791,5 +856,321 @@ mod tests {
         let unread = lock(&shared).link_ended(1);
         assert!(unread.is_some());
         assert!(lock(&shared).take_unread().is_none());
+    }
+
+    fn trade_at(source_ts: i64) -> MarketEvent {
+        fake::trade_at(&pair(), source_ts)
+    }
+
+    /// The realtime state as the feed adds it.
+    fn added_realtime() -> MarketEvent {
+        let data = MarketDataState::Realtime;
+        state(STAMP, SubscriptionState::Up { data })
+    }
+
+    fn gap() -> MarketEvent {
+        MarketEvent::Control(Control {
+            at: STAMP,
+            kind: ControlKind::Gap {
+                subscription: pair(),
+                span: None,
+            },
+        })
+    }
+
+    /// A feed whose pair was given a trade at 100 on link 1, which ended and
+    /// was read out, with link 2 up and told, and what feeds link 2's stream.
+    fn relinked() -> (Shared, FeedEvents, mpsc::UnboundedSender<MarketEvent>) {
+        let (shared, mut events) = feed();
+        let (first, pushed) = mpsc::unbounded();
+        lock(&shared).link_up(1, Box::new(pushed), up(1));
+        lock(&shared).fold.first_held(&pair());
+        lock(&shared).accepted(&pair());
+        first
+            .unbounded_send(trade_at(100))
+            .expect("the stream is held");
+        assert_eq!(told(&mut events), (vec![up(1)], vec![trade_at(100)]));
+        lock(&shared).link_ended(1);
+        drop(first);
+        let (second, pushed) = mpsc::unbounded();
+        lock(&shared).link_up(2, Box::new(pushed), up(2));
+        assert_eq!(
+            told(&mut events),
+            (vec![up(2)], vec![down(DownCause::Refused)])
+        );
+        (shared, events, second)
+    }
+
+    #[test]
+    fn a_new_subscriptions_gap_follows_the_pairs_state_and_goes_before_the_next_event() {
+        let (shared, mut events, second) = relinked();
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(100)));
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        lock(&shared).accepted(&pair());
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![realtime(), gap(), trade_at(300)])
+        );
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(300)));
+    }
+
+    #[test]
+    fn a_gap_due_when_its_link_ends_goes_before_the_links_tail() {
+        let (shared, mut events, second) = relinked();
+        lock(&shared).accepted(&pair());
+        second
+            .unbounded_send(realtime())
+            .expect("the stream is held");
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Market(realtime())));
+
+        second
+            .unbounded_send(trade_at(300))
+            .expect("the stream is held");
+        lock(&shared).link_ended(2);
+        drop(second);
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![gap(), trade_at(300), down(DownCause::Link)])
+        );
+    }
+
+    #[test]
+    fn a_pair_first_held_on_its_link_by_an_answer_of_already_held_is_owed_a_gap() {
+        let (shared, mut events, second) = relinked();
+        lock(&shared).already_held(&pair());
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![realtime(), gap(), trade_at(300)])
+        );
+    }
+
+    #[test]
+    fn a_pair_held_already_that_its_link_held_before_is_owed_no_gap() {
+        let (shared, mut events, second) = relinked();
+        lock(&shared).accepted(&pair());
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![realtime(), gap(), trade_at(300)])
+        );
+
+        let ended = state(Timestamp(1), SubscriptionState::Ended);
+        second
+            .unbounded_send(ended.clone())
+            .expect("the stream is held");
+        assert_eq!(told(&mut events), (vec![], vec![ended]));
+        lock(&shared).fold.asked(&pair());
+        assert_eq!(told(&mut events), (vec![], vec![down(DownCause::Refused)]));
+        for event in [realtime(), trade_at(400)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        lock(&shared).already_held(&pair());
+        assert_eq!(
+            told(&mut events),
+            (
+                vec![],
+                vec![
+                    state(STAMP, SubscriptionState::Pending),
+                    realtime(),
+                    trade_at(400)
+                ]
+            ),
+            "the subscription that was read goes on"
+        );
+    }
+
+    #[test]
+    fn data_read_before_the_answer_has_the_gap_before_it_and_the_state_after_the_answer() {
+        let (shared, mut events, second) = relinked();
+        for event in [realtime(), trade_at(300), trade_at(301)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![gap(), trade_at(300), trade_at(301)]),
+            "the pair reads Down Refused until the answer"
+        );
+        assert_eq!(
+            lock(&shared).resume_point(&pair()),
+            Some(Timestamp(100)),
+            "no answer says the daemon created the subscription for the spec"
+        );
+
+        lock(&shared).accepted(&pair());
+        second
+            .unbounded_send(trade_at(302))
+            .expect("the stream is held");
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![added_realtime(), trade_at(302)]),
+            "one gap for the subscription"
+        );
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(302)));
+    }
+
+    #[test]
+    fn data_of_a_subscription_that_joined_is_given_and_moves_no_resume_point() {
+        let (shared, mut events, second) = relinked();
+        lock(&shared).joined(&pair());
+        for event in [realtime(), trade_at(900)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![realtime(), gap(), trade_at(900)]),
+            "held and given as an accepted pair is, with its gap"
+        );
+        assert_eq!(
+            lock(&shared).resume_point(&pair()),
+            Some(Timestamp(100)),
+            "a joined session serves no history of the spec's own"
+        );
+    }
+
+    #[test]
+    fn a_data_event_whose_gap_was_told_is_not_given_when_the_events_are_dropped() {
+        let (shared, mut events, second) = relinked();
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Market(gap())));
+        drop(events);
+        assert_eq!(
+            lock(&shared).resume_point(&pair()),
+            Some(Timestamp(100)),
+            "read, and given to nobody"
+        );
+    }
+
+    #[test]
+    fn a_state_the_feed_adds_goes_before_a_data_event_whose_gap_was_told() {
+        let (shared, mut events, second) = relinked();
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Market(gap())));
+        lock(&shared).accepted(&pair());
+        assert_eq!(
+            told(&mut events),
+            (vec![], vec![added_realtime(), trade_at(300)]),
+            "the answer came between the gap and the event"
+        );
+    }
+
+    #[test]
+    fn a_replaced_specs_data_is_not_the_new_specs() {
+        let (shared, mut events, second) = relinked();
+        lock(&shared).unanswer(&pair());
+        assert_eq!(lock(&shared).resume_point(&pair()), None);
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(told(&mut events), (vec![], vec![trade_at(300)]), "no gap");
+    }
+
+    #[test]
+    fn an_event_read_with_the_consumers_stream_dropped_moves_no_resume_point() {
+        let (shared, events, second) = relinked();
+        drop(events);
+        let mut unread = lock(&shared).take_unread().expect("the newest stream");
+        for event in [trade_at(300), state(Timestamp(1), SubscriptionState::Ended)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        lock(&shared).accepted(&pair());
+        while let Some(Some(event)) = unread.next().now_or_never() {
+            assert_eq!(lock(&shared).read(event), None, "given to nobody");
+        }
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(100)));
+        assert_eq!(lock(&shared).take_ended(), [pair()].into(), "noted");
+    }
+
+    #[test]
+    fn a_forgotten_pair_has_no_resume_point() {
+        let (shared, _events, _second) = relinked();
+        lock(&shared).forget(&pair());
+        lock(&shared).fold.want(pair());
+        assert_eq!(lock(&shared).resume_point(&pair()), None);
+    }
+
+    #[test]
+    fn an_event_held_behind_its_links_up_is_given_when_it_is_yielded() {
+        let (shared, mut events) = feed();
+        let (push, pushed) = mpsc::unbounded();
+        lock(&shared).link_up(1, Box::new(pushed), up(1));
+        lock(&shared).fold.first_held(&pair());
+        lock(&shared).accepted(&pair());
+        for event in [realtime(), trade_at(100)] {
+            push.unbounded_send(event).expect("the stream is held");
+        }
+        lock(&shared).link_ended(1);
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Link(up(1))), "the trade is held back");
+        assert_eq!(
+            lock(&shared).resume_point(&pair()),
+            None,
+            "the trade was not yielded yet"
+        );
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Market(trade_at(100))));
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(100)));
+    }
+
+    #[test]
+    fn an_event_held_behind_its_links_up_is_not_given_when_the_events_are_dropped() {
+        let (shared, mut events) = feed();
+        let (push, pushed) = mpsc::unbounded();
+        lock(&shared).link_up(1, Box::new(pushed), up(1));
+        lock(&shared).fold.first_held(&pair());
+        lock(&shared).accepted(&pair());
+        push.unbounded_send(trade_at(100))
+            .expect("the stream is held");
+        lock(&shared).link_ended(1);
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Link(up(1))));
+        drop(events);
+        assert_eq!(
+            lock(&shared).resume_point(&pair()),
+            None,
+            "read, and given to nobody"
+        );
+    }
+
+    #[test]
+    fn an_event_whose_gap_was_told_is_given_once_when_its_link_ends_before_it() {
+        let (shared, mut events, second) = relinked();
+        for event in [realtime(), trade_at(300)] {
+            second.unbounded_send(event).expect("the stream is held");
+        }
+        let next = events.next().now_or_never().flatten();
+        assert_eq!(next, Some(FeedEvent::Market(gap())));
+
+        // Link 2 ends and link 3 holds the pair before the consumer polls.
+        lock(&shared).link_ended(2);
+        drop(second);
+        let (third, pushed) = mpsc::unbounded();
+        lock(&shared).link_up(3, Box::new(pushed), up(3));
+        lock(&shared).accepted(&pair());
+        for event in [realtime(), trade_at(400)] {
+            third.unbounded_send(event).expect("the stream is held");
+        }
+        assert_eq!(
+            told(&mut events),
+            (
+                vec![up(3)],
+                vec![trade_at(300), realtime(), gap(), trade_at(400)]
+            ),
+            "the held event once, with no second gap of link 2, then link 3's own"
+        );
+        assert_eq!(lock(&shared).resume_point(&pair()), Some(Timestamp(400)));
     }
 }

@@ -52,6 +52,43 @@
 //!   read while a request of the pair is in flight or waited for does
 //!   nothing here: that request is the ask.
 //!
+//! - The spec sent for a pair is settled when a link comes up, from the
+//!   pair's resume point as it is then given: a wanted backfill the daemon
+//!   held before is sent from [`RESUME_STEP_NS`] after that point, and no
+//!   earlier than the wanted spec's own start; any other spec is sent as it
+//!   was given. Every subscribe of the pair on that link sends that spec, so
+//!   one asked again after a request left without an answer, or after an
+//!   `Ended`, is asked as the daemon may hold it.
+//! - The daemon replays from the start it is sent, that start included. A
+//!   backfill so taken up skips no event whose `source_ts` is later than the
+//!   resume point, and replays none at the resume point itself: an event
+//!   that shares the `source_ts` of the last one given, and was not given,
+//!   is not replayed. Bars sent again for a period in progress carry one
+//!   `source_ts`, and are the common case.
+//! - A backfill the daemon held before and refuses as `backfill_too_old` or
+//!   `backfill_not_in_past` is asked at once as an unseeded live
+//!   subscription, for the rest of the link: the refusal is no answer and
+//!   takes no step of the backoff. While the daemon may hold the pair, the
+//!   pair is unsubscribed first. The same refusal of a spec the daemon never
+//!   held is told as any refusal is.
+//! - The first time the daemon holds a pair for a spec is told as
+//!   [`Effect::FirstHeld`], before the acceptance: what the consumer was
+//!   given for the pair until then moves no resume point of that spec's.
+//! - An accepted subscribe is told as [`Effect::Accepted`] only when the
+//!   daemon answers that it created the subscription with the scope the
+//!   subscribe asked for, and as [`Effect::Joined`] otherwise: a subscribe
+//!   that joins a session already open is served what that session's
+//!   creator asked for, and no backfill of its own. Both hold the pair and
+//!   tell the same answer; only the first lets the pair's data move the
+//!   resume point the next link's spec is settled from.
+//! - Each subscribe sent is told as [`Effect::Unanswered`], and how it ended
+//!   is told once, whichever spec is wanted by then: as
+//!   [`Effect::Accepted`], [`Effect::Joined`] or [`Effect::AlreadyHeld`]
+//!   when the daemon so holds the pair for its wanted spec, and as
+//!   [`Effect::AskEnded`] in
+//!   every other case. A link that ends, a `Relink` verdict included, ends
+//!   every subscribe sent on it.
+//!
 //! The set is pure: it holds no channel and waits for nothing, and its only
 //! clock is the `now` it is given.
 
@@ -59,17 +96,19 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::time::Instant;
 
-use datamancer_core::{ProviderId, Subscribed, SubscriptionRef};
+use datamancer_core::{LiveScope, ProviderId, Subscribed, SubscriptionRef, Timestamp};
 
+use super::fold::AskEnd;
 use super::policy::{Backoff, FeedPolicy, after};
 use super::{Held, NoAnswer};
-use crate::codes::{Refusal, Verdict};
+use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{SubscriptionSpec, UnsubscribeSpec};
 
 /// A request to send on the current link.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Request {
-    /// Subscribe the spec.
+    /// Subscribe the spec: the wanted one, or the one sent in its place on
+    /// the current link.
     Subscribe(SubscriptionSpec),
     /// Unsubscribe the pair.
     Unsubscribe(UnsubscribeSpec),
@@ -126,8 +165,11 @@ pub(super) enum Effect {
         /// refusal whose verdict is `Later` or `Refused` when it does not.
         answer: Result<Held, Refusal>,
     },
-    /// The pair's current spec has no answer: an answer told for the spec it
-    /// took the place of, and not yet read by the consumer, is not for it.
+    /// The pair's current spec took the place of another, and has no
+    /// answer: an answer told for the spec before it, and not yet read by
+    /// the consumer, is not for it, and neither is the data given for the
+    /// pair, nor what the link's stream still holds of that spec's
+    /// subscriptions.
     Unanswer(SubscriptionRef),
     /// Resolve one subscribe call.
     Resolve {
@@ -137,14 +179,42 @@ pub(super) enum Effect {
         with: Result<Held, NoAnswer>,
     },
     /// A subscribe of the pair's spec is sent on the current link, by the
-    /// [`Send`](Self::Send) that follows, and has no answer yet.
+    /// [`Send`](Self::Send) that follows, and has no answer yet. How it
+    /// ends is told once, unless the link ends first: as
+    /// [`Accepted`](Self::Accepted), [`Joined`](Self::Joined) or
+    /// [`AlreadyHeld`](Self::AlreadyHeld) when the daemon so holds the pair
+    /// for its wanted spec, and as [`AskEnded`](Self::AskEnded) otherwise.
     Unanswered(SubscriptionRef),
-    /// The pair's subscribe is accepted on the current link.
+    /// The pair's subscribe in flight ended, and the daemon does not hold
+    /// the pair for its wanted spec by it: it was refused or left without
+    /// an answer, or it was sent for a spec that is wanted no more.
+    AskEnded {
+        /// The pair the subscribe was of.
+        pair: SubscriptionRef,
+        /// What the subscribe did to the link's session.
+        end: AskEnd,
+    },
+    /// The daemon holds the pair for its wanted spec, which it had not held
+    /// before: what the consumer was given for the pair so far moves no
+    /// resume point of that spec's. The [`Accepted`](Self::Accepted),
+    /// [`Joined`](Self::Joined) or [`AlreadyHeld`](Self::AlreadyHeld) that
+    /// says how follows.
+    FirstHeld(SubscriptionRef),
+    /// The pair's subscribe is accepted on the current link, and the daemon
+    /// created the subscription with the scope it was sent: its data is the
+    /// spec's, and moves the pair's resume point.
     Accepted(SubscriptionRef),
+    /// The pair's subscribe is accepted on the current link, and the
+    /// subscription is not one the daemon created with the scope it was
+    /// sent: the subscribe joined a session already open, which carries
+    /// what its creator asked for. The pair is held as by
+    /// [`Accepted`](Self::Accepted), and its data moves no resume point.
+    Joined(SubscriptionRef),
     /// The pair's subscribe was answered `AlreadySo` on the current link:
     /// the session holds the pair as it did before the ask.
     AlreadyHeld(SubscriptionRef),
-    /// The pair's subscribe was refused on the current link.
+    /// The pair's wanted spec is refused on the current link, and the
+    /// daemon does not hold the pair.
     NotAccepted(SubscriptionRef),
     /// The set holds nothing more of the pair on the current link: it is not
     /// wanted, no request of it is in flight or waited for, and the daemon
@@ -176,10 +246,10 @@ enum Retry {
 enum State {
     /// Nothing is held, in flight or waited for.
     Idle,
-    /// A subscribe of this spec is in flight.
+    /// A subscribe of this spec, as it was sent, is in flight.
     Subscribing(SubscriptionSpec),
-    /// The daemon holds the pair with this spec, or with one that is not
-    /// known (`None`).
+    /// The daemon holds the pair with this spec, as it was sent, or with one
+    /// that is not known (`None`).
     Held(Option<SubscriptionSpec>),
     /// A retry waits for its time.
     BackingOff {
@@ -212,6 +282,12 @@ struct Pair {
     waiters: Vec<u64>,
     /// The last answer told for `want`.
     told: Option<Result<Held, Refusal>>,
+    /// Whether the daemon has held the pair for `want`, on any link.
+    held_before: bool,
+    /// The spec sent for `want` on the current link, when it is not `want`
+    /// itself: a backfill from the pair's resume point, or the live
+    /// subscription a refused backfill falls back to.
+    sent: Option<SubscriptionSpec>,
     state: State,
     /// Whether the daemon may hold the pair on the current link with a spec
     /// that `state` does not say: a subscribe was left without an answer, or
@@ -225,10 +301,66 @@ struct Pair {
     backoff: Backoff,
 }
 
+/// How far after a pair's resume point, in nanoseconds, a backfill that
+/// takes the pair's data up starts. The daemon replays from its start, that
+/// start included, so the event at the resume point is not given twice, and
+/// neither is any other event that shares its `source_ts`.
+const RESUME_STEP_NS: i64 = 1;
+
+/// `spec` as a backfill is sent to take its data up after `resume`, the
+/// `source_ts` of the last data event given for its pair: from
+/// [`RESUME_STEP_NS`] after it, and no earlier than `spec` itself starts.
+/// `None` when `spec` is sent as it is: it asks for no backfill, or starts
+/// later.
+fn resumed(spec: &SubscriptionSpec, resume: Timestamp) -> Option<SubscriptionSpec> {
+    let from = spec.scope.backfill_from()?;
+    let next = Timestamp(resume.0.saturating_add(RESUME_STEP_NS));
+    (next > from).then(|| spec.clone().with_backfill_from(next))
+}
+
+/// `spec` as the live subscription a refused backfill falls back to: with
+/// no seed, as a backfill has none.
+fn live(spec: &SubscriptionSpec) -> SubscriptionSpec {
+    let mut live = spec.clone();
+    live.scope = LiveScope::unseeded();
+    live
+}
+
+/// Whether `outcome` says the daemon created a subscription with the scope
+/// `sent` asks for. A subscribe that joins a session already open is served
+/// what that session's creator asked for, whatever `sent` asks.
+fn created_as_sent(outcome: &Outcome, sent: &SubscriptionSpec) -> bool {
+    matches!(outcome, Outcome::Accepted(Subscribed::Created { 0: scope, .. }) if *scope == sent.scope)
+}
+
 impl Pair {
     /// Whether `spec` is the wanted spec.
     fn wants(&self, spec: &SubscriptionSpec) -> bool {
         self.want.as_ref() == Some(spec)
+    }
+
+    /// Settle the spec sent for the wanted one on a link that has come up.
+    /// `resume` is the `source_ts` of the last data event given for the
+    /// pair. A spec the daemon never held is sent as it was given: the data
+    /// given was not its own.
+    fn fix_sent(&mut self, resume: Option<Timestamp>) {
+        let held_before = self.held_before;
+        let resumed = |spec| resumed(spec, resume.filter(|_| held_before)?);
+        self.sent = self.want.as_ref().and_then(resumed);
+    }
+
+    /// The spec a subscribe for the wanted one sends on the current link.
+    fn sending(&self) -> Option<&SubscriptionSpec> {
+        self.sent.as_ref().or(self.want.as_ref())
+    }
+
+    /// The wanted spec stops being wanted: nothing of it is kept.
+    fn unwant(&mut self) {
+        self.told = None;
+        self.settling = None;
+        self.held_before = false;
+        self.sent = None;
+        self.want = None;
     }
 
     /// Resolve every waiting call as withdrawn.
@@ -319,8 +451,44 @@ impl Pair {
         }
     }
 
-    /// The subscribe of `sent` came out as `outcome`. The pair is left
-    /// [`State::Idle`] where nothing else is set.
+    /// Whether `outcome` refuses the wanted spec's backfill in a way an
+    /// unseeded live subscription gets past: the daemon held the spec
+    /// before, and says its backfill starts too far back, or not in the
+    /// past.
+    fn falls_back(&self, outcome: &Outcome) -> bool {
+        let Outcome::Refused(refusal) = outcome else {
+            return false;
+        };
+        let start_refused = matches!(refusal.code, Code::BackfillTooOld | Code::BackfillNotInPast);
+        let backfill =
+            |sent: &SubscriptionSpec| matches!(sent.scope, LiveScope::LiveBackfill { .. });
+        start_refused && self.held_before && self.sending().is_some_and(backfill)
+    }
+
+    /// How the subscribe in flight ended, when the daemon answered it
+    /// `answer`. A `Later` refusal of a pair the daemon may hold says
+    /// nothing of what the session holds, as a request left without an
+    /// answer does not.
+    fn ask_end(&self, answer: &Result<Held, Refusal>) -> AskEnd {
+        match answer {
+            Ok(Held::Opened(_)) => AskEnd::Opened,
+            Ok(Held::Already) => AskEnd::AlreadyHeld,
+            Err(refusal) if self.may_hold && refusal.verdict == Verdict::Later => AskEnd::NotKnown,
+            Err(_) => AskEnd::OpenedNothing,
+        }
+    }
+
+    /// The subscribe of `sent` came out as `outcome`. It answers for the
+    /// wanted spec when `sent` is what a subscribe for that spec sends: one
+    /// sent for a spec that was wanted before is another spec's. The pair is
+    /// left [`State::Idle`] where nothing else is set.
+    ///
+    /// How the subscribe ended is told whichever spec it was sent for: by
+    /// the acceptance of the wanted spec, and as [`Effect::AskEnded`] in
+    /// every other case but a `Relink` verdict, which ends the link. An
+    /// acceptance is [`Effect::Accepted`] when the daemon answers that it
+    /// created the subscription with the scope `sent` asks for, and
+    /// [`Effect::Joined`] otherwise.
     fn subscribe_answered(
         &mut self,
         pair: &SubscriptionRef,
@@ -329,13 +497,27 @@ impl Pair {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        let wanted = self.wants(&sent);
+        let wanted = self.sending() == Some(&sent);
+        let created = created_as_sent(&outcome, &sent);
+        let ended = |end| Effect::AskEnded {
+            pair: pair.clone(),
+            end,
+        };
+        if wanted && self.falls_back(&outcome) {
+            // No answer: the live subscription is asked for in its place,
+            // after an unsubscribe when the daemon may hold the pair.
+            effects.push(ended(AskEnd::OpenedNothing));
+            self.sent = self.want.as_ref().map(live);
+            self.state = self.let_go_first(false);
+            return;
+        }
         let answer = match outcome {
             Outcome::Accepted(subscribed) => Ok(Held::Opened(subscribed)),
             Outcome::Refused(refusal) if refusal.verdict == Verdict::AlreadySo => Ok(Held::Already),
             Outcome::Refused(refusal) => Err(refusal),
             Outcome::TimedOut | Outcome::Failed | Outcome::Unsubscribed => {
                 self.may_hold = true;
+                effects.push(ended(AskEnd::NotKnown));
                 if wanted {
                     self.back_off(now, Retry::Subscribe, effects);
                 } else {
@@ -348,6 +530,10 @@ impl Pair {
         if verdict == Some(Verdict::Relink) {
             effects.push(Effect::Relink);
             return;
+        }
+        let held = answer.is_ok();
+        if !(wanted && held) {
+            effects.push(ended(self.ask_end(&answer)));
         }
         if wanted && self.may_hold && verdict == Some(Verdict::Later) {
             // No answer: `Later` says nothing of what the daemon holds, and
@@ -362,7 +548,6 @@ impl Pair {
             self.state = State::Held(None);
             return;
         }
-        let held = answer.is_ok();
         if held {
             self.may_hold = false;
             self.state = State::Held(wanted.then_some(sent));
@@ -375,9 +560,13 @@ impl Pair {
         }
         if held {
             self.backoff.reset();
+            if !mem::replace(&mut self.held_before, true) {
+                effects.push(Effect::FirstHeld(pair.clone()));
+            }
             effects.push(match answer {
                 Ok(Held::Already) => Effect::AlreadyHeld(pair.clone()),
-                _ => Effect::Accepted(pair.clone()),
+                _ if created => Effect::Accepted(pair.clone()),
+                _ => Effect::Joined(pair.clone()),
             });
         } else {
             effects.push(Effect::NotAccepted(pair.clone()));
@@ -466,7 +655,10 @@ impl Wanted {
     /// answer for the spec, at once when the daemon holds the spec, or as
     /// withdrawn when the spec stops being wanted first or the set is
     /// closed. A spec that was refused, or waits on its backoff, is asked
-    /// again at once.
+    /// again at once. So is another spec that equals the one the daemon
+    /// holds the pair with, sent in place of the spec wanted before: the
+    /// daemon's answer for it, `AlreadySo` while it holds the pair, is its
+    /// first.
     pub(super) fn subscribe(&mut self, spec: SubscriptionSpec, waiter: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.closed {
@@ -481,6 +673,8 @@ impl Wanted {
             want: None,
             waiters: Vec::new(),
             told: None,
+            held_before: false,
+            sent: None,
             state: State::Idle,
             may_hold: false,
             settling: None,
@@ -496,10 +690,18 @@ impl Wanted {
         }
         if !same {
             held.withdraw(&mut effects);
-            if held.told.take().is_some() {
+            if held.want.is_some() {
                 effects.push(Effect::Unanswer(pair.clone()));
             }
-            held.settling = None;
+            if held.state == State::Held(Some(spec.clone())) {
+                // The daemon holds the pair with this very spec, sent for
+                // the spec wanted before. It has given no answer for this
+                // one: the spec is asked as given, and the pair is settled
+                // as one the daemon may hold if the answer is a refusal.
+                held.state = State::Idle;
+                held.may_hold = true;
+            }
+            held.unwant();
             held.want = Some(spec);
         }
         held.waiters.push(waiter);
@@ -528,9 +730,7 @@ impl Wanted {
         let mut effects = Vec::new();
         if let Some(held) = self.pairs.get_mut(pair) {
             held.withdraw(&mut effects);
-            held.told = None;
-            held.settling = None;
-            held.want = None;
+            held.unwant();
             held.stop_waiting(false);
             self.advance(pair, &mut effects);
         }
@@ -615,12 +815,25 @@ impl Wanted {
         effects
     }
 
-    /// A new link is up, holding nothing: every wanted pair is subscribed.
-    pub(super) fn link_up(&mut self) -> Vec<Effect> {
+    /// A new link is up, holding nothing: every wanted pair is subscribed,
+    /// with the spec that is sent for it on this link.
+    ///
+    /// # Arguments
+    ///
+    /// * `resume` - the `source_ts` of the last data event the consumer was
+    ///   given for a pair, if it was given any: where a backfill of the
+    ///   pair that the daemon held before takes its data up.
+    pub(super) fn link_up(
+        &mut self,
+        resume: impl Fn(&SubscriptionRef) -> Option<Timestamp>,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
         self.link_down();
         self.link_up = !self.closed;
         for pair in self.pairs_where(|_, _| true) {
+            if let Some(held) = self.pairs.get_mut(&pair) {
+                held.fix_sent(resume(&pair));
+            }
             self.advance(&pair, &mut effects);
         }
         effects
@@ -705,13 +918,16 @@ impl Wanted {
         if !self.link_up {
             return;
         }
-        let request = match (&held.state, &held.want) {
+        let request = match (&held.state, held.sending()) {
             (State::Idle, Some(spec)) => {
+                let spec = spec.clone();
                 held.state = State::Subscribing(spec.clone());
                 effects.push(Effect::Unanswered(pair.clone()));
-                Request::Subscribe(spec.clone())
+                Request::Subscribe(spec)
             }
-            (State::Held(spec), want) if spec.is_none() || spec != want => {
+            (State::Held(spec), sending)
+                if spec.as_ref().is_none_or(|spec| Some(spec) != sending) =>
+            {
                 held.state = State::Unsubscribing;
                 Request::Unsubscribe(UnsubscribeSpec::new(pair.instrument.clone(), pair.kind))
             }
@@ -726,11 +942,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{Duration, Instant};
 
-    use datamancer_core::{EventKind, ProviderId, SubscriptionRef};
+    use datamancer_core::{
+        EventKind, LiveScope, ProviderId, Subscribed, SubscriptionRef, Timestamp,
+    };
 
-    use super::{Effect, Outcome, Request, Wanted, pair_of};
-    use crate::codes::{Refusal, Verdict};
-    use crate::feed::fake::{backfill, held_opened, instrument, opened, pair, refusal, spec};
+    use super::{AskEnd, Effect, Outcome, Request, Wanted, pair_of};
+    use crate::codes::{Code, Refusal, Verdict};
+    use crate::feed::fake::{
+        backfill, backfill_from, held_opened, instrument, opened, pair, refusal, spec,
+    };
     use crate::feed::{FeedPolicy, Held, NoAnswer};
     use crate::spec::{SubscriptionSpec, UnsubscribeSpec};
 
@@ -760,10 +980,35 @@ mod tests {
         vec![Effect::Send(Request::Unsubscribe(spec))]
     }
 
+    /// The subscribe of pair `symbol` in flight ended as `end` says, and
+    /// the daemon does not hold the pair for its wanted spec by it.
+    fn ask_ended(symbol: &'static str, end: AskEnd) -> Effect {
+        Effect::AskEnded {
+            pair: pair(symbol),
+            end,
+        }
+    }
+
+    /// The subscribe of pair `symbol` in flight was left without an answer,
+    /// or with one that says nothing of what the daemon holds.
+    fn not_known(symbol: &'static str) -> Effect {
+        ask_ended(symbol, AskEnd::NotKnown)
+    }
+
+    /// The subscribe of pair `symbol` in flight was refused.
+    fn opened_nothing(symbol: &'static str) -> Effect {
+        ask_ended(symbol, AskEnd::OpenedNothing)
+    }
+
+    /// What another spec for pair `symbol` tells of the one it replaces.
+    fn unanswer(symbol: &'static str) -> Effect {
+        Effect::Unanswer(pair(symbol))
+    }
+
     /// What another spec for pair `symbol` does when the daemon holds the
     /// pair's spec and has answered it.
     fn replace(symbol: &'static str) -> Vec<Effect> {
-        [vec![Effect::Unanswer(pair(symbol))], unsubscribe(symbol)].concat()
+        [vec![unanswer(symbol)], unsubscribe(symbol)].concat()
     }
 
     /// What forgetting pair `symbol` does: it is not wanted, and the daemon
@@ -788,27 +1033,73 @@ mod tests {
     }
 
     /// Everything a first refusal of pair `A`'s spec does, for waiter 1.
+    /// What follows the first is what telling that refusal does.
     fn refused(refusal: &Refusal) -> Vec<Effect> {
         vec![
+            opened_nothing("A"),
             Effect::NotAccepted(pair("A")),
             answer("A", Err(refusal.clone())),
             resolve(1, Err(NoAnswer::Refused(refusal.clone()))),
         ]
     }
 
+    /// No pair has a resume point: the consumer was given no data.
+    fn no_resume(_: &SubscriptionRef) -> Option<Timestamp> {
+        None
+    }
+
+    /// Every pair's resume point is `at`.
+    fn resume_at(at: i64) -> impl Fn(&SubscriptionRef) -> Option<Timestamp> {
+        move |_| Some(Timestamp(at))
+    }
+
+    /// The live subscription pair `A`'s refused backfill falls back to.
+    fn live_unseeded() -> SubscriptionSpec {
+        spec("A").without_seed()
+    }
+
+    /// The daemon refusing a backfill for where it starts, with `code`.
+    fn start_refused(code: Code) -> Refusal {
+        Refusal::new(code, Verdict::Refused, "the backfill's start")
+    }
+
     /// Everything a first acceptance of pair `A`'s spec does, for `waiter`.
     fn accepted(waiter: u64) -> Vec<Effect> {
         vec![
+            Effect::FirstHeld(pair("A")),
             Effect::Accepted(pair("A")),
             answer("A", Ok(held_opened())),
             resolve(waiter, Ok(held_opened())),
         ]
     }
 
+    /// The daemon accepting a subscribe of `spec` by creating the
+    /// subscription it asks for.
+    fn created(spec: &SubscriptionSpec) -> Outcome {
+        Outcome::Accepted(Subscribed::created(spec.scope))
+    }
+
+    /// What a consumer is told of a subscribe of `spec` that the daemon
+    /// [`created`] a subscription for.
+    fn held_created(spec: &SubscriptionSpec) -> Held {
+        Held::Opened(Subscribed::created(spec.scope))
+    }
+
+    /// Everything a first acceptance of pair `A`'s `spec` does, for
+    /// `waiter`, when the daemon [`created`] the subscription.
+    fn accepted_as(waiter: u64, spec: &SubscriptionSpec) -> Vec<Effect> {
+        vec![
+            Effect::FirstHeld(pair("A")),
+            Effect::Accepted(pair("A")),
+            answer("A", Ok(held_created(spec))),
+            resolve(waiter, Ok(held_created(spec))),
+        ]
+    }
+
     /// A wanted set on an up link.
     fn linked() -> (Wanted, Instant) {
         let mut wanted = Wanted::new(&FeedPolicy::default());
-        assert_eq!(wanted.link_up(), []);
+        assert_eq!(wanted.link_up(no_resume), []);
         (wanted, Instant::now())
     }
 
@@ -835,11 +1126,11 @@ mod tests {
         assert_eq!(wanted.subscribe(spec("A"), 2), []);
         assert_eq!(wanted.tick(Instant::now()), []);
         assert_eq!(
-            wanted.link_up(),
+            wanted.link_up(no_resume),
             [subscribe(spec("A")), subscribe(spec("B"))].concat()
         );
         assert_eq!(
-            wanted.link_up(),
+            wanted.link_up(no_resume),
             [subscribe(spec("A")), subscribe(spec("B"))].concat()
         );
     }
@@ -870,7 +1161,7 @@ mod tests {
         wanted.answered(&pair("A"), Outcome::Unsubscribed, now);
         unanswered(&wanted.provider_changed(&alpaca(), now + ms(60_000)));
         wanted.link_down();
-        unanswered(&wanted.link_up());
+        unanswered(&wanted.link_up(no_resume));
 
         wanted.answered(&pair("A"), Outcome::Accepted(opened()), now);
         assert_eq!(wanted.subscribe(backfill("A"), 2), replace("A"));
@@ -887,7 +1178,7 @@ mod tests {
         );
         assert_eq!(
             wanted.subscribe(backfill("A"), 3),
-            [withdrawn(1), withdrawn(2)]
+            [withdrawn(1), withdrawn(2), unanswer("A")]
         );
         assert_eq!(wanted.unsubscribe(&pair("A")), [withdrawn(3)]);
         assert_eq!(wanted.subscribe(spec("A"), 4), []);
@@ -911,7 +1202,12 @@ mod tests {
         );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            accepted(2),
+            [
+                Effect::FirstHeld(pair("A")),
+                Effect::Joined(pair("A")),
+                answer("A", Ok(held_opened())),
+                resolve(2, Ok(held_opened())),
+            ],
             "the new spec's answer is told though it equals the old one's"
         );
     }
@@ -919,10 +1215,13 @@ mod tests {
     #[test]
     fn a_replaced_spec_resolves_its_waiter_withdrawn() {
         let (mut wanted, now) = asked();
-        assert_eq!(wanted.subscribe(backfill("A"), 2), [withdrawn(1)]);
+        assert_eq!(
+            wanted.subscribe(backfill("A"), 2),
+            [withdrawn(1), unanswer("A")]
+        );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            unsubscribe("A"),
+            [vec![ask_ended("A", AskEnd::Opened)], unsubscribe("A")].concat(),
             "the withdrawn spec's answer is told to nobody"
         );
         assert_eq!(
@@ -930,18 +1229,33 @@ mod tests {
             subscribe(backfill("A"))
         );
         assert_eq!(
-            wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            accepted(2)
+            wanted.answered(&pair("A"), created(&backfill("A")), now),
+            accepted_as(2, &backfill("A"))
         );
     }
 
     #[test]
     fn a_replaced_spec_that_was_refused_is_not_unsubscribed() {
         let (mut wanted, now) = asked();
-        assert_eq!(wanted.subscribe(backfill("A"), 2), [withdrawn(1)]);
+        assert_eq!(
+            wanted.subscribe(backfill("A"), 2),
+            [withdrawn(1), unanswer("A")]
+        );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Refused(refusal(Verdict::Later)), now),
-            subscribe(backfill("A"))
+            [vec![opened_nothing("A")], subscribe(backfill("A"))].concat()
+        );
+    }
+
+    #[test]
+    fn a_subscribe_answered_already_so_for_a_spec_wanted_no_more_is_told_its_end() {
+        let (mut wanted, now) = asked();
+        wanted.subscribe(backfill("A"), 2);
+        let already = Outcome::Refused(refusal(Verdict::AlreadySo));
+        assert_eq!(
+            wanted.answered(&pair("A"), already, now),
+            [vec![ask_ended("A", AskEnd::AlreadyHeld)], unsubscribe("A")].concat(),
+            "the session holds the pair, with a spec that is not the wanted one"
         );
     }
 
@@ -951,13 +1265,13 @@ mod tests {
         assert_eq!(wanted.unsubscribe(&pair("A")), [withdrawn(1)]);
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            unsubscribe("A")
+            [vec![ask_ended("A", AskEnd::Opened)], unsubscribe("A")].concat()
         );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
             let_go("A")
         );
-        assert_eq!(wanted.link_up(), [], "the pair is forgotten");
+        assert_eq!(wanted.link_up(no_resume), [], "the pair is forgotten");
     }
 
     #[test]
@@ -966,7 +1280,10 @@ mod tests {
             let (mut wanted, now) = asked();
             assert_eq!(wanted.unsubscribe(&pair("A")), [withdrawn(1)]);
             let outcome = Outcome::Refused(refusal(verdict));
-            assert_eq!(wanted.answered(&pair("A"), outcome, now), let_go("A"));
+            assert_eq!(
+                wanted.answered(&pair("A"), outcome, now),
+                [vec![opened_nothing("A")], let_go("A")].concat()
+            );
             assert_eq!(wanted.tick(now + ms(60_000)), []);
         }
     }
@@ -978,7 +1295,7 @@ mod tests {
             assert_eq!(wanted.unsubscribe(&pair("A")), [withdrawn(1)]);
             assert_eq!(
                 wanted.answered(&pair("A"), outcome, now),
-                unsubscribe("A"),
+                [vec![not_known("A")], unsubscribe("A")].concat(),
                 "the daemon may hold the pair"
             );
         }
@@ -997,7 +1314,7 @@ mod tests {
             assert_eq!(wanted.tick(now + ms(500)), unsubscribe("A"));
             let not_held = Outcome::Refused(refusal(Verdict::AlreadySo));
             assert_eq!(wanted.answered(&pair("A"), not_held, now), let_go("A"));
-            assert_eq!(wanted.link_up(), []);
+            assert_eq!(wanted.link_up(no_resume), []);
         }
     }
 
@@ -1020,6 +1337,7 @@ mod tests {
         assert_eq!(
             wanted.answered(&pair("A"), already, now),
             [
+                Effect::FirstHeld(pair("A")),
                 Effect::AlreadyHeld(pair("A")),
                 answer("A", Ok(Held::Already)),
                 resolve(1, Ok(Held::Already)),
@@ -1043,6 +1361,7 @@ mod tests {
         assert_eq!(
             wanted.answered(&pair("A"), already, now),
             [
+                Effect::FirstHeld(pair("A")),
                 Effect::AlreadyHeld(pair("A")),
                 answer("A", Ok(Held::Already)),
                 resolve(1, Ok(Held::Already)),
@@ -1061,6 +1380,7 @@ mod tests {
         assert_eq!(
             wanted.answered(&pair("A"), already, now),
             [
+                Effect::FirstHeld(pair("A")),
                 Effect::AlreadyHeld(pair("A")),
                 answer("A", Ok(Held::Already))
             ],
@@ -1109,7 +1429,7 @@ mod tests {
             let no = refusal(verdict);
             let (mut wanted, now) = asked();
             let effects = wanted.answered(&pair("A"), Outcome::Refused(no.clone()), now);
-            assert_eq!(effects[..3], refused(&no), "{verdict:?}");
+            assert_eq!(effects[..4], refused(&no), "{verdict:?}");
             assert_eq!(
                 wanted.subscribe(spec("A"), 2),
                 subscribe(spec("A")),
@@ -1123,7 +1443,7 @@ mod tests {
         assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Refused(no.clone()), now),
-            unsubscribe("A"),
+            [vec![opened_nothing("A")], unsubscribe("A")].concat(),
             "the daemon may hold the pair: that is settled first"
         );
         let not_held = Outcome::Refused(refusal(Verdict::AlreadySo));
@@ -1146,7 +1466,7 @@ mod tests {
         assert_eq!(wanted.subscribe(spec("A"), 2), [], "it waits for the ask");
         assert_eq!(
             wanted.answered(&pair("A"), later(), now + ms(500)),
-            [Effect::WakeAt(now + ms(1_500))],
+            [not_known("A"), Effect::WakeAt(now + ms(1_500))],
             "nothing is told, the pair reads as it did and the call waits on"
         );
         assert_eq!(wanted.tick(now + ms(1_500)), subscribe(spec("A")));
@@ -1169,7 +1489,7 @@ mod tests {
         assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), later(), now + ms(500)),
-            [Effect::WakeAt(now + ms(1_500))]
+            [not_known("A"), Effect::WakeAt(now + ms(1_500))]
         );
         assert_eq!(wanted.tick(now + ms(1_500)), subscribe(spec("A")));
         assert_eq!(
@@ -1188,7 +1508,7 @@ mod tests {
         );
         assert_eq!(wanted.tick(now + ms(60_000)), []);
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
             accepted(1)
@@ -1209,7 +1529,14 @@ mod tests {
             if round == 0 {
                 assert_eq!(effects, [refused(&later), vec![wake.clone()]].concat());
             } else {
-                assert_eq!(effects, [Effect::NotAccepted(pair("A")), wake.clone()]);
+                assert_eq!(
+                    effects,
+                    [
+                        opened_nothing("A"),
+                        Effect::NotAccepted(pair("A")),
+                        wake.clone()
+                    ]
+                );
             }
             assert_eq!(wanted.tick(now + wait / 2), [wake], "not yet due");
             now += wait;
@@ -1220,7 +1547,11 @@ mod tests {
         let effects = wanted.answered(&pair("A"), Outcome::Accepted(opened()), now);
         assert_eq!(
             effects,
-            [Effect::Accepted(pair("A")), answer("A", Ok(held_opened()))]
+            [
+                Effect::FirstHeld(pair("A")),
+                Effect::Accepted(pair("A")),
+                answer("A", Ok(held_opened()))
+            ]
         );
         assert_eq!(
             wanted.ended_by_daemon(&pair("A"), now),
@@ -1236,11 +1567,11 @@ mod tests {
         assert_eq!(wanted.subscribe(spec("B"), 2), subscribe(spec("B")));
         assert_eq!(
             wanted.answered(&pair("B"), Outcome::TimedOut, now),
-            [Effect::WakeAt(now + ms(500))]
+            [not_known("B"), Effect::WakeAt(now + ms(500))]
         );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::TimedOut, now + ms(100)),
-            [Effect::WakeAt(now + ms(600))]
+            [not_known("A"), Effect::WakeAt(now + ms(600))]
         );
         assert_eq!(
             wanted.tick(now + ms(500)),
@@ -1255,13 +1586,14 @@ mod tests {
         assert_eq!(wanted.subscribe(spec("B"), 2), subscribe(spec("B")));
         assert_eq!(
             wanted.answered(&pair("B"), Outcome::TimedOut, now),
-            [Effect::WakeAt(now + ms(500))],
+            [not_known("B"), Effect::WakeAt(now + ms(500))],
             "no relink, no answer, and its waiter waits on"
         );
         assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("B")));
         assert_eq!(
             wanted.answered(&pair("B"), Outcome::Accepted(opened()), now),
             [
+                Effect::FirstHeld(pair("B")),
                 Effect::Accepted(pair("B")),
                 answer("B", Ok(held_opened())),
                 resolve(2, Ok(held_opened())),
@@ -1279,7 +1611,7 @@ mod tests {
         let (mut wanted, now) = asked();
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::TimedOut, now),
-            [Effect::WakeAt(now + ms(500))]
+            [not_known("A"), Effect::WakeAt(now + ms(500))]
         );
         assert_eq!(
             wanted.unsubscribe(&pair("A")),
@@ -1297,11 +1629,19 @@ mod tests {
             assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
             let effects = wanted.answered(&pair("A"), Outcome::Refused(no.clone()), now);
             let replaced = if verdict == Verdict::Later {
-                assert_eq!(effects, [Effect::WakeAt(now + ms(1_000))], "no answer");
-                [vec![withdrawn(1)], unsubscribe("A")].concat()
+                assert_eq!(
+                    effects,
+                    [not_known("A"), Effect::WakeAt(now + ms(1_000))],
+                    "no answer"
+                );
+                [vec![withdrawn(1), unanswer("A")], unsubscribe("A")].concat()
             } else {
-                assert_eq!(effects, unsubscribe("A"), "no answer yet");
-                vec![withdrawn(1)]
+                assert_eq!(
+                    effects,
+                    [vec![opened_nothing("A")], unsubscribe("A")].concat(),
+                    "no answer yet"
+                );
+                vec![withdrawn(1), unanswer("A")]
             };
             assert_eq!(
                 wanted.subscribe(backfill("A"), 2),
@@ -1312,10 +1652,18 @@ mod tests {
             let (mut wanted, now) = asked();
             wanted.answered(&pair("A"), Outcome::TimedOut, now);
             assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
-            assert_eq!(wanted.subscribe(backfill("A"), 2), [withdrawn(1)]);
+            assert_eq!(
+                wanted.subscribe(backfill("A"), 2),
+                [withdrawn(1), unanswer("A")]
+            );
+            let end = if verdict == Verdict::Later {
+                not_known("A")
+            } else {
+                opened_nothing("A")
+            };
             assert_eq!(
                 wanted.answered(&pair("A"), Outcome::Refused(no), now),
-                unsubscribe("A"),
+                [vec![end], unsubscribe("A")].concat(),
                 "nor does it for a spec that is wanted no more"
             );
         }
@@ -1338,7 +1686,7 @@ mod tests {
         }
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Refused(no.clone()), now),
-            unsubscribe("A"),
+            [vec![opened_nothing("A")], unsubscribe("A")].concat(),
             "nothing is told while the daemon may hold the pair"
         );
         (wanted, now)
@@ -1358,7 +1706,7 @@ mod tests {
             let (mut wanted, now) = settling(ended, &no);
             assert_eq!(
                 wanted.answered(&pair("A"), settled, now),
-                refused(&no),
+                refused(&no)[1..],
                 "the daemon does not hold the pair: the refusal is told"
             );
             assert_eq!(wanted.tick(now + ms(3_600_000)), [], "no time retries it");
@@ -1371,7 +1719,7 @@ mod tests {
             let again = Outcome::Refused(no.clone());
             assert_eq!(
                 wanted.answered(&pair("A"), again, now),
-                [Effect::NotAccepted(pair("A"))],
+                [opened_nothing("A"), Effect::NotAccepted(pair("A"))],
                 "known not held, the same refusal is unsubscribed for no more"
             );
         }
@@ -1393,7 +1741,7 @@ mod tests {
             assert_eq!(
                 wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
                 [
-                    refused(&no),
+                    refused(&no)[1..].to_vec(),
                     vec![resolve(2, Err(NoAnswer::Refused(no.clone())))]
                 ]
                 .concat()
@@ -1406,15 +1754,18 @@ mod tests {
         let no = refusal(Verdict::Refused);
 
         let (mut wanted, now) = settling(false, &no);
-        assert_eq!(wanted.subscribe(backfill("A"), 2), [withdrawn(1)]);
+        assert_eq!(
+            wanted.subscribe(backfill("A"), 2),
+            [withdrawn(1), unanswer("A")]
+        );
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
             subscribe(backfill("A")),
             "the refusal was the first spec's"
         );
         assert_eq!(
-            wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            accepted(2)
+            wanted.answered(&pair("A"), created(&backfill("A")), now),
+            accepted_as(2, &backfill("A"))
         );
 
         let (mut wanted, now) = settling(false, &no);
@@ -1426,7 +1777,7 @@ mod tests {
 
         let (mut wanted, now) = settling(false, &no);
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
             accepted(1),
@@ -1439,12 +1790,12 @@ mod tests {
         let (mut wanted, now) = asked();
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Failed, now),
-            [Effect::WakeAt(now + ms(500))]
+            [not_known("A"), Effect::WakeAt(now + ms(500))]
         );
         assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Failed, now + ms(500)),
-            [Effect::WakeAt(now + ms(1_500))]
+            [not_known("A"), Effect::WakeAt(now + ms(1_500))]
         );
     }
 
@@ -1464,10 +1815,10 @@ mod tests {
     fn refused_is_retried_on_the_next_link() {
         let (mut wanted, now) = refused_for_good();
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Refused(refusal(Verdict::Refused)), now),
-            [Effect::NotAccepted(pair("A"))]
+            [opened_nothing("A"), Effect::NotAccepted(pair("A"))]
         );
     }
 
@@ -1524,7 +1875,7 @@ mod tests {
 
         wanted.answered(&pair("A"), Outcome::Accepted(opened()), now);
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         wanted.answered(&pair("A"), no(), now);
         assert_eq!(
             wanted.provider_changed(&alpaca(), now + ms(1)),
@@ -1553,7 +1904,7 @@ mod tests {
             [Effect::WakeAt(now + ms(1_002))]
         );
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         assert_eq!(wanted.tick(now + ms(3_600_000)), [], "nor past a link");
     }
 
@@ -1648,7 +1999,7 @@ mod tests {
         assert_eq!(wanted.ended_by_daemon(&pair("A"), now), [], "subscribing");
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::TimedOut, now),
-            [Effect::WakeAt(now + ms(500))]
+            [not_known("A"), Effect::WakeAt(now + ms(500))]
         );
         assert_eq!(wanted.ended_by_daemon(&pair("A"), now), [], "waited for");
         assert_eq!(wanted.tick(now + ms(500)), subscribe(backfill("A")));
@@ -1673,13 +2024,13 @@ mod tests {
         assert_eq!(wanted.unsubscribe(&pair("A")), let_go("A"));
         assert_eq!(wanted.provider_changed(&alpaca(), now + ms(500)), []);
         wanted.link_down();
-        assert_eq!(wanted.link_up(), []);
+        assert_eq!(wanted.link_up(no_resume), []);
 
         let (mut wanted, now) = held();
         assert_eq!(wanted.unsubscribe(&pair("A")), unsubscribe("A"));
         assert_eq!(wanted.ended_by_daemon(&pair("A"), now), []);
         wanted.link_down();
-        assert_eq!(wanted.link_up(), [], "a lost link holds nothing");
+        assert_eq!(wanted.link_up(no_resume), [], "a lost link holds nothing");
         assert_eq!(wanted.unsubscribe(&pair("A")), []);
     }
 
@@ -1696,6 +2047,7 @@ mod tests {
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Refused(later), now),
             [
+                opened_nothing("A"),
                 Effect::NotAccepted(pair("A")),
                 Effect::WakeAt(now + ms(1_000))
             ],
@@ -1704,12 +2056,16 @@ mod tests {
         assert_eq!(wanted.tick(now + ms(1_000)), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
-            [Effect::Accepted(pair("A")), answer("A", Ok(held_opened()))],
+            [
+                Effect::FirstHeld(pair("A")),
+                Effect::Accepted(pair("A")),
+                answer("A", Ok(held_opened()))
+            ],
             "a different answer"
         );
 
         wanted.link_down();
-        assert_eq!(wanted.link_up(), subscribe(spec("A")));
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
             [Effect::Accepted(pair("A"))],
@@ -1728,7 +2084,7 @@ mod tests {
 
         assert_eq!(wanted.subscribe(spec("C"), 4), [withdrawn(4)]);
         assert_eq!(wanted.tick(now + ms(60_000)), []);
-        assert_eq!(wanted.link_up(), []);
+        assert_eq!(wanted.link_up(no_resume), []);
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
             []
@@ -1760,7 +2116,11 @@ mod tests {
         }
         let kept = wanted.pairs[&pair("A")].waiters.len();
         assert!(kept <= 1_000, "{kept} calls are kept for one spec");
-        assert_eq!(wanted.link_up(), subscribe(spec("A")), "the spec is wanted");
+        assert_eq!(
+            wanted.link_up(no_resume),
+            subscribe(spec("A")),
+            "the spec is wanted"
+        );
     }
 
     #[test]
@@ -1773,11 +2133,489 @@ mod tests {
         assert_eq!(
             wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
             [
+                Effect::FirstHeld(pair("A")),
                 Effect::Accepted(pair("A")),
                 answer("A", Ok(held_opened())),
                 resolve(1, Ok(held_opened())),
                 resolve(3, Ok(held_opened())),
             ]
+        );
+    }
+
+    /// A wanted set with no link whose pair `A`, wanted as a backfill from
+    /// 10 by waiter 1, the daemon held on a link that has ended.
+    fn held_then_unlinked() -> (Wanted, Instant) {
+        let (mut wanted, now) = linked();
+        assert_eq!(
+            wanted.subscribe(backfill_from(10), 1),
+            subscribe(backfill_from(10))
+        );
+        let effects = wanted.answered(&pair("A"), created(&backfill_from(10)), now);
+        assert_eq!(effects, accepted_as(1, &backfill_from(10)));
+        wanted.link_down();
+        (wanted, now)
+    }
+
+    #[test]
+    fn a_backfill_resumes_one_nanosecond_after_the_last_delivered_event() {
+        let (mut wanted, _) = held_then_unlinked();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+    }
+
+    #[test]
+    fn a_backfill_with_no_data_delivered_is_sent_as_given() {
+        let (mut wanted, _) = held_then_unlinked();
+        assert_eq!(wanted.link_up(no_resume), subscribe(backfill_from(10)));
+    }
+
+    #[test]
+    fn a_live_pair_is_sent_as_given() {
+        let (mut wanted, _) = held();
+        wanted.link_down();
+        assert_eq!(wanted.link_up(resume_at(250)), subscribe(spec("A")));
+    }
+
+    #[test]
+    fn a_backfill_resumes_no_earlier_than_it_was_given_to_start() {
+        for (resume, from) in [(5, 10), (9, 10), (10, 11), (i64::MAX, i64::MAX)] {
+            let (mut wanted, _) = held_then_unlinked();
+            assert_eq!(
+                wanted.link_up(resume_at(resume)),
+                subscribe(backfill_from(from)),
+                "{resume}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_of_an_ask_sends_the_same_spec() {
+        let already = Outcome::Refused(refusal(Verdict::AlreadySo));
+        for unanswered in [Outcome::TimedOut, Outcome::Failed] {
+            let (mut wanted, now) = held_then_unlinked();
+            assert_eq!(
+                wanted.link_up(resume_at(250)),
+                subscribe(backfill_from(251))
+            );
+            wanted.answered(&pair("A"), unanswered, now);
+            assert_eq!(
+                wanted.tick(now + ms(500)),
+                subscribe(backfill_from(251)),
+                "as the daemon may hold it"
+            );
+            assert_eq!(
+                wanted.answered(&pair("A"), already.clone(), now),
+                [Effect::AlreadyHeld(pair("A"))],
+                "held, and the answer told for the spec stands"
+            );
+            assert_eq!(
+                wanted.subscribe(backfill_from(10), 2),
+                [resolve(2, Ok(held_created(&backfill_from(10))))],
+                "the spec as it was given is the one held"
+            );
+            assert_eq!(wanted.tick(now + ms(3_600_000)), []);
+        }
+
+        let (mut wanted, now) = held_then_unlinked();
+        wanted.link_up(resume_at(250));
+        wanted.answered(&pair("A"), Outcome::Refused(refusal(Verdict::Later)), now);
+        assert_eq!(
+            wanted.tick(now + ms(500)),
+            subscribe(backfill_from(251)),
+            "refused `later`"
+        );
+    }
+
+    #[test]
+    fn a_pair_asked_again_on_its_link_is_sent_the_spec_the_link_was() {
+        let (mut wanted, now) = held_then_unlinked();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+        wanted.answered(&pair("A"), created(&backfill_from(251)), now);
+
+        wanted.ended_by_daemon(&pair("A"), now);
+        assert_eq!(
+            wanted.tick(now + ms(500)),
+            subscribe(backfill_from(251)),
+            "an `Ended` read for a held pair asks as the daemon may hold it"
+        );
+        let no = Outcome::Refused(refusal(Verdict::Refused));
+        wanted.answered(&pair("A"), no, now);
+        wanted.answered(&pair("A"), Outcome::Unsubscribed, now);
+        assert_eq!(
+            wanted.provider_changed(&alpaca(), now + ms(60_000)),
+            subscribe(backfill_from(251)),
+            "a refused pair asked again"
+        );
+        let no = Outcome::Refused(refusal(Verdict::Refused));
+        wanted.answered(&pair("A"), no, now);
+        assert_eq!(
+            wanted.subscribe(backfill_from(10), 2),
+            subscribe(backfill_from(251)),
+            "the same spec subscribed again"
+        );
+    }
+
+    #[test]
+    fn a_backfill_refused_as_too_old_is_replayed_live() {
+        let live = Subscribed::created(LiveScope::unseeded());
+        for code in [Code::BackfillTooOld, Code::BackfillNotInPast] {
+            let (mut wanted, now) = held_then_unlinked();
+            assert_eq!(
+                wanted.link_up(resume_at(250)),
+                subscribe(backfill_from(251))
+            );
+            assert_eq!(
+                wanted.answered(&pair("A"), Outcome::Refused(start_refused(code)), now),
+                [vec![opened_nothing("A")], subscribe(live_unseeded())].concat(),
+                "{code:?}: at once, and no refusal is told"
+            );
+            assert_eq!(
+                wanted.answered(&pair("A"), Outcome::Refused(refusal(Verdict::Later)), now)[3..],
+                [Effect::WakeAt(now + ms(500))],
+                "{code:?}: the fall-back took no step of the backoff"
+            );
+            assert_eq!(wanted.tick(now + ms(500)), subscribe(live_unseeded()));
+            assert_eq!(
+                wanted.answered(&pair("A"), Outcome::Accepted(live), now),
+                [
+                    Effect::Accepted(pair("A")),
+                    answer("A", Ok(Held::Opened(live)))
+                ],
+                "{code:?}: what the daemon opened is told"
+            );
+            assert_eq!(
+                wanted.subscribe(backfill_from(10), 2),
+                [resolve(2, Ok(Held::Opened(live)))],
+                "{code:?}: the daemon holds the pair for the spec as given"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backfill_never_resumed_and_refused_as_too_old_is_replayed_live() {
+        let (mut wanted, now) = held_then_unlinked();
+        assert_eq!(wanted.link_up(no_resume), subscribe(backfill_from(10)));
+        let too_old = Outcome::Refused(start_refused(Code::BackfillTooOld));
+        assert_eq!(
+            wanted.answered(&pair("A"), too_old, now),
+            [vec![opened_nothing("A")], subscribe(live_unseeded())].concat(),
+            "a spec the daemon held before, sent as it was given"
+        );
+    }
+
+    #[test]
+    fn the_fall_back_is_tried_once_per_ask() {
+        let (mut wanted, now) = held_then_unlinked();
+        let too_old = start_refused(Code::BackfillTooOld);
+        wanted.link_up(resume_at(250));
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Refused(too_old.clone()), now),
+            [vec![opened_nothing("A")], subscribe(live_unseeded())].concat()
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Refused(too_old.clone()), now),
+            [
+                opened_nothing("A"),
+                Effect::NotAccepted(pair("A")),
+                answer("A", Err(too_old.clone()))
+            ],
+            "the live subscribe refused is a refusal like any other"
+        );
+        assert_eq!(wanted.tick(now + ms(3_600_000)), [], "no time retries it");
+        assert_eq!(
+            wanted.provider_changed(&alpaca(), now + ms(500)),
+            subscribe(live_unseeded()),
+            "and is asked again as it was sent"
+        );
+    }
+
+    #[test]
+    fn the_next_ask_tries_the_backfill_again() {
+        let (mut wanted, now) = held_then_unlinked();
+        let too_old = || Outcome::Refused(start_refused(Code::BackfillTooOld));
+        wanted.link_up(resume_at(250));
+        assert_eq!(
+            wanted.answered(&pair("A"), too_old(), now),
+            [vec![opened_nothing("A")], subscribe(live_unseeded())].concat()
+        );
+        let live = Subscribed::created(LiveScope::unseeded());
+        wanted.answered(&pair("A"), Outcome::Accepted(live), now);
+
+        wanted.ended_by_daemon(&pair("A"), now);
+        assert_eq!(
+            wanted.tick(now + ms(500)),
+            subscribe(live_unseeded()),
+            "on the same link the daemon may hold the live subscription"
+        );
+        wanted.link_down();
+        assert_eq!(
+            wanted.link_up(resume_at(300)),
+            subscribe(backfill_from(301)),
+            "the next link"
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), too_old(), now),
+            [vec![opened_nothing("A")], subscribe(live_unseeded())].concat(),
+            "and falls back again"
+        );
+    }
+
+    #[test]
+    fn a_spec_equal_to_the_one_sent_for_the_wanted_spec_is_asked_as_given() {
+        let (mut wanted, now) = held_then_unlinked();
+        wanted.link_up(resume_at(250));
+        let taken_up = Subscribed::created(backfill_from(251).scope);
+        wanted.answered(&pair("A"), Outcome::Accepted(taken_up), now);
+
+        assert_eq!(
+            wanted.subscribe(backfill_from(251), 7),
+            [vec![unanswer("A")], subscribe(backfill_from(251))].concat(),
+            "another spec, which the daemon is asked for"
+        );
+        let already = Outcome::Refused(refusal(Verdict::AlreadySo));
+        assert_eq!(
+            wanted.answered(&pair("A"), already, now),
+            [
+                Effect::FirstHeld(pair("A")),
+                Effect::AlreadyHeld(pair("A")),
+                answer("A", Ok(Held::Already)),
+                resolve(7, Ok(Held::Already))
+            ],
+            "the session holds it: the subscription goes on"
+        );
+    }
+
+    #[test]
+    fn a_spec_equal_to_the_one_sent_and_refused_is_settled_by_an_unsubscribe() {
+        let (mut wanted, now) = held_then_unlinked();
+        wanted.link_up(resume_at(250));
+        let taken_up = Subscribed::created(backfill_from(251).scope);
+        wanted.answered(&pair("A"), Outcome::Accepted(taken_up), now);
+        wanted.subscribe(backfill_from(251), 7);
+
+        let no = Outcome::Refused(refusal(Verdict::Refused));
+        assert_eq!(
+            wanted.answered(&pair("A"), no, now),
+            [vec![opened_nothing("A")], unsubscribe("A")].concat(),
+            "the daemon held the pair when the spec was asked"
+        );
+    }
+
+    #[test]
+    fn a_spec_never_accepted_and_refused_as_too_old_is_told_err() {
+        for code in [Code::BackfillTooOld, Code::BackfillNotInPast] {
+            let no = start_refused(code);
+            let (mut wanted, now) = linked();
+            assert_eq!(
+                wanted.subscribe(backfill_from(10), 1),
+                subscribe(backfill_from(10))
+            );
+            assert_eq!(
+                wanted.answered(&pair("A"), Outcome::Refused(no.clone()), now),
+                refused(&no),
+                "{code:?}: the consumer's own spec"
+            );
+            wanted.link_down();
+            assert_eq!(
+                wanted.link_up(resume_at(250)),
+                subscribe(backfill_from(10)),
+                "{code:?}: never held, it is sent as given"
+            );
+            assert_eq!(
+                wanted.answered(&pair("A"), Outcome::Refused(no), now),
+                [opened_nothing("A"), Effect::NotAccepted(pair("A"))],
+                "{code:?}: and refused the same on the next link"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fall_back_for_a_pair_the_daemon_may_hold_unsubscribes_first() {
+        let (mut wanted, now) = held_then_unlinked();
+        wanted.link_up(resume_at(250));
+        wanted.answered(&pair("A"), Outcome::TimedOut, now);
+        assert_eq!(wanted.tick(now + ms(500)), subscribe(backfill_from(251)));
+        let too_old = Outcome::Refused(start_refused(Code::BackfillTooOld));
+        assert_eq!(
+            wanted.answered(&pair("A"), too_old, now),
+            [vec![opened_nothing("A")], unsubscribe("A")].concat(),
+            "the daemon may hold the backfill: a live subscribe would differ"
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
+            subscribe(live_unseeded())
+        );
+    }
+
+    #[test]
+    fn a_replaced_spec_is_sent_as_given() {
+        let (mut wanted, now) = held_then_unlinked();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+        wanted.answered(&pair("A"), created(&backfill_from(251)), now);
+        assert_eq!(wanted.subscribe(backfill_from(20), 2), replace("A"));
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
+            subscribe(backfill_from(20)),
+            "on the link it is given on"
+        );
+        wanted.link_down();
+        assert_eq!(
+            wanted.link_up(resume_at(300)),
+            subscribe(backfill_from(20)),
+            "and on the next: the data given was another spec's"
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), created(&backfill_from(20)), now),
+            accepted_as(2, &backfill_from(20)),
+            "its first hold starts the pair's data over"
+        );
+        wanted.link_down();
+        assert_eq!(
+            wanted.link_up(resume_at(400)),
+            subscribe(backfill_from(401)),
+            "held before, it resumes"
+        );
+
+        wanted.link_down();
+        assert_eq!(wanted.unsubscribe(&pair("A")), let_go("A"));
+        assert_eq!(wanted.subscribe(backfill_from(20), 3), []);
+        assert_eq!(
+            wanted.link_up(resume_at(500)),
+            subscribe(backfill_from(20)),
+            "nor does an unsubscribed pair wanted again"
+        );
+    }
+
+    #[test]
+    fn a_subscribe_sent_for_a_spec_wanted_before_answers_for_no_spec_wanted_now() {
+        let (mut wanted, now) = held_then_unlinked();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+        // Another spec is wanted, then the first again, with the first's
+        // resumed subscribe still in flight.
+        assert_eq!(
+            wanted.subscribe(spec("A"), 2),
+            [Effect::Unanswer(pair("A"))]
+        );
+        assert_eq!(
+            wanted.subscribe(backfill_from(10), 3),
+            [withdrawn(2), unanswer("A")]
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
+            [vec![ask_ended("A", AskEnd::Opened)], unsubscribe("A")].concat(),
+            "the daemon holds a spec the wanted one does not send"
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Unsubscribed, now),
+            subscribe(backfill_from(10))
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), created(&backfill_from(10)), now),
+            accepted_as(3, &backfill_from(10))
+        );
+    }
+
+    #[test]
+    fn the_first_hold_of_a_spec_is_told_once() {
+        let (mut wanted, now) = held();
+        wanted.link_down();
+        assert_eq!(wanted.link_up(no_resume), subscribe(spec("A")));
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Accepted(opened()), now),
+            [Effect::Accepted(pair("A"))],
+            "held before, on the last link"
+        );
+
+        let (mut wanted, now) = asked();
+        wanted.answered(&pair("A"), Outcome::TimedOut, now);
+        assert_eq!(wanted.tick(now + ms(500)), subscribe(spec("A")));
+        let already = Outcome::Refused(refusal(Verdict::AlreadySo));
+        assert_eq!(
+            wanted.answered(&pair("A"), already, now)[..2],
+            [Effect::FirstHeld(pair("A")), Effect::AlreadyHeld(pair("A"))],
+            "a first hold the daemon tells as held already"
+        );
+    }
+
+    #[test]
+    fn a_subscribe_that_joins_a_session_is_held_and_told_as_joined() {
+        let joined = Subscribed::joined(LiveScope::live()).with_backfill_in_flight();
+        let (mut wanted, now) = linked();
+        assert_eq!(
+            wanted.subscribe(backfill_from(10), 1),
+            subscribe(backfill_from(10))
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Accepted(joined), now),
+            [
+                Effect::FirstHeld(pair("A")),
+                Effect::Joined(pair("A")),
+                answer("A", Ok(Held::Opened(joined))),
+                resolve(1, Ok(Held::Opened(joined))),
+            ],
+            "held, and what the subscribe opened is told"
+        );
+        assert_eq!(
+            wanted.subscribe(backfill_from(10), 2),
+            [resolve(2, Ok(Held::Opened(joined)))],
+            "the daemon holds the pair for the spec"
+        );
+        assert_eq!(
+            wanted.tick(now + ms(3_600_000)),
+            [],
+            "it is not asked again"
+        );
+
+        // A session of the very scope asked for is joined all the same.
+        wanted.link_down();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+        let same_scope = Subscribed::joined(backfill_from(251).scope);
+        assert_eq!(
+            wanted.answered(&pair("A"), Outcome::Accepted(same_scope), now),
+            [
+                Effect::Joined(pair("A")),
+                answer("A", Ok(Held::Opened(same_scope)))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subscription_created_as_it_was_sent_is_told_as_accepted() {
+        let (mut wanted, now) = held_then_unlinked();
+        assert_eq!(
+            wanted.link_up(resume_at(250)),
+            subscribe(backfill_from(251))
+        );
+        assert_eq!(
+            wanted.answered(&pair("A"), created(&backfill_from(251)), now),
+            [
+                Effect::Accepted(pair("A")),
+                answer("A", Ok(held_created(&backfill_from(251))))
+            ],
+            "created with the scope the link was sent"
+        );
+
+        // Created with another scope than was sent: not the spec's own.
+        let (mut wanted, now) = held_then_unlinked();
+        wanted.link_up(resume_at(250));
+        assert_eq!(
+            wanted.answered(&pair("A"), created(&backfill_from(10)), now),
+            [Effect::Joined(pair("A"))],
+            "the answer told for the spec stands, and the data is not known its own"
         );
     }
 
@@ -1811,6 +2649,136 @@ mod tests {
 
     const SYMBOLS: [&str; 2] = ["A", "B"];
 
+    /// Whether `sent` is a spec the set may send to have `want` held: `want`
+    /// itself, or, for a backfill, the same from a later start or as an
+    /// unseeded live subscription.
+    fn sent_for(want: &SubscriptionSpec, sent: &SubscriptionSpec) -> bool {
+        if sent == want {
+            return true;
+        }
+        let LiveScope::LiveBackfill { from, .. } = want.scope else {
+            return false;
+        };
+        let mut as_given = sent.clone();
+        as_given.scope = want.scope;
+        as_given == *want
+            && match sent.scope {
+                LiveScope::LiveBackfill { from: later, .. } => later > from,
+                live => live == LiveScope::unseeded(),
+            }
+    }
+
+    /// The spec a walk mostly wants for `symbol`: live for `A`, and a
+    /// backfill for `B`.
+    fn usual(symbol: &'static str) -> SubscriptionSpec {
+        if symbol == "A" {
+            spec(symbol)
+        } else {
+            backfill(symbol)
+        }
+    }
+
+    /// The spec a walk wants for `symbol` in place of the [`usual`] one.
+    fn other(symbol: &'static str) -> SubscriptionSpec {
+        if symbol == "A" {
+            backfill(symbol)
+        } else {
+            spec(symbol)
+        }
+    }
+
+    /// The spec a walk wants for `symbol` in place of the [`usual`] one:
+    /// the [`other`] one, or one time in three the spec the daemon's session
+    /// holds the pair with, `as_held`, which is the spec the link was sent
+    /// in the wanted one's place when the two differ.
+    fn another(
+        walk: &mut Walk,
+        symbol: &'static str,
+        as_held: Option<SubscriptionSpec>,
+    ) -> SubscriptionSpec {
+        let as_held = as_held.filter(|_| walk.below(3) == 0);
+        as_held.unwrap_or_else(|| other(symbol))
+    }
+
+    /// The `count`th refusal for good of a subscribe of `sent`. Of a
+    /// backfill, two in three are for where it starts, one code and then the
+    /// other.
+    fn for_good(sent: &SubscriptionSpec, count: u32) -> Refusal {
+        match (backfills(sent), count % 3) {
+            (true, 1) => start_refused(Code::BackfillTooOld),
+            (true, 2) => start_refused(Code::BackfillNotInPast),
+            _ => refusal(Verdict::Refused),
+        }
+    }
+
+    /// Whether `spec` asks for a backfill.
+    fn backfills(spec: &SubscriptionSpec) -> bool {
+        matches!(spec.scope, LiveScope::LiveBackfill { .. })
+    }
+
+    /// The spec a link that comes up is sent for `want`, by the rule the
+    /// walks check the set against: a backfill the daemon held before, whose
+    /// pair was given data up to `resume`, starts 1 ns after it, when that is
+    /// later than `want` starts. `None` when `want` is sent as it is.
+    fn taken_up(
+        want: &SubscriptionSpec,
+        held_before: bool,
+        resume: Option<i64>,
+    ) -> Option<SubscriptionSpec> {
+        let LiveScope::LiveBackfill { from, .. } = want.scope else {
+            return None;
+        };
+        let next = Timestamp(resume.filter(|_| held_before)?.checked_add(1)?);
+        (next > from).then(|| want.clone().with_backfill_from(next))
+    }
+
+    /// Whether `sent` is the one spec a subscribe for `want` sends on a link
+    /// that was to send `taken_up` in its place: that spec, or `want` when
+    /// there is none, or the unseeded live subscription a backfill refused
+    /// for where it starts falls back to.
+    fn sent_exactly(
+        want: &SubscriptionSpec,
+        taken_up: Option<&SubscriptionSpec>,
+        sent: &SubscriptionSpec,
+    ) -> bool {
+        let mut fallen_back = want.clone();
+        fallen_back.scope = LiveScope::unseeded();
+        sent == taken_up.unwrap_or(want) || (backfills(want) && *sent == fallen_back)
+    }
+
+    /// How often the walks of a test had the set send, for a wanted
+    /// backfill, a spec other than the one given.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Resent {
+        /// Backfills sent from a pair's resume point.
+        resumed: usize,
+        /// Live subscriptions sent in place of a refused backfill.
+        live: usize,
+    }
+
+    impl Resent {
+        /// Count `sent`, a subscribe sent for `want`.
+        fn count(&mut self, want: &SubscriptionSpec, sent: &SubscriptionSpec) {
+            if sent != want {
+                if backfills(sent) {
+                    self.resumed += 1;
+                } else {
+                    self.live += 1;
+                }
+            }
+        }
+
+        fn add(&mut self, other: Self) {
+            self.resumed += other.resumed;
+            self.live += other.live;
+        }
+
+        /// Check the walks sent both kinds: they try the rules they check.
+        fn check(self) {
+            assert!(self.resumed > 0 && self.live > 0, "the walks sent {self:?}");
+        }
+    }
+
     /// A model of the consumer, the link and the daemon's session around a
     /// [`Wanted`] set, which checks each effect against the set's rules.
     struct World {
@@ -1819,27 +2787,75 @@ mod tests {
         link: bool,
         closed: bool,
         flight: BTreeMap<&'static str, Flight>,
-        /// What the daemon's session holds, not ended.
+        /// The pairs with a subscribe sent on the link whose end the set has
+        /// not told.
+        asking: BTreeSet<&'static str>,
+        /// What the daemon's session holds, not ended: each pair with the
+        /// spec it was sent.
         daemon: BTreeMap<&'static str, SubscriptionSpec>,
         want: BTreeMap<&'static str, SubscriptionSpec>,
         waiting: BTreeSet<u64>,
         calls: u64,
         log: Vec<String>,
+        /// The `source_ts` of the last data the consumer was given for each
+        /// pair, as the fold keeps it.
+        resume: BTreeMap<&'static str, i64>,
+        /// The `source_ts` of the last data the daemon delivered.
+        delivered: i64,
+        /// The pairs the daemon has held for the wanted spec.
+        held_before: BTreeSet<&'static str>,
+        /// The spec the current link is sent for a wanted backfill in its
+        /// place, as [`taken_up`] gave it when the link came up.
+        taken_up: BTreeMap<&'static str, SubscriptionSpec>,
+        /// How many subscribes the daemon refused for good.
+        refusals: u32,
+        /// How many subscriptions the daemon opened, counted from the
+        /// walk's seed: every third joins a session already open.
+        opens: u64,
+        /// The pairs the daemon's session holds by a join.
+        joined: BTreeSet<&'static str>,
+        /// The pairs whose data moves a resume point, as the fold keeps it:
+        /// the last the set told of the pair's subscribes on the link is
+        /// that the daemon created the subscription for the spec sent.
+        counted: BTreeSet<&'static str>,
+        resent: Resent,
+    }
+
+    /// What the daemon answers the `opens`th subscribe it accepts, of
+    /// `sent`, and whether that is a join: every third joins a session
+    /// another client created, live, and any other is created as it was
+    /// sent.
+    fn opened_as(opens: u64, sent: &SubscriptionSpec) -> (Subscribed, bool) {
+        if opens.is_multiple_of(3) {
+            (Subscribed::joined(LiveScope::live()), true)
+        } else {
+            (Subscribed::created(sent.scope), false)
+        }
     }
 
     impl World {
-        fn new() -> Self {
+        fn new(seed: u64) -> Self {
             Self {
                 set: Wanted::new(&FeedPolicy::default()),
                 now: Instant::now(),
                 link: false,
                 closed: false,
                 flight: BTreeMap::new(),
+                asking: BTreeSet::new(),
                 daemon: BTreeMap::new(),
                 want: BTreeMap::new(),
                 waiting: BTreeSet::new(),
                 calls: 0,
                 log: Vec::new(),
+                resume: BTreeMap::new(),
+                delivered: 100,
+                held_before: BTreeSet::new(),
+                taken_up: BTreeMap::new(),
+                refusals: 0,
+                opens: seed,
+                joined: BTreeSet::new(),
+                counted: BTreeSet::new(),
+                resent: Resent::default(),
             }
         }
 
@@ -1847,10 +2863,71 @@ mod tests {
             panic!("{why}\nwalk:\n  {}", self.log.join("\n  "));
         }
 
+        /// The consumer wants `wanted` for `symbol`, or nothing. A pair
+        /// wanted no more, or with another spec, starts over.
+        fn wants(&mut self, symbol: &'static str, wanted: Option<SubscriptionSpec>) {
+            if self.want.get(symbol) == wanted.as_ref() {
+                return;
+            }
+            self.held_before.remove(symbol);
+            self.resume.remove(symbol);
+            self.taken_up.remove(symbol);
+            self.counted.remove(symbol);
+            match wanted {
+                Some(wanted) => self.want.insert(symbol, wanted),
+                None => self.want.remove(symbol),
+            };
+        }
+
+        /// The daemon delivers data for each pair it holds, later in market
+        /// time than any before, and the consumer is given it. It moves the
+        /// pair's resume point when the set said the subscription is one the
+        /// daemon created for the spec sent, which a joined one never is.
+        fn deliver(&mut self) {
+            for symbol in SYMBOLS {
+                if !(self.daemon.contains_key(symbol) && self.want.contains_key(symbol)) {
+                    continue;
+                }
+                self.delivered += 10;
+                if !self.counted.contains(symbol) {
+                    continue;
+                }
+                if self.joined.contains(symbol) {
+                    self.fail(&format!("data of {symbol}, joined, moves its resume point"));
+                }
+                self.resume.insert(symbol, self.delivered);
+            }
+        }
+
+        /// The daemon refuses a subscribe of `sent` for good.
+        fn for_good(&mut self, sent: &SubscriptionSpec) -> Outcome {
+            self.refusals += 1;
+            Outcome::Refused(for_good(sent, self.refusals))
+        }
+
+        /// Check the daemon holds what is wanted and nothing else: each
+        /// wanted pair with a spec the set may send for the wanted one.
+        fn holds_wanted(&self) {
+            let held = SYMBOLS.into_iter().all(|symbol| {
+                match (self.daemon.get(symbol), self.want.get(symbol)) {
+                    (Some(held), Some(want)) => sent_for(want, held),
+                    (None, None) => true,
+                    _ => false,
+                }
+            });
+            if !held {
+                let (daemon, want) = (&self.daemon, &self.want);
+                self.fail(&format!("the daemon holds {daemon:?}, wanted is {want:?}"));
+            }
+        }
+
         fn drop_link(&mut self) {
             self.link = false;
             self.flight.clear();
+            self.asking.clear();
             self.daemon.clear();
+            self.joined.clear();
+            self.counted.clear();
         }
 
         /// Check a refusal the set tells as an answer: its verdict leaves
@@ -1873,12 +2950,19 @@ mod tests {
             }
             let flight = match request {
                 Request::Subscribe(spec) => {
-                    if self.want.get(symbol) != Some(spec) {
-                        self.fail("a subscribe of a spec that is not wanted");
+                    let Some(want) = self.want.get(symbol) else {
+                        self.fail("a subscribe for a pair that is not wanted");
+                    };
+                    if !sent_exactly(want, self.taken_up.get(symbol), spec) {
+                        let taken_up = self.taken_up.get(symbol);
+                        self.fail(&format!(
+                            "a subscribe of {spec:?}: wanted is {want:?}, taken up as {taken_up:?}"
+                        ));
                     }
                     if self.daemon.get(symbol).is_some_and(|held| held != spec) {
                         self.fail("a subscribe while the daemon holds another spec");
                     }
+                    self.resent.count(want, spec);
                     if last != Some(&Effect::Unanswered(of)) {
                         self.fail("a subscribe sent without `Unanswered` before it");
                     }
@@ -1913,6 +2997,29 @@ mod tests {
                         ..
                     } => self.not_held(refusal),
                     Effect::Relink => self.drop_link(),
+                    Effect::Unanswered(of) => {
+                        self.counted.remove(symbol_of(of));
+                        if !self.asking.insert(symbol_of(of)) {
+                            self.fail("a subscribe is sent, and the one before has no end told");
+                        }
+                    }
+                    Effect::Accepted(of)
+                    | Effect::Joined(of)
+                    | Effect::AlreadyHeld(of)
+                    | Effect::AskEnded { pair: of, .. } => {
+                        let symbol = symbol_of(of);
+                        if !self.asking.remove(symbol) {
+                            self.fail("a subscribe's end is told, and none is in flight");
+                        }
+                        self.opened_as_told(symbol, effect);
+                    }
+                    Effect::FirstHeld(of) => {
+                        // No data given before the spec is held moves the
+                        // pair's resume point.
+                        let symbol = symbol_of(of);
+                        self.resume.remove(symbol);
+                        self.held_before.insert(symbol);
+                    }
                     _ => {}
                 }
                 last = Some(effect);
@@ -1920,63 +3027,95 @@ mod tests {
             sends
         }
 
+        /// Check what the set told of an accepted subscribe of `symbol`
+        /// against what the daemon opened: a creation as it was sent is told
+        /// as `Accepted`, and a join as `Joined`. Only the first has the
+        /// pair's data move its resume point.
+        fn opened_as_told(&mut self, symbol: &'static str, effect: &Effect) {
+            let joined = self.joined.contains(symbol);
+            match effect {
+                Effect::Accepted(_) if joined => {
+                    self.fail(&format!("{symbol} joined, and is told as created"));
+                }
+                Effect::Joined(_) if !joined => {
+                    self.fail(&format!("{symbol} was created, and is told as joined"));
+                }
+                Effect::Accepted(_) => {
+                    self.counted.insert(symbol);
+                }
+                _ => {}
+            }
+        }
+
         fn subscribe(&mut self, symbol: &'static str, wanted: SubscriptionSpec) {
             self.calls += 1;
             self.waiting.insert(self.calls);
             if !self.closed {
-                self.want.insert(symbol, wanted.clone());
+                self.wants(symbol, Some(wanted.clone()));
             }
-            let which = if wanted == spec(symbol) {
-                ""
-            } else {
-                " with a backfill"
-            };
-            let step = format!("subscribe {symbol}{which}");
+            let step = format!("subscribe {symbol} {:?}", wanted.scope);
             let effects = self.set.subscribe(wanted, self.calls);
             self.absorb(&step, &effects);
         }
 
         fn unsubscribe(&mut self, symbol: &'static str) {
-            self.want.remove(symbol);
+            self.wants(symbol, None);
             let effects = self.set.unsubscribe(&pair(symbol));
             self.absorb(&format!("unsubscribe {symbol}"), &effects);
         }
 
         /// The daemon carries `flight` out as its session stands, and this
-        /// is its answer.
+        /// is its answer. A subscribe of a pair it holds with another spec
+        /// than it was sent before is one it answers `subscription_differs`,
+        /// which no walk is to be answered.
         fn carried_out(&mut self, symbol: &'static str, flight: &Flight) -> Outcome {
             match flight {
                 Flight::Subscribe(sent) => match self.daemon.get(symbol) {
                     Some(held) if held == sent => Outcome::Refused(refusal(Verdict::AlreadySo)),
-                    Some(_) => Outcome::Refused(refusal(Verdict::Refused)),
+                    Some(held) => self.fail(&format!(
+                        "`subscription_differs`: {symbol} is held as {held:?} and sent {sent:?}"
+                    )),
                     None => {
                         self.daemon.insert(symbol, sent.clone());
-                        Outcome::Accepted(opened())
+                        self.opens += 1;
+                        let (opened, joined) = opened_as(self.opens, sent);
+                        if joined {
+                            self.joined.insert(symbol);
+                        }
+                        Outcome::Accepted(opened)
                     }
                 },
-                Flight::Unsubscribe => match self.daemon.remove(symbol) {
-                    Some(_) => Outcome::Unsubscribed,
-                    None => Outcome::Refused(refusal(Verdict::AlreadySo)),
-                },
+                Flight::Unsubscribe => {
+                    self.joined.remove(symbol);
+                    match self.daemon.remove(symbol) {
+                        Some(_) => Outcome::Unsubscribed,
+                        None => Outcome::Refused(refusal(Verdict::AlreadySo)),
+                    }
+                }
             }
         }
 
         /// Answer `symbol`'s request in flight: as the daemon's session
         /// stands for `how` 0, and otherwise in one of the ways an answer
         /// goes wrong, a refusal that says nothing of what is held included.
+        /// `how` 7 refuses a backfill for where it starts, and answers any
+        /// other request as the session stands.
         fn answer(&mut self, symbol: &'static str, how: u64) {
             let Some(flight) = self.flight.remove(symbol) else {
                 return;
             };
             let outcome = match (&flight, how) {
-                (_, 0) => self.carried_out(symbol, &flight),
+                (Flight::Subscribe(sent), 7) if backfills(sent) => {
+                    Outcome::Refused(start_refused(Code::BackfillTooOld))
+                }
+                (_, 0 | 7) => self.carried_out(symbol, &flight),
                 (_, 1) => {
                     self.carried_out(symbol, &flight);
                     Outcome::TimedOut
                 }
                 (_, 2) => Outcome::TimedOut,
                 (_, 3) => Outcome::Refused(refusal(Verdict::Later)),
-                (Flight::Subscribe(_), 4) => Outcome::Refused(refusal(Verdict::Refused)),
+                (Flight::Subscribe(sent), 4) => self.for_good(sent),
                 (_, 5) => Outcome::Refused(refusal(Verdict::Relink)),
                 _ => Outcome::Failed,
             };
@@ -1985,15 +3124,33 @@ mod tests {
             self.absorb(&step, &effects);
         }
 
+        /// A link comes up on the set, which is given each pair's resume
+        /// point: what the set then does.
+        fn set_linked(&mut self) -> Vec<Effect> {
+            self.taken_up.clear();
+            for (symbol, want) in &self.want {
+                let held_before = self.held_before.contains(symbol);
+                let resume = self.resume.get(symbol).copied();
+                if let Some(sent) = taken_up(want, held_before, resume) {
+                    self.taken_up.insert(symbol, sent);
+                }
+            }
+            let resume = &self.resume;
+            self.set
+                .link_up(|of| resume.get(symbol_of(of)).copied().map(Timestamp))
+        }
+
         fn link_up(&mut self) {
             self.drop_link();
             self.link = !self.closed;
-            let effects = self.set.link_up();
+            let effects = self.set_linked();
             self.absorb("link up", &effects);
         }
 
-        /// Let `wait` pass: how many requests the set then sent.
+        /// Let `wait` pass, the daemon delivering data meanwhile: how many
+        /// requests the set then sent.
         fn tick(&mut self, wait: Duration) -> usize {
+            self.deliver();
             self.now += wait;
             let effects = self.set.tick(self.now);
             self.absorb(&format!("tick +{wait:?}"), &effects)
@@ -2014,8 +3171,11 @@ mod tests {
         fn step(&mut self, walk: &mut Walk) {
             let symbol = walk.pick(&SYMBOLS);
             match walk.below(14) {
-                0 | 1 => self.subscribe(symbol, spec(symbol)),
-                2 => self.subscribe(symbol, backfill(symbol)),
+                0 | 1 => self.subscribe(symbol, usual(symbol)),
+                2 => {
+                    let as_held = self.daemon.get(symbol).cloned();
+                    self.subscribe(symbol, another(walk, symbol, as_held));
+                }
                 3 => self.unsubscribe(symbol),
                 4..=7 => {
                     let how = walk.below(7);
@@ -2023,6 +3183,7 @@ mod tests {
                 }
                 8 => {
                     if self.daemon.remove(symbol).is_some() {
+                        self.joined.remove(symbol);
                         let effects = self.set.ended_by_daemon(&pair(symbol), self.now);
                         self.absorb(&format!("the daemon ends {symbol}"), &effects);
                     }
@@ -2050,9 +3211,13 @@ mod tests {
 
         /// On a new link, with every request answered as the session stands
         /// and time passing, the daemon comes to hold what is wanted and
-        /// nothing else.
-        fn converge(&mut self) {
+        /// nothing else. `refused` has the daemon first refuse each backfill
+        /// for where it starts.
+        fn converge(&mut self, refused: bool) {
             self.link_up();
+            for symbol in SYMBOLS {
+                self.answer(symbol, if refused { 7 } else { 0 });
+            }
             for _ in 0..200 {
                 for symbol in SYMBOLS {
                     self.answer(symbol, 0);
@@ -2061,29 +3226,52 @@ mod tests {
                     break;
                 }
             }
-            if self.daemon != self.want {
-                let (daemon, want) = (&self.daemon, &self.want);
-                self.fail(&format!("the daemon holds {daemon:?}, wanted is {want:?}"));
-            }
+            self.holds_wanted();
             if !self.waiting.is_empty() {
                 self.fail("a call still waits though its spec is held");
+            }
+        }
+
+        /// Each pair the daemon holds with a spec the link was sent in the
+        /// wanted one's place is subscribed with that very spec: the daemon
+        /// is asked for it, and its answer resolves the call.
+        fn subscribe_as_held(&mut self) {
+            for symbol in SYMBOLS {
+                let held = self.daemon.get(symbol).cloned();
+                let wanted = self.want.get(symbol);
+                if let Some(held) = held.filter(|held| wanted.is_some_and(|want| want != held)) {
+                    self.subscribe(symbol, held);
+                    self.answer(symbol, 0);
+                }
+            }
+            self.holds_wanted();
+            if !self.waiting.is_empty() {
+                self.fail("a call for the spec the daemon holds still waits");
             }
         }
     }
 
     #[test]
     fn random_walks_keep_the_sets_rules() {
+        let mut resent = Resent::default();
         for seed in 0..WALKS {
             let mut walk = Walk(seed);
-            let mut world = World::new();
+            let mut world = World::new(seed);
             let steps = 4 + walk.below(14);
             for _ in 0..steps {
                 world.step(&mut walk);
             }
             if !world.closed {
-                world.converge();
+                world.converge(false);
+                // Each pair held was delivered data: on one more link each
+                // wanted backfill takes its data up, and in every other
+                // walk is refused for where it then starts.
+                world.converge(seed % 2 == 1);
+                world.subscribe_as_held();
             }
+            resent.add(world.resent);
         }
+        resent.check();
     }
 
     /// How many walks each test of a [`Settling`] world makes.
@@ -2107,7 +3295,7 @@ mod tests {
 
     impl Settling {
         fn new(seed: u64, busy: bool) -> Self {
-            let mut world = World::new();
+            let mut world = World::new(seed);
             world.log.push(format!("seed {seed}, busy: {busy}"));
             Self {
                 world,
@@ -2128,7 +3316,12 @@ mod tests {
                     Effect::Answer { pair: of, answer } => {
                         let symbol = symbol_of(of);
                         let held = self.world.daemon.get(symbol);
-                        if answer.is_ok() && held != self.world.want.get(symbol) {
+                        let want = self.world.want.get(symbol);
+                        let held_as_wanted = match (held, want) {
+                            (Some(held), Some(want)) => sent_for(want, held),
+                            _ => false,
+                        };
+                        if answer.is_ok() && !held_as_wanted {
                             self.world.fail(&format!(
                                 "`Ok` is told for {symbol} and the daemon holds {held:?}"
                             ));
@@ -2151,13 +3344,13 @@ mod tests {
         fn subscribe(&mut self, symbol: &'static str, wanted: SubscriptionSpec) {
             self.world.calls += 1;
             self.world.waiting.insert(self.world.calls);
-            self.world.want.insert(symbol, wanted.clone());
+            self.world.wants(symbol, Some(wanted.clone()));
             let effects = self.world.set.subscribe(wanted, self.world.calls);
             self.take(&format!("subscribe {symbol}"), &effects);
         }
 
         fn unsubscribe(&mut self, symbol: &'static str) {
-            self.world.want.remove(symbol);
+            self.world.wants(symbol, None);
             self.told.remove(symbol);
             let effects = self.world.set.unsubscribe(&pair(symbol));
             self.take(&format!("unsubscribe {symbol}"), &effects);
@@ -2176,15 +3369,20 @@ mod tests {
         /// Answer `symbol`'s request in flight. `how`: 1 is carried out and
         /// left without an answer; 2 is lost; 3 is refused `Later` with the
         /// session as it was, which a daemon that is not busy answers only
-        /// for a pair it does not hold; anything else is answered as the
-        /// session stands.
+        /// for a pair it does not hold; 4 refuses, for where it starts, a
+        /// backfill of a pair the daemon held before and does not hold;
+        /// anything else is answered as the session stands.
         fn answer(&mut self, symbol: &'static str, how: u64) {
             let Some(flight) = self.world.flight.remove(symbol) else {
                 return;
             };
-            let later = match flight {
-                Flight::Subscribe(_) => self.busy || !self.world.daemon.contains_key(symbol),
-                Flight::Unsubscribe => true,
+            let held = self.world.daemon.contains_key(symbol);
+            let (later, too_far_back) = match &flight {
+                Flight::Subscribe(sent) => (
+                    self.busy || !held,
+                    backfills(sent) && !held && self.world.held_before.contains(symbol),
+                ),
+                Flight::Unsubscribe => (true, false),
             };
             let outcome = match how {
                 1 => {
@@ -2193,6 +3391,15 @@ mod tests {
                 }
                 2 => Outcome::TimedOut,
                 3 if later => Outcome::Refused(refusal(Verdict::Later)),
+                4 if too_far_back => {
+                    self.world.refusals += 1;
+                    let code = if self.world.refusals.is_multiple_of(2) {
+                        Code::BackfillNotInPast
+                    } else {
+                        Code::BackfillTooOld
+                    };
+                    Outcome::Refused(start_refused(code))
+                }
                 _ => self.carried_out(symbol, &flight),
             };
             let step = format!("answer {symbol} {flight:?} {outcome:?}");
@@ -2206,6 +3413,7 @@ mod tests {
         /// The daemon ends `symbol` of its own, and says so on the stream.
         fn daemon_ends(&mut self, symbol: &'static str) {
             if self.world.daemon.remove(symbol).is_some() {
+                self.world.joined.remove(symbol);
                 self.unread.insert(symbol);
                 self.world.log.push(format!("the daemon ends {symbol}"));
             }
@@ -2222,7 +3430,9 @@ mod tests {
             }
         }
 
+        /// Let `wait` pass, the daemon delivering data meanwhile.
         fn tick(&mut self, wait: Duration) {
+            self.world.deliver();
             self.world.now += wait;
             let effects = self.world.set.tick(self.world.now);
             self.take(&format!("tick +{wait:?}"), &effects);
@@ -2232,7 +3442,7 @@ mod tests {
             self.world.drop_link();
             self.unread.clear();
             self.world.link = true;
-            let effects = self.world.set.link_up();
+            let effects = self.world.set_linked();
             self.take("link up", &effects);
         }
 
@@ -2240,8 +3450,11 @@ mod tests {
         fn step(&mut self, walk: &mut Walk) {
             let symbol = walk.pick(&SYMBOLS);
             match walk.below(13) {
-                0 | 1 => self.subscribe(symbol, spec(symbol)),
-                2 => self.subscribe(symbol, backfill(symbol)),
+                0 | 1 => self.subscribe(symbol, usual(symbol)),
+                2 => {
+                    let as_held = self.world.daemon.get(symbol).cloned();
+                    self.subscribe(symbol, another(walk, symbol, as_held));
+                }
                 3 => self.unsubscribe(symbol),
                 4..=7 => {
                     let how = walk.below(5);
@@ -2283,10 +3496,7 @@ mod tests {
                 let requests = self.requests - before;
                 world.fail(&format!("{requests} requests to settle"));
             }
-            if world.daemon != world.want {
-                let (daemon, want) = (&world.daemon, &world.want);
-                world.fail(&format!("the daemon holds {daemon:?}, wanted is {want:?}"));
-            }
+            world.holds_wanted();
             for symbol in world.want.keys() {
                 let told = self.told.get(symbol);
                 if !matches!(told, Some(Ok(_))) {
@@ -2312,8 +3522,9 @@ mod tests {
         symbol.expect("a pair of the walk")
     }
 
-    /// One walk of a [`Settling`] world, which then settles.
-    fn settling_walk(seed: u64, busy: bool) {
+    /// One walk of a [`Settling`] world, which then settles: what it sent
+    /// in place of a given spec.
+    fn settling_walk(seed: u64, busy: bool) -> Resent {
         let mut walk = Walk(seed);
         let mut settling = Settling::new(seed, busy);
         let steps = 4 + walk.below(20);
@@ -2325,41 +3536,80 @@ mod tests {
             settling.link_up();
         }
         settling.settle();
+        // Each pair held was delivered data: on one more link each wanted
+        // backfill takes its data up, and in every other walk is refused for
+        // where it then starts.
+        settling.link_up();
+        if seed % 2 == 1 {
+            for symbol in SYMBOLS {
+                settling.answer(symbol, 4);
+            }
+        }
+        settling.settle();
+        settling.world.resent
     }
 
     #[test]
     fn walks_settle_as_the_daemon_holds() {
+        let mut resent = Resent::default();
         for seed in 0..SETTLING_WALKS {
-            settling_walk(seed, false);
+            resent.add(settling_walk(seed, false));
         }
+        resent.check();
     }
 
     #[test]
     fn walks_with_a_busy_daemon_tell_err_only_for_a_pair_not_held() {
+        let mut resent = Resent::default();
         for seed in 0..SETTLING_WALKS {
-            settling_walk(seed, true);
+            resent.add(settling_walk(seed, true));
         }
+        resent.check();
     }
 
-    /// The wanted set, the fold and the slots together, as the feed's task
-    /// joins them, around a model of the daemon's session and its stream and
-    /// a consumer that reads when the walk says.
+    /// The wanted set, the fold, the slots and the feed's events together,
+    /// as the feed's task joins them, around a model of the daemon's session
+    /// and its links' streams and a consumer that reads the feed's events
+    /// when the walk says.
     mod together {
-        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        use std::collections::{BTreeMap, BTreeSet};
         use std::time::{Duration, Instant};
 
         use datamancer_core::{
-            Control, ControlKind, MarketDataState, MarketEvent, SubscriptionState, Timestamp,
+            Control, ControlKind, LiveScope, MarketDataState, MarketEvent, Price, Quantity, Seq,
+            Subscribed, SubscriptionState, Timestamp, Trade,
         };
+        use futures::channel::mpsc;
+        use futures::{FutureExt as _, StreamExt as _};
 
         use super::super::{Effect, Outcome, Request, Wanted};
-        use super::{SYMBOLS, Walk, alpaca, ms, symbol_of};
+        use super::{
+            Resent, SYMBOLS, Walk, alpaca, another, for_good, ms, opened_as, sent_exactly,
+            sent_for, symbol_of, taken_up, usual,
+        };
         use crate::codes::{Refusal, Verdict};
         use crate::feed::events::{Shared, Slots, lock};
-        use crate::feed::fake::{backfill, opened, pair, refusal, spec};
+        use crate::feed::fake::{pair, refusal};
         use crate::feed::fold::{Acceptance, Fold, LinkReads};
-        use crate::feed::{FeedPolicy, Held, LinkState};
+        use crate::feed::{FeedEvent, FeedEvents, FeedPolicy, Held, LinkState};
         use crate::spec::SubscriptionSpec;
+
+        /// The stamp of what the walk's fold adds; the daemon's is 1.
+        const ADDED: Timestamp = Timestamp(7);
+
+        /// Where a trade the daemon put on a stream came from.
+        #[derive(Debug, Clone, Copy)]
+        struct Put {
+            symbol: &'static str,
+            /// The link whose stream it is on.
+            link: u32,
+            /// Which wanted spec of the pair the subscription was opened
+            /// for, as [`Sim::generation`] counts them.
+            generation: u64,
+            /// Whether the daemon created that subscription as it was sent:
+            /// `false` for one that joined a session already open.
+            created: bool,
+        }
 
         /// How many walks a test makes.
         pub(super) const WALKS: u64 = 20_000;
@@ -2403,19 +3653,81 @@ mod tests {
             pub(super) harsh: bool,
         }
 
+        /// Link `epoch` as it comes up.
+        fn up(epoch: u32) -> LinkState {
+            LinkState::Up {
+                epoch,
+                daemon_version: String::new(),
+                responsive: true,
+            }
+        }
+
         struct Sim {
             rules: Rules,
             set: Wanted,
             shared: Shared,
             now: Instant,
-            /// The daemon's session: the spec held, and whether it has ended.
+            /// The daemon's session: the spec held, as it was sent, and
+            /// whether it has ended.
             held: BTreeMap<&'static str, (SubscriptionSpec, bool)>,
             /// The last state the daemon put on the stream for each pair.
             emitted: BTreeMap<&'static str, SubscriptionState>,
-            /// The link's stream, not yet read.
-            stream: VecDeque<MarketEvent>,
+            /// What feeds the current link's stream. A link's stream ends
+            /// with the link, and what it holds then is read as its tail.
+            stream: mpsc::UnboundedSender<MarketEvent>,
+            /// What the consumer reads.
+            events: FeedEvents,
+            /// Each trade the daemon put on a stream, by its `source_ts`.
+            trades: BTreeMap<i64, Put>,
+            /// How many specs were wanted for each pair, one after another:
+            /// the count names the one wanted, and is 0 for a pair never
+            /// wanted.
+            generation: BTreeMap<&'static str, u64>,
+            /// The wanted spec's count when the request in flight was sent.
+            sent_under: BTreeMap<&'static str, u64>,
+            /// The wanted spec's count when the subscribe that opened the
+            /// subscription the daemon holds was sent.
+            opened_under: BTreeMap<&'static str, u64>,
+            /// The pairs the daemon's session holds, ended or not, by a
+            /// subscribe that joined a session already open.
+            joined: BTreeSet<&'static str>,
+            /// How many subscriptions the daemon opened, counted from the
+            /// walk's seed: every third joins.
+            opens: u64,
+            /// The `source_ts` of the last trade the consumer was given from
+            /// a subscription the daemon created for the spec that is
+            /// wanted. A joined subscription's trade is none of them: it is
+            /// served no history of the spec's own.
+            own: BTreeMap<&'static str, i64>,
+            /// The pairs the set said the daemon first held for the wanted
+            /// spec.
+            held_before: BTreeSet<&'static str>,
+            /// The pairs whose consumer was given a trade of the pair that a
+            /// subscription of the wanted spec may have served: one given
+            /// since the set said so, of whichever subscription, or one of
+            /// a subscription whose subscribe was sent for the wanted spec,
+            /// whenever the set comes to know the daemon holds it.
+            given_data: BTreeSet<&'static str>,
+            /// The spec the current link is sent for a wanted backfill in
+            /// its place, as [`taken_up`] gave it when the link came up.
+            taken_up: BTreeMap<&'static str, SubscriptionSpec>,
+            /// The link the consumer was last told is up.
+            reading: u32,
+            /// The gaps the feed added for each pair since `reading` was
+            /// told up.
+            gaps: BTreeMap<&'static str, u32>,
+            /// The pairs given a trade of `reading`'s stream while that
+            /// link was the current one.
+            traded: BTreeSet<&'static str>,
+            /// How many subscribes of each pair each link was sent.
+            asks: BTreeMap<(u32, &'static str), u32>,
+            /// Whether the link was lost with none to follow.
+            unlinked: bool,
             /// Sent, and not yet come to the daemon.
             flight: BTreeMap<&'static str, Request>,
+            /// The pairs with a subscribe sent on the link whose end the set
+            /// has not told.
+            asking: BTreeSet<&'static str>,
             /// Answered by the daemon, the answer not yet with the feed.
             replies: BTreeMap<&'static str, Outcome>,
             want: BTreeMap<&'static str, SubscriptionSpec>,
@@ -2431,18 +3743,21 @@ mod tests {
             waiting: BTreeSet<u64>,
             /// Whether the link reads unresponsive.
             silent: bool,
+            /// The `source_ts` of the last data the daemon put on a stream.
+            delivered: i64,
+            /// How many subscribes the daemon refused for good.
+            refusals: u32,
+            resent: Resent,
         }
 
         impl Sim {
             fn new(seed: u64, rules: Rules) -> Self {
-                let shared = Slots::new(Fold::new(|| Timestamp(7)));
-                {
-                    let mut slots = lock(&shared);
-                    slots.fold.new_link();
-                    slots.fold.link(LinkReads::Up);
-                }
+                let shared = Slots::new(Fold::new(|| ADDED));
+                let events = FeedEvents::new(Shared::clone(&shared));
+                let (stream, pushed) = mpsc::unbounded();
+                lock(&shared).link_up(1, Box::new(pushed), up(1));
                 let mut set = Wanted::new(&FeedPolicy::default());
-                assert_eq!(set.link_up(), []);
+                assert_eq!(set.link_up(|_| None), []);
                 Self {
                     rules,
                     set,
@@ -2450,8 +3765,25 @@ mod tests {
                     now: Instant::now(),
                     held: BTreeMap::new(),
                     emitted: BTreeMap::new(),
-                    stream: VecDeque::new(),
+                    stream,
+                    events,
+                    trades: BTreeMap::new(),
+                    generation: BTreeMap::new(),
+                    sent_under: BTreeMap::new(),
+                    opened_under: BTreeMap::new(),
+                    joined: BTreeSet::new(),
+                    opens: seed,
+                    own: BTreeMap::new(),
+                    held_before: BTreeSet::new(),
+                    given_data: BTreeSet::new(),
+                    taken_up: BTreeMap::new(),
+                    reading: 0,
+                    gaps: BTreeMap::new(),
+                    traded: BTreeSet::new(),
+                    asks: BTreeMap::new(),
+                    unlinked: false,
                     flight: BTreeMap::new(),
+                    asking: BTreeSet::new(),
                     replies: BTreeMap::new(),
                     want: BTreeMap::new(),
                     given: BTreeMap::new(),
@@ -2462,6 +3794,9 @@ mod tests {
                     told: BTreeMap::new(),
                     waiting: BTreeSet::new(),
                     silent: false,
+                    delivered: 100,
+                    refusals: 0,
+                    resent: Resent::default(),
                 }
             }
 
@@ -2484,13 +3819,64 @@ mod tests {
                 self.emitted.insert(symbol, state);
                 self.log
                     .push(format!("  the daemon says {symbol} {state:?}"));
-                self.stream.push_back(MarketEvent::Control(Control {
+                self.put(MarketEvent::Control(Control {
                     at: Timestamp(1),
                     kind: ControlKind::Stream {
                         subscription: pair(symbol),
                         state,
                     },
                 }));
+            }
+
+            /// Put `event` on the current link's stream. A stream the feed
+            /// let go unread takes nothing more.
+            fn put(&mut self, event: MarketEvent) {
+                let _ = self.stream.unbounded_send(event);
+            }
+
+            /// Which wanted spec of `symbol` is wanted, counted from 1.
+            fn generation(&self, symbol: &str) -> u64 {
+                self.generation.get(symbol).copied().unwrap_or(0)
+            }
+
+            /// The consumer wants another spec for `symbol`, or none: what
+            /// it was given for the pair is not the next spec's.
+            fn wanted_changed(&mut self, symbol: &'static str) {
+                *self.generation.entry(symbol).or_default() += 1;
+                self.own.remove(symbol);
+                self.held_before.remove(symbol);
+                self.given_data.remove(symbol);
+                self.taken_up.remove(symbol);
+            }
+
+            /// Check a subscribe the set sends for `symbol`: it is the one
+            /// spec the link is to be sent for the wanted one, and a
+            /// backfill taken up starts no later than 1 ns after the last
+            /// trade the consumer was given of the wanted spec's own, which
+            /// no trade of a joined subscription is, whether or not the
+            /// feed was told of the join.
+            fn check_sent(&mut self, symbol: &'static str, sent: &SubscriptionSpec) {
+                let want = self.want.get(symbol);
+                let want = want.expect("a subscribe for a wanted pair");
+                assert!(sent_for(want, sent), "{sent:?} for {want:?}");
+                let taken_up = self.taken_up.get(symbol);
+                if !sent_exactly(want, taken_up, sent) {
+                    self.fail(&format!(
+                        "a subscribe of {sent:?}: wanted is {want:?}, taken up as {taken_up:?}"
+                    ));
+                }
+                if let LiveScope::LiveBackfill { from, .. } = sent.scope
+                    && sent != want
+                {
+                    let own = self.own.get(symbol);
+                    if own.is_none_or(|own| from.0 > own + 1) {
+                        self.fail(&format!(
+                            "{symbol} is taken up from {from:?}: the last given of its spec is {own:?}"
+                        ));
+                    }
+                }
+                self.resent.count(want, sent);
+                *self.asks.entry((self.links, symbol)).or_default() += 1;
             }
 
             /// Take in what `effect` tells the consumer: an answer told is
@@ -2513,6 +3899,26 @@ mod tests {
                     Effect::Unanswer(of) => {
                         self.told.remove(symbol_of(of));
                     }
+                    Effect::FirstHeld(of) => {
+                        self.held_before.insert(symbol_of(of));
+                    }
+                    Effect::Unanswered(of) if !self.asking.insert(symbol_of(of)) => {
+                        self.fail("a subscribe is sent, and the one before has no end told");
+                    }
+                    Effect::Accepted(of)
+                    | Effect::Joined(of)
+                    | Effect::AlreadyHeld(of)
+                    | Effect::AskEnded { pair: of, .. }
+                        if !self.asking.remove(symbol_of(of)) =>
+                    {
+                        self.fail("a subscribe's end is told, and none is in flight");
+                    }
+                    Effect::Accepted(of) if self.joined.contains(symbol_of(of)) => {
+                        self.fail("a join is told as a creation");
+                    }
+                    Effect::Joined(of) if !self.joined.contains(symbol_of(of)) => {
+                        self.fail("a creation is told as a join");
+                    }
                     Effect::Resolve { waiter, .. } if !self.waiting.remove(waiter) => {
                         self.fail(&format!("call {waiter} resolved twice"));
                     }
@@ -2526,28 +3932,38 @@ mod tests {
                 self.log.push(format!("{step} -> {effects:?}"));
                 for effect in &effects {
                     self.told(effect);
+                    if let Effect::Send(request) = effect {
+                        let symbol = symbol_of(&request.pair());
+                        assert!(!self.flight.contains_key(symbol));
+                        assert!(!self.replies.contains_key(symbol));
+                        if let Request::Subscribe(sent) = request {
+                            self.check_sent(symbol, sent);
+                        }
+                        self.sent_under.insert(symbol, self.generation(symbol));
+                    }
                 }
                 let mut relink = false;
                 {
                     let mut slots = lock(&self.shared);
                     for effect in effects {
                         match effect {
-                            Effect::Unanswered(of) => {
-                                slots.fold.acceptance(&of, Acceptance::Unanswered);
+                            Effect::Unanswered(of) => slots.fold.asked(&of),
+                            Effect::AskEnded { pair: of, end } => {
+                                slots.fold.ask_ended(&of, end);
                             }
+                            Effect::FirstHeld(of) => slots.fold.first_held(&of),
                             Effect::Accepted(of) => slots.accepted(&of),
+                            Effect::Joined(of) => slots.joined(&of),
                             Effect::AlreadyHeld(of) => slots.already_held(&of),
                             Effect::NotAccepted(of) => {
                                 slots.fold.acceptance(&of, Acceptance::NotAccepted);
                             }
                             Effect::Send(request) => {
-                                let symbol = symbol_of(&request.pair());
-                                assert!(!self.flight.contains_key(symbol));
-                                assert!(!self.replies.contains_key(symbol));
                                 self.requests += 1;
-                                self.flight.insert(symbol, request);
+                                self.flight.insert(symbol_of(&request.pair()), request);
                             }
                             Effect::LetGo(of) => slots.fold.drop_pair(&of),
+                            Effect::Unanswer(of) => slots.unanswer(&of),
                             Effect::Relink => relink = true,
                             _ => {}
                         }
@@ -2562,6 +3978,9 @@ mod tests {
                 self.calls += 1;
                 self.waiting.insert(self.calls);
                 lock(&self.shared).fold.want(pair(symbol));
+                if self.want.get(symbol) != Some(&wanted) {
+                    self.wanted_changed(symbol);
+                }
                 self.want.insert(symbol, wanted.clone());
                 let effects = self.set.subscribe(wanted, self.calls);
                 self.apply(&format!("subscribe {symbol}"), effects);
@@ -2579,10 +3998,18 @@ mod tests {
                     return;
                 }
                 lock(&self.shared).forget(&pair(symbol));
-                self.want.remove(symbol);
+                if self.want.remove(symbol).is_some() {
+                    self.wanted_changed(symbol);
+                }
                 self.told.remove(symbol);
                 let effects = self.set.unsubscribe(&pair(symbol));
                 self.apply(&format!("unsubscribe {symbol}"), effects);
+            }
+
+            /// The daemon refuses a subscribe of `sent` for good.
+            fn for_good(&mut self, sent: &SubscriptionSpec) -> Outcome {
+                self.refusals += 1;
+                Outcome::Refused(for_good(sent, self.refusals))
             }
 
             /// The request in flight comes to the daemon. `how`: 1 loses it;
@@ -2591,7 +4018,9 @@ mod tests {
             /// daemon is busy, and an unsubscribe, when it is harsh; 4
             /// refuses for good a pair not held, and one it holds when it is
             /// harsh; 5 asks for a new link; anything else is the session's
-            /// rules.
+            /// rules, by which a subscribe of a pair held with another spec
+            /// than it was sent before is answered `subscription_differs`:
+            /// no walk is to be answered that.
             fn process(&mut self, symbol: &'static str, how: u64) {
                 let Some(request) = self.flight.remove(symbol) else {
                     return;
@@ -2606,28 +4035,25 @@ mod tests {
                     (Request::Subscribe(_), 3) if self.rules.busy => {
                         Outcome::Refused(refusal(Verdict::Later))
                     }
-                    (Request::Subscribe(_), 4) if self.rules.harsh => {
-                        Outcome::Refused(refusal(Verdict::Refused))
-                    }
+                    (Request::Subscribe(sent), 4) if self.rules.harsh => self.for_good(sent),
                     (Request::Subscribe(sent), _) => match live {
                         Some(held) if held == *sent => {
                             Outcome::Refused(refusal(Verdict::AlreadySo))
                         }
-                        Some(_) => Outcome::Refused(refusal(Verdict::Refused)),
+                        Some(held) => self.fail(&format!(
+                            "`subscription_differs`: {symbol} is held as {held:?} and sent {sent:?}"
+                        )),
                         None if how == 2 => {
                             self.emit(symbol, SubscriptionState::Pending);
                             self.emit(symbol, SubscriptionState::Ended);
                             Outcome::Refused(refusal(Verdict::Later))
                         }
-                        None if how == 4 => Outcome::Refused(refusal(Verdict::Refused)),
-                        None => {
-                            self.emit(symbol, SubscriptionState::Pending);
-                            self.held.insert(symbol, (sent.clone(), false));
-                            Outcome::Accepted(opened())
-                        }
+                        None if how == 4 => self.for_good(sent),
+                        None => Outcome::Accepted(self.open(symbol, sent)),
                     },
                     (Request::Unsubscribe(_), _) => match self.held.remove(symbol) {
                         Some(_) => {
+                            self.joined.remove(symbol);
                             self.emit(symbol, SubscriptionState::Ended);
                             Outcome::Unsubscribed
                         }
@@ -2637,6 +4063,26 @@ mod tests {
                 self.log
                     .push(format!("  the daemon answers {symbol} {outcome:?}"));
                 self.replies.insert(symbol, outcome);
+            }
+
+            /// The daemon's session opens a subscription of `symbol` for a
+            /// subscribe of `sent`, and delivers its first trade: what the
+            /// subscribe is answered. Every third joins a session already
+            /// open.
+            fn open(&mut self, symbol: &'static str, sent: &SubscriptionSpec) -> Subscribed {
+                let under = self.sent_under.get(symbol).copied().unwrap_or(0);
+                self.opened_under.insert(symbol, under);
+                self.opens += 1;
+                let (opened, joined) = opened_as(self.opens, sent);
+                if joined {
+                    self.joined.insert(symbol);
+                } else {
+                    self.joined.remove(symbol);
+                }
+                self.emit(symbol, SubscriptionState::Pending);
+                self.trade(symbol);
+                self.held.insert(symbol, (sent.clone(), false));
+                opened
             }
 
             /// The daemon's answer comes to the feed, or, `lost`, the request
@@ -2650,11 +4096,34 @@ mod tests {
                 self.apply(&format!("answer {symbol}, lost: {lost}"), effects);
             }
 
-            /// The daemon says `state` of a pair it holds that has not ended.
+            /// The daemon says `state` of a pair it holds that has not ended,
+            /// and delivers a trade of it.
             fn daemon_state(&mut self, symbol: &'static str, state: SubscriptionState) {
                 if self.live(symbol).is_some() {
                     self.emit(symbol, state);
+                    self.trade(symbol);
                 }
+            }
+
+            /// The daemon puts a trade of `symbol` on the stream, later in
+            /// market time than any before.
+            fn trade(&mut self, symbol: &'static str) {
+                self.delivered += 10;
+                let put = Put {
+                    symbol,
+                    link: self.links,
+                    generation: self.opened_under.get(symbol).copied().unwrap_or(0),
+                    created: !self.joined.contains(symbol),
+                };
+                self.trades.insert(self.delivered, put);
+                self.put(MarketEvent::Trade(Trade {
+                    instrument: pair(symbol).instrument,
+                    source_ts: Timestamp(self.delivered),
+                    rx_ts: Timestamp(1),
+                    seq: Seq(1),
+                    price: Price(1),
+                    size: Quantity(1),
+                }));
             }
 
             /// The daemon ends a pair it holds.
@@ -2668,47 +4137,114 @@ mod tests {
             }
 
             /// The consumer is given `event`.
-            fn give(&mut self, event: &MarketEvent, from: &str) {
-                if let MarketEvent::Control(Control {
-                    kind:
-                        ControlKind::Stream {
-                            subscription,
-                            state,
-                        },
-                    ..
-                }) = event
-                {
-                    let symbol = symbol_of(subscription);
-                    self.log.push(format!(
-                        "  the consumer is given {symbol} {state:?} ({from})"
+            fn give(&mut self, event: &MarketEvent) {
+                match event {
+                    MarketEvent::Control(Control {
+                        kind:
+                            ControlKind::Stream {
+                                subscription,
+                                state,
+                            },
+                        ..
+                    }) => {
+                        let symbol = symbol_of(subscription);
+                        self.log
+                            .push(format!("  the consumer is given {symbol} {state:?}"));
+                        self.given.insert(symbol, *state);
+                    }
+                    MarketEvent::Control(Control {
+                        at: ADDED,
+                        kind: ControlKind::Gap { subscription, .. },
+                    }) => self.given_gap(symbol_of(subscription)),
+                    MarketEvent::Trade(trade) => self.given_trade(trade.source_ts.0),
+                    _ => {}
+                }
+            }
+
+            /// The consumer is given a gap the feed added for `symbol`: no
+            /// more of them than the link being read was sent subscribes of
+            /// the pair, each of which opens one subscription at most.
+            fn given_gap(&mut self, symbol: &'static str) {
+                self.log
+                    .push(format!("  the consumer is given a gap of {symbol}"));
+                let gaps = self.gaps.entry(symbol).or_default();
+                *gaps += 1;
+                let gaps = *gaps;
+                let asks = self.asks.get(&(self.reading, symbol)).copied().unwrap_or(0);
+                if gaps > asks {
+                    self.fail(&format!(
+                        "{gaps} gaps of {symbol} on link {}, which was sent {asks} subscribes",
+                        self.reading
                     ));
-                    self.given.insert(symbol, *state);
                 }
             }
 
-            /// The consumer is given every state the fold owes.
-            fn owed(&mut self) {
-                loop {
-                    let owed = lock(&self.shared).fold.owed();
-                    let Some(event) = owed else { break };
-                    self.give(&event, "the fold");
+            /// The consumer is given the trade at `source_ts`. The first
+            /// trade of a pair read from a link's stream while that link is
+            /// up is of a subscription the link opened: a pair that was
+            /// given a trade since the daemon first held its wanted spec,
+            /// whichever subscription that trade was of, was told a gap on
+            /// that link before it. So was a pair given a trade of a
+            /// subscription whose subscribe was sent for the wanted spec,
+            /// read before the set knew the daemon holds that spec: the
+            /// answer and the stream are not ordered.
+            fn given_trade(&mut self, source_ts: i64) {
+                let Some(put) = self.trades.get(&source_ts).copied() else {
+                    self.fail(&format!("a trade at {source_ts} the daemon never sent"));
+                };
+                let symbol = put.symbol;
+                self.log
+                    .push(format!("  the consumer is given {symbol} at {source_ts}"));
+                let own = put.created && put.generation == self.generation(symbol);
+                if self.want.contains_key(symbol) && own {
+                    self.own.insert(symbol, source_ts);
                 }
-            }
-
-            /// The consumer reads up to `count` of the stream's events, what
-            /// the fold owes before each, as the feed's events do.
-            fn read(&mut self, count: u64) {
-                for _ in 0..count {
-                    self.owed();
-                    let Some(event) = self.stream.pop_front() else {
-                        break;
-                    };
-                    let forwarded = lock(&self.shared).read(event);
-                    if let Some(event) = forwarded {
-                        self.give(&event, "the stream");
+                let had = self.given_data.contains(symbol);
+                let of_wanted = put.generation == self.generation(symbol);
+                if self.want.contains_key(symbol)
+                    && (of_wanted || self.held_before.contains(symbol))
+                {
+                    self.given_data.insert(symbol);
+                }
+                let live = put.link == self.links && put.link == self.reading && !self.unlinked;
+                if live && self.traded.insert(symbol) {
+                    let gaps = self.gaps.get(symbol).copied().unwrap_or(0);
+                    if had && gaps == 0 {
+                        self.fail(&format!(
+                            "{symbol} had data, and link {} gives its first with no gap",
+                            put.link
+                        ));
                     }
                 }
-                self.owed();
+            }
+
+            /// The consumer reads the feed's events, as far as the `count`th
+            /// control of the daemon's among them.
+            fn read(&mut self, count: u64) {
+                let mut controls = 0;
+                while controls < count {
+                    let Some(Some(event)) = self.events.next().now_or_never() else {
+                        break;
+                    };
+                    match event {
+                        FeedEvent::Link(LinkState::Up { epoch, .. }) if epoch != self.reading => {
+                            self.log
+                                .push(format!("  the consumer is told link {epoch}"));
+                            self.reading = epoch;
+                            self.gaps.clear();
+                            self.traded.clear();
+                        }
+                        FeedEvent::Market(event) => {
+                            let daemons = matches!(
+                                event,
+                                MarketEvent::Control(Control { at, .. }) if at != ADDED
+                            );
+                            controls += u64::from(daemons);
+                            self.give(&event);
+                        }
+                        _ => {}
+                    }
+                }
             }
 
             /// The task takes what the slots noted.
@@ -2725,25 +4261,50 @@ mod tests {
             fn new_link(&mut self) {
                 self.set.link_down();
                 self.held.clear();
+                self.joined.clear();
                 self.emitted.clear();
-                self.stream.clear();
                 self.flight.clear();
+                self.asking.clear();
                 self.replies.clear();
+                self.sent_under.clear();
+                self.opened_under.clear();
                 self.silent = false;
                 self.links += 1;
-                let up = LinkState::Up {
-                    epoch: self.links,
-                    daemon_version: String::new(),
-                    responsive: true,
-                };
-                {
+                // The last link's stream ends, holding what was not read.
+                let (stream, pushed) = mpsc::unbounded();
+                self.stream = stream;
+                let resume: BTreeMap<&'static str, i64> = {
                     let mut slots = lock(&self.shared);
                     slots.link_ended(self.links - 1);
-                    slots.link_up(self.links, Box::new(futures::stream::empty()), up);
+                    slots.link_up(self.links, Box::new(pushed), up(self.links));
+                    let resume = |symbol| Some((symbol, slots.resume_point(&pair(symbol))?.0));
+                    SYMBOLS.into_iter().filter_map(resume).collect()
+                };
+                self.taken_up.clear();
+                for (symbol, want) in &self.want {
+                    let held_before = self.held_before.contains(symbol);
+                    let resume = resume.get(symbol).copied();
+                    if let Some(sent) = taken_up(want, held_before, resume) {
+                        self.taken_up.insert(symbol, sent);
+                    }
                 }
-                self.owed();
-                let effects = self.set.link_up();
+                let effects = self
+                    .set
+                    .link_up(|of| resume.get(symbol_of(of)).copied().map(Timestamp));
                 self.apply("new link", effects);
+            }
+
+            /// The link is lost with whatever is in flight, and none
+            /// follows.
+            fn link_lost(&mut self) {
+                self.set.link_down();
+                self.held.clear();
+                self.joined.clear();
+                self.flight.clear();
+                self.asking.clear();
+                self.replies.clear();
+                self.unlinked = true;
+                lock(&self.shared).link_ended(self.links);
             }
 
             fn tick(&mut self, wait: Duration) {
@@ -2780,8 +4341,11 @@ mod tests {
             fn step(&mut self, walk: &mut Walk) {
                 let symbol = walk.pick(&SYMBOLS);
                 match walk.below(16) {
-                    0 | 1 => self.subscribe(symbol, spec(symbol)),
-                    2 => self.subscribe(symbol, backfill(symbol)),
+                    0 | 1 => self.subscribe(symbol, usual(symbol)),
+                    2 => {
+                        let as_held = self.held.get(symbol).map(|(held, _)| held.clone());
+                        self.subscribe(symbol, another(walk, symbol, as_held));
+                    }
                     3 => self.unsubscribe(symbol),
                     4 | 5 => {
                         let how = walk.below(8).min(3);
@@ -2850,7 +4414,12 @@ mod tests {
                 for symbol in SYMBOLS {
                     let live = self.live(symbol);
                     let want = self.want.get(symbol);
-                    if live != want {
+                    let held_as_wanted = match (live, want) {
+                        (Some(live), Some(want)) => sent_for(want, live),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !held_as_wanted {
                         self.fail(&format!(
                             "the daemon holds {live:?} of {symbol}, wanted is {want:?}"
                         ));
@@ -2895,12 +4464,7 @@ mod tests {
             if linked {
                 sim.settle();
             } else {
-                // The link is lost with whatever is in flight, and none follows.
-                sim.set.link_down();
-                sim.held.clear();
-                sim.flight.clear();
-                sim.replies.clear();
-                lock(&sim.shared).link_ended(sim.links);
+                sim.link_lost();
             }
             sim.rules.unsubscribes_unanswered = true;
             for symbol in SYMBOLS {
@@ -2922,62 +4486,92 @@ mod tests {
             }
         }
 
-        /// One walk, which then settles.
-        pub(super) fn walk(seed: u64, rules: Rules) {
-            walked(seed, rules).settle();
+        /// One walk, which then settles: what it sent in place of a given
+        /// spec.
+        ///
+        /// Settled, each pair held is delivered data that the consumer
+        /// reads, and the link is replaced once more: each wanted backfill
+        /// takes its data up, in every other walk the daemon refuses for
+        /// good what it is first asked, and the walk settles again.
+        pub(super) fn walk(seed: u64, rules: Rules) -> Resent {
+            let mut sim = walked(seed, rules);
+            sim.settle();
+            for symbol in SYMBOLS {
+                if sim.live(symbol).is_some() {
+                    sim.trade(symbol);
+                }
+            }
+            sim.read(u64::MAX);
+            sim.new_link();
+            if seed % 2 == 1 {
+                for symbol in SYMBOLS {
+                    sim.process(symbol, 4);
+                }
+            }
+            sim.settle();
+            sim.resent
         }
     }
 
     #[test]
     fn a_settled_pair_reads_what_the_daemon_last_said() {
+        let mut resent = Resent::default();
         let rules = together::Rules {
             busy: false,
             unsubscribes_unanswered: false,
             harsh: false,
         };
         for seed in 0..together::WALKS {
-            together::walk(seed, rules);
+            resent.add(together::walk(seed, rules));
         }
+        resent.check();
     }
 
     #[test]
     fn with_a_busy_daemon_a_settled_pair_reads_what_the_daemon_last_said() {
+        let mut resent = Resent::default();
         let rules = together::Rules {
             busy: true,
             unsubscribes_unanswered: false,
             harsh: false,
         };
         for seed in 0..together::BUSY_WALKS {
-            together::walk(seed, rules);
+            resent.add(together::walk(seed, rules));
         }
+        resent.check();
     }
 
     #[test]
     fn a_pair_unsubscribed_during_its_subscribe_settles_reading_what_the_daemon_last_said() {
+        let mut resent = Resent::default();
         let rules = together::Rules {
             busy: false,
             unsubscribes_unanswered: true,
             harsh: false,
         };
         for seed in 0..together::WALKS {
-            together::walk(seed, rules);
+            resent.add(together::walk(seed, rules));
         }
+        resent.check();
     }
 
     #[test]
     fn with_a_busy_daemon_a_pair_unsubscribed_during_its_subscribe_settles() {
+        let mut resent = Resent::default();
         let rules = together::Rules {
             busy: true,
             unsubscribes_unanswered: true,
             harsh: false,
         };
         for seed in 0..together::BUSY_WALKS {
-            together::walk(seed, rules);
+            resent.add(together::walk(seed, rules));
         }
+        resent.check();
     }
 
     #[test]
     fn with_a_harsh_daemon_and_link_a_settled_pair_reads_what_the_daemon_last_said() {
+        let mut resent = Resent::default();
         for unsubscribes_unanswered in [false, true] {
             let rules = together::Rules {
                 busy: false,
@@ -2985,23 +4579,38 @@ mod tests {
                 harsh: true,
             };
             for seed in 0..together::HARSH_WALKS {
-                together::walk(seed, rules);
+                resent.add(together::walk(seed, rules));
             }
         }
+        resent.check();
     }
 
     #[test]
     fn with_a_harsh_and_busy_daemon_a_settled_pair_reads_what_the_daemon_last_said() {
-        for unsubscribes_unanswered in [false, true] {
+        // The two halves take the longest of any walks here: side by side.
+        let half = |unsubscribes_unanswered| {
             let rules = together::Rules {
                 busy: true,
                 unsubscribes_unanswered,
                 harsh: true,
             };
+            let mut resent = Resent::default();
             for seed in 0..together::HARSH_BUSY_WALKS {
-                together::walk(seed, rules);
+                resent.add(together::walk(seed, rules));
             }
-        }
+            resent
+        };
+        let mut resent = Resent::default();
+        std::thread::scope(|scope| {
+            let halves = [false, true].map(|unanswered| scope.spawn(move || half(unanswered)));
+            for half in halves {
+                match half.join() {
+                    Ok(half) => resent.add(half),
+                    Err(failed) => std::panic::resume_unwind(failed),
+                }
+            }
+        });
+        resent.check();
     }
 
     #[test]

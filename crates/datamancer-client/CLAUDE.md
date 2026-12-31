@@ -54,10 +54,12 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   `SessionClosing`, whichever side closed it: the stream reads on after `close`
   and, on iceoryx2, after the last clone is dropped. A reader too slow for the
   daemon's teardown can miss it; the rustdoc of each client has the exceptions.
-  A client never synthesizes events (`rx_ts` included); a feed adds the one
-  kind its fold defines, a pair's state (`Down { Link }`, `Down { Refused }`,
-  or `Pending` for a pair answered `already_so` whose last state read was an
-  `Ended`), stamped with its own clock, and no data.
+  A client never synthesizes events (`rx_ts` included); a feed adds the two
+  kinds its fold defines, each stamped with its own clock, and no data: a
+  pair's state (`Down { Link }`, `Down { Refused }`, or `Pending` for a pair
+  answered `already_so` whose last state read was an `Ended`), and
+  `Gap { span: None }` for a subscription it opens for a pair that was given
+  data.
 - **TLS is opt-in, for the WebSocket client alone:** `ws-native-tls` (off by
   default, implied by no other feature) lets it dial a `wss://` proxy. So does a
   TLS feature of `tokio-tungstenite` that the app turns on itself, which is
@@ -160,6 +162,15 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   and what the daemon sends for it is still recorded until the set lets it
   go (`Effect::LetGo`) or the link is replaced, so a pair wanted again while
   its subscribe is in flight reads what that subscribe opened.
+- **The set tells the fold each subscribe and its end.** `Effect::Unanswered`
+  is a subscribe sent (`Fold::asked`), and each is ended once on its link
+  (`fold::AskEnd`): by `Effect::Accepted` or `Effect::AlreadyHeld` when the
+  daemon so holds the pair for its wanted spec, and by `Effect::AskEnded` in
+  every other case, a subscribe answered for a spec wanted no more and a
+  refusal that is not told included. `NotKnown` is only a subscribe with no
+  answer, or refused `later` while the daemon may hold the pair. The walks
+  in `wanted.rs` fail on a subscribe sent while the one before has no end
+  told.
 - **A pair refused for good waits its backoff too.** A `refused` verdict
   takes a step of the pair's backoff, and a change of its provider's state
   asks again no sooner than that step after the refusal (a change seen during
@@ -199,6 +210,106 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   answers an ask the set made again of its own accord, so that answer stays,
   no `Subscription` is told, and a later `subscribe` of the spec resolves
   with it.
+- **The spec sent is pinned per link.** `Wanted::link_up` is given each
+  pair's resume point (the `source_ts` of the last data event `FeedEvents`
+  yielded for it, from the fold, read under the slots' lock) and settles the
+  spec sent for the pair on that link: a backfill the daemon held before
+  starts 1 ns after that point (`RESUME_STEP_NS` in `wanted.rs`), any other
+  spec is as given. The daemon's start is inclusive, so the replay skips
+  nothing later than the last event given, and does not replay an event
+  that shares its `source_ts` and was not given (a bar sent again for a
+  period in progress, say). Every subscribe
+  of the pair on the link sends that spec, a retry and a re-ask after an
+  `Ended` included: the stream does not say which subscription an `Ended`
+  closed, so the daemon may hold the pair with it and refuses a differing
+  one `subscription_differs`. A re-ask on the same link so repeats data and
+  skips none the link's first subscribe did not. `backfill_too_old` and `backfill_not_in_past` for a spec
+  held before fall back to an unseeded live subscribe for that link; they
+  are the only codes the feed reads by name. A consumer's `subscribe` of a
+  spec equal to the one sent in the wanted spec's place wants another spec,
+  which the daemon has answered nothing for: `Wanted::subscribe` leaves the
+  pair `Idle` and one the daemon may hold, so the spec is asked as given
+  (the daemon holds exactly it, and answers `already_so`), and a refusal is
+  settled by an unsubscribe before it is told. That is the path only while
+  the daemon is known to hold the pair with the spec sent
+  (`State::Held(Some(spec))`). A pair that read an `Ended` and waits out
+  its backoff may or may not be held, so there the equal spec is handled as
+  any replacing spec is: an unsubscribe first, then the spec as given.
+- **The gap is the fold's.** A subscription is opened by an accepted
+  subscribe, and by the first thing known of a pair on a link being an
+  `already_so` or a state read with no answer (`OnLink`). An `already_so`
+  for a pair the link held owes a gap only when a subscribe of the pair was
+  left without an answer on the link (`Pair::strays`, counted when a
+  subscribe ends `AskEnd::NotKnown`): the fold
+  cannot tell whether that one opened a subscription, and errs towards the
+  gap. An acceptance owes none only for a subscription whose state was read
+  before it with no subscribe left without an answer. `Fold::ask_ended` is
+  the one place an answer comes to owe a gap: a `match` over what the link
+  knew of the pair, that count and how the subscribe ended. The
+  gap goes with
+  the first thing of it that is given: after a state given while accepted,
+  or before a data event (`Fold::gap_before`, asked by `FeedEvents` before
+  it passes a data event through the fold; the event waits in
+  `FeedEvents::unread` and counts as given only when it is yielded, as does
+  the first event of an ended link whose `Up` is told before it).
+  Whether the pair has data is read when the gap is due, and only data
+  given since a subscribe the wanted spec may be answered by was sent
+  counts (`fold::Spec`: `Effect::Unanswered`, or a subscribe in flight when
+  the spec is wanted; `Effect::Unanswer` forgets the data for every spec
+  replaced, told or not). The answer is not waited for: the daemon does not
+  order it against the stream, and `FeedEvents` reads the stream on the
+  consumer's task while the answer waits on the feed's, so
+  `Effect::FirstHeld` forgets nothing and only lets data move the resume
+  point from then on. Every data event given since that subscribe counts,
+  whichever subscription it is of and whether or not it moves the resume
+  point (`fold::Data`): the gap never goes by the resume point, and is
+  spare when the data was a replaced subscription's tail. The `together`
+  walk in `wanted.rs` holds the fold to it by the daemon's own record of
+  which subscribe opened each trade's subscription.
+- **Which data is the wanted spec's is the fold's too** (`SpecStart`). A
+  stream does not label its subscriptions, so data read after a spec is
+  first held may be an earlier subscription's, and data read before it is
+  never counted (`Spec::Asked`). The fold numbers its links
+  (`Fold::new_link`, `Fold::late`), counts per pair the subscribes sent on
+  the current link less the `Ended`s read from its stream (`Fold::unended`,
+  kept across `drop_pair`), and counts a pair's data for the resume point
+  only from the link the spec was wanted on once that many `Ended`s were
+  read, and from every later link. A subscribe that ended
+  `AskEnd::OpenedNothing` is left out of that count only while it is the
+  last sent for the pair (`Unended::last_opened_nothing`): the daemon may
+  tell an `Ended` for a refused open, with no data before it, so once
+  another subscribe follows, the stream may tell that `Ended` among the
+  ones waited for, and taking it off the count would let an earlier
+  subscription's data count. It errs towards not counting: an
+  uncounted event starts a later backfill earlier, and is data the pair
+  was given all the same (`Data::Uncounted`), so the pair is told its gap.
+- **Only a created subscription's data moves the resume point**
+  (`fold::Source`). The daemon serves a pair by one shared session whose
+  scope its creator set; a subscribe answered `Subscribed::Joined` gets no
+  backfill of its own, so its data says nothing of the history the spec
+  asks for. `Wanted` tells an acceptance as `Effect::Accepted` only for
+  `Subscribed::Created` with the scope sent, and as `Effect::Joined`
+  otherwise (`Slots::accepted`, `Slots::joined`; `AskEnd::Created` against
+  `AskEnd::Opened`). The fold counts a pair's data only while the last
+  thing an answer said of the pair on that link is such a creation
+  (`Source::Created(link)`). A subscribe sent turns that into
+  `Source::Asked`, and its answer decides: `already_so` restores it (the
+  session holds one subscription of a pair and only a subscribe opens one,
+  so with every subscribe since the creation answered as opening nothing it
+  is the created one that goes on), a refusal leaves it asked, and a join,
+  an end not known, or an `already_so` with no creation known on the link
+  make the source not known and move `SpecStart` past every subscription
+  the link's subscribes so far may have opened. Data read before the answer
+  does not count either. An ended link's `Source::Created` stays for its
+  tail until an answer on the next link says the session holds the pair.
+  Uncounted data leaves the resume point where it was, so the next link's
+  backfill starts after the last counted event, or as the spec was given:
+  it repeats and skips none of what the daemon served. A created backfill
+  is not the whole history when the daemon tells a `Gap` inside it (a
+  failed fetch, an overflow): the backfill goes on after the hole, its data
+  counts, the resume point moves past the hole, and no later backfill goes
+  back for it. The consumer was given that `Gap`. A spec with no backfill
+  has no resume point to move and is sent as given whatever counts.
 - **A dropped `FeedEvents` marks the slots gone** (its `Drop`). From then the
   task takes each link's stream itself, reads and discards its events through
   the fold, notes an `Ended` for a wanted pair the same way, and fills no
@@ -225,7 +336,14 @@ Consumer-side surface for datamancerd: the shared control vocabulary
 - **`FeedEvent`, `LinkState`, `NoAnswer` and `Held` are matched by consuming
   apps and closed like `ConnectCause`**; treat additions and removals as
   breaking.
-- **The contract is the rustdoc** of the `feed` module, `Feed`, `FeedEvent`,
+- **The contract is the rustdoc** of the `feed` module (its "Across a link"
+  section for a pair carried from one link to the next), `Feed`, `FeedEvent`,
   `FeedEvents`, `Answer` and `Lookup`; the README's "A feed" section restates
-  it. The fake in `feed/fake.rs` is private to the tests, which all run on
+  it. It promises what a consumer can see and act on: where a backfill is
+  taken up, that data may repeat and is not skipped, one gap per
+  subscription opened and where it sits, and that a gap may be spare. How
+  the fold reckons which data is a spec's and when an answer owes a gap is
+  private: it is stated in this file and on the items of `fold.rs` and
+  `wanted.rs`, and a change to it that keeps those promises changes no
+  contract. The fake in `feed/fake.rs` is private to the tests, which all run on
   tokio's paused clock.

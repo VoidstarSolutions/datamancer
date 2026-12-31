@@ -719,8 +719,7 @@ while let Some(event) = events.next().await {
 return at once, with or without a link. A second spec for a pair takes the
 place of the first (an unsubscribe, then a subscribe). At most one request per
 pair is in flight. Every link starts with nothing held, so on each link the
-feed subscribes each wanted pair again with its spec as it was given: a spec
-that asks for a backfill from a time is backfilled from that time again.
+feed subscribes each wanted pair again, as "Across a link" below says.
 `subscribe` returns an `Answer`, a future that need not be awaited: it resolves
 with the daemon's first answer for the spec, or `NoAnswer::Withdrawn` when the
 spec is replaced, its pair is unsubscribed or the feed closes first.
@@ -750,7 +749,8 @@ given, by this precedence:
 
 A state is given only when what the pair reads changes. Data events, `Gap`s
 and `SessionClosing` are always forwarded as they are, and so is everything
-for a pair the feed does not want. The link is down only on evidence about the
+for a pair the feed does not want. The feed adds a `Gap` of its own for a
+subscription it opens for a pair that was given data ("Across a link"). The link is down only on evidence about the
 link (its end, or its missed beats), so a WebSocket link, which has no
 heartbeat, is never unresponsive.
 
@@ -780,8 +780,68 @@ connects for the open and goes idle when it is refused), so a pair refused for
 good is asked at most once per `backoff_cap`, and a pair whose provider was
 put right is asked within the pair's wait, 500 ms after a first refusal.
 
+**Across a link.** A pair the feed subscribes on a new link is a new
+subscription: its `seq` starts over. What a consumer can rely on is below;
+the feed's own reckoning errs one way throughout: a backfill may repeat data
+and never skips any, and a gap may be spare and is never left out.
+
+- **The spec sent is settled per link.** When a link comes up the feed
+  settles the spec it sends for each wanted pair, and every subscribe of the
+  pair on that link sends it. A spec with no backfill is sent as given.
+- **A backfill is taken up no later than 1 ns after the last event given.**
+  The start sent lies between the spec's own start and 1 ns after the
+  `source_ts` of the last data event `FeedEvents` gave for the pair. It is
+  1 ns after the last one the feed knows to be of a subscription the daemon
+  created for the spec it sent (`Subscribed::Created`); data of a joined
+  subscription, data read before the subscribe's answer, and data that may
+  be an earlier subscription's leave the start where it was.
+- **Nothing later than the last event given is skipped, and data can
+  repeat.** The daemon replays from the start it is sent, that start
+  included; nothing is filtered. An event that shares the last `source_ts`
+  given, and was not given, is not replayed: bars sent again for a period
+  in progress are the common case. A pair subscribed again on the same
+  link, after an `Ended`, repeats what the link gave since its first
+  subscribe. A `Gap` the daemon told inside a backfill leaves a hole a
+  later backfill does not go back for; the consumer was given that `Gap`.
+- **Given means yielded by `FeedEvents`.** A feed whose events are dropped,
+  or held and not polled, takes a backfill up from the same point on every
+  link. Unsubscribing a pair, or wanting another spec for it, starts over
+  with the spec as given.
+- **A backfill refused for where it starts goes live.** One the daemon held
+  before and refuses `backfill_too_old` or `backfill_not_in_past` is asked at
+  once as a live subscription with no seed, for the rest of that link; no
+  `Err` is told, and the next link tries the backfill again. They are the
+  only codes the feed reads by name, and for a spec the daemon never held
+  they are told as `Err`.
+- **What the daemon opened is told.** The answer of a backfill taken up
+  carries its scope, differs from the answer told before, and is told as a
+  `FeedEvent::Subscription`. An `Answer` that has resolved is not resolved
+  again. A `subscribe` of a spec equal to the one so sent wants another
+  spec, and its `Answer` resolves `Held::Already` when the daemon is known
+  to hold the pair with it.
+- **A gap for each subscription the feed opens for a pair that was given
+  data.** One `Gap { span: None }`, stamped with the feed's wall clock: on a
+  new link, and on the same link when a subscribe after an `Ended` is
+  accepted. A pair was given data when `FeedEvents` yielded a data event of
+  it since the feed sent a subscribe for the wanted spec. Where the feed
+  cannot tell whether a subscription was opened, or whose the data is, it
+  tells the gap: after a subscribe left without an answer, and when a spec
+  takes another's place on a link and data is read before the new answer.
+- **Where the gap goes.** With the first thing of the subscription that is
+  given: straight after the pair's state, or straight before a data event
+  read before any state of the subscription is given. For a pair first held
+  on a link the gap so precedes all of the subscription's data: state, gap,
+  data when the answer is known before the data is read; gap, data, then the
+  state once the answer is known when it is not (the pair reads
+  `Down { cause: Refused }` meanwhile). For a pair subscribed again on its
+  link after an `Ended`, data read before the answer is given with no gap
+  before it, and the state and the gap follow the answer. What a link still
+  holds after its end is given with no gap of the feed's before it, and the
+  next link's subscription tells its own.
+
 **What is told.** `FeedEvent::Market` is the link's own events, read from the
-link's stream as `FeedEvents` is polled. The other three are what the feed
+link's stream as `FeedEvents` is polled, with the pair states and the gaps the
+feed adds. The other three are what the feed
 says of its own, and each is a latest value, not a queue: one `Link` state,
 one `Subscription` answer per pair (told when it differs from the last for
 that spec) and one `Provider` health per provider (told when it changes, and

@@ -4,10 +4,11 @@
 //! Opens a feed that attaches to an **already-running** daemon's control
 //! socket (it starts none), wants one `(instrument, kind)` and prints one
 //! line for each thing the feed tells: the link's state, the daemon's answer
-//! for the pair, a provider's state, the pair's state, and once a second how
-//! many data events arrived. Stop the daemon and start it again while this
-//! runs to see the feed tell the pair down for the link, connect again and
-//! bring the pair back up with no second subscribe.
+//! for the pair, a provider's state, the pair's state, a gap, and once a
+//! second how many data events arrived. Stop the daemon and start it again
+//! while this runs to see the feed tell the pair down for the link, connect
+//! again, bring the pair back up with no second subscribe and tell the gap
+//! between the data of the two links.
 //!
 //! Requires the `feed` and `iceoryx2` features:
 //!
@@ -23,7 +24,9 @@
 //! Arguments: the instrument as `provider:symbol`, the event kind (`trade`,
 //! `quote`, `bar1s`, `bar1m`, `bar5m`, `bar15m`, `bar1h`, `bar1d`), and
 //! optionally `--socket <path>` (default: the platform's well-known control
-//! endpoint). It runs until it is interrupted or the feed fails for good.
+//! endpoint) and `--backfill-minutes <n>`, which asks for the pair's history
+//! from `n` minutes before the start. It runs until it is interrupted or the
+//! feed fails for good.
 //!
 //! Reading the output:
 //!
@@ -36,22 +39,37 @@
 //! - `pair` is the one state the pair reads: `Down { cause: Link }` while no
 //!   link is up or the link is unresponsive, `Down { cause: Refused }` until
 //!   the daemon accepts the pair on the link, then what the daemon sends.
+//! - `gap` is a loss in the pair's data. One with `span unknown` that
+//!   follows the pair's first state after a later `up N` is usually the
+//!   feed's own: the pair had data before, and the subscription the feed
+//!   opened for it on link `N` starts after a stretch nobody measured. The
+//!   feed tells one too for a subscription it opens on the same link after
+//!   an `Ended`. It is printed before the first data of that
+//!   subscription, and after the pair's first state on it unless data
+//!   arrived before the daemon's answer did. One the daemon sends for a loss
+//!   on its side prints the same way, with its span when the daemon knows
+//!   it.
+//! - `data` lines count the data events of the last second and give the
+//!   `source_ts` of the first and the last, in nanoseconds. With
+//!   `--backfill-minutes`, the first `data` line after a later `up N` starts
+//!   1 ns after the last `source_ts` printed before it, or later.
 //! - `provider` lines print each provider's state when its health changes.
 //! - Each client this makes is named `feed-watch-<pid>-<attempt>`, so a link
 //!   made while the daemon still holds the last one's session is not refused
 //!   as its duplicate.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datamancer_client::Attach;
 use datamancer_client::feed::{Feed, FeedEvent, FeedPolicy, Held, LinkState};
 use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 use datamancer_client::spec::SubscriptionSpec;
-use datamancer_core::{ControlKind, EventKind, Instrument, MarketEvent};
+use datamancer_core::{ControlKind, EventKind, Instrument, MarketEvent, Timestamp};
 use futures::StreamExt as _;
 
-const USAGE: &str = "usage: feed_watch <provider:symbol> <kind> [--socket <path>]";
+const USAGE: &str =
+    "usage: feed_watch <provider:symbol> <kind> [--socket <path>] [--backfill-minutes <n>]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,18 +88,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.socket.display()
     );
     // The answer is told as an event too, so the value returned is dropped.
-    drop(feed.subscribe(SubscriptionSpec::new(args.instrument, args.kind)));
+    let mut spec = SubscriptionSpec::new(args.instrument, args.kind);
+    if let Some(from) = args.backfill_from {
+        spec = spec.with_backfill_from(from);
+    }
+    drop(feed.subscribe(spec));
 
-    let mut data = 0_u64;
+    let mut data = Data::default();
     let mut second = tokio::time::interval(Duration::from_secs(1));
     second.tick().await;
     loop {
         let at = |line: String| println!("{:8.3}s  {line}", started.elapsed().as_secs_f64());
         tokio::select! {
             _ = second.tick() => {
-                if data > 0 {
-                    at(format!("data      {data} events in the last second"));
-                    data = 0;
+                if let Some(line) = data.take_line() {
+                    at(line);
                 }
             }
             event = events.next() => match event {
@@ -112,14 +133,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "pair      {} {}: {state:?}",
                         subscription.instrument, subscription.kind
                     )),
-                    other => at(format!("control   {other:?}")),
+                    ControlKind::Gap { subscription, span } => {
+                        let span = span.map_or_else(
+                            || "span unknown".to_owned(),
+                            |span| format!("{} to {}", span.from_source_ts.0, span.to_source_ts.0),
+                        );
+                        at(format!(
+                            "gap       {} {}: {span}",
+                            subscription.instrument, subscription.kind
+                        ));
+                    }
+                    ControlKind::SessionClosing => at("control   SessionClosing".to_owned()),
                 },
-                Some(FeedEvent::Market(_)) => data += 1,
+                Some(FeedEvent::Market(event)) => data.count(&event),
             }
         }
     }
     feed.close().await;
     Ok(())
+}
+
+/// The data events of one second.
+#[derive(Default)]
+struct Data {
+    events: u64,
+    /// The `source_ts` of the first and of the last.
+    span: Option<(Timestamp, Timestamp)>,
+}
+
+impl Data {
+    fn count(&mut self, event: &MarketEvent) {
+        let source_ts = match event {
+            MarketEvent::Trade(trade) => trade.source_ts,
+            MarketEvent::Quote(quote) => quote.source_ts,
+            MarketEvent::Bar(bar) => bar.source_ts,
+            _ => return,
+        };
+        self.events += 1;
+        let first = self.span.map_or(source_ts, |(first, _)| first);
+        self.span = Some((first, source_ts));
+    }
+
+    /// The second's line, `None` when it had no data; the count starts over.
+    fn take_line(&mut self) -> Option<String> {
+        let (first, last) = self.span.take()?;
+        let events = std::mem::take(&mut self.events);
+        Some(format!(
+            "data      {events} events in the last second, source_ts {} to {}",
+            first.0, last.0
+        ))
+    }
 }
 
 /// One line for a link state.
@@ -146,17 +209,23 @@ struct Args {
     instrument: Instrument,
     kind: EventKind,
     socket: PathBuf,
+    /// Where the history asked for starts, `None` for live data alone.
+    backfill_from: Option<Timestamp>,
 }
 
 impl Args {
     fn parse() -> Result<Self, Box<dyn std::error::Error>> {
         let mut positional = Vec::new();
         let mut socket = None;
+        let mut backfill_from = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--socket" {
                 let path = args.next().ok_or(USAGE)?;
                 socket = Some(PathBuf::from(path));
+            } else if arg == "--backfill-minutes" {
+                let minutes: u64 = args.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
+                backfill_from = Some(minutes_ago(minutes)?);
             } else {
                 positional.push(arg);
             }
@@ -173,6 +242,16 @@ impl Args {
                 .map_err(|e| format!("{instrument}: {e}\n{USAGE}"))?,
             kind: kind.parse().map_err(|e| format!("{kind}: {e}\n{USAGE}"))?,
             socket,
+            backfill_from,
         })
     }
+}
+
+/// The time `minutes` before now.
+fn minutes_ago(minutes: u64) -> Result<Timestamp, Box<dyn std::error::Error>> {
+    let from = SystemTime::now()
+        .checked_sub(Duration::from_secs(minutes.saturating_mul(60)))
+        .ok_or(USAGE)?
+        .duration_since(UNIX_EPOCH)?;
+    Ok(Timestamp(i64::try_from(from.as_nanos())?))
 }
