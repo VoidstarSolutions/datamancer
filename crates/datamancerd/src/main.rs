@@ -34,7 +34,6 @@ mod config_hub;
 mod control;
 mod credentials;
 mod error;
-#[cfg(not(windows))]
 mod health_push;
 mod key_check;
 mod mode_file;
@@ -155,6 +154,9 @@ fn run(explicit_config: Option<std::path::PathBuf>, hosted: bool) -> Result<()> 
     let config_path = paths::resolve_config_path(explicit_config, &instance)?;
     tracing::info!(path = %config_path.display(), "loading config");
     let config = Config::load(&config_path)?;
+    for warning in config.warnings() {
+        tracing::warn!("{warning}");
+    }
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_secs);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

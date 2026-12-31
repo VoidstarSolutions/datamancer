@@ -77,6 +77,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// - [`ClientError::TimedOut`] when no answer came in time, on iceoryx2 only;
 /// - [`ClientError::Transport`] when the reply cannot be read or lacks what was
 ///   asked for, or, over WebSocket, when the request could not be written;
+/// - [`ClientError::RequestTooLong`] when the request is longer than the daemon
+///   takes, as one that names very many instruments can be, on iceoryx2 only.
+///   The client does not send it, and the session goes on;
 /// - [`ClientError::Refused`] with one of these codes, from the same-host
 ///   control connection only:
 ///   - [`Code::TimedOut`](crate::codes::Code::TimedOut): the daemon had no

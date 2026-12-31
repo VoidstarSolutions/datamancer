@@ -2093,10 +2093,13 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_client_closed_mid_subscribe_frees_its_slot_and_leaves_no_provider_subscription() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(
+    let daemon = common::spawn_daemon_with_server(
         dir.path(),
-        "connect_delay_ms = 3000\n",
-        "[iceoryx2]\nmax_clients = 1\n",
+        common::unique_prefix(),
+        "[provider.scripted]\nconnect_delay_ms = 3000\n",
+        "max_clients = 1\n",
+        "",
+        common::daemon_command,
     );
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()

@@ -165,13 +165,11 @@ function render(cfg) {
       + L('service_prefix', TXT('srv-prefix', cfg.server.service_prefix))
       + L('shutdown_timeout_secs', NUM('srv-timeout', cfg.server.shutdown_timeout_secs))
       + L('max_concurrent_backfills', NUM('srv-backfills', cfg.server.max_concurrent_backfills))
+      + L('max_clients', NUM('srv-clients', cfg.server.max_clients))
     + `</fieldset>`
     + `<fieldset><legend>diagnostics</legend>`
       + L('publish_interval_ms', NUM('diag-live', cfg.diagnostics.publish_interval_ms))
       + L('cache_catalog_interval_ms', NUM('diag-catalog', cfg.diagnostics.cache_catalog_interval_ms))
-    + `</fieldset>`
-    + `<fieldset><legend>iceoryx2</legend>`
-      + L('max_clients', NUM('iox-clients', cfg.iceoryx2.max_clients))
     + `</fieldset>`
     + `<fieldset><legend>web_ui</legend>`
       + L('enabled', CHK('web-on', w.enabled))
@@ -226,9 +224,8 @@ function collect() {
   cfg.session = { ...cfg.session, resume_buffer_events: num('sess-buffer'), adjustment: val('sess-adjust'),
     query_persistence: val('sess-query'), max_backfill_days: num('sess-backfill') };
   cfg.server = { ...cfg.server, admin_socket: val('srv-socket'), service_prefix: val('srv-prefix'), shutdown_timeout_secs: num('srv-timeout'),
-    max_concurrent_backfills: num('srv-backfills') };
+    max_concurrent_backfills: num('srv-backfills'), max_clients: num('srv-clients') };
   cfg.diagnostics = { ...cfg.diagnostics, publish_interval_ms: num('diag-live'), cache_catalog_interval_ms: num('diag-catalog') };
-  cfg.iceoryx2 = { ...cfg.iceoryx2, max_clients: num('iox-clients') };
   cfg.web_ui = { ...cfg.web_ui, enabled: chk('web-on'), bind: val('web-bind'), port: num('web-port'),
                  assets_dir: opt(val('web-assets')),
                  live_state_cadence_ms: num('web-live'), cache_catalog_cadence_ms: num('web-catalog') };
@@ -388,9 +385,9 @@ mod tests {
             "sess-backfill",
             "srv-timeout",
             "srv-backfills",
+            "srv-clients",
             "diag-live",
             "diag-catalog",
-            "iox-clients",
             "web-port",
             "web-live",
             "web-catalog",

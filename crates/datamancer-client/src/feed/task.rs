@@ -34,7 +34,7 @@ use super::policy::{Backoff, FeedPolicy, after, unresponsive_limit};
 use super::wanted::{Effect, Outcome, Request, Wanted, pair_of};
 use super::{Held, LinkState, NoAnswer};
 use crate::Client;
-use crate::codes::{Refusal, Verdict};
+use crate::codes::{Code, Refusal, Verdict};
 use crate::connect::{Connect, ConnectCause, Link};
 use crate::error::ClientError;
 use crate::health::HealthStream;
@@ -681,6 +681,11 @@ impl Life {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(ClientError::Refused(refusal)) => Outcome::Refused(refusal),
+            Err(error @ ClientError::RequestTooLong { .. }) => Outcome::Refused(Refusal::new(
+                Code::BadRequest,
+                Verdict::Refused,
+                error.to_string(),
+            )),
             Err(ClientError::TimedOut) => Outcome::TimedOut,
             // The link's end, which its watch tells.
             Err(ClientError::Ended(_)) => return None,
@@ -1520,6 +1525,25 @@ mod tests {
             matches!(told_so_far.last(), Some(FeedEvent::Market(event)) if *event == trade(1)),
             "data is forwarded, the refused pair's daemon state is not"
         );
+        sleep(Duration::from_hours(1)).await;
+        assert!(nothing_sent(&script.link(1)), "time does not ask again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribe_too_long_to_send_is_a_refusal_for_good() {
+        let script = Script::new();
+        let (feed, mut events) = open(&script);
+        assert_eq!(link_state(&mut events).await, up(1));
+
+        let answer = feed.subscribe(spec("A"));
+        let (_, reply) = subscribe_sent(&script, 1).await;
+        reply.fail(ClientError::RequestTooLong { length: 9, max: 8 });
+
+        let Err(NoAnswer::Refused(refusal)) = resolved(answer).await else {
+            panic!("not refused")
+        };
+        assert_eq!(refusal.code, Code::BadRequest);
+        assert_eq!(refusal.verdict, Verdict::Refused);
         sleep(Duration::from_hours(1)).await;
         assert!(nothing_sent(&script.link(1)), "time does not ask again");
     }

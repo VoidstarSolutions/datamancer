@@ -205,7 +205,7 @@ mod tests {
     /// after it as one of version `999.0.0`.
     async fn skew_at_hello(listener: tokio::net::UnixListener) {
         answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
-        let welcome = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
+        let welcome = Reply::welcome("999.0.0", Some("dm/1-2/v6/data/0".to_string()));
         answer_one(&listener, welcome).await;
     }
 
@@ -284,7 +284,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
-                let welcome = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
+                let welcome = Reply::welcome("999.0.0", Some("dm/1-2/v6/data/0".to_string()));
                 if let Request::Hello { client } = answer_one(&listener, welcome).await {
                     let _ = said.send(client);
                 }

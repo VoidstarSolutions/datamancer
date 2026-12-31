@@ -129,7 +129,8 @@ codes! {
     Internal => "internal",
     /// The credential-store backend failed or is unavailable.
     CredentialBackendUnavailable => "credential_backend_unavailable",
-    /// The connection's peer credentials failed the same-uid check.
+    /// The op is answered only to the daemon's owner, or is not answered to a
+    /// remote peer.
     PermissionDenied => "permission_denied",
     /// A configure-provider payload carried a field the provider's config
     /// section does not define, or a `provision` an option the brokerage does

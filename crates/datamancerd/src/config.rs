@@ -314,6 +314,11 @@ pub struct ServerConfig {
     /// open session does not count. At least 1.
     #[serde(default = "default_max_concurrent_backfills")]
     pub max_concurrent_backfills: usize,
+    /// How many sessions may be open or closing at once: a `hello` past it is
+    /// refused. Read it by [`Config::max_clients`], which knows its default and
+    /// its old key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clients: Option<usize>,
     /// Windows only: when `true`, the control pipe accepts a daemon or client
     /// at any integrity level instead of requiring Medium. Ignored off Windows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -327,6 +332,7 @@ impl Default for ServerConfig {
             service_prefix: default_service_prefix(),
             shutdown_timeout_secs: default_shutdown_timeout(),
             max_concurrent_backfills: default_max_concurrent_backfills(),
+            max_clients: None,
             allow_any_integrity: false,
         }
     }
@@ -376,16 +382,14 @@ const fn default_catalog_cadence() -> u64 {
     30_000
 }
 
-/// iceoryx2 transport caps. The per-client data-plane service is fixed-size at
-/// creation; `max_clients` bounds how many per-client services the daemon will
-/// create before rejecting `hello` with a service-cap error. `max_queries`
-/// bounds concurrent in-flight historical queries. Small by default: provider
-/// rate limit, not daemon capacity, is the binding constraint.
+/// Caps of the iceoryx2 data plane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Iceoryx2Config {
-    #[serde(default = "default_max_clients")]
-    pub max_clients: usize,
+    /// The old key of [`ServerConfig::max_clients`], read when that one is not
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clients: Option<usize>,
     /// Bounds concurrent in-flight historical queries. Small by default:
     /// provider rate limit, not daemon capacity, is the binding constraint.
     #[serde(default = "default_max_queries")]
@@ -395,14 +399,10 @@ pub struct Iceoryx2Config {
 impl Default for Iceoryx2Config {
     fn default() -> Self {
         Self {
-            max_clients: default_max_clients(),
+            max_clients: None,
             max_queries: default_max_queries(),
         }
     }
-}
-
-const fn default_max_clients() -> usize {
-    64
 }
 
 const fn default_max_queries() -> usize {
@@ -675,14 +675,23 @@ impl RedactedConfig {
 
 impl Config {
     /// This config with its secrets taken out, shown as [`REDACTED_SECRET`],
-    /// ready to hand to a client.
+    /// ready to hand to a client. Its session cap reads as
+    /// `[server].max_clients`, whichever key set it.
     #[must_use]
-    pub(crate) fn redacted(mut self) -> RedactedConfig {
-        let shown = SECRETS.map(|secret| (secret.slot)(&mut self).and_then(Option::take).is_some());
-        RedactedConfig {
-            config: self,
-            shown,
-        }
+    pub(crate) fn redacted(self) -> RedactedConfig {
+        let mut config = self.with_cap_stated();
+        let shown =
+            SECRETS.map(|secret| (secret.slot)(&mut config).and_then(Option::take).is_some());
+        RedactedConfig { config, shown }
+    }
+
+    /// This config with its session cap as `[server].max_clients`, whichever
+    /// key set it, or neither.
+    #[must_use]
+    pub(crate) fn with_cap_stated(mut self) -> Self {
+        self.server.max_clients = Some(self.max_clients());
+        self.iceoryx2.max_clients = None;
+        self
     }
 }
 
@@ -1313,6 +1322,30 @@ impl Config {
         })
     }
 
+    /// The cap on the daemon's sessions, 64 unless set.
+    #[must_use]
+    pub fn max_clients(&self) -> usize {
+        const DEFAULT: usize = 64;
+        self.server
+            .max_clients
+            .or(self.iceoryx2.max_clients)
+            .unwrap_or(DEFAULT)
+    }
+
+    /// What the operator should know of a config the daemon starts from all
+    /// the same, a sentence each.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.iceoryx2.max_clients.is_some() {
+            warnings.push(
+                "[iceoryx2].max_clients is the old key of [server].max_clients; move it there"
+                    .to_owned(),
+            );
+        }
+        warnings
+    }
+
     /// Check what boot reads of `[server]`, `[web_ui]` and `[ws]` as boot
     /// reads it, so a saved config is one the daemon starts from.
     fn validate_boot_reads(&self) -> Result<()> {
@@ -1358,7 +1391,8 @@ impl Config {
     /// # Errors
     ///
     /// [`DaemonError::ConfigInvalid`] when a required section is missing for a
-    /// configured startup session, a startup session is malformed, or a
+    /// configured startup session, a startup session is malformed, the session
+    /// cap is set under both its keys, or a
     /// service prefix, control socket path, web bind or WS bind is one the
     /// daemon cannot start on, or the web UI and WS share a port.
     pub fn validate(&self) -> Result<()> {
@@ -1422,6 +1456,7 @@ impl Config {
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
         }
+        self.validate_max_clients()?;
         for entry in entries(&self.provider) {
             entry.validate(&self.provider)?;
         }
@@ -1457,6 +1492,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Refuse a session cap under both its keys, or of 0, which refuses every
+    /// client.
+    fn validate_max_clients(&self) -> Result<()> {
+        let table = match (self.server.max_clients, self.iceoryx2.max_clients) {
+            (Some(_), Some(_)) => {
+                return Err(DaemonError::ConfigInvalid(
+                    "[server].max_clients and [iceoryx2].max_clients are both set; keep the \
+                     first, since the second is its old key"
+                        .to_string(),
+                ));
+            }
+            (Some(0), None) => "server",
+            (None, Some(0)) => "iceoryx2",
+            _ => return Ok(()),
+        };
+        Err(DaemonError::ConfigInvalid(format!(
+            "[{table}].max_clients must be greater than 0"
+        )))
     }
 
     /// Serialize to pretty TOML.
@@ -2848,6 +2903,7 @@ adjustment = "split"
 admin_socket = "/tmp/dmc/admin.sock"
 service_prefix = "dmc"
 shutdown_timeout_secs = 5
+max_clients = 8
 allow_any_integrity = true
 
 [diagnostics]
@@ -2855,7 +2911,7 @@ publish_interval_ms = 500
 cache_catalog_interval_ms = 10000
 
 [iceoryx2]
-max_clients = 8
+max_queries = 3
 
 [web_ui]
 enabled = true
@@ -2984,7 +3040,73 @@ always_on = true
     fn max_queries_is_configurable_under_iceoryx2() {
         let config: Config = toml::from_str("[iceoryx2]\nmax_queries = 6\n").expect("parse");
         assert_eq!(config.iceoryx2.max_queries, 6);
-        assert_eq!(config.iceoryx2.max_clients, 64, "unrelated cap untouched");
+        assert_eq!(config.max_clients(), 64, "unrelated cap untouched");
+    }
+
+    #[test]
+    fn the_session_cap_is_read_from_server_or_its_old_key() {
+        for (text, cap) in [
+            ("", 64),
+            ("[server]\nmax_clients = 8\n", 8),
+            ("[iceoryx2]\nmax_clients = 8\n", 8),
+        ] {
+            let config = Config::parse(text).expect("parse");
+            config.validate().expect("validate");
+            assert_eq!(config.max_clients(), cap, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_session_cap_under_both_keys_is_invalid() {
+        let both = validated("[server]\nmax_clients = 8\n\n[iceoryx2]\nmax_clients = 8\n");
+        let Err(DaemonError::ConfigInvalid(message)) = both else {
+            panic!("{both:?}")
+        };
+        for key in ["[server].max_clients", "[iceoryx2].max_clients"] {
+            assert!(message.contains(key), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_session_cap_of_zero_is_invalid_under_either_key() {
+        for table in ["server", "iceoryx2"] {
+            let zero = validated(&format!("[{table}]\nmax_clients = 0\n"));
+            let Err(DaemonError::ConfigInvalid(message)) = zero else {
+                panic!("{zero:?}")
+            };
+            assert!(
+                message.contains(&format!("[{table}].max_clients")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_old_key_of_the_session_cap_is_warned_of() {
+        let warnings = |text| Config::parse(text).expect("parse").warnings();
+        let old = warnings("[iceoryx2]\nmax_clients = 8\n");
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert!(old[0].contains("[server].max_clients"), "{old:?}");
+        assert!(warnings("[server]\nmax_clients = 8\n").is_empty());
+        assert!(warnings("").is_empty());
+    }
+
+    /// Whichever key the operator wrote, or neither, a reader finds the cap in
+    /// one place, and a save keeps the operator's own.
+    #[test]
+    fn a_config_is_shown_with_its_session_cap_under_server() {
+        for (text, cap) in [
+            ("", 64),
+            ("[server]\nmax_clients = 8\n", 8),
+            ("[iceoryx2]\nmax_clients = 8\n", 8),
+        ] {
+            let config = Config::parse(text).expect("parse");
+            let back = Config::parse(&config.to_toml().expect("serialize")).expect("reparse");
+            assert_eq!(back, config, "{text}");
+            let shown = serde_json::to_value(config.redacted()).expect("serialize");
+            assert_eq!(shown["server"]["max_clients"], cap, "{text}");
+            assert_eq!(shown["iceoryx2"].get("max_clients"), None, "{text}");
+        }
     }
 
     #[test]

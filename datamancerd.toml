@@ -50,15 +50,15 @@ admin_socket = "./.datamancerd/admin.sock"     # newline-JSON control socket; de
 service_prefix = "datamancerd"                 # iceoryx2 service-name prefix: {prefix}/{boot_id}/v{WIRE_VERSION}/...
 shutdown_timeout_secs = 30                      # bounds the graceful exit; at least 1
 max_concurrent_backfills = 2                    # client backfills fetching history at once
+max_clients = 64                                # session cap
 
 # ── Diagnostics-plane cadence ──────────────────────────────────────────────
 [diagnostics]
 publish_interval_ms = 1000        # live-state snapshot publish cadence
 cache_catalog_interval_ms = 30000 # slower cache-catalog refresh
 
-# ── iceoryx2 transport caps ────────────────────────────────────────────────
+# ── Query cap ──────────────────────────────────────────────────────────────
 [iceoryx2]
-max_clients = 64                  # per-client data-plane service cap
 max_queries = 2                   # concurrent in-flight historical-query cap
 
 # ── Optional read-only web introspection UI (feature `web-ui`, default on) ──

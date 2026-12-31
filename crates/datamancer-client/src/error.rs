@@ -17,8 +17,9 @@ use crate::spec::QueryId;
 #[non_exhaustive]
 pub enum ClientError<E: std::error::Error> {
     /// The request was refused: by the daemon, identically across transports,
-    /// or by the client itself for an op its transport does not carry. The
-    /// refusal's [`verdict`](Refusal::verdict) says what it calls for.
+    /// or by the client itself for an op its transport does not carry
+    /// ([`Code::UnsupportedTransport`]), which it does not send. The refusal's
+    /// [`verdict`](Refusal::verdict) says what it calls for.
     ///
     /// It is also the last item of a [query's stream](crate::Client::Query)
     /// when the query ended on an error in the daemon: its fetch failed or
@@ -28,6 +29,16 @@ pub enum ClientError<E: std::error::Error> {
     /// query.
     #[error("request refused: {0}")]
     Refused(Refusal),
+    /// The request is longer than the daemon takes, as one that names very many
+    /// instruments can be. The client did not send it, and the session goes on.
+    #[error("the request is {length} bytes long, and the daemon takes {max}")]
+    RequestTooLong {
+        /// The length of the request, in bytes.
+        length: usize,
+        /// The longest the daemon takes, in bytes:
+        /// [`MAX_REQUEST_LINE`](crate::protocol::control::MAX_REQUEST_LINE).
+        max: usize,
+    },
     /// The transport itself failed (socket, handshake, shared-memory attach,
     /// codec).
     #[error(transparent)]
@@ -120,7 +131,9 @@ impl<E: std::error::Error> ClientError<E> {
     ///   [`LinkEnd::Unreadable`] a fresh connection to the same daemon will
     ///   probably meet the same data;
     /// - [`Verdict::Later`] for [`TimedOut`](Self::TimedOut), which says nothing
-    ///   against the connection.
+    ///   against the connection;
+    /// - [`Verdict::Refused`] for [`RequestTooLong`](Self::RequestTooLong), which
+    ///   is too long however often it is made.
     ///
     /// It does not say what became of the request:
     /// [`may_have_taken_effect`](Self::may_have_taken_effect) does.
@@ -143,6 +156,7 @@ impl<E: std::error::Error> ClientError<E> {
             Self::Refused(refusal) => Some(refusal.verdict),
             Self::Ended(LinkEnd::Shutdown | LinkEnd::Lost { .. }) => Some(Verdict::Relink),
             Self::TimedOut => Some(Verdict::Later),
+            Self::RequestTooLong { .. } => Some(Verdict::Refused),
             Self::Ended(LinkEnd::Closed | LinkEnd::Unreadable { .. })
             | Self::Transport(_)
             | Self::ScopeNotHonored { .. }
@@ -152,12 +166,12 @@ impl<E: std::error::Error> ClientError<E> {
 
     /// Whether the request may have been carried out, in whole or in part,
     /// though the call failed. `false` is the daemon's word, or the client's
-    /// own for an op it does not send, that the request changed nothing;
+    /// own for a request it does not send, that the request changed nothing;
     /// `true` promises nothing either way.
     ///
-    /// It is `true` for every error but a [`Refused`](Self::Refused), since no
-    /// other says that the request was not carried out. Of the refusals it is
-    /// `true` for:
+    /// It is `true` for every error but a [`Refused`](Self::Refused) and a
+    /// [`RequestTooLong`](Self::RequestTooLong), since no other says that the
+    /// request was not carried out. Of the refusals it is `true` for:
     ///
     /// - [`Code::TimedOut`], whatever was asked;
     /// - [`Code::Internal`], unless its verdict is [`Verdict::Later`];
@@ -189,6 +203,7 @@ impl<E: std::error::Error> ClientError<E> {
                 Code::Internal => refusal.verdict != Verdict::Later,
                 _ => false,
             },
+            Self::RequestTooLong { .. } => false,
             Self::Transport(_)
             | Self::Ended(_)
             | Self::TimedOut
@@ -207,6 +222,8 @@ mod tests {
     use crate::link::LinkEnd;
 
     type Error = ClientError<std::io::Error>;
+
+    const TOO_LONG: Error = ClientError::RequestTooLong { length: 9, max: 8 };
 
     const VERDICTS: [Verdict; 4] = [
         Verdict::AlreadySo,
@@ -255,6 +272,7 @@ mod tests {
                 None,
             ),
             (Error::QueryDropped { query: 1 }, None),
+            (TOO_LONG, Some(Verdict::Refused)),
         ] {
             assert_eq!(error.verdict(), verdict, "{error}");
         }
@@ -263,6 +281,15 @@ mod tests {
     #[test]
     fn a_timed_out_call_can_be_made() {
         assert!(matches!(Error::timed_out(), ClientError::TimedOut));
+    }
+
+    #[test]
+    fn a_request_too_long_to_send_took_no_effect_and_says_both_lengths() {
+        assert!(!TOO_LONG.may_have_taken_effect());
+        assert_eq!(
+            TOO_LONG.to_string(),
+            "the request is 9 bytes long, and the daemon takes 8"
+        );
     }
 
     #[test]

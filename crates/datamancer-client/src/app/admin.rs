@@ -76,8 +76,8 @@ impl fmt::Debug for AdminHandle {
 /// The `# Errors` of each call lists its own refusals. Each can also be
 /// [`ClientError::Refused`], with a code that
 /// [`Client`](crate::Client#failures-common-to-every-call) lists for every call
-/// among others, and can fail without an answer it can use, which reads
-/// differently by platform.
+/// among others, or [`ClientError::RequestTooLong`], and can fail without an
+/// answer it can use, which reads differently by platform.
 ///
 /// On Unix the admin calls share the one connection with the client's calls:
 ///
@@ -127,13 +127,7 @@ impl AdminHandle {
 
     #[cfg(windows)]
     async fn admin_request(&self, req: &Request) -> Result<Reply, ClientError<AdminError>> {
-        let reply = self
-            .pipe
-            .lock()
-            .await
-            .request(req)
-            .await
-            .map_err(ClientError::Transport)?;
+        let reply = self.pipe.lock().await.request(req).await?;
         reply.into_result().map_err(ClientError::Refused)
     }
 

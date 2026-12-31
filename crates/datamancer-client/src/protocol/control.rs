@@ -28,6 +28,84 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// credential, config and mode calls sent before it on its connection.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often the daemon sends a session a beat. The reply to `hello` states it
+/// ([`Reply::heartbeat_ms`]), and a client with a session goes by that.
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the daemon takes at most to answer a request, counted from taking
+/// its line: past that the answer is the refusal [`Code::TimedOut`]. The reply
+/// to `hello` states it ([`Reply::answer_within_ms`]), and a client with a
+/// session goes by that.
+pub const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// `duration` in whole milliseconds, as `hello` tells it.
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The longest request line the daemon takes, in bytes: the JSON of a
+/// [`RequestFrame`], which is the whole text frame on a WebSocket connection and
+/// all that comes before the newline on the control socket.
+///
+/// The daemon refuses a longer one with [`Code::BadRequest`] and ends the
+/// connection it came on. The clients of this crate send none of such a request:
+/// the call fails with
+/// [`ClientError::RequestTooLong`](crate::ClientError::RequestTooLong), and their
+/// connection goes on.
+pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
+
+/// Fail a request whose line has `length` bytes, its newline aside, if the
+/// daemon would not take it.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
+pub(crate) fn check_request_length<E: std::error::Error>(
+    length: usize,
+) -> Result<(), crate::ClientError<E>> {
+    if length <= MAX_REQUEST_LINE {
+        return Ok(());
+    }
+    Err(crate::ClientError::RequestTooLong {
+        length,
+        max: MAX_REQUEST_LINE,
+    })
+}
+
+/// The longest name a client may say `hello` with on a WebSocket connection, in
+/// bytes. [`check_remote_client_name`] is the whole rule.
+pub const MAX_REMOTE_CLIENT_NAME: usize = 128;
+
+/// Refuse `name` if the daemon takes no client of that name on a WebSocket
+/// connection: it takes 1 to [`MAX_REMOTE_CLIENT_NAME`] bytes and no control
+/// character. The control socket takes any name.
+///
+/// # Arguments
+///
+/// * `name` - the client name a `hello` would carry.
+///
+/// # Errors
+///
+/// A [`Refusal`] with [`Code::BadRequest`], the one the daemon answers such a
+/// `hello` with.
+///
+/// # Examples
+///
+/// ```
+/// use datamancer_client::protocol::control::check_remote_client_name;
+///
+/// assert!(check_remote_client_name("chart").is_ok());
+/// assert!(check_remote_client_name("").is_err());
+/// assert!(check_remote_client_name("two\nlines").is_err());
+/// ```
+pub fn check_remote_client_name(name: &str) -> Result<(), Refusal> {
+    if (1..=MAX_REMOTE_CLIENT_NAME).contains(&name.len()) && !name.contains(char::is_control) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        Code::BadRequest,
+        Verdict::Refused,
+        format!("a client's name is 1 to {MAX_REMOTE_CLIENT_NAME} bytes with no control character"),
+    ))
+}
+
 /// Tells one control request's reply from the others its sender waits on.
 ///
 /// The sender of a [`RequestFrame`] chooses it and the [`Reply`] echoes it; on
@@ -1567,26 +1645,20 @@ impl Reply {
         }
     }
 
-    /// The answer to `hello`.
+    /// The answer to `hello`. It states [`HEARTBEAT`] and [`ANSWER_WITHIN`].
     ///
     /// # Arguments
     ///
     /// - `version`: the daemon's crate version.
-    /// - `heartbeat_ms`: the beat interval to state, in milliseconds.
-    /// - `answer_within_ms`: the answer bound to state, in milliseconds.
-    /// - `service`: the session's data-plane service name.
+    /// - `service`: the session's data-plane service name; `None` when its
+    ///   events come on the connection itself.
     #[must_use]
-    pub fn welcome(
-        version: impl Into<String>,
-        heartbeat_ms: u64,
-        answer_within_ms: u64,
-        service: impl Into<String>,
-    ) -> Self {
+    pub fn welcome(version: impl Into<String>, service: Option<String>) -> Self {
         Self {
             version: Some(version.into()),
-            heartbeat_ms: Some(heartbeat_ms),
-            answer_within_ms: Some(answer_within_ms),
-            service: Some(service.into()),
+            heartbeat_ms: Some(millis(HEARTBEAT)),
+            answer_within_ms: Some(millis(ANSWER_WITHIN)),
+            service,
             ..Self::ok()
         }
     }
@@ -1789,8 +1861,9 @@ impl Reply {
         self.ok
     }
 
-    /// The session's data-plane service name (on `hello`), or the query's
-    /// result service (on `open-query`).
+    /// The session's data-plane service name (on `hello`; `None` when the
+    /// session's events come on its connection), or the query's result service
+    /// (on `open-query`).
     #[must_use]
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
@@ -2072,11 +2145,37 @@ pub fn control_line(value: &impl Serialize) -> serde_json::Result<Zeroizing<Box<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spec::PersistenceCfg;
     use datamancer_core::{EventKind, Instrument, ProviderId};
     use datamancer_core::{LiveScope, Timestamp};
+
+    /// A request that makes a line of `length` bytes when sent with an id of one
+    /// digit.
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
+    pub(crate) fn request_of_length(length: usize) -> Request {
+        let hello = |client| Request::Hello { client };
+        let shortest = RequestFrame::new(RequestId::new(1), hello(String::new()));
+        let shortest = serde_json::to_string(&shortest).expect("encodes").len();
+        hello("x".repeat(length - shortest))
+    }
+
+    /// Check that `answer` is a client's own to a line one byte too long.
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
+    #[track_caller]
+    pub(crate) fn assert_too_long<T: std::fmt::Debug, E: std::error::Error>(
+        answer: &Result<T, crate::ClientError<E>>,
+    ) {
+        assert!(
+            matches!(
+                answer,
+                Err(crate::ClientError::RequestTooLong { length, max: MAX_REQUEST_LINE })
+                    if *length == MAX_REQUEST_LINE + 1
+            ),
+            "{answer:?}"
+        );
+    }
 
     /// Secrets whose lines differ in length and in how much is escaped.
     fn secrets() -> [String; 3] {
@@ -3457,7 +3556,7 @@ mod tests {
     /// the service, and an echoed id leads the line.
     #[test]
     fn hello_answers_the_version_the_beat_and_the_answer_bound() {
-        let reply = Reply::welcome("0.11.0", 1_000, 35_000, "dm/1-2/v6/data/0")
+        let reply = Reply::welcome("0.11.0", Some("dm/1-2/v6/data/0".to_string()))
             .with_id(Some(RequestId::new(4)));
         assert_eq!(
             serde_json::to_string(&reply).expect("ser"),

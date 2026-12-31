@@ -45,7 +45,7 @@ use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::control::{
-    Push, Reply, Request, RequestFrame, RequestId, ServerLine, control_line,
+    Push, Reply, Request, RequestFrame, RequestId, ServerLine, check_request_length, control_line,
 };
 use crate::reply_lines::ReplyLines;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
@@ -784,7 +784,7 @@ impl ControlConn {
 
     /// Send `req` with no id and take the next reply as its own.
     async fn request(&mut self, req: &Request) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
-        let buf = control_line(req).map_err(|e| ClientError::Transport(e.into()))?;
+        let buf = request_line(req)?;
         write_request(&mut self.write, &buf)
             .await
             .map_err(|e| ClientError::Transport(e.into()))?;
@@ -814,6 +814,15 @@ impl ControlConn {
             LinkEnd::lost(HUNG_UP),
         )))
     }
+}
+
+/// The line of `request`, unless it is longer than the daemon takes.
+fn request_line(
+    request: &impl serde::Serialize,
+) -> Result<Zeroizing<Box<[u8]>>, ClientError<Iceoryx2ClientError>> {
+    let line = control_line(request).map_err(Iceoryx2ClientError::from)?;
+    check_request_length(line.len() - 1)?;
+    Ok(line)
 }
 
 /// Why a connection the daemon closed with no more said is lost.
@@ -1059,9 +1068,9 @@ impl ControlState {
 
     /// Queue `request` for writing with the next id, keeping the caller's
     /// reply sender, if it has one, under that id. A request that does not
-    /// encode is answered to its caller and not sent. The end of a query to
-    /// be cancelled is kept for a stream that waits for it, and for nobody
-    /// else. Called only once the request before it is
+    /// encode, or is too long, is answered to its caller and not sent. The end
+    /// of a query to be cancelled is kept for a stream that waits for it, and
+    /// for nobody else. Called only once the request before it is
     /// [written whole](Self::all_sent), since its line takes that one's place.
     fn send(&mut self, request: Request, reply: Option<ReplySender>) {
         debug_assert!(self.all_sent(), "a request is still being written");
@@ -1075,7 +1084,7 @@ impl ControlState {
             Request::Unsubscribe { spec } => Some((spec.instrument.clone(), spec.kind)),
             _ => None,
         };
-        match control_line(&RequestFrame::new(id, request)) {
+        match request_line(&RequestFrame::new(id, request)) {
             Ok(line) => {
                 self.unsent = Cursor::new(line);
                 if let Some(reply) = reply {
@@ -1099,7 +1108,7 @@ impl ControlState {
             }
             Err(e) => {
                 if let Some(reply) = reply {
-                    let _ = reply.send(Err(ClientError::Transport(e.into())));
+                    let _ = reply.send(Err(e));
                 }
             }
         }
@@ -1961,6 +1970,8 @@ impl Client for Iceoryx2Client {
     ///
     /// - [`ClientError::Refused`] when the daemon refuses `hello`, with its
     ///   own code, verdict and message.
+    /// - [`ClientError::RequestTooLong`] when the client's name makes a `hello`
+    ///   longer than the daemon reads. None is sent.
     /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::VersionSkew`]
     ///   when the daemon is of a version this client does not talk to. A
     ///   daemon that does not know `hello` refuses it `bad_request`; it is
@@ -2440,7 +2451,11 @@ mod tests {
     #[cfg(unix)]
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
     #[cfg(unix)]
-    use crate::protocol::control::{Push, Reply, Request, RequestFrame, RequestId};
+    use crate::protocol::control::tests::{assert_too_long, request_of_length};
+    #[cfg(unix)]
+    use crate::protocol::control::{
+        MAX_REQUEST_LINE, Push, Reply, Request, RequestFrame, RequestId,
+    };
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]
@@ -2489,7 +2504,7 @@ mod tests {
     /// A `hello` reply of a daemon of this client's version.
     #[cfg(unix)]
     fn welcome(service: impl Into<String>) -> Reply {
-        Reply::welcome(env!("CARGO_PKG_VERSION"), 1_000, 35_000, service)
+        Reply::welcome(env!("CARGO_PKG_VERSION"), Some(service.into()))
     }
 
     /// A control socket of its own, for a fake daemon to accept on.
@@ -2650,7 +2665,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn connect_refuses_a_daemon_of_another_version() {
-        let reply = Reply::welcome("999.0.0", 1_000, 35_000, "dm/1-2/v6/data/0");
+        let reply = Reply::welcome("999.0.0", Some("dm/1-2/v6/data/0".to_string()));
         assert_version_skew(connect_error(reply).await, "999.0.0");
     }
 
@@ -2922,6 +2937,52 @@ mod tests {
             reply.into_iter().collect()
         });
         (path, seen)
+    }
+
+    /// A request one byte over the longest line is refused here, the `hello` among
+    /// them: nothing is sent or kept of it, and the session goes on to send one of
+    /// just that length.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_over_the_line_limit_is_refused_and_not_sent() {
+        let (path, seen) = fake_uds_recording(vec![Reply::ok()]);
+        let mut conn = ControlConn::connect(&path).await.unwrap();
+        // Longer than its line will be, which carries no id.
+        let hello = request_of_length(MAX_REQUEST_LINE + 100);
+        let refused = conn.request(&hello).await;
+        assert!(
+            matches!(&refused, Err(ClientError::RequestTooLong { .. })),
+            "{refused:?}"
+        );
+        let handle = ControlHandle::spawn(conn);
+
+        let refused = handle
+            .request(&request_of_length(MAX_REQUEST_LINE + 1))
+            .await;
+
+        assert_too_long(&refused);
+        let longest = handle.request(&request_of_length(MAX_REQUEST_LINE)).await;
+        assert!(longest.expect("answered").is_ok());
+        let sent: Vec<usize> = seen.lock().unwrap().iter().map(String::len).collect();
+        assert_eq!(sent, [MAX_REQUEST_LINE]);
+    }
+
+    /// The control task keeps nothing of a request it refuses for its length.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_over_the_line_limit_leaves_nothing_pending() {
+        let (_reporter, link) = LinkWatch::channel(None);
+        let mut state = super::ControlState::new(false, HealthStream::channel(&link).0);
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        state.receive(super::ControlCmd::Request {
+            request: request_of_length(MAX_REQUEST_LINE + 1),
+            reply,
+        });
+
+        state.take_queued();
+
+        assert!(state.all_sent() && state.pending.is_empty() && state.queued.is_empty());
+        assert_too_long(&answer.try_recv().expect("answered at once"));
     }
 
     /// A stream of query 42 in `state`, where its subscriber thread forwards,
@@ -4616,9 +4677,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_given_up_on_before_it_is_written_is_not_sent() {
         let (handle, mut daemon) = handle_and_daemon();
-        let hello = Request::Hello {
-            client: "x".repeat(4 * 1024 * 1024),
-        };
+        let hello = request_of_length(MAX_REQUEST_LINE);
         handle.fire(hello.clone());
         let given_up = handle.request(&Request::Shutdown).await.unwrap_err();
         assert!(matches!(given_up, ClientError::TimedOut), "{given_up:?}");
@@ -5675,9 +5734,7 @@ mod tests {
         let (conn, stream) = conn_and_daemon();
         let handle = ControlHandle::spawn(conn);
         let (_read, write) = stream.into_split();
-        handle.fire(Request::Hello {
-            client: "x".repeat(4 * 1024 * 1024),
-        });
+        handle.fire(request_of_length(MAX_REQUEST_LINE));
         handle.fire(Request::Close);
         let beating = tokio::spawn(beat_until_hung_up(write));
         assert_given_up_on(&handle, LinkEnd::Closed).await;
@@ -6231,9 +6288,7 @@ mod tests {
             assert!(!start.contains(&b'\n'), "the whole request was sent");
         });
         let handle = handle_to(&path).await;
-        let large = Request::Hello {
-            client: "c".repeat(1024 * 1024),
-        };
+        let large = request_of_length(MAX_REQUEST_LINE);
         let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
                 handle.request(&large),
@@ -6346,14 +6401,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_reply_is_read_while_a_request_is_being_written() {
-        const LARGE: usize = 1024 * 1024;
         let path = fake_uds_answering("", |_, line| {
-            vec![echoing(line, welcome("x".repeat(LARGE)))]
+            vec![echoing(line, welcome("x".repeat(MAX_REQUEST_LINE)))]
         });
         let handle = handle_to(&path).await;
-        let large = Request::Hello {
-            client: "c".repeat(LARGE),
-        };
+        let large = request_of_length(MAX_REQUEST_LINE);
         let (first, second) = both(
             &handle,
             &Request::ListQueries,

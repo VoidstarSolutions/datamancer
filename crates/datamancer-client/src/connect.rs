@@ -226,8 +226,8 @@ impl fmt::Display for PathSetting {
 
 /// A failed [`Client::connect`], for a client whose own error says whether it
 /// can be retried: a refusal by its verdict, a connection that ended or timed
-/// out as a retryable [`ConnectCause::Transport`], and the client's error as
-/// its `Into<ConnectError>` says.
+/// out as a retryable [`ConnectCause::Transport`], a `hello` too long to send as
+/// one that is not, and the client's error as its `Into<ConnectError>` says.
 impl<E> From<ClientError<E>> for ConnectError
 where
     E: std::error::Error + Into<ConnectError>,
@@ -239,8 +239,10 @@ where
             err @ (ClientError::Ended(_) | ClientError::TimedOut) => {
                 Self::retryable(ConnectCause::Transport(err.to_string()))
             }
-            // Neither is an answer to a connect; trying again asks the same.
-            err @ (ClientError::ScopeNotHonored { .. } | ClientError::QueryDropped { .. }) => {
+            // Trying again asks the same. The last two answer no connect.
+            err @ (ClientError::RequestTooLong { .. }
+            | ClientError::ScopeNotHonored { .. }
+            | ClientError::QueryDropped { .. }) => {
                 Self::fatal(ConnectCause::Transport(err.to_string()))
             }
         }
@@ -523,6 +525,16 @@ mod tests {
             assert!(err.retry);
             assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hello_too_long_to_send_is_not_retried() {
+        let too_long = || ClientError::RequestTooLong { length: 9, max: 8 };
+
+        let err = failure_of(Err(too_long())).await;
+
+        let text = ClientError::<FakeError>::to_string(&too_long());
+        assert_eq!(err, ConnectError::fatal(ConnectCause::Transport(text)));
     }
 
     #[tokio::test]
