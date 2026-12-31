@@ -17,6 +17,7 @@ use crate::field_value::FieldValue;
 ///
 /// for wire in [
 ///     r#"{"type":"api_key_pair","key_id":"AKID","secret":"s3cret"}"#,
+///     r#"{"type":"api_key","key":"db-s3cret"}"#,
 ///     r#"{"type":"gateway","host":"127.0.0.1","port":4001,"client_id":7}"#,
 /// ] {
 ///     let read: ProviderCredentials = serde_json::from_str(wire)?;
@@ -31,15 +32,15 @@ use crate::field_value::FieldValue;
 /// skips fields it does not know, so a newer launcher can add fields without
 /// breaking an older daemon. Each field the variant needs must be there once
 /// and of its kind, and a number must fit its type. No message this type
-/// writes quotes a value it refused, and [`Debug`](fmt::Debug) redacts the
+/// writes quotes a value it refused, and [`Debug`](fmt::Debug) redacts a
 /// secret through [`Secret`]'s own `Debug`, but serializing credentials
-/// writes the secret in clear, as the wire needs.
+/// writes it in clear, as the wire needs.
 ///
 /// # Format limits
 ///
 /// These follow from what a format can hand over, not from the wire:
 ///
-/// - a field of the other variant is skipped whatever it holds once `type`
+/// - a field of another variant is skipped whatever it holds once `type`
 ///   has been read; one that comes before `type` is read before it can be
 ///   known to be foreign, so it must be a value the format can decode;
 /// - a value a format hands over as an enum variant cannot be skipped and
@@ -70,6 +71,11 @@ pub enum ProviderCredentials {
         /// The client id to connect as.
         client_id: u32,
     },
+    /// One key, all of it secret, so it has no public name.
+    ApiKey {
+        /// The key.
+        key: Secret,
+    },
 }
 
 impl ProviderCredentials {
@@ -78,7 +84,7 @@ impl ProviderCredentials {
     pub fn key_id(&self) -> Option<&str> {
         match self {
             Self::ApiKeyPair { key_id, .. } => Some(key_id),
-            Self::Gateway { .. } => None,
+            Self::ApiKey { .. } | Self::Gateway { .. } => None,
         }
     }
 }
@@ -91,6 +97,12 @@ impl Serialize for ProviderCredentials {
                 out.serialize_field(Field::Type.name(), Shape::ApiKeyPair.name())?;
                 out.serialize_field(Field::KeyId.name(), key_id)?;
                 out.serialize_field(Field::Secret.name(), secret.expose())?;
+                out.end()
+            }
+            Self::ApiKey { key } => {
+                let mut out = serializer.serialize_struct("ProviderCredentials", 2)?;
+                out.serialize_field(Field::Type.name(), Shape::ApiKey.name())?;
+                out.serialize_field(Field::Key.name(), key.expose())?;
                 out.end()
             }
             Self::Gateway {
@@ -120,16 +132,18 @@ enum Field {
     Type,
     KeyId,
     Secret,
+    Key,
     Host,
     Port,
     ClientId,
 }
 
 impl Field {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Type,
         Self::KeyId,
         Self::Secret,
+        Self::Key,
         Self::Host,
         Self::Port,
         Self::ClientId,
@@ -140,6 +154,7 @@ impl Field {
             Self::Type => "type",
             Self::KeyId => "key_id",
             Self::Secret => "secret",
+            Self::Key => "key",
             Self::Host => "host",
             Self::Port => "port",
             Self::ClientId => "client_id",
@@ -149,6 +164,7 @@ impl Field {
     fn shape(self) -> Option<Shape> {
         match self {
             Self::KeyId | Self::Secret => Some(Shape::ApiKeyPair),
+            Self::Key => Some(Shape::ApiKey),
             Self::Host | Self::Port | Self::ClientId => Some(Shape::Gateway),
             Self::Type => None,
         }
@@ -195,15 +211,17 @@ impl<'de> Deserialize<'de> for Name {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
     ApiKeyPair,
+    ApiKey,
     Gateway,
 }
 
 impl Shape {
-    const ALL: [Self; 2] = [Self::ApiKeyPair, Self::Gateway];
+    const ALL: [Self; 3] = [Self::ApiKeyPair, Self::ApiKey, Self::Gateway];
 
     const fn name(self) -> &'static str {
         match self {
             Self::ApiKeyPair => "api_key_pair",
+            Self::ApiKey => "api_key",
             Self::Gateway => "gateway",
         }
     }
@@ -275,6 +293,7 @@ impl<'de> Visitor<'de> for Fields {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let (mut tag, mut key_id, mut secret) = (Slot::default(), Slot::default(), Slot::default());
+        let mut key = Slot::default();
         let (mut host, mut port, mut client_id) =
             (Slot::default(), Slot::default(), Slot::default());
         let mut known_shape = None;
@@ -293,6 +312,7 @@ impl<'de> Visitor<'de> for Fields {
                 }
                 Name::Known(Field::KeyId) => Some(&mut key_id),
                 Name::Known(Field::Secret) => Some(&mut secret),
+                Name::Known(Field::Key) => Some(&mut key),
                 Name::Known(Field::Host) => Some(&mut host),
                 Name::Known(Field::Port) => Some(&mut port),
                 Name::Known(Field::ClientId) => Some(&mut client_id),
@@ -309,6 +329,9 @@ impl<'de> Visitor<'de> for Fields {
             Some(Shape::ApiKeyPair) => Ok(ProviderCredentials::ApiKeyPair {
                 key_id: plain(key_id.text(Field::KeyId)?),
                 secret: Secret::from_zeroizing(secret.text(Field::Secret)?),
+            }),
+            Some(Shape::ApiKey) => Ok(ProviderCredentials::ApiKey {
+                key: Secret::from_zeroizing(key.text(Field::Key)?),
             }),
             Some(Shape::Gateway) => Ok(ProviderCredentials::Gateway {
                 host: plain(host.text(Field::Host)?),

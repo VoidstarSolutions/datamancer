@@ -101,6 +101,8 @@ impl CredentialBackend for FileBackend {
 mod tests {
     use std::fmt::Write as _;
 
+    use datamancer_provider::Secret;
+
     use super::*;
     use crate::ParseKind;
 
@@ -110,6 +112,23 @@ mod tests {
         let path = dir.path().join("c.json");
         std::fs::write(&path, content).unwrap();
         FileBackend::new(path).get("alpaca").unwrap_err()
+    }
+
+    #[test]
+    fn a_single_key_is_stored_beside_a_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(dir.path().join("c.json"));
+        let pair = ProviderCredentials::ApiKeyPair {
+            key_id: "AKID".to_owned(),
+            secret: Secret::new("s3cret".to_owned()),
+        };
+        let single = ProviderCredentials::ApiKey {
+            key: Secret::new("db-s3cret".to_owned()),
+        };
+        backend.set("alpaca", &pair).unwrap();
+        backend.set("databento", &single).unwrap();
+        assert_eq!(backend.get("alpaca").unwrap(), Some(pair));
+        assert_eq!(backend.get("databento").unwrap(), Some(single));
     }
 
     /// A file that is not a map of credentials may hold anything, a key
