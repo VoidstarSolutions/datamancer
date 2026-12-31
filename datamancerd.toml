@@ -50,7 +50,7 @@ admin_socket = "./.datamancerd/admin.sock"     # newline-JSON control socket; de
 service_prefix = "datamancerd"                 # iceoryx2 service-name prefix: {prefix}/{boot_id}/v{WIRE_VERSION}/...
 shutdown_timeout_secs = 30                      # bounds the graceful exit; at least 1
 max_concurrent_backfills = 2                    # client backfills fetching history at once
-max_clients = 64                                # session cap
+max_clients = 64                                # session cap, WebSocket sessions included
 
 # ── Diagnostics-plane cadence ──────────────────────────────────────────────
 [diagnostics]

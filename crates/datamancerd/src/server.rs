@@ -33,7 +33,7 @@ use datamancer::transport::{
 };
 use datamancer::{
     ClientSession, Datamancer, HealthView, Instrument, ProviderId, Session, TapLog,
-    traits::EventSink,
+    traits::{EventSink, SinkFailure},
 };
 // `Timestamp` only appears in `validate_query_open`'s signature and its
 // tests, both unix/macOS only — importing it unconditionally would be
@@ -61,6 +61,7 @@ use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 use datamancer::traits::PublishOutcome;
 #[cfg(not(windows))]
 use futures::FutureExt as _;
+
 use futures::StreamExt as _;
 #[cfg(not(windows))]
 use iceoryx2::prelude::{NodeBuilder, ipc_threadsafe};
@@ -69,6 +70,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(not(windows))]
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -106,8 +108,8 @@ fn create_node() -> Result<Node> {
 /// [`HealthView`] and stamp the two daemon-only fields the core reduction
 /// leaves `None` (`version`, `credential_backend`) — the one place this
 /// ritual happens, shared by a session's `health` and `watch-health` replies
-/// and `health` pushes, the WS health push (feature `ws`), and (when `web-ui`
-/// is enabled) the `/api/health` HTTP handler. Byte-identical behavior
+/// and `health` pushes, and (when `web-ui` is enabled) the `/api/health` HTTP
+/// handler. Byte-identical behavior
 /// everywhere: same [`HealthView::DEFAULT_QUIET_AFTER_NS`], same
 /// `CARGO_PKG_VERSION` (all call sites live in this crate, so the version
 /// constant is identical).
@@ -306,7 +308,7 @@ impl SessionEntry {
             && let Err(refusal) = self.queue_unsubscribe(session, spec.clone().into())
         {
             tracing::warn!(
-                client = %self.name,
+                client = ?self.name,
                 pair = %spec.instrument.key(),
                 code = ?refusal.code(),
                 "a subscribe its asker gave up on is still held: its unsubscribe was refused"
@@ -501,7 +503,7 @@ impl DrainClient for SessionEntry {
 
     async fn flush_sink(&self) {
         if let Err(e) = self.sink.flush().await {
-            tracing::warn!(client = %self.name, error = %e, "sink flush failed during drain");
+            tracing::warn!(client = ?self.name, error = %e, "sink flush failed during drain");
         }
     }
 
@@ -575,7 +577,7 @@ impl ClosingClient {
                 // After a panic the entry is only stopped and dropped.
                 let ended = std::panic::AssertUnwindSafe(teardown).catch_unwind().await;
                 if ended.is_err() {
-                    tracing::warn!(client = %entry.name, "a session's teardown panicked; dropping it");
+                    tracing::warn!(client = ?entry.name, "a session's teardown panicked; dropping it");
                     entry.abort().await;
                 }
             }
@@ -710,16 +712,12 @@ struct SessionId(u64);
 struct TearDown {
     session: SessionId,
     cmd_tx: mpsc::Sender<ServerCommand>,
+    /// Whether the client's events go to its connection's own writer, which
+    /// tells how it ended with the peer (see [`DataPlane::Socket`]).
+    on_connection: bool,
 }
 
 impl TearDown {
-    fn new(session: SessionId, cmd_tx: &mpsc::Sender<ServerCommand>) -> Self {
-        Self {
-            session,
-            cmd_tx: cmd_tx.clone(),
-        }
-    }
-
     /// Ask the actor to tear the client down, unless it is `closing` already.
     async fn ask_unless(&self, closing: &watch::Receiver<bool>) {
         if !*closing.borrow() {
@@ -742,10 +740,10 @@ pub(crate) enum DataPlane {
     /// The connection itself, through this sink. The reply to `hello` names no
     /// service.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "ws")),
         expect(
             dead_code,
-            reason = "every connection the daemon serves asks for a service"
+            reason = "without the `ws` surface every connection asks for a service"
         )
     )]
     Socket(Arc<dyn EventSink>),
@@ -1233,6 +1231,31 @@ impl WebHandles {
     }
 }
 
+/// The running WS client surface.
+#[cfg(feature = "ws")]
+struct WsHandles {
+    serve: JoinHandle<std::io::Result<()>>,
+    stop: crate::ws::Stop,
+}
+
+#[cfg(feature = "ws")]
+impl WsHandles {
+    /// Have the connections still open end, and wait for them until
+    /// `deadline`, so the peers that read are sent all they were owed and a
+    /// Close frame.
+    async fn shutdown(mut self, deadline: tokio::time::Instant) {
+        self.stop.serving.cancel();
+        if tokio::time::timeout_at(deadline, &mut self.serve)
+            .await
+            .is_err()
+        {
+            tracing::warn!("ws connections did not end within the exit deadline; aborting them");
+            self.serve.abort();
+            let _ = self.serve.await;
+        }
+    }
+}
+
 /// The daemon supervisor.
 pub struct Server {
     dm: Datamancer,
@@ -1251,9 +1274,6 @@ pub struct Server {
     next_session_id: u64,
     /// Sessions torn down whose close is still running.
     closing: Vec<ClosingClient>,
-    /// The sessions of the WS surface's connections.
-    #[cfg(feature = "ws")]
-    ws_sessions: crate::ws::WsSessions,
     /// The snapshots waiting on the cache catalog read in flight, if one is.
     snapshot_waiters: SnapshotWaiters,
     /// In-flight historical queries, keyed by id. Ids share `next_client_id`
@@ -1284,8 +1304,8 @@ pub struct Server {
     max_clients: usize,
     admin_socket: PathBuf,
     shutdown_timeout: Duration,
-    /// Diagnostics and health cadence: of the health tick, the unix diagnostics
-    /// ticker and the WS health push (`start_ws`).
+    /// Diagnostics and health cadence: of the health tick and the unix
+    /// diagnostics ticker.
     diag_interval: Duration,
     /// Optional web-UI settings (Phase 6); `None` (or `enabled=false`) disables
     /// the embedded HTTP introspection surface.
@@ -1515,8 +1535,6 @@ impl Server {
             names: HashMap::new(),
             next_session_id: 0,
             closing: Vec::new(),
-            #[cfg(feature = "ws")]
-            ws_sessions: crate::ws::WsSessions::default(),
             snapshot_waiters: SnapshotWaiters::default(),
             #[cfg(not(windows))]
             queries: HashMap::new(),
@@ -1609,7 +1627,7 @@ impl Server {
         let mut web_handles = self.start_web().await?;
 
         #[cfg(feature = "ws")]
-        let (ws_task, ws_shutdown) = self.start_ws().await?;
+        let ws = self.start_ws(cmd_tx.clone()).await?;
 
         #[cfg(unix)]
         tracing::info!(socket = %self.admin_socket.display(), "datamancerd listening");
@@ -1669,31 +1687,6 @@ impl Server {
             handles.shutdown(deadlines.steps).await;
         }
 
-        // Stop accepting new WS clients and let in-flight connections tear down.
-        #[cfg(feature = "ws")]
-        if let Some(trigger) = ws_shutdown {
-            let _ = trigger.send(());
-            let mut ws_task = ws_task;
-            if tokio::time::timeout_at(step_deadline(deadlines.steps), &mut ws_task)
-                .await
-                .is_err()
-            {
-                tracing::warn!("ws surface did not drain within timeout; aborting it");
-                // Dropping the handle would leave the listener and its
-                // connections running through the rest of the drain.
-                ws_task.abort();
-                let _ = ws_task.await;
-            }
-            // A connection that was aborted let go of its session without
-            // closing it, and that session ends on a task of its own. Wait
-            // for those, inside this step's deadline, so what they release
-            // is in the tap log before it is flushed.
-            let deadline = (tokio::time::Instant::now() + WS_SESSION_WAIT).min(deadlines.steps);
-            if !wait_for_ws_sessions(&self.dm, &self.ws_sessions, deadline).await {
-                tracing::debug!("ws sessions still ending; the drain goes on without them");
-            }
-        }
-
         // Abort in-flight queries up front; this also unblocks `cmd_rx` closing below.
         self.abort_all_queries();
 
@@ -1712,9 +1705,17 @@ impl Server {
         // Half of what is left for the client closes, so the tap-log and
         // sink flushes keep the other half.
         let close_limit = exit_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+        #[cfg(feature = "ws")]
+        let ws_accepting = ws.as_ref().map(|ws| ws.stop.accepting.clone());
         let drain_fut = drain(
             &recorder,
-            move || accept.abort(),
+            move || {
+                accept.abort();
+                #[cfg(feature = "ws")]
+                if let Some(ws_accepting) = ws_accepting {
+                    ws_accepting.cancel();
+                }
+            },
             // No diagnostics ticker on Windows (no iceoryx2 planes) — no-op slot.
             #[cfg(not(windows))]
             move || diagnostics.abort(),
@@ -1740,6 +1741,11 @@ impl Server {
             tracing::error!("shutdown drain exceeded timeout; forcing exit");
         }
         tracing::debug!(phases = ?recorder.entries(), "drain phases");
+        // Behind the drain, which ends each session and so its connection.
+        #[cfg(feature = "ws")]
+        if let Some(ws) = ws {
+            ws.shutdown(exit_deadline).await;
+        }
         // Unix: unlink the socket file. Windows named pipes are not filesystem
         // objects — the instances close when their handles drop (accept abort +
         // task exit), so there is nothing to unlink.
@@ -1805,38 +1811,30 @@ impl Server {
         }))
     }
 
-    /// Start the WS client surface if enabled. Returns the serve task and its
-    /// shutdown trigger (both `None`-equivalent when disabled: a no-op task and a
-    /// dropped sender).
+    /// Start the WS client surface if it is configured and enabled, its
+    /// connections putting their commands on `cmd_tx`. Returns `None` when it is
+    /// disabled.
     ///
     /// # Errors
     ///
     /// Propagates the WS listener's bind error.
     #[cfg(feature = "ws")]
-    async fn start_ws(
-        &self,
-    ) -> Result<(
-        tokio::task::JoinHandle<std::io::Result<()>>,
-        Option<oneshot::Sender<()>>,
-    )> {
+    async fn start_ws(&self, cmd_tx: mpsc::Sender<ServerCommand>) -> Result<Option<WsHandles>> {
         let Some(cfg) = self.ws.as_ref().filter(|w| w.enabled).cloned() else {
-            return Ok((tokio::spawn(async { Ok(()) }), None));
+            return Ok(None);
         };
         // Bound before the task spawns, as the web UI's is, so a port already
         // taken refuses boot.
         let listener = crate::ws::bind(&cfg).await?;
-        let (shutdown, shutdown_rx) = oneshot::channel::<()>();
-        let dm = self.dm.clone();
-        let stamp = self.stamp.clone();
-        let diag_interval = self.diag_interval;
-        let sessions = self.ws_sessions.clone();
-        let task = tokio::spawn(async move {
-            let shutdown = async move {
-                let _ = shutdown_rx.await;
-            };
-            crate::ws::serve(listener, dm, cfg, stamp, diag_interval, shutdown, sessions).await
-        });
-        Ok((task, Some(shutdown)))
+        let stop = crate::ws::Stop::default();
+        let serve = tokio::spawn(crate::ws::serve(
+            listener,
+            cfg,
+            stop.clone(),
+            cmd_tx,
+            self.backends(),
+        ));
+        Ok(Some(WsHandles { serve, stop }))
     }
 
     /// Spawn the control-surface accept task. Unix: bind the UDS control socket
@@ -2002,7 +2000,7 @@ impl Server {
             entry.pushes.take_back_health();
             if entry.pushes.push(&Push::closing()) != Pushed::Queued {
                 tracing::debug!(
-                    client = %entry.name,
+                    client = ?entry.name,
                     "session not told closing: its peer is gone or not reading"
                 );
             }
@@ -2185,7 +2183,7 @@ impl Server {
             let due = entry.health.as_mut().is_some_and(|w| w.due(&view));
             if due && entry.pushes.health(view.clone()) == Pushed::Gone {
                 tracing::debug!(
-                    client = %entry.name,
+                    client = ?entry.name,
                     "session not given the health view: its connection has ended"
                 );
             }
@@ -2226,7 +2224,11 @@ impl Server {
             stream,
             Arc::clone(&sink),
             closing.subscribe(),
-            TearDown::new(session, cmd_tx),
+            TearDown {
+                session,
+                cmd_tx: cmd_tx.clone(),
+                on_connection: service.is_none(),
+            },
         );
         self.insert_session(
             session,
@@ -2473,13 +2475,13 @@ impl Server {
         match entry.pushes.push(&Push::query_end(query, outcome)) {
             Pushed::Queued => {}
             Pushed::Full => tracing::warn!(
-                client = %entry.name,
+                client = ?entry.name,
                 query,
                 "session not told its query ended: the push was not queued"
             ),
             // A client that hangs up as its query ends.
             Pushed::Gone => tracing::debug!(
-                client = %entry.name,
+                client = ?entry.name,
                 query,
                 "session not told its query ended: its connection has ended"
             ),
@@ -2623,7 +2625,7 @@ impl Server {
         };
         self.names.remove(&entry.name);
         let service = entry.service.as_deref().map(tracing::field::display);
-        tracing::info!(client = %entry.name, service, "tearing down session");
+        tracing::info!(client = ?entry.name, service, "tearing down session");
         entry.closing.send_replace(true);
         // So that none follows the reply to a `close`.
         entry.pushes.take_back_health();
@@ -2655,31 +2657,6 @@ fn client_cap_refusal(max: usize, open: usize, closing: usize) -> Option<Reply> 
         ),
     };
     Some(refuse(Code::ServiceCapExceeded, message))
-}
-
-/// The longest the drain waits for the WS surface's sessions to end.
-#[cfg(feature = "ws")]
-const WS_SESSION_WAIT: Duration = Duration::from_secs(1);
-
-/// Wait until none of the sessions `ws` still holds is alive in `dm`; `false`
-/// if one still is at `deadline`.
-#[cfg(feature = "ws")]
-async fn wait_for_ws_sessions(
-    dm: &Datamancer,
-    ws: &crate::ws::WsSessions,
-    deadline: tokio::time::Instant,
-) -> bool {
-    let ended = async {
-        while dm
-            .snapshot_live()
-            .client_sessions
-            .iter()
-            .any(|session| ws.holds(session.id))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout_at(deadline, ended).await.is_ok()
 }
 
 /// The snapshots waiting on one cache catalog read: `None` while no read is
@@ -2815,7 +2792,7 @@ fn reject_unknown_keys(line: &str, frame: &RequestFrame) -> std::result::Result<
 ///
 /// `line` can hold a secret, so no value of it is kept, and `parsed` is
 /// written into memory that is cleared.
-pub(crate) fn reject_keys_not_round_tripped(
+fn reject_keys_not_round_tripped(
     line: &str,
     parsed: &impl serde::Serialize,
 ) -> std::result::Result<(), String> {
@@ -2866,26 +2843,26 @@ where
 }
 
 /// First wait before a client's pump publishes a refused event again.
-pub(crate) const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
+const REPUBLISH_FIRST_WAIT: Duration = Duration::from_millis(5);
 
 /// Longest wait between two publishes of a refused event.
-pub(crate) const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
+const REPUBLISH_MAX_WAIT: Duration = Duration::from_millis(100);
 
 /// How [`publish_held`] left one event.
-pub(crate) enum Held {
+enum Held {
     /// The sink took it.
     Delivered,
     /// The client was closing while the sink refused it.
     Closing,
     /// The publish failed: the transport is broken.
-    Failed(datamancer::traits::SinkFailure),
+    Failed(SinkFailure),
 }
 
 /// Publish `ev`, holding a refused event and publishing it again after a wait
 /// that starts at [`REPUBLISH_FIRST_WAIT`] and doubles up to
 /// [`REPUBLISH_MAX_WAIT`], until the sink takes it, the publish fails or the
 /// client is `closing`.
-pub(crate) async fn publish_held(
+async fn publish_held(
     sink: &dyn EventSink,
     mut ev: datamancer::MarketEvent,
     closing: &mut watch::Receiver<bool>,
@@ -2917,7 +2894,9 @@ pub(crate) async fn publish_held(
 /// The body of [`spawn_pump`]: publish until the stream ends or a publish
 /// fails, holding a refused event until the sink takes it, then flush. A
 /// client `closing` while an event is refused ends the pump: nobody is left to
-/// take it.
+/// take it. A sink on the client's connection that closed or stalled is not
+/// warned of: that connection's writer has ended or is ending on the same peer,
+/// and its end is warned of.
 async fn pump<S>(
     mut stream: S,
     sink: Arc<dyn EventSink>,
@@ -2938,7 +2917,13 @@ async fn pump<S>(
             Held::Delivered => {}
             Held::Closing => break,
             Held::Failed(cause) => {
-                tracing::warn!(%cause, "sink failed; stopping pump");
+                let writer_tells = tear_down.on_connection
+                    && matches!(cause, SinkFailure::Closed | SinkFailure::Stalled);
+                if writer_tells {
+                    tracing::debug!(%cause, "sink failed; stopping pump");
+                } else {
+                    tracing::warn!(%cause, "sink failed; stopping pump");
+                }
                 tear_down.ask_unless(&closing).await;
                 break;
             }
@@ -3620,6 +3605,13 @@ async fn line_to_answer(
 /// peer's EOF is seen only once one of them ends.
 const CONNECTION_WINDOW: usize = 256;
 
+/// How many of a remote connection's lookups are put to the providers at once.
+/// The owner's rate limits pay for each.
+const REMOTE_LOOKUPS: usize = 4;
+
+/// How long a remote connection may last without a session.
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+
 /// How many ops wait for a connection's [`run_admin`] worker before the reader
 /// waits too.
 const ADMIN_QUEUE: usize = 64;
@@ -3665,8 +3657,8 @@ impl Outbound {
     /// runs, and report on `written` once the line is out. `false` when the
     /// line was not queued: the writer has ended.
     ///
-    /// The wait has no limit of its own. The writer gives each line
-    /// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) to be taken, so it either
+    /// The wait has no limit of its own. The writer ends once the peer takes
+    /// nothing for [`STALL_LIMIT`](datamancer_core::STALL_LIMIT), so it either
     /// makes room or ends; a limit here would count the lines ahead of this
     /// one against a peer that takes each of them in time.
     async fn queue(
@@ -3857,14 +3849,14 @@ mod taken_request {
 /// they were queued, and between two of them the health view in its slot, if
 /// one waits there. It ends when every [`Outbound`] is dropped and the queue
 /// is written out, when a write fails, or when one write is not taken within
-/// [`STALL_LIMIT`](datamancer_core::STALL_LIMIT); it then shuts `write` down.
-fn spawn_writer<W>(write: W) -> (Outbound, JoinHandle<()>)
+/// `limit`; it then shuts `write` down.
+fn spawn_writer<W>(write: W, limit: Duration) -> (Outbound, JoinHandle<()>)
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(CONNECTION_WINDOW);
     let (health, given) = watch::channel(None);
-    let writer = tokio::spawn(write_lines(write, rx, health.clone(), given));
+    let writer = tokio::spawn(write_lines(write, limit, rx, health.clone(), given));
     (Outbound { tx, health }, writer)
 }
 
@@ -3873,6 +3865,7 @@ where
 /// dropped at its end, a view sent to the slot is refused.
 async fn write_lines<W>(
     mut write: W,
+    limit: Duration,
     mut rx: mpsc::Receiver<OutLine>,
     slot: watch::Sender<Option<HealthView>>,
     mut given: watch::Receiver<Option<HealthView>>,
@@ -3897,9 +3890,7 @@ async fn write_lines<W>(
         if let Some(written) = &line.written {
             written.begin();
         }
-        let outcome =
-            tokio::time::timeout(datamancer_core::STALL_LIMIT, write.write_all(&line.bytes)).await;
-        match outcome {
+        match tokio::time::timeout(limit, write.write_all(&line.bytes)).await {
             Ok(Ok(())) => {
                 if let Some(written) = line.written {
                     written.report();
@@ -3940,7 +3931,7 @@ fn read_route(line: &str) -> (Option<RequestId>, std::result::Result<Route, Stri
 /// the id. `None` when it is no JSON object, or its `id` is absent, given
 /// twice, not an unsigned integer, or not followed by a further key or the
 /// object's end: a number the line breaks off in may be only part of the id.
-fn recover_id(line: &[u8]) -> Option<RequestId> {
+pub(crate) fn recover_id(line: &[u8]) -> Option<RequestId> {
     use serde::Deserializer as _;
     use serde::de::{IgnoredAny, MapAccess, Visitor};
 
@@ -3995,7 +3986,7 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// change over a connection's life. [`Route`] says which ops it gates and
 /// which are answered here rather than by the actor. A remote peer is held to
 /// less (see [`Route::for_remote`]), and to nothing but `hello` before it has a
-/// session.
+/// session. Its lookups run [`REMOTE_LOOKUPS`] at a time.
 ///
 /// # With a session, and without
 ///
@@ -4040,8 +4031,9 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// ended it: its `close`, its pump, once that fails or its stream ends with no
 /// close, or the shutdown drain) and, for the connection that asked for the
 /// shutdown, session or not, the end of the drain (see
-/// [`Connection::shutdown_hold`]), the writer ending (see [`spawn_writer`]), or
-/// a request that got no answer, or whose write ended without a result. Such a
+/// [`Connection::shutdown_hold`]), the writer ending (see [`spawn_writer`]), a
+/// remote peer without a session [`HELLO_WITHIN`] of the start, or a request
+/// that got no answer, or whose write ended without a result. Such a
 /// request is refused `internal` (see [`outcome_unknown`]), with its id if it
 /// carried one, unless it has been answered `timed_out`, and its connection,
 /// if it is still open, ends rather than go on without it.
@@ -4085,7 +4077,8 @@ fn recover_id(line: &[u8]) -> Option<RequestId> {
 /// This returns once the writer has ended, and the writer first writes every
 /// line already queued: the replies to the requests waited for, and the pushes
 /// queued while the connection waited for its session's end. Only a peer the
-/// writer gave up on is not sent them all.
+/// writer gave up on, or one with a line queued that is too long for its
+/// transport, is not sent them all.
 pub(crate) async fn serve_connection<R, W>(
     read: R,
     write: W,
@@ -4097,7 +4090,13 @@ pub(crate) async fn serve_connection<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (outbound, writer) = spawn_writer(write);
+    // A socket's own writer gives up on a peer that takes nothing for the stall
+    // limit, and `write` then fails. A limit here would count the lines ahead.
+    let limit = match plane {
+        DataPlane::Socket(_) => Duration::MAX,
+        DataPlane::Service => datamancer_core::STALL_LIMIT,
+    };
+    let (outbound, writer) = spawn_writer(write, limit);
     let mut connection = Connection::new(read, outbound, peer, cmd_tx, backends, plane);
     let end = connection.serve().await;
     connection.finish(end, writer).await;
@@ -4130,6 +4129,10 @@ struct Connection<R> {
     /// so are aborted when the connection ends. Each yields as `in_flight`'s
     /// tasks do.
     lookups: tokio::task::JoinSet<bool>,
+    /// A permit for each lookup that may run at once.
+    lookup_turns: Arc<Semaphore>,
+    /// When a remote connection that has no session ends.
+    hello_due: Instant,
     /// The queue of this connection's [`run_admin`] worker, started with the
     /// first op for it.
     admin: Option<mpsc::Sender<AdminJob>>,
@@ -4212,8 +4215,8 @@ enum End {
     /// longer than its refusal.
     Daemon,
     /// The daemon ends the connection, its session perhaps still live: a line
-    /// was past the bound or could not be read, a request got no answer, or
-    /// the writer gave up on the peer.
+    /// was past the bound or could not be read, a request got no answer, a
+    /// remote peer opened no session in time, or the writer gave up on the peer.
     Broken,
 }
 
@@ -4297,6 +4300,11 @@ where
         backends: Backends,
         plane: DataPlane,
     ) -> Self {
+        let lookups_at_once = if peer.is_remote() {
+            REMOTE_LOOKUPS
+        } else {
+            CONNECTION_WINDOW
+        };
         Self {
             reader: ClearingReader::new(read),
             partial_line: Zeroizing::default(),
@@ -4309,6 +4317,8 @@ where
             shutdown_hold: None,
             in_flight: tokio::task::JoinSet::new(),
             lookups: tokio::task::JoinSet::new(),
+            lookup_turns: Arc::new(Semaphore::new(lookups_at_once)),
+            hello_due: Instant::now() + HELLO_WITHIN,
             admin: None,
         }
     }
@@ -4336,6 +4346,11 @@ where
                     if all_replied(finished) {
                         continue;
                     }
+                    return End::Broken;
+                }
+                () = tokio::time::sleep_until(self.hello_due),
+                    if self.peer.is_remote() && self.session.is_none() =>
+                {
                     return End::Broken;
                 }
                 line = read_request_line(&mut self.reader, &mut self.partial_line),
@@ -4458,16 +4473,22 @@ where
         }
     }
 
-    /// Answer with what `lookup` finds by `deadline`: from a task on a session,
-    /// and here without one. One that has found nothing by then is dropped.
+    /// Answer with what `lookup`, once it has its turn, finds by its deadline:
+    /// from a task on a session, and here without one. One that has found nothing
+    /// by then is dropped.
     async fn look_up(
         &mut self,
         taken: TakenRequest,
         lookup: impl std::future::Future<Output = Reply> + Send + 'static,
     ) -> std::ops::ControlFlow<End> {
         let deadline = taken.deadline();
+        let turns = Arc::clone(&self.lookup_turns);
+        let in_turn = async move {
+            let _turn = turns.acquire().await.expect("never closed");
+            lookup.await
+        };
         let lookup = async move {
-            let found = tokio::time::timeout_at(deadline, lookup).await;
+            let found = tokio::time::timeout_at(deadline, in_turn).await;
             Some(Answered::from(found.unwrap_or_else(|_elapsed| timed_out())))
         };
         if self.session.is_none() {
@@ -4530,13 +4551,17 @@ where
 
     /// Say `hello` for this connection, which has no session, asking for its
     /// events on `plane`. A session's beats start once its reply is written.
-    /// One with no answer by its deadline makes no session.
+    /// One with no answer by its deadline makes no session. That ends a
+    /// connection whose events come on itself: the actor may have made the
+    /// session as the deadline passed, and that one's stream must not end in
+    /// the next one's.
     async fn hello(
         &mut self,
         taken: TakenRequest,
         client: String,
         plane: DataPlane,
     ) -> std::ops::ControlFlow<End> {
+        let on_connection = matches!(plane, DataPlane::Socket(_));
         let (hold, ended) = Hold::pair();
         let (reply, answer) = oneshot::channel();
         let hello = ServerCommand::Hello {
@@ -4546,7 +4571,9 @@ where
             plane,
             reply,
         };
-        let reply = match ask_for(&self.cmd_tx, hello, answer, taken.deadline()).await {
+        let answer = ask_for(&self.cmd_tx, hello, answer, taken.deadline()).await;
+        let ends = on_connection && matches!(answer, Err(NoAnswer::TimedOut));
+        let reply = match answer {
             Ok(Ok((id, welcome))) => {
                 self.session = Some(SessionHandle { id, ended });
                 self.plane = None;
@@ -4562,7 +4589,7 @@ where
         if written && self.session.is_some() {
             tokio::spawn(beat(self.outbound.pushes()));
         }
-        go_on_if(written)
+        go_on_if(written && !ends)
     }
 
     /// Start an op on this connection's session, to be answered by its
@@ -4729,7 +4756,7 @@ where
             }
         }
         // The replies queued are written whichever way the connection ended.
-        // Each write is bounded by the stall limit.
+        // The writer ends once the peer takes nothing for the stall limit.
         drop(self.outbound);
         let _ = writer.await;
     }
@@ -5062,7 +5089,7 @@ fn spawn_diagnostics(
 
 /// The two deadlines of an exit, counted from the signal.
 struct ExitDeadlines {
-    /// The web and WS drain steps end by here, half the budget.
+    /// The steps before the drain end by here, half the budget.
     steps: tokio::time::Instant,
     /// The whole exit ends by here.
     exit: tokio::time::Instant,
@@ -5115,9 +5142,9 @@ fn deadline_after(now: tokio::time::Instant, timeout: Duration) -> tokio::time::
 /// written: a local socket write takes far less unless the peer stops reading.
 const SHUTDOWN_REPLY_WAIT: Duration = Duration::from_secs(1);
 
-/// The deadline of one bounded web or WS drain step: 5 s from now, or
+/// The deadline of the web surface's step before the drain: 5 s from now, or
 /// `steps_deadline` if that comes first.
-#[cfg(any(feature = "web-ui", feature = "ws"))]
+#[cfg(feature = "web-ui")]
 fn step_deadline(steps_deadline: tokio::time::Instant) -> tokio::time::Instant {
     (tokio::time::Instant::now() + Duration::from_secs(5)).min(steps_deadline)
 }
@@ -5201,7 +5228,7 @@ fn unix_terminate() -> Result<tokio::signal::unix::Signal> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn the_wire_switch_names_the_mode_and_where_it_came_from() {
         use crate::mode_file::{ModeState, SwitchState};
@@ -5576,13 +5603,11 @@ mod tests {
 
     /// A sink that fails every publish for `cause`, and none as a refusal
     /// for want of a consumer.
-    #[cfg(not(windows))]
     struct FailingSink {
         cause: datamancer::traits::SinkFailure,
         publishes: std::sync::atomic::AtomicUsize,
     }
 
-    #[cfg(not(windows))]
     impl FailingSink {
         fn new(cause: datamancer::traits::SinkFailure) -> Self {
             Self {
@@ -5592,7 +5617,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[async_trait]
     impl EventSink for FailingSink {
         async fn publish(&self, ev: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
@@ -5609,22 +5633,21 @@ mod tests {
     }
 
     /// A pump's way to have its client torn down, with nothing listening.
-    #[cfg(not(windows))]
     fn no_tear_down() -> TearDown {
         TearDown {
             session: SessionId(0),
             cmd_tx: mpsc::channel(1).0,
+            on_connection: false,
         }
     }
 
-    #[cfg(not(windows))]
     fn one_trade() -> datamancer::MarketEvent {
         use datamancer::{Price, ProviderId, Quantity, Seq, Trade};
 
         datamancer::MarketEvent::Trade(Trade {
             instrument: Instrument::from_static(ProviderId::from_static("fake"), "AAPL"),
-            source_ts: Timestamp(1),
-            rx_ts: Timestamp(1),
+            source_ts: datamancer::Timestamp(1),
+            rx_ts: datamancer::Timestamp(1),
             seq: Seq(1),
             price: Price::from_f64_round(1.0),
             size: Quantity::from_units(1),
@@ -5641,7 +5664,11 @@ mod tests {
     ) -> Option<ServerCommand> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
         let (_closing, closed) = watch::channel(closing);
-        let tear_down = TearDown { session, cmd_tx };
+        let tear_down = TearDown {
+            session,
+            cmd_tx,
+            on_connection: false,
+        };
         spawn_pump(
             events,
             Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
@@ -5680,7 +5707,11 @@ mod tests {
             futures::stream::empty(),
             Arc::new(FailingSink::new(datamancer::traits::SinkFailure::Closed)),
             closed,
-            TearDown { session, cmd_tx },
+            TearDown {
+                session,
+                cmd_tx,
+                on_connection: false,
+            },
         );
 
         assert_one_hangup(&mut cmd_rx, Some(session)).await;
@@ -7629,11 +7660,10 @@ mod tests {
         assert_told_behind_the_reply(&mut server, end, &mut cmd_rx).await;
     }
 
-    /// The web and WS steps, which share one deadline, leave the drain at
-    /// least half of `shutdown_timeout`.
-    #[cfg(any(feature = "web-ui", feature = "ws"))]
+    /// The web step leaves the drain at least half of `shutdown_timeout`.
+    #[cfg(feature = "web-ui")]
     #[test]
-    fn the_web_and_ws_steps_leave_the_drain_half_the_budget() {
+    fn the_web_step_leaves_the_drain_half_the_budget() {
         let shutdown_timeout = Duration::from_secs(3);
         let deadlines = ExitDeadlines::from_now(shutdown_timeout);
         let left = deadlines.exit - step_deadline(deadlines.steps);
@@ -7797,6 +7827,14 @@ mod tests {
         }
     }
 
+    /// A connection's writer on `write`, with the control socket's limit.
+    fn spawn_writer<W>(write: W) -> (Outbound, JoinHandle<()>)
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        super::spawn_writer(write, datamancer_core::STALL_LIMIT)
+    }
+
     /// Serve one in-memory connection of a daemon with no provider.
     fn spawn_connection(peer: Peer) -> Served {
         let dm = Datamancer::builder()
@@ -7865,7 +7903,7 @@ mod tests {
     }
 
     /// The backends of a daemon that runs `dm` and keeps its files in `dir`.
-    fn backends_in(dm: Datamancer, dir: &std::path::Path) -> Backends {
+    pub(crate) fn backends_in(dm: Datamancer, dir: &std::path::Path) -> Backends {
         let credentials = datamancer_credentials::FileBackend::new(dir.join("creds.json"));
         backends_over(dm, dir, credentials)
     }
@@ -7946,7 +7984,7 @@ mod tests {
     }
 
     /// A server around `dm` with no anchors, clients or tap log.
-    fn test_server(dm: Datamancer, dir: &std::path::Path) -> Server {
+    pub(crate) fn test_server(dm: Datamancer, dir: &std::path::Path) -> Server {
         let Backends {
             dm,
             hub,
@@ -7962,8 +8000,6 @@ mod tests {
             names: HashMap::new(),
             next_session_id: 0,
             closing: Vec::new(),
-            #[cfg(feature = "ws")]
-            ws_sessions: crate::ws::WsSessions::default(),
             snapshot_waiters: SnapshotWaiters::default(),
             #[cfg(not(windows))]
             queries: HashMap::new(),
@@ -8357,7 +8393,13 @@ mod tests {
         let polls = Arc::new(AtomicUsize::new(0));
         let writer = tokio::spawn({
             let polls = Arc::clone(&polls);
-            let mut writing = Box::pin(write_lines(daemon_side, rx, health.clone(), given));
+            let mut writing = Box::pin(write_lines(
+                daemon_side,
+                datamancer_core::STALL_LIMIT,
+                rx,
+                health.clone(),
+                given,
+            ));
             std::future::poll_fn(move |cx| {
                 polls.fetch_add(1, Ordering::SeqCst);
                 writing.as_mut().poll(cx)
@@ -10692,6 +10734,127 @@ always_on = true
             .expect("build")
     }
 
+    /// A provider that takes a second over each lookup and counts those it has
+    /// at once.
+    #[derive(Default)]
+    struct CountedLookups {
+        running: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl CountedLookups {
+        async fn look_up(&self) {
+            let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(running, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl datamancer::Provider for CountedLookups {
+        fn id(&self) -> ProviderId {
+            ProviderId::from_static("counted")
+        }
+
+        fn supports(
+            &self,
+            _: &Instrument,
+            _: datamancer::EventKind,
+            _: datamancer::Surface,
+        ) -> bool {
+            false
+        }
+
+        async fn start_live(
+            &self,
+            _: mpsc::Sender<datamancer::ProviderEvent>,
+        ) -> std::result::Result<Box<dyn datamancer::LiveHandle>, datamancer::StartError> {
+            Err(datamancer::StartError::ProviderDisabled)
+        }
+
+        async fn fetch_history(
+            &self,
+            _: datamancer::HistoryRequest,
+            _: mpsc::Sender<datamancer::ProviderData>,
+        ) -> datamancer::Result<()> {
+            Ok(())
+        }
+
+        async fn capabilities(
+            &self,
+            _: &Instrument,
+        ) -> datamancer::Result<Option<datamancer::InstrumentMetadata>> {
+            self.look_up().await;
+            Ok(None)
+        }
+
+        async fn list_instruments(
+            &self,
+        ) -> datamancer::Result<Vec<(String, datamancer::InstrumentMetadata)>> {
+            self.look_up().await;
+            Ok(Vec::new())
+        }
+    }
+
+    /// A remote peer's lookups are put to the providers four at a time, and one
+    /// on the daemon's host has them all put at once. Each is answered, and a
+    /// subscribe behind them does not wait for them.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_peers_lookups_run_four_at_a_time() {
+        const LOOKUPS: usize = 40;
+        for (peer, most) in [(Peer::remote(), 4), (Peer::owner(), LOOKUPS)] {
+            let provider = Arc::new(CountedLookups::default());
+            let dm = Datamancer::builder()
+                .provider_arc(Arc::clone(&provider) as Arc<dyn datamancer::Provider>)
+                .build()
+                .expect("build");
+            let mut conn = spawn_connection_of(dm, peer);
+            let _entry_holds = conn.say_hello().await;
+            for id in 1..=LOOKUPS {
+                let asked = if id % 2 == 0 {
+                    r#""op":"instruments""#
+                } else {
+                    r#""op":"capabilities","instruments":[{"provider":"counted","symbol":"A"}]"#
+                };
+                conn.send(&format!("{{{asked},\"id\":{id}}}")).await;
+            }
+            conn.send(&format!("{{{SUBSCRIBE_AAPL},\"id\":99}}")).await;
+            let (_, reply) = next_request(&mut conn.cmd_rx).await;
+            reply.send(Reply::ok().into()).expect("the wait is there");
+
+            let first = next_reply(&mut conn.replies).await.expect("a reply");
+            assert_eq!(first.id(), Some(RequestId::new(99)), "{peer:?}: {first:?}");
+            let mut answered = std::collections::BTreeSet::new();
+            while answered.len() < LOOKUPS {
+                let reply = next_reply(&mut conn.replies).await.expect("a reply");
+                assert!(reply.is_ok(), "{peer:?}: {reply:?}");
+                answered.insert(reply.id().expect("an id").get());
+            }
+            assert_eq!(provider.most.load(Ordering::SeqCst), most, "{peer:?}");
+        }
+    }
+
+    /// A remote peer's lookup still waiting behind the ones running when its
+    /// bound comes is answered `timed_out`, as they are.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_peers_waiting_lookup_is_timed_out_at_the_bound() {
+        let mut conn = spawn_connection_of(unlisted(false), Peer::remote());
+        let _entry_holds = conn.say_hello().await;
+        let asked = Instant::now();
+        for id in 0..6 {
+            conn.send(&format!("{{\"op\":\"instruments\",\"id\":{id}}}"))
+                .await;
+        }
+        for _ in 0..6 {
+            let limit = ANSWER_WITHIN + Duration::from_secs(1);
+            let reply = next_reply_within(&mut conn.replies, limit).await;
+            let reply = reply.expect("a reply");
+            assert_eq!(reply.code(), Some(Code::TimedOut), "{reply:?}");
+        }
+        assert!(asked.elapsed() < ANSWER_WITHIN + Duration::from_secs(1));
+    }
+
     /// A lookup that panics is refused `internal` with its id, and ends the
     /// connection.
     #[tokio::test]
@@ -12130,7 +12293,7 @@ always_on = true
 
     /// Run `server` as the actor of more than one connection: how to hand it
     /// commands.
-    fn run_as_actor(mut server: Server) -> mpsc::Sender<ServerCommand> {
+    pub(crate) fn run_as_actor(mut server: Server) -> mpsc::Sender<ServerCommand> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
         let own = cmd_tx.clone();
         tokio::spawn(async move {
@@ -12169,7 +12332,7 @@ always_on = true
 
     /// Check that the live sessions are those of `names`, as an owner asking on
     /// a connection of its own is told.
-    async fn assert_live_sessions(cmd_tx: &mpsc::Sender<ServerCommand>, names: &[&str]) {
+    pub(crate) async fn assert_live_sessions(cmd_tx: &mpsc::Sender<ServerCommand>, names: &[&str]) {
         let mut owner = connect(cmd_tx, 8192, Peer::owner(), DataPlane::Service);
         let listed = answer_to(&mut owner, r#"{"op":"list-clients"}"#).await;
         assert_eq!(listed.clients().expect("the clients"), names);
@@ -12280,6 +12443,151 @@ always_on = true
         assert_live_sessions(&cmd_tx, &["a", "b"]).await;
     }
 
+    /// A `hello` whose events are to come on its connection ends the connection
+    /// when it is answered `timed_out`, taken by the actor or not: a session
+    /// the actor made too late would publish on it, and pass for the next one's.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_plane_hello_at_the_bound_ends_its_connection() {
+        for taken in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dm = Datamancer::builder().build().expect("build");
+            let backends = backends_in(dm, dir.path());
+            let (cmd_tx, cmd_rx) = mpsc::channel(1);
+            let actor = cmd_tx.clone();
+            if !taken {
+                actor
+                    .try_send(ServerCommand::EndSession(SessionId(0)))
+                    .expect("room");
+            }
+            let mut conn = spawn_connection_to(
+                (cmd_tx, cmd_rx),
+                tokio::io::duplex(8192),
+                dir,
+                backends,
+                Peer::remote(),
+                DataPlane::Socket(Arc::new(ReadySink)),
+            );
+            let asked = Instant::now();
+            conn.send(r#"{"op":"hello","client":"a","id":9}"#).await;
+            assert_timed_out_at_the_bound(&mut conn.replies, 9, asked).await;
+
+            tokio::time::timeout(Duration::from_secs(1), conn.task)
+                .await
+                .unwrap_or_else(|_| panic!("taken {taken}: the connection goes on"))
+                .expect("serve_connection task joins");
+        }
+    }
+
+    /// Refuses the first `refusals` publishes, noting when each publish came.
+    struct RefusesFirst {
+        refusals: usize,
+        at: std::sync::Mutex<Vec<Instant>>,
+    }
+
+    impl RefusesFirst {
+        fn new(refusals: usize) -> Arc<Self> {
+            Arc::new(Self {
+                refusals,
+                at: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl EventSink for RefusesFirst {
+        async fn publish(&self, ev: datamancer::MarketEvent) -> datamancer::traits::PublishOutcome {
+            let mut at = self.at.lock().expect("lock");
+            at.push(Instant::now());
+            if at.len() <= self.refusals {
+                datamancer::traits::PublishOutcome::Rejected(ev)
+            } else {
+                datamancer::traits::PublishOutcome::Delivered
+            }
+        }
+
+        async fn flush(&self) -> datamancer::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pump_holding_a_refused_event_ends_when_its_client_closes() {
+        let (closing, closed) = watch::channel(false);
+        let events = futures::stream::iter([one_trade()]);
+        let sink = RefusesFirst::new(usize::MAX);
+        let pump = spawn_pump(events, sink, closed, no_tear_down());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!pump.is_finished(), "gave up on an open client");
+        closing.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(pump.is_finished(), "still publishing after the close");
+    }
+
+    /// The wait between two publishes of a refused event doubles from the
+    /// first wait and stops growing at the longest.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_event_is_published_again_after_doubling_waits_up_to_a_cap() {
+        let mut expected = vec![REPUBLISH_FIRST_WAIT];
+        while expected.len() < 3 || expected[expected.len() - 2] < REPUBLISH_MAX_WAIT {
+            let next = (*expected.last().expect("one wait") * 2).min(REPUBLISH_MAX_WAIT);
+            expected.push(next);
+        }
+        let sink = RefusesFirst::new(expected.len());
+        let (_closing, closed) = watch::channel(false);
+        let events = futures::stream::iter([one_trade()]);
+        let publishes = Arc::clone(&sink) as Arc<dyn EventSink>;
+        spawn_pump(events, publishes, closed, no_tear_down())
+            .await
+            .expect("pump");
+        let at = sink.at.lock().expect("lock");
+        let waits: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(waits, expected);
+    }
+
+    /// A session whose events go to its connection leaves a sink that closed or
+    /// stalled to the connection's writer to warn of, since that writer ends on
+    /// the same peer. Any other failure, and any of a session on a service, the
+    /// pump warns of.
+    #[tokio::test]
+    async fn a_pump_leaves_its_connections_writer_to_tell_of_the_peer() {
+        use datamancer::traits::SinkFailure;
+
+        let unsupported = SinkFailure::Unsupported {
+            detail: "new".to_owned(),
+        };
+        for (cause, on_connection, warns) in [
+            (SinkFailure::Closed, true, 0),
+            (SinkFailure::Stalled, true, 0),
+            (unsupported, true, 1),
+            (SinkFailure::Closed, false, 1),
+            (SinkFailure::Stalled, false, 1),
+        ] {
+            let case = format!("{cause:?}, on the connection: {on_connection}");
+            let (logged, _guard) = capture_logs();
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+            let (_closing, closed) = watch::channel(false);
+            let tear_down = TearDown {
+                session: SessionId(3),
+                cmd_tx,
+                on_connection,
+            };
+            let sink = Arc::new(FailingSink::new(cause));
+            let events = futures::stream::iter([one_trade()]);
+            spawn_pump(events, sink, closed, tear_down)
+                .await
+                .expect("pump");
+            assert!(
+                matches!(
+                    cmd_rx.try_recv(),
+                    Ok(ServerCommand::EndSession(SessionId(3)))
+                ),
+                "{case}: the session is not torn down"
+            );
+            let logged = logged();
+            assert_eq!(logged.matches("WARN").count(), warns, "{case}: {logged}");
+        }
+    }
+
     /// Once its session is opened a connection keeps no hold on the session's
     /// sink, so the session's end drops it.
     #[tokio::test(start_paused = true)]
@@ -12303,39 +12611,6 @@ always_on = true
         let _entry_holds = conn.say_hello().await;
 
         assert!(held.upgrade().is_none(), "the connection holds the sink");
-    }
-
-    /// A remote peer that stops reading is let go at the stall limit: its
-    /// session is torn down, its sink dropped and its name free.
-    #[tokio::test(start_paused = true)]
-    async fn a_ws_peer_that_stops_reading_is_let_go_at_the_stall_limit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dm = Datamancer::builder().build().expect("build");
-        let cmd_tx = run_as_actor(test_server(dm, dir.path()));
-        let sink: Arc<dyn EventSink> = Arc::new(ReadySink);
-        let held = Arc::downgrade(&sink);
-        // Room for the `hello` reply and a few beats.
-        let mut conn = connect(&cmd_tx, 256, Peer::remote(), DataPlane::Socket(sink));
-        let welcome = answer_to(&mut conn, r#"{"op":"hello","client":"a"}"#).await;
-        assert!(welcome.is_ok(), "{welcome:?}");
-        assert!(held.upgrade().is_some(), "dropped with its session live");
-
-        let from = Instant::now();
-        tokio::time::timeout(Duration::from_mins(2), conn.task)
-            .await
-            .expect("the connection ends")
-            .expect("serve_connection task joins");
-
-        let took = from.elapsed();
-        assert!(took >= datamancer_core::STALL_LIMIT, "ended after {took:?}");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while held.upgrade().is_some() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the sink is dropped");
-        assert_live_sessions(&cmd_tx, &[]).await;
     }
 
     /// A request with its keys as `line` gives them.
@@ -12428,13 +12703,16 @@ always_on = true
             let refusal = answer_to(&mut conn, &line).await;
             assert_eq!(refusal.id(), Some(RequestId::new(id)), "{line}");
             assert_eq!(refusal.code(), Some(code), "{line}: {refusal:?}");
+            let message = refusal.message().expect("a message");
+            assert!(!message.contains("uid"), "{line}: {message}");
         }
         drop((conn.write, conn.replies));
         conn.task.await.expect("serve_connection task joins");
         assert_one_hangup(&mut conn.cmd_rx, Some(SessionId(7))).await;
     }
 
-    /// An owner op is refused a remote peer, as it is any peer but the owner.
+    /// An owner op is refused a remote peer, as it is any peer but the owner,
+    /// in words that do not speak of a uid.
     #[tokio::test(start_paused = true)]
     async fn a_remote_peer_is_refused_every_owner_op() {
         let ops = owner_only_requests().map(|(_, request)| (request, Code::PermissionDenied));
@@ -12466,6 +12744,57 @@ always_on = true
         assert!(!reached_actor, "a refused op reached the actor");
     }
 
+    /// A remote connection that has no session ten seconds after it was made is
+    /// ended, and a `hello` refused meanwhile puts that off no further.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_connection_without_a_session_is_ended_at_its_limit() {
+        let limit = Duration::from_secs(10);
+        for refused in [false, true] {
+            let mut conn = spawn_connection(Peer::remote());
+            let made = Instant::now();
+            if refused {
+                tokio::time::sleep(limit / 2).await;
+                conn.send(r#"{"op":"hello","client":"taken"}"#).await;
+                let (_, _, reply) = next_hello(&mut conn.cmd_rx).await;
+                let refusal = refuse(Code::DuplicateClient, "taken");
+                reply.send(Err(Box::new(refusal))).expect("it waits");
+                let refusal = next_reply(&mut conn.replies).await.expect("a reply");
+                assert_eq!(refusal.code(), Some(Code::DuplicateClient));
+            }
+
+            let more = next_reply_within(&mut conn.replies, limit * 2).await;
+
+            assert!(more.is_none(), "refused {refused}: {more:?}");
+            let took = made.elapsed();
+            let late = limit + Duration::from_millis(10);
+            assert!(
+                (limit..late).contains(&took),
+                "refused {refused}: ended after {took:?}"
+            );
+            conn.task.await.expect("serve_connection task joins");
+        }
+    }
+
+    /// The limit on a connection without a session ends neither a remote one
+    /// whose `hello` is accepted, be it only after the limit, nor one on the
+    /// daemon's host.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_and_a_connection_on_the_host_outlast_the_hello_limit() {
+        let second = Duration::from_secs(1);
+        let mut remote = spawn_connection(Peer::remote());
+        let mut local = spawn_connection(Peer::owner());
+        tokio::time::sleep(second * 9).await;
+        remote.send(r#"{"op":"hello","client":"slow"}"#).await;
+        let (_, _hold, reply) = next_hello(&mut remote.cmd_rx).await;
+        tokio::time::sleep(second * 3).await;
+        let welcome = Reply::welcome("0.0.0", None);
+        reply.send(Ok((SessionId(7), welcome))).expect("it waits");
+        assert!(next_reply(&mut remote.replies).await.is_some());
+
+        assert_only_beats_for(&mut remote.replies, second * 20).await;
+        assert_only_beats_for(&mut local.replies, second * 20).await;
+    }
+
     /// A remote peer's `hello` under a name that is empty, too long or holds a
     /// control character is refused and does not reach the actor; the
     /// connection may say `hello` again. A peer on the daemon's host is not held
@@ -12494,6 +12823,30 @@ always_on = true
             conn.send(&hello(name)).await;
             assert_eq!(next_hello(&mut conn.cmd_rx).await.0, name);
         }
+    }
+
+    /// A client's name does not break the log line that tells it, whatever it
+    /// holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_clients_name_cannot_make_a_log_line() {
+        let (logged, _capturing) = capture_logs();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = Datamancer::builder().build().expect("build");
+        let cmd_tx = run_as_actor(test_server(dm, dir.path()));
+        let sink = DataPlane::Socket(Arc::new(ReadySink));
+        let mut conn = connect(&cmd_tx, 8192, Peer::owner(), sink);
+        let hello = r#"{"op":"hello","client":"a\nforged"}"#;
+        assert!(answer_to(&mut conn, hello).await.is_ok());
+        assert!(
+            answer_to(&mut conn, r#"{"op":"close","id":1}"#)
+                .await
+                .is_ok()
+        );
+
+        let logged = logged();
+        assert!(logged.contains("forged"), "the name is not told: {logged}");
+        let forged = logged.lines().any(|line| line.starts_with("forged"));
+        assert!(!forged, "{logged}");
     }
 
     /// A remote peer's session is served what the session contract needs.
@@ -12890,36 +13243,6 @@ always_on = true
             validate_query_open(Timestamp(1), Timestamp(2), 2, 2).expect("at-cap must be rejected");
         assert!(!reply.is_ok());
         assert_eq!(reply.code(), Some(Code::ServiceCapExceeded));
-    }
-
-    /// The wait for the WS surface's sessions ends as soon as the ones it
-    /// still holds are gone, whatever other sessions are alive, and at its
-    /// deadline if one is not.
-    #[cfg(feature = "ws")]
-    #[tokio::test]
-    async fn the_wait_for_ws_sessions_ends_when_they_are_gone_or_at_its_deadline() {
-        const LIMIT: Duration = Duration::from_millis(200);
-        let dm = Datamancer::builder().build().expect("datamancer");
-        let ws = crate::ws::WsSessions::default();
-        let other = dm.client_session();
-        let aborted = dm.client_session();
-        ws.opened(aborted.id());
-
-        let started = tokio::time::Instant::now();
-        drop(aborted);
-        assert!(wait_for_ws_sessions(&dm, &ws, started + LIMIT).await);
-        assert!(started.elapsed() < LIMIT);
-
-        let stuck = dm.client_session();
-        ws.opened(stuck.id());
-        let started = tokio::time::Instant::now();
-        assert!(!wait_for_ws_sessions(&dm, &ws, started + LIMIT).await);
-        assert!(started.elapsed() >= LIMIT);
-
-        ws.closed(stuck.id());
-        assert!(wait_for_ws_sessions(&dm, &ws, tokio::time::Instant::now() + LIMIT).await);
-        let _ = stuck.close().await;
-        let _ = other.close().await;
     }
 
     /// A snapshot that joins an open read gets that read's answer, and the

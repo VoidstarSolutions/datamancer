@@ -70,7 +70,7 @@ impl DrainRecorder {
 
 /// A per-client handle the drain can close then flush. Implemented by the real
 /// `SessionEntry` (closes its client session + drains its pump, flushes its
-/// iceoryx2 sink) and by the test fake.
+/// sink) and by the test fake.
 #[async_trait]
 pub trait DrainClient: Send {
     /// The client's control-protocol name (for the recorder).

@@ -128,12 +128,12 @@ pub enum ConnectCause {
         binary: PathBuf,
     },
     /// The daemon and this client are of versions that do not talk: crate
-    /// versions, or over WebSocket event-frame wire versions. Never retried:
-    /// replace one of the two.
+    /// versions, or over WebSocket wire versions. Never retried: replace one of
+    /// the two.
     #[error("daemon {daemon} cannot work with client {client}")]
     VersionSkew {
-        /// The version the daemon speaks, as it answered; over WebSocket,
-        /// where the daemon's wire version is not read, words that name none.
+        /// The version the daemon speaks, as it answered; for a WebSocket wire
+        /// version, which is not read, words that name none.
         daemon: String,
         /// The version this client speaks.
         client: String,
@@ -195,8 +195,9 @@ pub enum ConnectCause {
     /// be slow, or have exited over something that passes.
     #[error("daemon not ready: {0}")]
     NotReady(String),
-    /// The daemon refused the session, and the [`Refusal`] says why. Retried as
-    /// [`ConnectError::refused`] says.
+    /// The session was refused: by the daemon, or by this client, which asks none
+    /// for a client name that the daemon does not take. The [`Refusal`] says why.
+    /// Retried as [`ConnectError::refused`] says.
     #[error("{0}")]
     Refused(Refusal),
     /// The connection failed. Retried unless the fault is known to last until
@@ -252,7 +253,8 @@ where
 /// Connects to a daemon that is already running, and starts none.
 ///
 /// Its link carries no admin calls. What a client's failures are reported as, and
-/// which are not retried, is on its error's `From` impl for [`ConnectError`].
+/// which are not retried, is on the `From` impls for [`ConnectError`] of
+/// [`ClientError`] and of the client's own error.
 pub struct Attach<C: Client> {
     config: Box<dyn FnMut(u32) -> C::Config + Send>,
 }

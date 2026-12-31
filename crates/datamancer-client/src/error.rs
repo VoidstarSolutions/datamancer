@@ -17,9 +17,11 @@ use crate::spec::QueryId;
 #[non_exhaustive]
 pub enum ClientError<E: std::error::Error> {
     /// The request was refused: by the daemon, identically across transports,
-    /// or by the client itself for an op its transport does not carry
-    /// ([`Code::UnsupportedTransport`]), which it does not send. The refusal's
-    /// [`verdict`](Refusal::verdict) says what it calls for.
+    /// or by the client itself, which then sends nothing: an op its transport
+    /// does not carry ([`Code::UnsupportedTransport`]), or, before a WebSocket
+    /// connect, a client name the daemon takes from no remote client
+    /// ([`Code::BadRequest`]). The refusal's [`verdict`](Refusal::verdict) says
+    /// what it calls for.
     ///
     /// It is also the last item of a [query's stream](crate::Client::Query)
     /// when the query ended on an error in the daemon: its fetch failed or

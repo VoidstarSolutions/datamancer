@@ -59,10 +59,10 @@ impl Peer {
     /// The peer of a connection from the network, which is never the owner: a
     /// token admits it, and no uid vouches for it.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "ws")),
         expect(
             dead_code,
-            reason = "every connection the daemon serves is from this host"
+            reason = "without the `ws` surface every connection is from this host"
         )
     )]
     pub(crate) fn remote() -> Self {

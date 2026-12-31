@@ -6,11 +6,13 @@ use super::error::EnsureFailure;
 use super::lifecycle;
 use super::{AdminHandle, AppClient, EnsureConfig, check_version, platform};
 use crate::Client as _;
+use crate::codes::Refusal;
 use crate::connect::{Connect, ConnectError, Link, PathSetting};
 #[cfg(not(windows))]
 use crate::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
 #[cfg(windows)]
 use crate::pipe_control::PipeControlClient;
+use crate::protocol::control::check_remote_client_name;
 #[cfg(windows)]
 use crate::ws::{WsClient, WsConfig};
 
@@ -19,7 +21,7 @@ use crate::ws::{WsClient, WsConfig};
 /// [`AdminHandle`]. With no [`EnsureConfig::spawn`] it spawns none.
 ///
 /// Every [`connect`](Connect::connect) looks for the daemon again, so a
-/// daemon that has died is started again. Off Windows each names its client
+/// daemon that has died is started again. Each names its client
 /// `{client_name}-{pid}-{attempt}`: [`EnsureConfig::client_name`], this
 /// process's id and the attempt it was given. A caller that never repeats an
 /// attempt, as a [`Feed`](crate::feed::Feed) does not, so gives every link a name
@@ -40,6 +42,9 @@ use crate::ws::{WsClient, WsConfig};
 ///   connected to.
 /// - One that answers with a refusal is running, so none is started, and a wait
 ///   for a started one ends: the attempt is a [`ConnectCause::Refused`].
+/// - An [`EnsureConfig::client_name`] that a daemon could refuse is refused first,
+///   as a [`ConnectCause::Refused`] that is not retried: no daemon is looked for
+///   or started.
 /// - A missing binary, an empty path included, is final
 ///   ([`ConnectCause::DaemonMissing`]). One that is there and cannot be run
 ///   ([`ConnectCause::BinaryUnusable`]) is final if the fault is known to last.
@@ -48,8 +53,8 @@ use crate::ws::{WsClient, WsConfig};
 ///   binary's path is empty.
 /// - A daemon that exits at once is retried, since a later start can differ, and
 ///   is reported ([`ConnectCause::NotReady`]) only when
-///   [`SpawnConfig::ready_timeout`](super::SpawnConfig::ready_timeout) is over. An endless one waits for ever,
-///   unless some daemon answers.
+///   [`SpawnConfig::ready_timeout`](super::SpawnConfig::ready_timeout) is over.
+///   An endless one waits for ever, unless some daemon answers.
 /// - On unix a control socket whose own permissions keep this process out counts
 ///   as no answer, since a daemon that starts replaces it.
 ///
@@ -96,17 +101,35 @@ impl Connect for Ensure {
     }
 }
 
+/// The name process `pid` gives its client of `attempt`.
+fn session_name(client_name: &str, pid: u32, attempt: u32) -> String {
+    format!("{client_name}-{pid}-{attempt}")
+}
+
+/// Refuse a `client_name` whose sessions the daemon could refuse for their
+/// name, on any platform and at any process id and attempt.
+fn check_client_name(client_name: &str) -> Result<(), EnsureFailure> {
+    check_remote_client_name(&session_name(client_name, u32::MAX, u32::MAX)).map_err(|refusal| {
+        EnsureFailure::BadClientName(Refusal {
+            message: format!(
+                "EnsureConfig::client_name is {} bytes; it can be at most {}, with no control \
+                 character",
+                client_name.len(),
+                EnsureConfig::MAX_CLIENT_NAME,
+            ),
+            ..refusal
+        })
+    })
+}
+
 /// Find a running daemon at the (default or configured) control socket, or
-/// start one as `cfg.spawn` says, detached, and await readiness; then connect, off
-/// Windows under a name that ends in this process's id and `attempt`.
+/// start one as `cfg.spawn` says, detached, and await readiness; then connect,
+/// under a name that ends in this process's id and `attempt`.
 async fn find_or_spawn(
     cfg: &EnsureConfig,
-    #[cfg_attr(
-        windows,
-        expect(unused_variables, reason = "the WebSocket data client has no name")
-    )]
     attempt: u32,
 ) -> Result<Link<AppClient, AdminHandle>, EnsureFailure> {
+    check_client_name(&cfg.client_name)?;
     let socket = cfg
         .control_socket
         .clone()
@@ -122,10 +145,10 @@ async fn find_or_spawn(
     )
     .await?;
     check_version(&daemon_hello.version)?;
+    let name = session_name(&cfg.client_name, std::process::id(), attempt);
 
     #[cfg(not(windows))]
     let (client, events, admin) = {
-        let name = format!("{}-{}-{attempt}", cfg.client_name, std::process::id());
         let mut shm = Iceoryx2Config::new(socket, name);
         shm.poll_interval = cfg.poll_interval;
         shm.event_buffer = cfg.event_buffer;
@@ -149,11 +172,9 @@ async fn find_or_spawn(
             .ws_data_url
             .clone()
             .unwrap_or_else(|| super::DEFAULT_WS_DATA_ENDPOINT.to_string());
-        let mut ws = WsConfig::new(url);
+        let mut ws = WsConfig::new(url, name);
         ws.event_buffer = cfg.event_buffer;
-        let (client, events) = WsClient::connect(ws)
-            .await
-            .map_err(EnsureFailure::Connect)?;
+        let (client, events) = WsClient::connect(ws).await?;
         (client, events, admin)
     };
 
@@ -205,7 +226,7 @@ mod tests {
     /// after it as one of version `999.0.0`.
     async fn skew_at_hello(listener: tokio::net::UnixListener) {
         answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
-        let welcome = Reply::welcome("999.0.0", Some("dm/1-2/v6/data/0".to_string()));
+        let welcome = Reply::welcome("999.0.0", Some("dm/1-2/v6/data/0".to_owned()));
         answer_one(&listener, welcome).await;
     }
 
@@ -708,6 +729,43 @@ mod tests {
             matches!(&err.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "999.0.0"),
             "the session's own hello is answered: {err:?}"
         );
+    }
+
+    /// A name the daemon would refuse a remote client is refused here on every
+    /// platform, whatever the length of this process's id and of the attempt.
+    #[tokio::test]
+    async fn a_client_name_that_could_be_refused_is_not_retried_and_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned");
+        let script = format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display());
+        let binary = executable(dir.path(), &script);
+        let longest = EnsureConfig::MAX_CLIENT_NAME;
+        assert_eq!(longest, 106, "the README gives this figure");
+        let ensure = |name: String| {
+            let mut spawn = SpawnConfig::new(&binary);
+            spawn.log_path = Some(dir.path().join("daemon.log"));
+            spawn.ready_timeout = std::time::Duration::from_millis(300);
+            let mut cfg = EnsureConfig::new(spawn, name);
+            cfg.control_socket = Some(dir.path().join("control.sock"));
+            Ensure::new(cfg)
+        };
+
+        for name in ["n".repeat(longest + 1), "two\nlines".to_owned()] {
+            let err = ensure(name).connect(1).await.expect_err("a bad name");
+            assert!(!err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::Refused(refusal)
+                    if refusal.code == crate::codes::Code::BadRequest
+                        && refusal.message.contains("client_name")
+                        && refusal.message.contains(&longest.to_string())),
+                "{err:?}"
+            );
+            assert!(!marker.exists(), "a daemon was spawned");
+        }
+
+        let err = ensure("n".repeat(longest)).connect(1).await;
+        assert!(err.expect_err("no daemon").retry, "the longest name passes");
+        assert!(marker.exists(), "no daemon was spawned");
     }
 
     /// An endpoint that answers `ping` with a refusal is a running daemon:

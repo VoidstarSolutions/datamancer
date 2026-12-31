@@ -305,8 +305,8 @@ pub struct ServerConfig {
     #[serde(default = "default_service_prefix")]
     pub service_prefix: String,
     /// Seconds the whole exit may take after SIGTERM/SIGINT, every drain step
-    /// and the runtime's own shutdown included. At least 1; the web and WS
-    /// drains take at most half of it.
+    /// and the runtime's own shutdown included. At least 1; the web UI's stop
+    /// takes at most half of it.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
     /// Client backfills that fetch history at once, UDS and WS together. One
@@ -314,9 +314,9 @@ pub struct ServerConfig {
     /// open session does not count. At least 1.
     #[serde(default = "default_max_concurrent_backfills")]
     pub max_concurrent_backfills: usize,
-    /// How many sessions may be open or closing at once: a `hello` past it is
-    /// refused. Read it by [`Config::max_clients`], which knows its default and
-    /// its old key.
+    /// How many sessions, those of WebSocket connections included, may be open
+    /// or closing at once: a `hello` past it is refused. Read it by
+    /// [`Config::max_clients`], which knows its default and its old key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_clients: Option<usize>,
     /// Windows only: when `true`, the control pipe accepts a daemon or client
@@ -489,11 +489,17 @@ pub struct WsConfig {
     pub channel_depth: usize,
     /// Hard cap on concurrent client connections. New accepts past this are
     /// closed immediately, bounding memory/FD/session growth from an abusive or
-    /// runaway client (mirrors the iceoryx2 transport's `max_clients`).
+    /// runaway client. Each connection's session counts toward
+    /// `[server].max_clients` too. The default is half of that one's, which
+    /// leaves the other half to the clients on the daemon's host; raised to
+    /// `max_clients`, it leaves them none that remote clients cannot take, which
+    /// the daemon warns of at boot.
     #[serde(default = "default_ws_max_connections")]
     pub max_connections: usize,
-    #[serde(default = "default_ws_keepalive")]
-    pub keepalive_secs: u64,
+    /// Has no effect: the daemon pings on a schedule of its own. Set, it is
+    /// warned of at boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
 }
 
 #[cfg(feature = "ws")]
@@ -1077,11 +1083,7 @@ const fn default_ws_channel_depth() -> usize {
 }
 
 const fn default_ws_max_connections() -> usize {
-    64
-}
-
-const fn default_ws_keepalive() -> u64 {
-    30
+    32
 }
 
 /// A boot-time authoritative session held as a lifecycle anchor.
@@ -1343,6 +1345,25 @@ impl Config {
                     .to_owned(),
             );
         }
+        #[cfg(feature = "ws")]
+        if let Some(ws) = &self.ws {
+            let cap = self.max_clients();
+            if ws.enabled && ws.max_connections >= cap {
+                warnings.push(format!(
+                    "[ws].max_connections is {} and [server].max_clients is {cap}: remote \
+                     clients can take every session, and leave none to this host's",
+                    ws.max_connections
+                ));
+            }
+            if ws.keepalive_secs.is_some() {
+                warnings.push(format!(
+                    "[ws].keepalive_secs has no effect: the daemon pings every {} s, and drops \
+                     a peer silent for {} s",
+                    datamancer::transport_ws::PING_EVERY.as_secs(),
+                    crate::ws::SILENCE_LIMIT.as_secs()
+                ));
+            }
+        }
         warnings
     }
 
@@ -1466,9 +1487,8 @@ impl Config {
             ));
         }
         // A zero publish interval would panic `tokio::time::interval`, which both
-        // the iceoryx2 diagnostics ticker (unix) and the WS health-push task
-        // (`ws/conn.rs`) construct from it — reject it up front rather than
-        // crashing a task at runtime.
+        // the iceoryx2 diagnostics ticker (unix) and the health tick construct
+        // from it — reject it up front rather than crashing a task at runtime.
         if self.diagnostics.publish_interval_ms == 0 {
             return Err(DaemonError::ConfigInvalid(
                 "[diagnostics].publish_interval_ms must be greater than 0".to_string(),
@@ -1889,8 +1909,8 @@ account_type = "paper"
         assert_eq!(ws.port, 9001);
         assert_eq!(ws.auth_token, None);
         assert_eq!(ws.channel_depth, 1024);
-        assert_eq!(ws.max_connections, 64);
-        assert_eq!(ws.keepalive_secs, 30);
+        assert_eq!(ws.max_connections, 32);
+        assert_eq!(ws.keepalive_secs, None);
     }
 
     /// The position `Config::parse` gives for invalid `text`, checked to be
@@ -3089,6 +3109,41 @@ always_on = true
         assert!(old[0].contains("[server].max_clients"), "{old:?}");
         assert!(warnings("[server]\nmax_clients = 8\n").is_empty());
         assert!(warnings("").is_empty());
+    }
+
+    #[cfg(feature = "ws")]
+    #[test]
+    fn a_ws_connection_cap_that_can_fill_the_session_cap_is_warned_of() {
+        let warnings = |enabled: bool, cap: usize, connections: usize| {
+            Config::parse(&format!(
+                "[server]\nmax_clients = {cap}\n\n\
+                 [ws]\nenabled = {enabled}\nmax_connections = {connections}\n"
+            ))
+            .expect("parse")
+            .warnings()
+        };
+        for connections in [8, 9] {
+            let full = warnings(true, 8, connections);
+            assert_eq!(full.len(), 1, "{full:?}");
+            assert!(full[0].contains("[ws].max_connections"), "{full:?}");
+        }
+        assert!(warnings(true, 8, 7).is_empty());
+        assert!(
+            warnings(false, 8, 9).is_empty(),
+            "no remote client can come"
+        );
+    }
+
+    #[cfg(feature = "ws")]
+    #[test]
+    fn a_ws_keepalive_is_warned_of_as_without_effect() {
+        let set = Config::parse("[ws]\nkeepalive_secs = 30\n")
+            .expect("parse")
+            .warnings();
+        assert_eq!(set.len(), 1, "{set:?}");
+        for told in ["[ws].keepalive_secs", "no effect", "10 s", "40 s"] {
+            assert!(set[0].contains(told), "{set:?}");
+        }
     }
 
     /// Whichever key the operator wrote, or neither, a reader finds the cap in

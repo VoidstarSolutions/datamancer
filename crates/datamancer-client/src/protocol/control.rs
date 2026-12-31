@@ -1,5 +1,5 @@
 //! The control-surface protocol: newline-delimited JSON over a Unix-domain
-//! socket.
+//! socket, and the same lines over a WebSocket connection.
 //!
 //! One long-lived connection per client, which [`hello`](Request::Hello) makes
 //! its session. Each line sent is one [`RequestFrame`], answered with one
@@ -9,15 +9,19 @@
 //! contract guarded by regression tests.
 //!
 //! The socket is owner-only (0600) and its directory is the operator's to
-//! keep: see "Control transport" in `datamancerd`'s README. This is **not** a
+//! keep: see "Control transport" in `datamancerd`'s README. It is **not** a
 //! network-safe surface.
+//!
+//! On a WebSocket connection each line is one text frame, with no line break in
+//! it, and the session's events come as frames beside the lines, told from them
+//! by their `type` key. Its peer is a remote one, to which the daemon answers
+//! only the part of the vocabulary [`Request`] says.
 
-use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
+use datamancer_core::{HealthView, LiveScope, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-use super::SubscribedFields;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
@@ -318,7 +322,10 @@ impl RequestFrame {
 #[non_exhaustive]
 pub enum Push {
     /// The daemon is shutting down. The data plane still delivers its tail,
-    /// and the daemon closes the connection after it.
+    /// and the daemon closes the connection after it. It comes in no fixed order
+    /// with the
+    /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing) that
+    /// ends the event stream, and neither says that the other has come or will.
     #[non_exhaustive]
     Closing {},
     /// The daemon is alive. It says so on every session each `heartbeat_ms`
@@ -458,7 +465,7 @@ mod fetch_outcome {
         Ok(if ok {
             Ok(())
         } else {
-            Err(crate::protocol::refusal_read(code, verdict, message))
+            Err(super::refusal_read(code, verdict, message))
         })
     }
 }
@@ -602,12 +609,26 @@ pub struct UnreadableLine {
 /// ([`Reply::answer_within_ms`]). That code says what may still take effect.
 /// The connection goes on, unless a credential, config or mode call refused so
 /// then ends without a result: the connection ends then, with no second reply.
+/// A WebSocket connection whose [`Hello`](Self::Hello) is refused so ends too.
+///
+/// A peer on a WebSocket connection is a remote one. It is served nothing before
+/// its [`Hello`](Self::Hello), which any other request is refused
+/// [`Code::BadRequest`] for want of, and after it these:
+/// [`Close`](Self::Close), [`Subscribe`](Self::Subscribe),
+/// [`Unsubscribe`](Self::Unsubscribe), [`Snapshot`](Self::Snapshot),
+/// [`Instruments`](Self::Instruments), [`Capabilities`](Self::Capabilities),
+/// [`Ping`](Self::Ping), [`Health`](Self::Health) and
+/// [`WatchHealth`](Self::WatchHealth). The query calls it is refused
+/// [`Code::UnsupportedTransport`], and every other request
+/// [`Code::PermissionDenied`], whatever token it connected with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
-    /// Make this connection a session and create its data-plane service. The
-    /// reply carries the daemon's version, `heartbeat_ms`, `answer_within_ms`
-    /// and the service name.
+    /// Make this connection a session. The reply carries the daemon's version,
+    /// `heartbeat_ms`, `answer_within_ms` and, on the control socket, the name
+    /// of the data-plane service created for the session. A WebSocket
+    /// connection's session has no such service, and the reply no `service`: its
+    /// events come on the connection itself.
     ///
     /// Refused:
     ///
@@ -618,8 +639,8 @@ pub enum Request {
     /// - [`Code::ServiceCapExceeded`]: `max_clients` sessions are live or still
     ///   closing;
     /// - [`Code::Internal`]: the session's data service could not be created;
-    /// - [`Code::UnsupportedOnWindows`]: the daemon runs on Windows, where no
-    ///   connection becomes a session.
+    /// - [`Code::UnsupportedOnWindows`]: the daemon runs on Windows, where only
+    ///   a WebSocket connection becomes a session.
     Hello {
         /// The name the session goes by, unique among live sessions: one a
         /// live session holds is refused [`Code::DuplicateClient`].
@@ -1608,7 +1629,7 @@ pub struct Reply {
     pub(crate) brokerages: Option<Vec<BrokerageStatus>>,
     /// What the subscription opened (on `subscribe`).
     #[serde(flatten)]
-    pub(crate) subscribed: SubscribedFields,
+    subscribed: SubscribedFields,
 }
 
 impl Reply {
@@ -2005,7 +2026,7 @@ impl Reply {
         if self.ok {
             return Ok(self);
         }
-        Err(super::refusal_read(self.code, self.verdict, self.message))
+        Err(refusal_read(self.code, self.verdict, self.message))
     }
 
     /// Success carrying the daemon config and whether it takes a restart to
@@ -2063,15 +2084,81 @@ impl Reply {
     /// pure-live session.
     #[must_use]
     pub fn subscribed(&self) -> Option<Subscribed> {
-        self.subscribed.said(self.ok, self.code)
+        let held =
+            self.code == Some(Code::DuplicateSubscription) && self.subscribed.scope.is_some();
+        (self.ok || held).then(|| Subscribed::from(&self.subscribed))
     }
 
     /// The subscribe fields as they stand, for a reply known to be a
     /// subscribe's.
-    #[cfg(feature = "iceoryx2")]
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
     pub(crate) fn opened(&self) -> Subscribed {
         Subscribed::from(&self.subscribed)
     }
+}
+
+/// The fields a `subscribe` reply adds to a [`Reply`]. An absent `scope`
+/// means live; the fields must agree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SubscribedFields {
+    #[serde(flatten, deserialize_with = "LiveScope::deserialize_optional")]
+    scope: Option<LiveScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    joined: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backfill_in_flight: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seed_pending: bool,
+}
+
+impl From<Subscribed> for SubscribedFields {
+    fn from(subscribed: Subscribed) -> Self {
+        Self {
+            scope: Some(subscribed.session_scope()),
+            joined: matches!(subscribed, Subscribed::Joined { .. }),
+            backfill_in_flight: matches!(
+                subscribed,
+                Subscribed::Joined {
+                    backfill_in_flight: true,
+                    ..
+                }
+            ),
+            seed_pending: matches!(
+                subscribed,
+                Subscribed::Joined {
+                    seed_pending: true,
+                    ..
+                }
+            ),
+        }
+    }
+}
+
+impl From<&SubscribedFields> for Subscribed {
+    fn from(fields: &SubscribedFields) -> Self {
+        let session = fields.scope.unwrap_or_default();
+        if !fields.joined {
+            return Self::created(session);
+        }
+        let mut joined = Self::joined(session);
+        if fields.backfill_in_flight {
+            joined = joined.with_backfill_in_flight();
+        }
+        if fields.seed_pending {
+            joined = joined.with_seed_pending();
+        }
+        joined
+    }
+}
+
+/// The refusal a reply that is not `ok` carries: an absent code reads
+/// [`Code::Unknown`], an absent verdict [`Verdict::Refused`].
+fn refusal_read(code: Option<Code>, verdict: Option<Verdict>, message: Option<String>) -> Refusal {
+    Refusal::new(
+        code.unwrap_or(Code::Unknown),
+        verdict.unwrap_or_default(),
+        message.unwrap_or_default(),
+    )
 }
 
 /// Counts the bytes written to it and keeps none.

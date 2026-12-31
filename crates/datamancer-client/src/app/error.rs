@@ -54,6 +54,9 @@ impl std::fmt::Display for Unready {
 /// [`ConnectError`] it converts to, which holds the message.
 #[derive(Debug)]
 pub(super) enum EnsureFailure {
+    /// The client's name could make one the daemon refuses, so none was
+    /// started or looked for.
+    BadClientName(Refusal),
     /// The path that `setting` holds is neither set nor derivable, for want of a
     /// home or runtime directory.
     NoDefaultPath { setting: PathSetting },
@@ -83,8 +86,7 @@ pub(super) enum EnsureFailure {
         diagnosis: Unready,
     },
     /// The daemon is of a version this client does not talk to, as its
-    /// `ping` reports it or, off Windows, as the connection that follows
-    /// does.
+    /// `ping` reports it or as the connection that follows does.
     VersionSkew {
         /// The version the daemon answered with.
         daemon: String,
@@ -92,9 +94,8 @@ pub(super) enum EnsureFailure {
         client: String,
     },
     /// The data-plane client failed to connect. On unix this is the iceoryx2
-    /// client (control + shm), whose version skew is
-    /// [`Self::VersionSkew`] instead; on Windows the hybrid's WS-loopback data
-    /// client.
+    /// client (control + shm); on Windows the hybrid's WS-loopback data
+    /// client. The version skew of either is [`Self::VersionSkew`] instead.
     #[cfg(not(windows))]
     Connect(ClientError<Iceoryx2ClientError>),
     #[cfg(windows)]
@@ -111,6 +112,18 @@ impl From<ClientError<Iceoryx2ClientError>> for EnsureFailure {
     fn from(err: ClientError<Iceoryx2ClientError>) -> Self {
         match err {
             ClientError::Transport(Iceoryx2ClientError::VersionSkew { daemon, client }) => {
+                Self::VersionSkew { daemon, client }
+            }
+            err => Self::Connect(err),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<ClientError<crate::ws::WsClientError>> for EnsureFailure {
+    fn from(err: ClientError<crate::ws::WsClientError>) -> Self {
+        match err {
+            ClientError::Transport(crate::ws::WsClientError::VersionSkew { daemon, client }) => {
                 Self::VersionSkew { daemon, client }
             }
             err => Self::Connect(err),
@@ -161,7 +174,9 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::ReadyTimeout { timeout, diagnosis } => Self::retryable(
                 ConnectCause::NotReady(format!("{diagnosis}, waited {timeout:?}")),
             ),
-            EnsureFailure::Refused(refusal) => Self::refused(refusal),
+            EnsureFailure::BadClientName(refusal) | EnsureFailure::Refused(refusal) => {
+                Self::refused(refusal)
+            }
             EnsureFailure::VersionSkew { daemon, client } => {
                 Self::fatal(ConnectCause::VersionSkew { daemon, client })
             }

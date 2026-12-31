@@ -10,6 +10,7 @@ description = "Consumer-side client trait and control vocabulary for datamancerd
 ws = [
     "dep:datamancer-transport-ws",
     "dep:tokio-tungstenite",
+    "dep:tracing",
     "dep:tokio-stream",
     "tokio/io-util",
     "tokio/macros",

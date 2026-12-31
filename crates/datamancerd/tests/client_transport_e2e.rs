@@ -289,7 +289,7 @@ async fn ws_client_passes_the_exercise() {
     let daemon = spawn_daemon(dir.path(), 19021).await;
 
     exercise::<datamancer_client::ws::WsClient>({
-        let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url());
+        let mut config = datamancer_client::ws::WsConfig::new(daemon.ws_url(), "exercise-ws");
         config.event_buffer = 256;
         config
     })

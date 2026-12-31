@@ -2,17 +2,21 @@
 //! Its own bind/posture, separate from the loopback read-only web UI, because
 //! this surface is mutating and network-reachable.
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datamancer::Datamancer;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use super::Stop;
+use super::conn::handle_connection;
 use crate::config::WsConfig;
-use crate::ws::conn::handle_connection;
+use crate::server::{Backends, ServerCommand};
+
+/// How long the listener waits after a failed accept. One that has no file
+/// descriptor to accept with fails again at once.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Bind the WS client surface's listener on `cfg`'s address. Boot binds it
 /// before it starts serving, so a port already taken refuses boot rather than
@@ -31,22 +35,20 @@ pub async fn bind(cfg: &WsConfig) -> std::io::Result<TcpListener> {
         .map_err(|e| std::io::Error::new(e.kind(), format!("[ws] cannot bind {addr}: {e}")))
 }
 
-/// Serve the WS client surface on `listener` until `shutdown` resolves. New accepts stop once
-/// shutdown fires; in-flight connections are then signalled to tear down (each
-/// runs its `session.close()` → tap-log flush → clean WS Close), and their tasks
-/// are drained under a bound shorter than the supervisor's own drain timeout.
+/// Serve the WS client surface on `listener` until `stop` has taken both its
+/// steps, and then until every connection has ended, or has been cut off by
+/// [`drain`]. A connection puts its session's requests to the actor on
+/// `cmd_tx`, and is answered the rest from `backends`.
 ///
 /// # Errors
 ///
 /// Propagates the listener's address error.
 pub async fn serve(
     listener: TcpListener,
-    dm: Datamancer,
     cfg: WsConfig,
-    stamp: crate::server::Stamp,
-    diag_interval: Duration,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-    sessions: super::WsSessions,
+    stop: Stop,
+    cmd_tx: mpsc::Sender<ServerCommand>,
+    backends: Backends,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
 
@@ -62,11 +64,7 @@ pub async fn serve(
     let auth_token = cfg.auth_token.map(Arc::new);
     let channel_depth = cfg.channel_depth;
 
-    // Live connection tasks, plus a broadcast signal each one selects on so a
-    // daemon-wide shutdown triggers their teardown (rather than leaving them
-    // blocked on the socket read). Capacity 1: a single fan-out `()`.
     let mut conns: JoinSet<()> = JoinSet::new();
-    let (conn_shutdown_tx, _) = broadcast::channel::<()>(1);
 
     // Hard cap on concurrent connections. Each accept takes one owned permit,
     // moved into its task and released on drop when the connection ends — so an
@@ -74,10 +72,9 @@ pub async fn serve(
     // opening connections without bound. Accepts past the cap close immediately.
     let conn_limit = Arc::new(Semaphore::new(cfg.max_connections));
 
-    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => break,
+            () = stop.accepting.cancelled() => break,
             // Continuously reap finished connections. A `JoinSet` retains each
             // completed task's handle until it is joined, so without this the set
             // would grow unbounded over the daemon's lifetime as short-lived
@@ -95,46 +92,46 @@ pub async fn serve(
                         drop(tcp);
                         continue;
                     };
-                    let dm = dm.clone();
-                    let auth_token = auth_token.clone();
-                    let conn_shutdown = conn_shutdown_tx.subscribe();
-                    let sessions = sessions.clone();
-                    let stamp = stamp.clone();
+                    let connection = handle_connection(
+                        tcp,
+                        peer,
+                        auth_token.clone(),
+                        channel_depth,
+                        stop.clone(),
+                        cmd_tx.clone(),
+                        backends.clone(),
+                    );
                     conns.spawn(async move {
                         // Held for the connection's lifetime; releases on drop.
                         let _permit = permit;
-                        handle_connection(
-                            tcp,
-                            peer,
-                            dm,
-                            auth_token,
-                            channel_depth,
-                            stamp,
-                            diag_interval,
-                            conn_shutdown,
-                            sessions,
-                        )
-                        .await;
+                        connection.await;
                     });
                 }
-                Err(e) => tracing::warn!(error = %e, "ws accept failed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "ws accept failed");
+                    tokio::select! {
+                        () = stop.accepting.cancelled() => break,
+                        () = tokio::time::sleep(ACCEPT_PAUSE) => {}
+                    }
+                }
             },
         }
     }
 
-    // New accepts have stopped (the accept loop broke).
-    drain(&conn_shutdown_tx, conns).await;
+    drop(listener);
+    stop.serving.cancelled().await;
+    drain(conns).await;
     Ok(())
 }
 
-/// Signal every live connection to tear down, then drain their tasks under
-/// a 3 s bound; a connection still running then is aborted as `conns`
-/// drops. On a short `shutdown_timeout_secs` the supervisor's `ws_task`
-/// await can fire first and abort the listener. The drain's second tap-log
-/// flush covers what an aborted connection's session releases late.
-pub(super) async fn drain(conn_shutdown_tx: &broadcast::Sender<()>, mut conns: JoinSet<()>) {
-    let _ = conn_shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+/// How long [`drain`] waits for the connections to end.
+pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(3);
+
+/// Wait up to [`DRAIN_LIMIT`] for the connections, which nothing more is read
+/// from, to end. One still running then, its peer not reading, is aborted as
+/// `conns` drops.
+pub(super) async fn drain(mut conns: JoinSet<()>) {
+    let _ = tokio::time::timeout(DRAIN_LIMIT, async {
         while conns.join_next().await.is_some() {}
     })
     .await;

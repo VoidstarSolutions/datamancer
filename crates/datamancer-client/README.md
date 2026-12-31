@@ -341,15 +341,14 @@ ends with `ClientError::QueryDropped`.
 ### WebSocket (remote)
 
 ```rust,no_run
-use datamancer_client::{Client, spec::SubscriptionSpec};
+use datamancer_client::{Client, Secret, spec::SubscriptionSpec};
 use datamancer_core::{EventKind, Instrument, ProviderId};
 use datamancer_client::ws::{WsClient, WsConfig};
 use futures::StreamExt as _;
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-let mut cfg = WsConfig::new("ws://127.0.0.1:8765");
-cfg.auth_token = Some("s3cr3t".to_string());
-cfg.event_buffer = 1024;
+let mut cfg = WsConfig::new("ws://127.0.0.1:8765", "remote-chart");
+cfg.auth_token = Some(Secret::new("s3cr3t".to_string()));
 let (client, mut events) = WsClient::connect(cfg).await?;
 
 let btc_usd = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");

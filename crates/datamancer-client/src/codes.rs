@@ -1,6 +1,5 @@
 //! The stable codes a refusal carries in
-//! [`Reply::code`](crate::protocol::control::Reply::code) and
-//! [`WsReply::code`](crate::protocol::ws::WsReply::code). Their
+//! [`Reply::code`](crate::protocol::control::Reply::code). Their
 //! text is an operator-facing contract; changing one is a breaking change and
 //! is regression-guarded in tests.
 
@@ -95,7 +94,10 @@ codes! {
     /// (live sessions plus ended ones still holding their slots), or the query
     /// cap by this `open-query`.
     ServiceCapExceeded => "service_cap_exceeded",
-    /// The request was malformed or named an unsupported op.
+    /// The request was malformed or named an unsupported op, came before the
+    /// `hello` it needs, or is one the daemon takes from no client: too long, or
+    /// a `hello` under a name not allowed on its connection. A client of this
+    /// crate refuses the last two itself.
     BadRequest => "bad_request",
     /// The daemon is shutting down and is no longer accepting requests.
     ShuttingDown => "shutting_down",
@@ -139,16 +141,17 @@ codes! {
     /// The connected process is not at Medium integrity, so the control channel
     /// refuses it (Windows only).
     IntegrityRejected => "integrity_rejected",
-    /// The requested op is not available on Windows. Returned for `hello`
-    /// (the iceoryx2 same-host data flow): on Windows the control plane is the
-    /// admin surface only and data rides the WS-loopback transport.
+    /// The requested op is not available on Windows. Returned for a
+    /// `hello` on the control pipe (the iceoryx2 same-host data flow): on
+    /// Windows that pipe is the admin surface only and data rides the
+    /// WS-loopback transport.
     UnsupportedOnWindows => "unsupported_on_windows",
     /// `cancel-query` named a query id the daemon does not have in flight (already
     /// completed, already cancelled, or never issued).
     UnknownQuery => "unknown_query",
-    /// The op is not available on this transport. Currently returned by the
-    /// WebSocket client for historical queries, which are iceoryx2-only until the
-    /// WS query envelope lands.
+    /// The op is not available on this transport: historical queries over
+    /// WebSocket, which the daemon refuses there and the WebSocket client does
+    /// not ask for.
     UnsupportedTransport => "unsupported_transport",
     /// The pair's shared session tore down under the subscribe; nothing was
     /// subscribed and the client's session stands.

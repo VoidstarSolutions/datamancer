@@ -150,8 +150,8 @@ impl LinkWatch {
         self.status.borrow().clone()
     }
 
-    /// How often the daemon says it is alive, or `None` on a transport where
-    /// it does not, as on WebSocket. A link without one is never
+    /// How often the daemon says it is alive, or `None` from a client that does
+    /// not time it, as the WebSocket client does not. A link without one is never
     /// [`Unresponsive`](LinkStatus::Unresponsive).
     #[must_use]
     pub fn heartbeat(&self) -> Option<Duration> {

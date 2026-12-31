@@ -1075,6 +1075,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "toml 0.8.23",
  "tower",
  "tower-http",

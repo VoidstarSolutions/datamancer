@@ -98,10 +98,15 @@ pub struct EnsureConfig {
     /// long for the daemon to bind, which the error names. One that answers there
     /// all the same is connected to.
     pub control_socket: Option<PathBuf>,
-    /// What this client's name starts with. Off Windows each connect says
+    /// What this client's name starts with. Each connect says
     /// `hello` as `{client_name}-{pid}-{attempt}`, with this process's id and
     /// the attempt [`Connect::connect`](crate::Connect::connect) was given,
-    /// and the daemon refuses a name one of its live sessions has.
+    /// and the daemon refuses a name one of its live sessions has. A connect
+    /// fails at once, on every platform and with no daemon started, unless the
+    /// whole name passes
+    /// [`check_remote_client_name`](crate::protocol::control::check_remote_client_name)
+    /// at the longest process id and attempt: this may be up to
+    /// [`Self::MAX_CLIENT_NAME`] bytes, with no control character.
     pub client_name: String,
     /// Forwarded to the iceoryx2 client (idle poll sleep).
     pub poll_interval: Duration,
@@ -117,6 +122,11 @@ pub struct EnsureConfig {
 }
 
 impl EnsureConfig {
+    /// The longest [`Self::client_name`], in bytes: the name of the longest
+    /// process id and attempt is then one the daemon takes on every platform.
+    pub const MAX_CLIENT_NAME: usize =
+        crate::protocol::control::MAX_REMOTE_CLIENT_NAME - "-4294967295-4294967295".len();
+
     /// Find a running daemon, or start one as `spawn` says. Defaults: 1 ms poll,
     /// 8192-event buffer, platform control socket.
     ///

@@ -20,10 +20,9 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   `(instrument, kind, seq)`; per-instrument demux is the consumer's concern.
 /// - **A client is one value many tasks share.** Its clones share one session;
 ///   dropping the last asks the daemon to end it on iceoryx2, and leaves it
-///   open on WebSocket. Calls on one client run at once, though over WebSocket
-///   the daemon answers them one at a time, so a slow one holds up the rest.
-///   The daemon applies a session's `subscribe`s and `unsubscribe`s in the order
-///   the calls were first polled.
+///   open on WebSocket. Calls on one client run at once. The daemon applies a
+///   session's `subscribe`s and `unsubscribe`s in the order the calls were
+///   first polled.
 /// - **A pair belongs to the session**, not to a clone or a task: one
 ///   [`unsubscribe`](Client::unsubscribe) lets it go for every clone and every
 ///   task that subscribed to it.
@@ -36,8 +35,8 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   [`Refusal`](crate::codes::Refusal): its [`Code`](crate::codes::Code) and
 ///   the daemon's [`Verdict`](crate::codes::Verdict), identical across
 ///   transports.
-/// - Where the daemon states how long it takes at most to answer, as on
-///   iceoryx2, every call but [`connect`](Client::connect) that has no answer
+/// - On iceoryx2, which holds the daemon to how long it says it takes at most to
+///   answer, every call but [`connect`](Client::connect) that has no answer
 ///   some time after that fails with [`ClientError::TimedOut`]. It may still
 ///   take effect. A WebSocket call has no such limit.
 /// - [`link`](Client::link) says how the connection stands, and once it has
@@ -80,8 +79,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// - [`ClientError::RequestTooLong`] when the request is longer than the daemon
 ///   takes, as one that names very many instruments can be, on iceoryx2 only.
 ///   The client does not send it, and the session goes on;
-/// - [`ClientError::Refused`] with one of these codes, from the same-host
-///   control connection only:
+/// - [`ClientError::Refused`] with one of these codes:
 ///   - [`Code::TimedOut`](crate::codes::Code::TimedOut): the daemon had no
 ///     answer within its own bound;
 ///   - [`Code::Internal`](crate::codes::Code::Internal) with
@@ -115,18 +113,21 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// - [`ClientError::Transport`] when the daemon cannot be reached, its
     ///   answer cannot be used, or the event stream cannot be attached; over
     ///   WebSocket also when the daemon refuses the handshake (for the
-    ///   event-frame wire version this client offers, for a bearer token that
+    ///   wire version this client offers, for a bearer token that
     ///   is missing or wrong, or otherwise), when it answers the handshake
-    ///   with no event-frame subprotocol or with another than this client
+    ///   with no subprotocol or with another than this client
     ///   speaks, or when the config's URL or auth token cannot be made into a
     ///   request.
-    /// - [`ClientError::Refused`] when the daemon refuses the session, as
-    ///   iceoryx2 reports it: with
+    /// - [`ClientError::Refused`] when the daemon refuses the session: with
     ///   [`Code::DuplicateClient`](crate::codes::Code::DuplicateClient) or
     ///   [`Code::ServiceCapExceeded`](crate::codes::Code::ServiceCapExceeded),
-    ///   say.
+    ///   say. Over WebSocket also when the client's name is one the daemon does
+    ///   not take, which this client says itself, with
+    ///   [`Code::BadRequest`](crate::codes::Code::BadRequest).
+    /// - [`ClientError::RequestTooLong`] on iceoryx2, when the client's name makes
+    ///   a `hello` longer than the daemon reads.
     /// - [`ClientError::Ended`] when the daemon closes the connection before it
-    ///   answers, on iceoryx2.
+    ///   answers.
     ///
     /// It has no time limit, so it never fails with [`ClientError::TimedOut`].
     fn connect(
@@ -256,10 +257,8 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// told first, or waits for one, then each later view, and skips those it
     /// is read too slowly for.
     ///
-    /// When a view comes is the transport's. On iceoryx2 the first is there when
-    /// this returns, and another follows when a provider's part of it or the
-    /// live/paper switch changes. Over WebSocket the first comes at once and
-    /// later ones on the daemon's diagnostics interval, changed or not.
+    /// The first view is there when this returns, and another follows when a
+    /// provider's part of it or the live/paper switch changes.
     ///
     /// The stream ends when the session has, for whatever
     /// [`LinkEnd`](crate::LinkEnd), and never before [`link`](Client::link) says
@@ -289,7 +288,7 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// for the request. An answer that could not be read, or over WebSocket a
     /// request that could not be written, is told only to the call that asked.
     ///
-    /// On iceoryx2 a client not yet watching is refused
+    /// A client not yet watching is refused
     /// [`Code::SessionClosed`](crate::codes::Code::SessionClosed) too, once the
     /// session is closing. One already watching is answered from the view it
     /// holds, with a stream about to end.

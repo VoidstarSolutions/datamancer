@@ -20,7 +20,7 @@ type Views = Pin<Box<dyn Stream<Item = HealthView> + Send + Sync>>;
 /// It yields the newest view first, if there is one yet, then each later view.
 /// Only the newest is kept: a stream read too slowly skips the views between.
 ///
-/// A view is the daemon's health as of when the daemon sent it. On iceoryx2 the
+/// A view is the daemon's health as of when the daemon sent it. The
 /// daemon sends one only when a provider or the live/paper switch changes, so
 /// the newest view's `streams` and its times may be behind: a stream that has
 /// since gone stale or quiet still reads as it did. The daemon's

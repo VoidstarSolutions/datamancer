@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
 mod error;
 mod health;
 mod link;
-#[cfg(any(feature = "app", feature = "iceoryx2"))]
+#[cfg(any(feature = "app", feature = "iceoryx2", feature = "ws"))]
 mod version;
 
 #[cfg(feature = "app")]
