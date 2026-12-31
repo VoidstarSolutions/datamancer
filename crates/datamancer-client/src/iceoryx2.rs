@@ -6566,7 +6566,7 @@ mod tests {
                 assert_eq!(errors, 4, "round {round}");
             }
             fake.await.unwrap();
-            assert!(handle.closed.load(Ordering::Relaxed), "round {round}");
+            assert!(seen_closed(&handle).await, "round {round}");
         }
     }
 
