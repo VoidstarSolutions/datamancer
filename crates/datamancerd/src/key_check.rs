@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use datamancer::ProviderKey as _;
 use datamancer::providers::AccountType;
 use datamancer::providers::alpaca::{self, KeyCheck};
 use datamancer::providers::runtime::wall_clock_ts;

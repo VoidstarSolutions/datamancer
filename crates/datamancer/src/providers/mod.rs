@@ -31,7 +31,7 @@ pub use alpaca_crypto::{
     AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings, AlpacaCryptoVenue,
 };
 #[cfg(feature = "provider-alpaca")]
-pub use credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, Refusals};
+pub use credentials::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderKey, Refusals};
 /// Re-exported provider account selector (`Paper`/`Live`); the actual
 /// credentials are resolved from the environment by `oxidized_alpaca` keyed on
 /// this. Surfaced so embedders (e.g. `datamancerd`) can build provider configs

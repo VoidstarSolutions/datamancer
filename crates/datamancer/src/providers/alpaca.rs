@@ -330,7 +330,11 @@ pub struct AlpacaProviderConfig {
     /// Where this provider's credentials come from. This — not the
     /// `DatamancerBuilder` — is the library's credential-source API (spec
     /// decision 9); the builder consumes providers already constructed.
-    pub credentials: CredentialsSource,
+    ///
+    /// [`CredentialsSource::Env`] reads `ALPACA_PAPER_API_KEY_ID` and
+    /// `ALPACA_PAPER_API_SECRET_KEY`, or `ALPACA_LIVE_API_KEY_ID` and
+    /// `ALPACA_LIVE_API_SECRET_KEY`, as the settings' `account_type` says.
+    pub credentials: CredentialsSource<AlpacaCredentials>,
 }
 
 impl Default for AlpacaProviderConfig {
@@ -687,7 +691,10 @@ impl Provider for AlpacaProvider {
 
 /// What the hub reads from `cfg`, recording how it judges the credentials
 /// in `standing`.
-fn hub_sources(cfg: &AlpacaProviderConfig, standing: KeyStanding) -> HubSources<AlpacaSettings> {
+fn hub_sources(
+    cfg: &AlpacaProviderConfig,
+    standing: KeyStanding,
+) -> HubSources<AlpacaSettings, AlpacaCredentials> {
     HubSources {
         settings: cfg.settings.clone(),
         credentials: cfg.credentials.clone(),
@@ -724,13 +731,14 @@ impl StockConnector {
 
 impl Connector for StockConnector {
     const PROVIDER_ID: ProviderId = PROVIDER_ID;
+    type Key = AlpacaCredentials;
     type Settings = AlpacaSettings;
     type Upstream = AlpacaUpstream<StreamingStockClient>;
 
     async fn connect(
         &self,
         settings: &AlpacaSettings,
-        credentials: PresentCredentials,
+        credentials: PresentCredentials<AlpacaCredentials>,
     ) -> std::result::Result<AlpacaUpstream<StreamingStockClient>, oxidized_alpaca::Error> {
         let feed = streaming_feed(self.stream_feed);
         // Every path connects through `new_with_credentials` so the account

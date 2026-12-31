@@ -15,7 +15,7 @@ use datamancer::providers::{
     AlpacaCryptoProvider, AlpacaCryptoProviderConfig, AlpacaCryptoSettings, AlpacaProvider,
     AlpacaProviderConfig, AlpacaSettings, SettingsSource, alpaca, alpaca_crypto,
 };
-use datamancer::{CredentialsSource, ProviderId};
+use datamancer::{AlpacaCredentials, CredentialsSource, ProviderId};
 use datamancer_provider::Mode;
 use tokio::sync::watch;
 
@@ -62,7 +62,7 @@ pub(crate) trait DaemonProvider: 'static {
     /// Construct the provider, wired to its settings and credential sources.
     fn build(
         settings: SettingsSource<Self::Settings>,
-        credentials: CredentialsSource,
+        credentials: CredentialsSource<AlpacaCredentials>,
     ) -> Box<dyn datamancer::Provider>;
 }
 
@@ -116,7 +116,10 @@ pub(crate) trait ProviderSeed: Any + Send {
     /// The provider id.
     fn id(&self) -> ProviderId;
     /// Build the provider on its watch and `credentials`.
-    fn build(self: Box<Self>, credentials: CredentialsSource) -> Box<dyn datamancer::Provider>;
+    fn build(
+        self: Box<Self>,
+        credentials: CredentialsSource<AlpacaCredentials>,
+    ) -> Box<dyn datamancer::Provider>;
 }
 
 /// The seeds for every compiled-in provider, in list order. Built only by
@@ -185,7 +188,7 @@ impl DaemonProvider for AlpacaEntry {
 
     fn build(
         settings: SettingsSource<AlpacaSettings>,
-        credentials: CredentialsSource,
+        credentials: CredentialsSource<AlpacaCredentials>,
     ) -> Box<dyn datamancer::Provider> {
         Box::new(AlpacaProvider::new(AlpacaProviderConfig {
             settings,
@@ -225,7 +228,7 @@ impl DaemonProvider for AlpacaCryptoEntry {
 
     fn build(
         settings: SettingsSource<AlpacaCryptoSettings>,
-        credentials: CredentialsSource,
+        credentials: CredentialsSource<AlpacaCredentials>,
     ) -> Box<dyn datamancer::Provider> {
         Box::new(AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
             settings,
@@ -310,7 +313,10 @@ impl<P: DaemonProvider> ProviderSeed for Seed<P> {
         P::ID
     }
 
-    fn build(self: Box<Self>, credentials: CredentialsSource) -> Box<dyn datamancer::Provider> {
+    fn build(
+        self: Box<Self>,
+        credentials: CredentialsSource<AlpacaCredentials>,
+    ) -> Box<dyn datamancer::Provider> {
         P::build(SettingsSource::Watch(self.rx), credentials)
     }
 }

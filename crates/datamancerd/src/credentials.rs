@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use datamancer::ProviderKey as _;
 use datamancer::{AlpacaCredentials, CredentialsSource, KeyIdentity, ProviderId, Refusals};
 use datamancer_credentials::{CredentialError, CredentialStore};
 use datamancer_provider::ProviderCredentials;
@@ -93,6 +94,9 @@ impl Peer {
     }
 }
 
+/// Each configured provider's credential source.
+type CredentialSources = HashMap<ProviderId, CredentialsSource<AlpacaCredentials>>;
+
 /// The broker: the daemon-owned [`CredentialStore`] plus one watch sender per
 /// configured provider (the hot-apply seam — providers hold the receivers).
 pub(crate) struct CredentialHub {
@@ -158,7 +162,7 @@ impl CredentialHub {
     pub(crate) fn with_store(
         store: CredentialStore,
         provider_ids: &[ProviderId],
-    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
+    ) -> (Self, CredentialSources) {
         Self::over(Some(store), provider_ids)
     }
 
@@ -167,7 +171,7 @@ impl CredentialHub {
     fn over(
         store: Option<CredentialStore>,
         provider_ids: &[ProviderId],
-    ) -> (Self, HashMap<ProviderId, CredentialsSource>) {
+    ) -> (Self, CredentialSources) {
         let mut senders = HashMap::new();
         let mut locks = HashMap::new();
         let mut sources = HashMap::new();
@@ -239,7 +243,7 @@ impl CredentialHub {
         open: impl FnOnce() -> std::result::Result<CredentialStore, CredentialError>,
         all_ids: &[ProviderId],
         configured: &[ProviderId],
-    ) -> Result<(Arc<Self>, HashMap<ProviderId, CredentialsSource>)> {
+    ) -> Result<(Arc<Self>, CredentialSources)> {
         if hosted {
             tracing::info!("hosted start: waiting for the launcher's mode and keys");
             let (hub, sources) = Self::over(None, all_ids);
@@ -467,9 +471,7 @@ mod tests {
     }
 
     /// A hub for alpaca alone over a file store in `dir`.
-    fn file_hub(
-        dir: &tempfile::TempDir,
-    ) -> (CredentialHub, HashMap<ProviderId, CredentialsSource>) {
+    fn file_hub(dir: &tempfile::TempDir) -> (CredentialHub, CredentialSources) {
         let store = datamancer_credentials::CredentialStore::with_backend(Box::new(
             datamancer_credentials::FileBackend::new(dir.path().join("c.json")),
         ));

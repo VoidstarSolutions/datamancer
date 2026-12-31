@@ -51,7 +51,8 @@ use super::after;
 use super::alpaca_common::{AlpacaInstrument, StreamedKind};
 use super::answer::Answer;
 use super::credentials::{
-    AlpacaCredentials, CredentialsSource, KeyIdentity, KeyStanding, PresentCredentials, Refusals,
+    CredentialsSource, KeyIdentity, KeyShape, KeyStanding, PresentCredentials, ProviderKey,
+    Refusals,
 };
 #[cfg(test)]
 use super::delivery::{Backlog, TAIL_AT_EXIT_WAIT};
@@ -65,8 +66,8 @@ use crate::session::ReconnectPolicy;
 
 /// How a failure's [`Classify::classify`] reads a failed connect, a refused
 /// re-subscribe or a failed stream, and so what the hub does about it. A
-/// rejected key pair from a watched source parks the hub (retrying cannot
-/// help, provisioning can; [`Disconnected`] says what ends a park); one
+/// rejected key from a watched source parks the hub (retrying cannot help,
+/// provisioning can; [`Disconnected`] says what ends a park); one
 /// from a static source, and everything transient, backs off. A connect
 /// refused in a way that may be either a rejected key or a key another
 /// connection holds ([`Self::RejectedOrBusy`]) is retried
@@ -80,9 +81,9 @@ use crate::session::ReconnectPolicy;
 /// in its [`Classify`] impl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamFailure {
-    /// The key pair is rejected.
+    /// The key is rejected.
     Unauthenticated,
-    /// The key pair is rejected, or another connection on it holds the
+    /// The key is rejected, or another connection on it holds the
     /// slot: the upstream cannot say which. Handled as a rejection, except
     /// that a connect refused so is retried before the park.
     RejectedOrBusy,
@@ -113,7 +114,7 @@ enum Disconnected {
     Disabled,
     /// Parked until a watched credential source delivers its first value.
     MissingCredentials,
-    /// Parked until a watched credential source rotates a rejected key pair,
+    /// Parked until a watched credential source rotates a rejected key,
     /// or can rotate no more.
     RejectedCredentials,
     /// Sleeping out a backoff until `until` before the next connect, after
@@ -155,13 +156,13 @@ impl Disconnected {
     /// does, a value it delivers ending the park as [`Next::KeyDelivered`],
     /// a backoff by the clock, or, after a rejected key, by such a value if
     /// it lands first, since it is what the refusal waits on. A rejected
-    /// pair whose source can rotate no more is retried like a static one;
+    /// key whose source can rotate no more is retried like a static one;
     /// credentials that never came cannot come once their sender is gone,
     /// so that park goes on. Where a delivery does not end the wait (a
     /// disable, any other backoff) it resolves with the value instead, for
     /// the hub to judge before it waits again; a disable otherwise pends,
     /// only a settings change ending it.
-    async fn ended(self, rx: &mut CredentialsRx) -> Waited {
+    async fn ended<K: ProviderKey>(self, rx: &mut CredentialsRx<K>) -> Waited<K> {
         match self {
             Self::Disabled => Waited::Given(rx.changed().await),
             Self::MissingCredentials => {
@@ -203,12 +204,12 @@ impl Disconnected {
 }
 
 /// What a wait in a [`Disconnected`] state came to.
-enum Waited {
+enum Waited<K> {
     /// The wait is over: what the hub does next.
     Over(Next),
     /// The credential source delivered this value, marked seen, during a
     /// wait it does not end.
-    Given(Option<AlpacaCredentials>),
+    Given(Option<K>),
 }
 
 /// A provider's aggregate subscription set, as its upstream takes it. It
@@ -309,6 +310,8 @@ pub(super) trait Connector: Send + Sync + 'static {
     /// The provider id the hub names in the errors it answers a session's
     /// command with and in its log lines.
     const PROVIDER_ID: ProviderId;
+    /// The provider's credential type.
+    type Key: ProviderKey;
     /// The runtime settings a connect reads.
     type Settings: Clone + Send + Sync + 'static;
     /// The connected upstream; its `Failure` is what a failed connect
@@ -318,7 +321,7 @@ pub(super) trait Connector: Send + Sync + 'static {
     fn connect(
         &self,
         settings: &Self::Settings,
-        credentials: PresentCredentials,
+        credentials: PresentCredentials<Self::Key>,
     ) -> impl Future<Output = std::result::Result<Self::Upstream, FailureOf<Self>>> + Send;
 }
 
@@ -328,11 +331,11 @@ pub(super) type FailureOf<C> = <<C as Connector>::Upstream as Upstream>::Failure
 /// What the hub reads from its provider's configuration: where the settings
 /// and credentials come from, and how to back off between failed connects.
 #[derive(Clone)]
-pub(super) struct HubSources<S> {
+pub(super) struct HubSources<S, K> {
     /// Where the settings come from; `None` parks the hub disabled.
     pub(super) settings: SettingsSource<S>,
     /// Where the credentials come from; none yet parks the hub.
-    pub(super) credentials: CredentialsSource,
+    pub(super) credentials: CredentialsSource<K>,
     /// Where the hub records whether a watched source's key stands
     /// rejected, for the provider to report: accepted once the source gives
     /// a key, new or the same one again, or a key it gave connects;
@@ -357,7 +360,7 @@ pub(super) type HubSlot = TaskSlot<HubCommand, Strong>;
 /// `sources`.
 pub(super) fn hub_slot<C: Connector>(
     connector: C,
-    sources: HubSources<C::Settings>,
+    sources: HubSources<C::Settings, C::Key>,
 ) -> Arc<HubSlot> {
     // Detached: the hub ends when its command channel closes.
     spawning_hub_slot(connector, sources, drop)
@@ -368,7 +371,7 @@ pub(super) fn hub_slot<C: Connector>(
 #[cfg(test)]
 pub(super) fn recorded_hub_slot<C: Connector>(
     connector: C,
-    sources: HubSources<C::Settings>,
+    sources: HubSources<C::Settings, C::Key>,
 ) -> (Arc<HubSlot>, Spawned) {
     let spawned = Spawned::default();
     let slot = spawning_hub_slot(connector, sources, spawned.recorder());
@@ -378,7 +381,7 @@ pub(super) fn recorded_hub_slot<C: Connector>(
 /// As [`hub_slot`], handing each hub's task to `keep` as it is spawned.
 fn spawning_hub_slot<C: Connector>(
     connector: C,
-    sources: HubSources<C::Settings>,
+    sources: HubSources<C::Settings, C::Key>,
     keep: impl Fn(JoinHandle<()>) + Send + Sync + 'static,
 ) -> Arc<HubSlot> {
     let connector = Arc::new(connector);
@@ -756,7 +759,7 @@ impl<U> Connection<U> {
 }
 
 /// The credentials watch of one connect cycle.
-type CredentialsRx = Watched<Option<AlpacaCredentials>>;
+type CredentialsRx<K> = Watched<Option<K>>;
 /// The settings watch of one connect cycle.
 type SettingsRx<S> = Watched<Option<S>>;
 
@@ -882,17 +885,17 @@ async fn close<C: Connector>(upstream: C::Upstream) {
 /// told and what the hub does next. [`Hub::end_connection`] is where every
 /// ending is told, before the socket closes.
 enum Ending {
-    /// The credentials watch delivered a new pair: reconnect with it.
+    /// The credentials watch delivered a new key: reconnect with it.
     CredentialsRotated,
     /// The credentials watch was cleared: reconnect into the park that
-    /// waits for a pair.
+    /// waits for a key.
     CredentialsCleared,
     /// The settings watch delivered new settings: reconnect with them.
     SettingsChanged,
     /// The settings watch disabled the provider: reconnect into the park.
     Disabled,
     /// The connect, the re-subscribe or the stream failed as `failure`,
-    /// with the error's `chain`.
+    /// with the error's `chain`, as [`words`] gives it.
     Failed {
         point: FailurePoint,
         failure: StreamFailure,
@@ -905,11 +908,11 @@ enum Ending {
 
 impl Ending {
     /// A failure at `point`, classified.
-    fn failed<E: std::error::Error + Classify + 'static>(point: FailurePoint, err: &E) -> Self {
+    fn failed<C: Connector>(point: FailurePoint, err: &FailureOf<C>) -> Self {
         Self::Failed {
             point,
             failure: err.classify(),
-            chain: error_chain(err),
+            chain: words::<C>(err),
         }
     }
 
@@ -1056,7 +1059,7 @@ impl KeyCycle {
     /// resent once its other connection has closed is no longer refused,
     /// and a key the source gave so stands accepted, its refusal
     /// forgotten, until it is refused again.
-    fn read(&mut self, credentials: &PresentCredentials, changed: bool) {
+    fn read<K: ProviderKey>(&mut self, credentials: &PresentCredentials<K>, changed: bool) {
         self.take(
             match credentials {
                 PresentCredentials::Creds(key) => Some(KeyIdentity::of(key)),
@@ -1075,7 +1078,7 @@ impl KeyCycle {
     /// the next read takes the same key as no new delivery, and finding
     /// the source still empty makes the same writes again, changing
     /// nothing.
-    fn given_while_waiting(&mut self, key: Option<&AlpacaCredentials>) {
+    fn given_while_waiting<K: ProviderKey>(&mut self, key: Option<&K>) {
         match key {
             Some(key) => self.take(Some(KeyIdentity::of(key)), true),
             None => self.cleared(),
@@ -1268,7 +1271,7 @@ impl Ladder {
 /// connection.
 struct Hub<C: Connector> {
     connector: Arc<C>,
-    sources: HubSources<C::Settings>,
+    sources: HubSources<C::Settings, C::Key>,
     cmd_rx: mpsc::Receiver<HubCommand>,
     /// The live sessions' routes, keyed by the pair each owns; the session
     /// registry's at-most-one-live-session-per-pair rule keeps this a
@@ -1283,7 +1286,7 @@ struct Hub<C: Connector> {
     /// once however the hub comes to it.
     routes_heard: Option<DisconnectCause>,
     /// The credentials watch of the current cycle, taken at its read.
-    cred_rx: CredentialsRx,
+    cred_rx: CredentialsRx<C::Key>,
     /// The key the hub connects with and what has become of it. Never the
     /// key itself: the hub keeps no copy of a secret past the connect.
     keys: KeyCycle,
@@ -1302,7 +1305,7 @@ struct Hub<C: Connector> {
 /// hears its end.
 async fn run_hub<C: Connector>(
     connector: Arc<C>,
-    sources: HubSources<C::Settings>,
+    sources: HubSources<C::Settings, C::Key>,
     cmd_rx: mpsc::Receiver<HubCommand>,
 ) {
     let mut hub = Hub {
@@ -1388,7 +1391,7 @@ impl<C: Connector> Hub<C> {
                 Connection::new(upstream, self.ladder.steady_after)
             }
             Err(CallFailed::Refused(err)) => {
-                let ending = Ending::failed(FailurePoint::Connect, &err);
+                let ending = Ending::failed::<C>(FailurePoint::Connect, &err);
                 return self.end_connection(None, ending).await;
             }
             Err(CallFailed::Silent(call)) => {
@@ -1411,7 +1414,7 @@ impl<C: Connector> Hub<C> {
     /// arrives on, and judge its key as [`KeyCycle::read`] does with
     /// `changed`, or as [`KeyCycle::cleared`] when it holds none, which is
     /// `None`.
-    fn read_credentials(&mut self, changed: bool) -> Option<PresentCredentials> {
+    fn read_credentials(&mut self, changed: bool) -> Option<PresentCredentials<C::Key>> {
         match self.sources.credentials.read() {
             WatchRead::Value { value, rx } => {
                 self.cred_rx = rx;
@@ -1449,9 +1452,9 @@ impl<C: Connector> Hub<C> {
             Err(CallFailed::Silent(call)) => Err(Ending::Silent(call)),
             Err(CallFailed::Refused(err)) => {
                 if err.classify().rejects_key() {
-                    return Err(Ending::failed(FailurePoint::Resubscribe, &err));
+                    return Err(Ending::failed::<C>(FailurePoint::Resubscribe, &err));
                 }
-                let chain = error_chain(&err);
+                let chain = words::<C>(&err);
                 refuse_routes(&mut self.routes, &chain);
                 tracing::warn!(
                     provider = %C::PROVIDER_ID,
@@ -1553,12 +1556,15 @@ impl<C: Connector> Hub<C> {
                 next = conn.upstream.next_events() => {
                     match next {
                         Ok(events) => {
-                            for ev in events {
+                            for mut ev in events {
+                                if let UpstreamEvent::VenueError { message } = &mut ev {
+                                    *message = KeyShape::of::<C::Key>().told(|| std::mem::take(message));
+                                }
                                 route_event(&mut self.routes, ev);
                             }
                         }
                         Err(err) => {
-                            let ending = Ending::failed(FailurePoint::Stream, &err);
+                            let ending = Ending::failed::<C>(FailurePoint::Stream, &err);
                             return self.end_connection(Some(conn.upstream), ending).await;
                         }
                     }
@@ -1850,7 +1856,7 @@ fn data_route_key(data: &ProviderData) -> (Instrument, EventKind) {
 /// The error a subscribe is answered with when the upstream refuses to add
 /// it.
 fn subscribe_refused<C: Connector>(failure: &FailureOf<C>) -> SubscribeError {
-    let message = format!("add_subscriptions: {}", error_chain(failure));
+    let message = format!("add_subscriptions: {}", words::<C>(failure));
     if failure.classify().rejects_key() {
         SubscribeError::Unauthenticated { message }
     } else {
@@ -1864,7 +1870,7 @@ fn subscribe_refused<C: Connector>(failure: &FailureOf<C>) -> SubscribeError {
 /// may no longer read its sink. The close itself still succeeds, the hub
 /// keeping the pair's release.
 fn close_refused<C: Connector>(failure: &FailureOf<C>) -> ProviderEvent {
-    let message = format!("remove_subscriptions: {}", error_chain(failure));
+    let message = format!("remove_subscriptions: {}", words::<C>(failure));
     ProviderEvent::Error { message }
 }
 
@@ -1921,7 +1927,7 @@ async fn reconcile<C: Connector>(
         Err(CallFailed::Refused(failure)) => {
             const REFUSED: &str =
                 "removing the pairs no session wants failed; retrying after a backoff";
-            let error = error_chain(&failure);
+            let error = words::<C>(&failure);
             if unwanted.is_subset(&conn.release_refused) {
                 tracing::debug!(provider = %C::PROVIDER_ID, %error, "{REFUSED}");
             } else {
@@ -2201,6 +2207,12 @@ fn refuse_routes(routes: &mut Routes, chain: &str) {
     }
 }
 
+/// What is told and logged of `failure`: its [`error_chain`], as
+/// [`KeyShape::told`] lets it be.
+fn words<C: Connector>(failure: &FailureOf<C>) -> String {
+    KeyShape::of::<C::Key>().told(|| error_chain(failure))
+}
+
 /// Walk a `std::error::Error` source chain to a single string, so a wrapped
 /// websocket or I/O cause lands in the control's reason and the log line
 /// rather than only the outer variant's text.
@@ -2227,7 +2239,8 @@ pub(super) mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::providers::credentials::Refusals;
+    use crate::providers::credentials::tests::SingleKey;
+    use crate::providers::credentials::{AlpacaCredentials, Refusals};
 
     /// The fake connector's failure, carrying how it classifies.
     #[derive(Debug, Clone, Copy)]
@@ -2308,6 +2321,9 @@ pub(super) mod tests {
         /// `true`.
         refuses_removes_while: Option<Arc<AtomicBool>>,
         events: VecDeque<std::result::Result<Vec<UpstreamEvent>, Refused>>,
+        /// Yield nothing before the first `add`, so a route is there to hear
+        /// `events`.
+        quiet_before_add: bool,
         /// Once `events` runs out, what the test sends here, in order: the
         /// upstream's reports, a pair's state among them, at a moment the
         /// test picks. Without it the upstream reports nothing.
@@ -2439,6 +2455,9 @@ pub(super) mod tests {
         }
 
         async fn next_events(&mut self) -> std::result::Result<Vec<UpstreamEvent>, Refused> {
+            if self.quiet_before_add && self.adds.load(Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
             if let Some(next) = self.events.pop_front() {
                 return next;
             }
@@ -2522,7 +2541,7 @@ pub(super) mod tests {
 
     /// Static settings, `Env` credentials, and a backoff that starts at one
     /// second with no jitter, so a backoff sleep is never zero.
-    fn static_sources() -> HubSources<()> {
+    fn static_sources() -> HubSources<(), AlpacaCredentials> {
         HubSources {
             settings: SettingsSource::Static(()),
             credentials: CredentialsSource::Env,
@@ -2536,7 +2555,10 @@ pub(super) mod tests {
 
     /// As `static_sources`, but credentials come from a `Watch` source that
     /// starts provisioned; the sender rotates them.
-    fn watched_credentials() -> (watch::Sender<Option<AlpacaCredentials>>, HubSources<()>) {
+    fn watched_credentials() -> (
+        watch::Sender<Option<AlpacaCredentials>>,
+        HubSources<(), AlpacaCredentials>,
+    ) {
         let (creds_tx, creds_rx) = watch::channel(Some(test_credentials()));
         let sources = HubSources {
             credentials: CredentialsSource::watch(creds_rx),
@@ -2548,8 +2570,8 @@ pub(super) mod tests {
     /// `sources`, with settings from a `Watch` source that starts enabled;
     /// the sender changes or disables them.
     fn with_watched_settings(
-        sources: HubSources<()>,
-    ) -> (watch::Sender<Option<()>>, HubSources<()>) {
+        sources: HubSources<(), AlpacaCredentials>,
+    ) -> (watch::Sender<Option<()>>, HubSources<(), AlpacaCredentials>) {
         let (settings_tx, settings_rx) = watch::channel(Some(()));
         let sources = HubSources {
             settings: SettingsSource::Watch(settings_rx),
@@ -2560,13 +2582,14 @@ pub(super) mod tests {
 
     impl Connector for FakeConnector {
         const PROVIDER_ID: ProviderId = ProviderId::from_static("fake");
+        type Key = AlpacaCredentials;
         type Settings = ();
         type Upstream = FakeUpstream;
 
         fn connect(
             &self,
             _settings: &(),
-            _credentials: PresentCredentials,
+            _credentials: PresentCredentials<AlpacaCredentials>,
         ) -> impl Future<Output = std::result::Result<FakeUpstream, Refused>> + Send {
             assert!(
                 !self.panics_once.swap(false, Ordering::SeqCst),
@@ -2597,9 +2620,9 @@ pub(super) mod tests {
 
     /// Spawn a hub on `connector` reading `sources`: its task and its command
     /// sender.
-    fn spawn_hub(
-        connector: FakeConnector,
-        sources: HubSources<()>,
+    fn spawn_hub<C: Connector>(
+        connector: C,
+        sources: HubSources<C::Settings, C::Key>,
     ) -> (JoinHandle<()>, mpsc::Sender<HubCommand>) {
         let (slot, spawned) = recorded_hub_slot(connector, sources);
         let cmd_tx = slot.ensure();
@@ -3013,7 +3036,10 @@ pub(super) mod tests {
     /// A watched source with `refusals` to read what the hub records in it.
     fn reporting_credentials(
         refusals: &Refusals,
-    ) -> (watch::Sender<Option<AlpacaCredentials>>, HubSources<()>) {
+    ) -> (
+        watch::Sender<Option<AlpacaCredentials>>,
+        HubSources<(), AlpacaCredentials>,
+    ) {
         let (creds_tx, keys) = watch::channel(Some(test_credentials()));
         let sources = HubSources {
             credentials: CredentialsSource::Watch {
@@ -3023,6 +3049,147 @@ pub(super) mod tests {
             ..static_sources()
         };
         (creds_tx, sources)
+    }
+
+    /// Connects as the [`FakeConnector`] it wraps, keyed by one API key,
+    /// and notes the identity of the key each connect is given.
+    struct SingleKeyConnector {
+        inner: FakeConnector,
+        given: Arc<std::sync::Mutex<Vec<KeyIdentity>>>,
+    }
+
+    impl Connector for SingleKeyConnector {
+        const PROVIDER_ID: ProviderId = FakeConnector::PROVIDER_ID;
+        type Key = SingleKey;
+        type Settings = ();
+        type Upstream = FakeUpstream;
+
+        fn connect(
+            &self,
+            settings: &(),
+            credentials: PresentCredentials<SingleKey>,
+        ) -> impl Future<Output = std::result::Result<FakeUpstream, Refused>> + Send {
+            let PresentCredentials::Creds(key) = credentials else {
+                panic!("a watched source gives a key");
+            };
+            self.given.lock().unwrap().push(KeyIdentity::of(&key));
+            self.inner.connect(settings, PresentCredentials::Env)
+        }
+    }
+
+    /// A provider may quote a key cut short in any of its words, so nothing
+    /// the hub tells of one keyed by a single secret holds them: a failed
+    /// connect, subscribe or stream, whatever its class, or a venue error.
+    #[tokio::test(start_paused = true)]
+    async fn no_word_of_a_provider_shows_part_of_a_single_key() {
+        let mut scripts = vec![(
+            "venue error",
+            vec![Ok(FakeUpstream {
+                events: VecDeque::from([Ok(vec![UpstreamEvent::VenueError {
+                    message: Refused(StreamFailure::Transient).to_string(),
+                }])]),
+                quiet_before_add: true,
+                ..FakeUpstream::idle()
+            })],
+        )];
+        for class in [
+            StreamFailure::Unauthenticated,
+            StreamFailure::RejectedOrBusy,
+            StreamFailure::Transient,
+        ] {
+            let refused = Refused(class);
+            let failing = || {
+                Ok(FakeUpstream {
+                    quiet_before_add: true,
+                    ..FakeUpstream::failing_with(refused)
+                })
+            };
+            scripts.push(("stream failed", vec![failing()]));
+            scripts.push(("connect failed", vec![failing(), Err(refused)]));
+            scripts.push(("subscribe", vec![Ok(FakeUpstream::refusing_adds(refused))]));
+        }
+        for (what, script) in scripts {
+            let (_keys_tx, keys) = watch::channel(Some(SingleKey::new("db-AbCdEfGhIjKl")));
+            let sources = HubSources {
+                settings: SettingsSource::Static(()),
+                credentials: CredentialsSource::watch(keys),
+                standing: KeyStanding::default(),
+                reconnect: static_sources().reconnect,
+            };
+            let connector = SingleKeyConnector {
+                inner: FakeConnector::scripted(script),
+                given: Arc::default(),
+            };
+            let (_hub, cmd_tx) = spawn_hub(connector, sources);
+            let (sink, mut rx) = mpsc::channel(32);
+            let handle = fake_handle(cmd_tx, sink);
+            let answer = handle.subscribe(parsed("SPY"), StreamedKind::Trades).await;
+            tokio::time::sleep(Duration::from_mins(1)).await;
+            let told = format!("{:?} {:?}", answer.as_ref().err(), control_kinds(&mut rx));
+            assert!(told.contains("may quote the key"), "{what}: {told}");
+            assert!(
+                !told.contains("refused ("),
+                "{what}: the provider's words: {told}"
+            );
+        }
+    }
+
+    /// A provider keyed by one API key runs on the hub as one keyed by a
+    /// pair does: it parks with no key, connects with the first it is
+    /// given, parks when a key is rejected, recording which, and connects
+    /// with the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_single_key_parks_and_rotates_like_a_pair() {
+        let settled = || tokio::time::sleep(Duration::from_mins(1));
+        let refusals = Refusals::new();
+        let (keys_tx, keys) = watch::channel(None);
+        let standing = KeyStanding::default();
+        let sources = HubSources {
+            settings: SettingsSource::Static(()),
+            credentials: CredentialsSource::Watch {
+                keys,
+                refusals: refusals.clone(),
+            },
+            standing: standing.clone(),
+            reconnect: static_sources().reconnect,
+        };
+        let given = Arc::default();
+        let connector = SingleKeyConnector {
+            inner: FakeConnector::scripted(vec![
+                Ok(FakeUpstream::idle()),
+                Err(Refused(StreamFailure::Unauthenticated)),
+                Ok(FakeUpstream::idle()),
+            ]),
+            given: Arc::clone(&given),
+        };
+        let [first, rejected, next] = ["db-first", "db-rejected", "db-next"].map(SingleKey::new);
+        let [first_id, rejected_id, next_id] = [&first, &rejected, &next].map(KeyIdentity::of);
+        let (_hub, _cmd_tx) = spawn_hub(connector, sources);
+
+        settled().await;
+        assert!(given.lock().unwrap().is_empty(), "parked with no key");
+        assert_eq!(standing.get(), CredentialStanding::Rejected);
+
+        keys_tx.send(Some(first)).unwrap();
+        settled().await;
+        assert_eq!(*given.lock().unwrap(), [first_id]);
+        assert_eq!(standing.get(), CredentialStanding::Accepted);
+
+        keys_tx.send(Some(rejected)).unwrap();
+        settled().await;
+        assert_eq!(
+            *given.lock().unwrap(),
+            [first_id, rejected_id],
+            "parked on the rejected key, not retrying it"
+        );
+        assert_eq!(standing.get(), CredentialStanding::Rejected);
+        assert!(refusals.refused_at(&rejected_id).is_some());
+        assert!(refusals.refused_at(&first_id).is_none());
+
+        keys_tx.send(Some(next)).unwrap();
+        settled().await;
+        assert_eq!(*given.lock().unwrap(), [first_id, rejected_id, next_id]);
+        assert_eq!(standing.get(), CredentialStanding::Accepted);
     }
 
     /// A stream that refuses the watched key records that key, and when,
@@ -6637,13 +6804,14 @@ pub(super) mod tests {
 
     impl Connector for VenueConnector {
         const PROVIDER_ID: ProviderId = ProviderId::from_static("fake");
+        type Key = AlpacaCredentials;
         type Settings = ();
         type Upstream = VenueUpstream;
 
         fn connect(
             &self,
             _settings: &(),
-            _credentials: PresentCredentials,
+            _credentials: PresentCredentials<AlpacaCredentials>,
         ) -> impl Future<Output = std::result::Result<VenueUpstream, Refused>> + Send {
             let next = self.0.lock().unwrap().take();
             async move {

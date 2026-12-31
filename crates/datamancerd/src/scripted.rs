@@ -50,9 +50,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use datamancer::CredentialsSource;
 use datamancer::providers::SettingsSource;
 use datamancer::providers::runtime::wall_clock_ts;
+use datamancer::{AlpacaCredentials, CredentialsSource};
 
 use crate::config::ProviderConfig;
 use crate::error::DaemonError;
@@ -498,7 +498,7 @@ impl DaemonProvider for ScriptedEntry {
 
     fn build(
         settings: SettingsSource<ScriptedSettings>,
-        _credentials: CredentialsSource,
+        _credentials: CredentialsSource<AlpacaCredentials>,
     ) -> Box<dyn Provider> {
         Box::new(ScriptedProvider::new(settings))
     }

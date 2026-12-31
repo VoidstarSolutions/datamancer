@@ -74,7 +74,7 @@ pub use providers::YahooSettings;
 #[cfg(feature = "provider-alpaca")]
 pub use providers::{
     AlpacaCredentials, AlpacaCryptoSettings, AlpacaSettings, CredentialsSource, KeyIdentity,
-    Refusals,
+    ProviderKey, Refusals,
 };
 pub use query::{Query, QueryRequest};
 pub use session::{

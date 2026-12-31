@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use datamancer::ProviderKey as _;
 use datamancer::{AlpacaCredentials, ProviderId};
 use datamancer_client::protocol::control::BrokerageProvision;
 use datamancer_provider::Mode;
@@ -172,7 +173,7 @@ mod tests {
     struct Daemon {
         hub: Arc<CredentialHub>,
         config_hub: Arc<ConfigHub>,
-        sources: HashMap<ProviderId, CredentialsSource>,
+        sources: HashMap<ProviderId, CredentialsSource<AlpacaCredentials>>,
         seeds: ProviderSeeds,
         dm: datamancer::Datamancer,
         dir: tempfile::TempDir,

@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::scripted::ScriptedSettings;
 use datamancer::providers::{AccountType, AlpacaHistoryFeed};
 use datamancer::{
-    Adjustment, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
+    Adjustment, AlpacaCredentials, CredentialsSource, Datamancer, EventKind, Instrument, LiveScope,
     PersistenceOptions, ProviderId, Timestamp,
     providers::AlpacaCryptoVenue,
     storage::{TursoCache, TursoCacheConfig, TursoTapLog, TursoTapLogConfig},
@@ -1607,7 +1607,7 @@ impl Config {
     /// Propagates storage-open and builder errors as [`DaemonError`].
     pub async fn build_runtime(
         self,
-        sources: &HashMap<ProviderId, CredentialsSource>,
+        sources: &HashMap<ProviderId, CredentialsSource<AlpacaCredentials>>,
         seeds: ProviderSeeds,
     ) -> Result<BuiltRuntime> {
         let mut builder = Datamancer::builder()
