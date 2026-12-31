@@ -10,9 +10,10 @@ use tokio::sync::watch;
 pub enum LinkStatus {
     /// The daemon has been heard from within its time.
     Up,
-    /// Nothing was heard for [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) beats, on
-    /// a link that has a [`heartbeat`](LinkWatch::heartbeat). Streams and calls
-    /// go on; the next line from the daemon makes this `Up`.
+    /// Nothing was heard for [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of the
+    /// link's [beats](LinkWatch::heartbeat). Streams and calls go on. What is
+    /// next heard from the daemon makes this `Up`: a line on the same-host
+    /// client's control connection, or any frame on a WebSocket.
     Unresponsive,
     /// The connection has ended, and with it the session. Final. The event
     /// stream may still have events to yield. On the same-host client it may
@@ -25,12 +26,10 @@ pub enum LinkStatus {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LinkEnd {
-    /// This client was closed, or, on iceoryx2, its last clone was dropped.
+    /// This client was closed, or its last clone was dropped.
     #[error("this client closed it")]
     Closed,
-    /// The daemon said it was shutting down first. Only the same-host client
-    /// reports this. The WebSocket client never does: a daemon's planned
-    /// shutdown reads [`Lost`](Self::Lost) there.
+    /// The daemon said it was shutting down first.
     #[error("the daemon shut down")]
     Shutdown,
     /// This client closed it because it could not read what the daemon sent: a
@@ -44,10 +43,8 @@ pub enum LinkEnd {
         /// What could not be read, for a log line.
         reason: String,
     },
-    /// It ended in none of the other ways. On WebSocket that includes a daemon's
-    /// planned shutdown, so there this alone does not say that anything went
-    /// wrong.
-    /// Match it as `Lost { reason, .. }`, and make one with [`LinkEnd::lost`].
+    /// It ended in none of the other ways. Match it as `Lost { reason, .. }`,
+    /// and make one with [`LinkEnd::lost`].
     #[non_exhaustive]
     #[error("it was lost: {reason}")]
     Lost {
@@ -66,9 +63,11 @@ impl LinkEnd {
     /// # Examples
     ///
     /// ```
+    /// use std::time::Duration;
+    ///
     /// use datamancer_client::{LinkEnd, LinkStatus, LinkWatch};
     ///
-    /// let (reporter, watch) = LinkWatch::channel(None);
+    /// let (reporter, watch) = LinkWatch::channel(Duration::from_secs(1));
     /// reporter.end(LinkEnd::lost("the test hung up"));
     /// assert!(matches!(
     ///     watch.status(),
@@ -110,16 +109,15 @@ impl LinkEnd {
 #[derive(Debug, Clone)]
 pub struct LinkWatch {
     status: watch::Receiver<LinkStatus>,
-    heartbeat: Option<Duration>,
+    heartbeat: Duration,
     /// What [`changed`](Self::changed) last returned, or `Up` before it has.
     last_returned: LinkStatus,
 }
 
 impl LinkWatch {
-    /// How many beats pass in silence before a link that has a
-    /// [`heartbeat`](Self::heartbeat) reads
-    /// [`Unresponsive`](LinkStatus::Unresponsive). A call on such a link waits
-    /// for its answer this many beats past the daemon's own bound.
+    /// How many [beats](Self::heartbeat) pass in silence before a link reads
+    /// [`Unresponsive`](LinkStatus::Unresponsive). A call waits for its answer
+    /// this many beats past the daemon's own bound.
     pub const MISSED_BEATS: u32 = 3;
 
     /// A connection that is `Up`, and what reports on it: for a
@@ -127,15 +125,11 @@ impl LinkWatch {
     ///
     /// # Arguments
     ///
-    /// * `heartbeat` - how often the daemon says it is alive, or `None` where
-    ///   it does not.
+    /// * `heartbeat` - how often the daemon says it is alive.
     #[must_use]
-    pub fn channel(heartbeat: Option<Duration>) -> (LinkReporter, Self) {
+    pub fn channel(heartbeat: Duration) -> (LinkReporter, Self) {
         let (reporter, status) = watch::channel(LinkStatus::Up);
-        let reporter = LinkReporter {
-            status: reporter,
-            beats: heartbeat.is_some(),
-        };
+        let reporter = LinkReporter { status: reporter };
         let watch = Self {
             status,
             heartbeat,
@@ -150,11 +144,9 @@ impl LinkWatch {
         self.status.borrow().clone()
     }
 
-    /// How often the daemon says it is alive, or `None` from a client that does
-    /// not time it, as the WebSocket client does not. A link without one is never
-    /// [`Unresponsive`](LinkStatus::Unresponsive).
+    /// How often the daemon says it is alive.
     #[must_use]
-    pub fn heartbeat(&self) -> Option<Duration> {
+    pub fn heartbeat(&self) -> Duration {
         self.heartbeat
     }
 
@@ -195,11 +187,13 @@ impl LinkWatch {
     /// # Examples
     ///
     /// ```
+    /// use std::time::Duration;
+    ///
     /// use datamancer_client::{LinkEnd, LinkWatch};
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// let (reporter, watch) = LinkWatch::channel(None);
+    /// let (reporter, watch) = LinkWatch::channel(Duration::from_secs(1));
     /// let hang_up = async { reporter.end(LinkEnd::Closed) };
     /// let (end, ()) = tokio::join!(watch.ended(), hang_up);
     /// assert_eq!(end, LinkEnd::Closed);
@@ -222,8 +216,6 @@ impl LinkWatch {
 #[derive(Debug)]
 pub struct LinkReporter {
     status: watch::Sender<LinkStatus>,
-    /// Whether the link has a heartbeat.
-    beats: bool,
 }
 
 impl LinkReporter {
@@ -232,12 +224,9 @@ impl LinkReporter {
         self.set(LinkStatus::Up);
     }
 
-    /// The daemon has missed its beats. Does nothing on a link without a
-    /// [`heartbeat`](LinkWatch::heartbeat), which has none to miss.
+    /// The daemon has missed its beats.
     pub fn unresponsive(&self) {
-        if self.beats {
-            self.set(LinkStatus::Unresponsive);
-        }
+        self.set(LinkStatus::Unresponsive);
     }
 
     /// The connection has ended.
@@ -277,7 +266,7 @@ mod tests {
     /// Once an end is reported, neither another end nor a beat changes it.
     #[test]
     fn the_first_end_reported_is_final() {
-        let (reporter, watch) = LinkWatch::channel(Some(Duration::from_secs(1)));
+        let (reporter, watch) = LinkWatch::channel(Duration::from_secs(1));
         reporter.end(LinkEnd::Shutdown);
         reporter.end(LinkEnd::lost("later"));
         reporter.up();
@@ -287,16 +276,9 @@ mod tests {
         assert_eq!(watch.status(), LinkStatus::Ended(LinkEnd::Shutdown));
     }
 
-    #[test]
-    fn a_link_without_a_heartbeat_is_never_unresponsive() {
-        let (reporter, watch) = LinkWatch::channel(None);
-        reporter.unresponsive();
-        assert_eq!(watch.status(), LinkStatus::Up);
-    }
-
     #[tokio::test]
     async fn a_reporter_dropped_without_an_end_reports_lost() {
-        let (reporter, mut watch) = LinkWatch::channel(None);
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         drop(reporter);
         let changed = watch.changed().await;
         assert!(
@@ -309,7 +291,7 @@ mod tests {
     /// the connection lives on.
     #[tokio::test(start_paused = true)]
     async fn a_watch_returns_the_end_once_then_none() {
-        let (reporter, mut watch) = LinkWatch::channel(None);
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         reporter.end(LinkEnd::Closed);
         assert_eq!(
             watch.changed().await,
@@ -327,7 +309,7 @@ mod tests {
     /// returns it, whether or not the reporter is still there.
     #[tokio::test]
     async fn a_watch_taken_after_the_end_still_returns_it() {
-        let (reporter, watch) = LinkWatch::channel(None);
+        let (reporter, watch) = LinkWatch::channel(Duration::from_secs(1));
         reporter.end(LinkEnd::Shutdown);
         let end = Some(LinkStatus::Ended(LinkEnd::Shutdown));
         assert_eq!(watch.clone().changed().await, end);
@@ -339,7 +321,7 @@ mod tests {
     /// the end, and leaves `changed` its own next status.
     #[tokio::test(start_paused = true)]
     async fn ended_waits_for_the_end_and_takes_nothing_from_changed() {
-        let (reporter, mut watch) = LinkWatch::channel(Some(Duration::from_secs(1)));
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         {
             let mut ended = std::pin::pin!(watch.ended());
             assert!(futures::poll!(&mut ended).is_pending());
@@ -361,8 +343,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_status_reported_again_is_no_change() {
         let beat = Duration::from_secs(1);
-        let (reporter, mut watch) = LinkWatch::channel(Some(beat));
-        assert_eq!(watch.heartbeat(), Some(beat));
+        let (reporter, mut watch) = LinkWatch::channel(beat);
+        assert_eq!(watch.heartbeat(), beat);
         reporter.up();
         let same = tokio::time::timeout(beat, watch.changed()).await;
         assert!(same.is_err(), "{same:?}");
@@ -384,7 +366,7 @@ mod tests {
     /// lasts yields once.
     #[tokio::test(start_paused = true)]
     async fn a_silence_over_between_two_calls_is_not_returned() {
-        let (reporter, mut watch) = LinkWatch::channel(Some(Duration::from_secs(1)));
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         reporter.unresponsive();
         reporter.up();
         assert_nothing_to_return(&mut watch);
@@ -402,7 +384,7 @@ mod tests {
     /// it looks, and returns the next change.
     #[tokio::test(start_paused = true)]
     async fn a_waiting_call_returns_only_a_status_that_differs() {
-        let (reporter, mut watch) = LinkWatch::channel(Some(Duration::from_secs(1)));
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         let mut changed = std::pin::pin!(watch.changed());
         assert!(futures::poll!(&mut changed).is_pending());
         reporter.unresponsive();
@@ -416,7 +398,7 @@ mod tests {
     /// returns what follows for itself.
     #[tokio::test(start_paused = true)]
     async fn a_clone_remembers_the_status_its_original_last_returned() {
-        let (reporter, mut watch) = LinkWatch::channel(Some(Duration::from_secs(1)));
+        let (reporter, mut watch) = LinkWatch::channel(Duration::from_secs(1));
         let mut early = watch.clone();
         reporter.unresponsive();
         assert_eq!(watch.changed().await, Some(LinkStatus::Unresponsive));

@@ -225,7 +225,6 @@ impl Pairs {
 
     /// The answer to subscribe `id` of `pair`, which was delivered, was dropped
     /// unread, or is not what its caller asked for. Whether to unsubscribe the pair.
-    #[cfg(any(feature = "iceoryx2", test))]
     pub(crate) fn unread(&mut self, pair: &Pair, id: RequestId) -> bool {
         let Some(asked) = self.0.get_mut(pair) else {
             return false;
@@ -234,6 +233,11 @@ impl Pairs {
             asked.unclaimed = asked.unclaimed.max(Some(id));
         }
         self.settle(pair)
+    }
+
+    #[cfg(all(feature = "ws", test))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Whether `pair` is to be given back; forgets it when nothing is left.

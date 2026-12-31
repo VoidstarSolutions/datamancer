@@ -110,8 +110,7 @@
 //!   connect at once. One that reads
 //!   [`Unresponsive`](crate::LinkStatus::Unresponsive) is told as `Up` with
 //!   `responsive: false`; past [`FeedPolicy::unresponsive_limit`] the feed
-//!   closes it and connects again. A link with no heartbeat is never
-//!   unresponsive.
+//!   closes it and connects again.
 //! - The `attempt` given to [`Connect::connect`] counts the feed's connects
 //!   from 1 and never repeats, so a `Connect` that names its client by it
 //!   gives every link a name of its own. The `attempt` in a [`LinkState`]

@@ -42,6 +42,7 @@ use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
 use crate::faults::stands;
 use crate::health::{HealthReporter, HealthStream};
+use crate::hello::{Figures, HelloFault, daemon_end, daemon_version};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::control::{
@@ -238,16 +239,18 @@ impl Iceoryx2ClientError {
     }
 }
 
+impl From<HelloFault> for Iceoryx2ClientError {
+    fn from(fault: HelloFault) -> Self {
+        match fault {
+            HelloFault::VersionSkew { daemon, client } => Self::VersionSkew { daemon, client },
+            HelloFault::Protocol(what) => Self::Protocol(what),
+        }
+    }
+}
+
 /// Check that `daemon` is a version this client talks to.
 fn check_version(daemon: &str) -> Result<(), Iceoryx2ClientError> {
-    let client = env!("CARGO_PKG_VERSION");
-    if crate::version::compatible(client, daemon) {
-        return Ok(());
-    }
-    Err(Iceoryx2ClientError::VersionSkew {
-        daemon: daemon.to_string(),
-        client: client.to_string(),
-    })
+    Ok(crate::hello::check_version(daemon)?)
 }
 
 /// Why `connect` fails when the daemon refused its `hello` with `refusal`: the
@@ -280,71 +283,19 @@ struct Welcome {
     figures: Figures,
 }
 
-/// The daemon's own figures for the connection.
-#[derive(Debug, Clone, Copy)]
-struct Figures {
-    /// How often the daemon says it is alive.
-    heartbeat: Duration,
-    /// How long the daemon takes at most to answer a request.
-    answer_within: Duration,
-}
-
-/// The longest a figure may be. It is far above any the daemon states, and
-/// keeps sums of figures and clock readings from overflowing.
-const LONGEST_FIGURE: Duration = Duration::from_hours(1);
-
-impl Figures {
-    /// How long the daemon may be silent before it is unresponsive.
-    fn silence(self) -> Duration {
-        self.heartbeat * LinkWatch::MISSED_BEATS
-    }
-
-    /// How long a call waits for its answer, counted from the call: past the
-    /// daemon's own bound, so that a daemon still alive has usually answered,
-    /// if only that it could not. The daemon counts its bound from taking the
-    /// request, so one that had no room to take it at once can answer later.
-    fn call(self) -> Duration {
-        self.answer_within + self.silence()
-    }
-}
-
-/// The figure `name` of a `hello` reply, which is neither zero nor over
-/// [`LONGEST_FIGURE`].
-fn figure(name: &str, stated: Option<u64>) -> Result<Duration, ClientError<Iceoryx2ClientError>> {
-    let wrong = match stated.map(Duration::from_millis) {
-        None => "missing",
-        Some(Duration::ZERO) => "states a zero",
-        Some(figure) if figure > LONGEST_FIGURE => "states too long a",
-        Some(figure) => return Ok(figure),
-    };
-    Err(ClientError::Transport(Iceoryx2ClientError::Protocol(
-        format!("hello reply {wrong} {name}"),
-    )))
-}
-
 /// Read the reply to an accepted `hello`, once the daemon's version is one
 /// this client talks to.
 fn welcomed(reply: &Reply) -> Result<Welcome, ClientError<Iceoryx2ClientError>> {
-    let missing = |what: &str| {
-        ClientError::Transport(Iceoryx2ClientError::Protocol(format!(
-            "hello reply missing {what}"
-        )))
-    };
-    let daemon = reply.version().ok_or_else(|| missing("version"))?;
-    check_version(daemon).map_err(ClientError::Transport)?;
-    let service = reply.service().ok_or_else(|| missing("service name"))?;
-    let service = service
-        .parse()
-        .map_err(|e| ClientError::Transport(Iceoryx2ClientError::Transport(e)))?;
-    let heartbeat = figure("heartbeat_ms", reply.heartbeat_ms())?;
-    let answer_within = figure("answer_within_ms", reply.answer_within_ms())?;
+    let version = daemon_version(reply).map_err(Iceoryx2ClientError::from)?;
+    let service = reply.service().ok_or_else(|| {
+        Iceoryx2ClientError::Protocol("hello reply missing service name".to_string())
+    })?;
+    let service = service.parse().map_err(Iceoryx2ClientError::Transport)?;
+    let figures = Figures::stated_in(reply).map_err(Iceoryx2ClientError::from)?;
     Ok(Welcome {
         service,
-        version: daemon.to_string(),
-        figures: Figures {
-            heartbeat,
-            answer_within,
-        },
+        version: version.to_string(),
+        figures,
     })
 }
 
@@ -832,12 +783,6 @@ fn request_line(
 
 /// Why a connection the daemon closed with no more said is lost.
 const HUNG_UP: &str = "the daemon closed the connection";
-
-/// The end of a connection this side did not close: the daemon's shutdown if
-/// it was `closing`, and otherwise what was `seen`.
-fn daemon_end(closing: bool, seen: LinkEnd) -> LinkEnd {
-    if closing { LinkEnd::Shutdown } else { seen }
-}
 
 /// The end that a failed read of the control connection is. A line that is not
 /// UTF-8 is [`LinkEnd::Unreadable`]: its id cannot be trusted, so it ends the
@@ -1334,7 +1279,7 @@ impl ControlHandle {
         figures: Figures,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel::<ControlCmd>();
-        let (reporter, link) = LinkWatch::channel(Some(figures.heartbeat));
+        let (reporter, link) = LinkWatch::channel(figures.heartbeat);
         let (health_reporter, health) = HealthStream::channel(&link);
         tokio::spawn(run_control(
             EndReport {
@@ -2461,7 +2406,7 @@ mod tests {
     use crate::protocol::control::tests::{assert_too_long, request_of_length};
     #[cfg(unix)]
     use crate::protocol::control::{
-        MAX_REQUEST_LINE, Push, Reply, Request, RequestFrame, RequestId,
+        HEARTBEAT, MAX_REQUEST_LINE, Push, Reply, Request, RequestFrame, RequestId,
     };
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
@@ -2978,7 +2923,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_request_over_the_line_limit_leaves_nothing_pending() {
-        let (_reporter, link) = LinkWatch::channel(None);
+        let (_reporter, link) = LinkWatch::channel(HEARTBEAT);
         let mut state = super::ControlState::new(false, HealthStream::channel(&link).0);
         let (reply, mut answer) = tokio::sync::oneshot::channel();
         state.receive(super::ControlCmd::Request {
@@ -4416,7 +4361,7 @@ mod tests {
     /// A control task's state at its start, with nobody watching health.
     #[cfg(unix)]
     fn unwatched_state() -> super::ControlState {
-        let (_, link) = LinkWatch::channel(None);
+        let (_, link) = LinkWatch::channel(HEARTBEAT);
         super::ControlState::new(false, HealthStream::channel(&link).0)
     }
 
@@ -5135,7 +5080,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_watch_health_taken_behind_the_answer_is_not_sent() {
-        let (_link_reporter, link) = LinkWatch::channel(None);
+        let (_link_reporter, link) = LinkWatch::channel(HEARTBEAT);
         let (reporter, _stream) = HealthStream::channel(&link);
         let mut state = super::ControlState::new(false, reporter);
         let ask = || {
@@ -5999,7 +5944,7 @@ mod tests {
         let (conn, _daemon) = conn_and_daemon();
         let (_commands, queued) = tokio::sync::mpsc::unbounded_channel();
         let (_fail, receive_failed) = tokio::sync::oneshot::channel();
-        let (reporter, link) = LinkWatch::channel(None);
+        let (reporter, link) = LinkWatch::channel(HEARTBEAT);
         let (health, mut stream) = HealthStream::channel(&link);
         let closed = super::SetOnDrop(Arc::default());
         let report = super::EndReport {

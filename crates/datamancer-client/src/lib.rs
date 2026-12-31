@@ -17,6 +17,9 @@ mod client;
 mod clock;
 mod error;
 mod health;
+// What both clients read of the answer to their `hello`.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
+mod hello;
 mod link;
 #[cfg(any(feature = "app", feature = "iceoryx2", feature = "ws"))]
 mod version;

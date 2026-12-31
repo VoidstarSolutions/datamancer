@@ -54,7 +54,8 @@ pub enum ClientError<E: std::error::Error> {
     /// No answer came within the daemon's own bound and
     /// [`MISSED_BEATS`](crate::LinkWatch::MISSED_BEATS) beats more. The
     /// request may still take effect; a subscribe or a query it still opens is
-    /// undone. This is evidence about one call:
+    /// undone. Of a [`connect`](crate::Client::connect) over WebSocket, no
+    /// session was made in its time. This is evidence about one call:
     /// [`Client::link`](crate::Client::link) says how the connection stands. A
     /// daemon that answers in time that it could not is
     /// [`Refused`](Self::Refused) with

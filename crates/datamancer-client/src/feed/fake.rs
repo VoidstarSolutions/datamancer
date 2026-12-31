@@ -7,7 +7,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use datamancer_core::{
     EventKind, HealthView, Instrument, InstrumentCatalog, InstrumentEntry, LiveScope, MarketEvent,
@@ -25,6 +24,7 @@ use crate::connect::{Connect, ConnectError, Link};
 use crate::error::ClientError;
 use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
+use crate::protocol::control::HEARTBEAT;
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 use crate::{Client, LinkStatus};
 
@@ -106,7 +106,6 @@ struct Inner {
     connecting: usize,
     links: Vec<ScriptedLink>,
     closed: usize,
-    heartbeat: Option<Duration>,
     health_failures: VecDeque<ClientError<ScriptedError>>,
     health_asks: usize,
     calls: Vec<&'static str>,
@@ -138,7 +137,7 @@ impl Held {
 }
 
 impl Script {
-    /// A script whose every connect yields a link with a 1 s heartbeat.
+    /// A script whose every connect yields a link that beats as the daemon's do.
     pub(super) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -147,7 +146,6 @@ impl Script {
                 connecting: 0,
                 links: Vec::new(),
                 closed: 0,
-                heartbeat: Some(Duration::from_secs(1)),
                 health_failures: VecDeque::new(),
                 health_asks: 0,
                 calls: Vec::new(),
@@ -246,7 +244,7 @@ impl Script {
     fn new_link(&self) -> Link<ScriptedClient, u32> {
         let mut inner = self.inner();
         let number = u32::try_from(inner.links.len()).expect("few links") + 1;
-        let (reporter, watch) = LinkWatch::channel(inner.heartbeat);
+        let (reporter, watch) = LinkWatch::channel(HEARTBEAT);
         let (push, pushed) = events::unbounded();
         let (send, requests) = mpsc::unbounded_channel();
         let alive = Arc::new(());
@@ -591,7 +589,7 @@ impl Client for ScriptedClient {
         if let Some(error) = failure {
             return Err(error);
         }
-        let (link, watch) = LinkWatch::channel(None);
+        let (link, watch) = LinkWatch::channel(HEARTBEAT);
         let (reporter, stream) = HealthStream::channel(&watch);
         *locked(&self.link.parts.health) = Some(Health { reporter, link });
         Ok(stream)

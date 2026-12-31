@@ -1136,7 +1136,8 @@ async fn connect_ws(
 /// `subscribe` over WS against the scripted provider: the creator reads the
 /// backfill it opened, then its history and a live print under one `seq` whose
 /// only hole is the provider's connect control; a pure-live joiner reads the
-/// session's scope and receives trades.
+/// session's scope and receives trades. Dropping the joiner's client ends its
+/// session, whose stream ends with its `SessionClosing`.
 #[tokio::test]
 #[cfg(feature = "ws")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
@@ -1178,6 +1179,9 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         assert_eq!(trade.seq.0, seq, "{trade:?}");
     }
     next_trade(&mut joiner_events).await;
+
+    drop(joiner);
+    trades_to_the_closing(joiner_events).await;
 }
 
 /// Subscribe `conn`'s session pure-live to scripted `AAPL` trades.
@@ -2502,13 +2506,13 @@ async fn tapped_trades(path: &Path, symbol: &'static str) -> std::collections::H
 /// sessions tee trades to the tap log, one of them with a subscribe still
 /// waiting on a provider whose connect takes a minute, beside an idle iceoryx2
 /// session. Checks that the drain ends every session within the budget, that
-/// each WS stream ends with its `SessionClosing`, and that every trade it gave
-/// is in the tap log.
+/// each WS stream ends with its `SessionClosing` and its link as shut down, and
+/// that every trade it gave is in the tap log.
 #[cfg(feature = "ws")]
 async fn assert_a_shutdown_keeps_what_ws_sessions_teed(port: u16, budget: u64) {
     use datamancer::{EventKind, Instrument, ProviderId};
-    use datamancer_client::Client as _;
     use datamancer_client::spec::SubscriptionSpec;
+    use datamancer_client::{Client as _, LinkEnd};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let tap_path = dir.path().join("taplog.db");
@@ -2529,16 +2533,20 @@ async fn assert_a_shutdown_keeps_what_ws_sessions_teed(port: u16, budget: u64) {
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
     let _subscriber = conn.open_session("idle", &node);
-    let (_streaming, streaming_events) = ws_tapped(port, "AAPL").await;
+    let (streaming, streaming_events) = ws_tapped(port, "AAPL").await;
     let (waiting, waiting_events) = ws_tapped(port, "MSFT").await;
     let reply = conn.request(
         r#"{"op":"configure-provider","provider":"scripted","settings":{"latest":false,"live_interval_ms":20,"connect_delay_ms":60000}}"#,
     );
     assert_eq!(reply["ok"], true, "{reply}");
-    let subscribing = tokio::spawn(async move {
-        let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "GOOG");
-        let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
-        waiting.subscribe(&spec).await
+    // `waiting` is held here too: its session is the daemon's to end.
+    let subscribing = tokio::spawn({
+        let waiting = waiting.clone();
+        async move {
+            let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "GOOG");
+            let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
+            waiting.subscribe(&spec).await
+        }
     });
     wait_for_subscribes(daemon.socket(), 3);
     // Some trades of both sessions with that subscribe waiting.
@@ -2565,8 +2573,11 @@ async fn assert_a_shutdown_keeps_what_ws_sessions_teed(port: u16, budget: u64) {
     let subscribed = subscribing.await.expect("the subscribe ends");
     subscribed.expect_err("a subscribe its provider never answered");
 
-    let (streaming, waiting) = streams.await.expect("both streams end");
-    for (symbol, read) in [("AAPL", streaming), ("MSFT", waiting)] {
+    let (streamed, waited) = streams.await.expect("both streams end");
+    for client in [&streaming, &waiting] {
+        assert_eq!(client.link().ended().await, LinkEnd::Shutdown);
+    }
+    for (symbol, read) in [("AAPL", streamed), ("MSFT", waited)] {
         assert!(!read.is_empty(), "{symbol}: no trade came");
         let tapped = tapped_trades(&tap_path, symbol).await;
         let lost: Vec<_> = read.iter().filter(|seq| !tapped.contains(seq)).collect();
@@ -2830,7 +2841,7 @@ async fn a_killed_daemon_ends_the_link_lost() {
     let (client, _events) = streaming_client(&daemon, "killed-link").await;
     assert_eq!(client.daemon_version(), env!("CARGO_PKG_VERSION"));
     let link = client.link();
-    assert_eq!(link.heartbeat(), Some(Duration::from_secs(1)));
+    assert_eq!(link.heartbeat(), Duration::from_secs(1));
     assert_eq!(link.status(), LinkStatus::Up);
 
     daemon.kill_abruptly();

@@ -335,6 +335,7 @@ mod tests {
     use crate::codes::Code;
     use crate::health::HealthStream;
     use crate::link::{LinkEnd, LinkWatch};
+    use crate::protocol::control::HEARTBEAT;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
     /// The fake's own failure: one a retry gets past, and one it does not.
@@ -399,7 +400,7 @@ mod tests {
             script.asked_as.lock().unwrap().push(name.clone());
             let outcome = script.outcomes.lock().unwrap().pop_front();
             outcome.expect("a scripted outcome per connect")?;
-            let (_reporter, link) = LinkWatch::channel(None);
+            let (_reporter, link) = LinkWatch::channel(HEARTBEAT);
             Ok((Self { name, link }, stream::empty()))
         }
         async fn subscribe(
