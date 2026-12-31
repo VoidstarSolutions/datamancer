@@ -42,7 +42,9 @@ pub enum CredentialError {
     Parse {
         /// The kind of failure.
         kind: ParseKind,
-        /// Where it failed, when the failure has a place in a text.
+        /// Where it failed, when the failure has a place in the whole of what
+        /// is stored. One entry of the file backend's file that does not read
+        /// has none.
         position: Option<Position>,
     },
     /// I/O on storage a backend reads or writes itself, such as the file
@@ -77,9 +79,11 @@ fn encode(creds: &ProviderCredentials) -> String {
     serde_json::to_string(creds).expect("credentials always encode as JSON")
 }
 
-/// `map` as indented JSON, for the file backend. It cannot fail, as with
-/// [`encode`]: its keys are strings too.
-fn encode_pretty(map: &std::collections::BTreeMap<String, ProviderCredentials>) -> Vec<u8> {
+/// `map` as indented JSON, for the file backend, each entry's text as it is.
+/// It cannot fail: its keys are strings and its values are JSON already.
+fn encode_pretty(
+    map: &std::collections::BTreeMap<String, &serde_json::value::RawValue>,
+) -> Vec<u8> {
     serde_json::to_vec_pretty(map).expect("credentials always encode as JSON")
 }
 
@@ -144,7 +148,7 @@ pub trait CredentialBackend: Send + Sync {
     ///
     /// - [`CredentialError::Backend`]: the store itself failed.
     /// - [`CredentialError::Parse`]: what is already stored, where it is read
-    ///   before it is written, does not read as credentials.
+    ///   before it is written, is not a map of entries.
     /// - [`CredentialError::Io`]: reading or writing the storage failed with an
     ///   I/O error.
     fn set(&self, provider: &str, creds: &ProviderCredentials) -> Result<(), CredentialError>;
@@ -154,7 +158,7 @@ pub trait CredentialBackend: Send + Sync {
     ///
     /// - [`CredentialError::Backend`]: the store itself failed.
     /// - [`CredentialError::Parse`]: what is already stored, where it is read
-    ///   before it is written, does not read as credentials.
+    ///   before it is written, is not a map of entries.
     /// - [`CredentialError::Io`]: reading or writing the storage failed with an
     ///   I/O error.
     fn clear(&self, provider: &str) -> Result<(), CredentialError>;
@@ -338,10 +342,12 @@ mod tests {
             let compact: ProviderCredentials =
                 serde_json::from_str(&encode(&creds)).expect("compact reads back");
             assert_eq!(compact, creds);
-            let map = std::collections::BTreeMap::from([("p\"".to_string(), creds.clone())]);
+            let entry = encode(&creds);
+            let raw = serde_json::from_str(&entry).expect("an entry is JSON");
+            let map = std::collections::BTreeMap::from([("p\"".to_string(), raw)]);
             let pretty: std::collections::BTreeMap<String, ProviderCredentials> =
                 serde_json::from_slice(&encode_pretty(&map)).expect("pretty reads back");
-            assert_eq!(pretty, map);
+            assert_eq!(pretty, [("p\"".to_string(), creds)].into());
         }
     }
 

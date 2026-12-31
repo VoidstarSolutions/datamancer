@@ -9,9 +9,20 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use datamancer_provider::ProviderCredentials;
+use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
-use crate::{CredentialBackend, CredentialError, parse_error};
+use crate::{CredentialBackend, CredentialError, encode, parse_error};
+
+/// The file's entries, each as its own text: an entry is read only when it
+/// is asked for, and written back as it was, so one this version cannot read
+/// (a shape a newer one stored) keeps no other from being read or changed.
+type Entries<'a> = BTreeMap<String, &'a RawValue>;
+
+/// The entries of a file that holds `bytes`.
+fn entries(bytes: &[u8]) -> Result<Entries<'_>, CredentialError> {
+    serde_json::from_slice(bytes).map_err(parse_error)
+}
 
 /// See module docs. The mutex serializes read-modify-write cycles within
 /// this process; cross-process writers are out of scope (the daemon is the
@@ -30,16 +41,18 @@ impl FileBackend {
         }
     }
 
-    fn load(&self) -> Result<BTreeMap<String, ProviderCredentials>, CredentialError> {
-        // The file holds secrets in clear, so what is read of it is cleared.
+    /// What the file holds, or `{}` when there is none. It holds secrets in
+    /// clear, so what is read of it is cleared.
+    fn load(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
         match std::fs::read(&self.path).map(Zeroizing::new) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(parse_error)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(e) => Err(e.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Zeroizing::new(b"{}".to_vec()))
+            }
+            read => Ok(read?),
         }
     }
 
-    fn save(&self, map: &BTreeMap<String, ProviderCredentials>) -> Result<(), CredentialError> {
+    fn save(&self, map: &Entries<'_>) -> Result<(), CredentialError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -77,19 +90,38 @@ impl CredentialBackend for FileBackend {
 
     fn get(&self, provider: &str) -> Result<Option<ProviderCredentials>, CredentialError> {
         let _guard = self.lock.lock().expect("file backend lock poisoned");
-        Ok(self.load()?.remove(provider))
+        let bytes = self.load()?;
+        let Some(entry) = entries(&bytes)?.remove(provider) else {
+            return Ok(None);
+        };
+        // The parser counts from the entry's start, which is no place in the
+        // file, so the error says none.
+        serde_json::from_str(entry.get())
+            .map(Some)
+            .map_err(|e| match parse_error(e) {
+                CredentialError::Parse { kind, .. } => CredentialError::Parse {
+                    kind,
+                    position: None,
+                },
+                other => other,
+            })
     }
 
     fn set(&self, provider: &str, creds: &ProviderCredentials) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().expect("file backend lock poisoned");
-        let mut map = self.load()?;
-        map.insert(provider.to_string(), creds.clone());
+        let (bytes, encoded) = (self.load()?, Zeroizing::new(encode(creds)));
+        let mut map = entries(&bytes)?;
+        map.insert(
+            provider.to_string(),
+            serde_json::from_str(&encoded).map_err(parse_error)?,
+        );
         self.save(&map)
     }
 
     fn clear(&self, provider: &str) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().expect("file backend lock poisoned");
-        let mut map = self.load()?;
+        let bytes = self.load()?;
+        let mut map = entries(&bytes)?;
         if map.remove(provider).is_some() {
             self.save(&map)?;
         }
@@ -129,6 +161,57 @@ mod tests {
         backend.set("databento", &single).unwrap();
         assert_eq!(backend.get("alpaca").unwrap(), Some(pair));
         assert_eq!(backend.get("databento").unwrap(), Some(single));
+    }
+
+    /// An entry of a shape this version does not know, as a newer one may
+    /// store, fails only its own reading, quoting nothing: the others are
+    /// read, set and cleared around it, it is written back as it was, and it
+    /// can be replaced or cleared itself.
+    #[test]
+    fn an_entry_of_an_unknown_shape_locks_out_no_other() {
+        const UNKNOWN: &str = r#"{"type":"from_the_future","token":"sekrit-value","n":1.50}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"new":{UNKNOWN},"alpaca":{{"type":"api_key_pair","key_id":"AKID","secret":"s3cret"}}}}"#
+            ),
+        )
+        .unwrap();
+        let backend = FileBackend::new(path.clone());
+        let kept = || std::fs::read_to_string(&path).unwrap().contains(UNKNOWN);
+        let single = ProviderCredentials::ApiKey {
+            key: Secret::new("db-s3cret".to_owned()),
+        };
+
+        let error = backend.get("new").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CredentialError::Parse {
+                    kind: ParseKind::Data,
+                    position: None
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!format!("{error} {error:?}").contains("sekrit-value"));
+        assert!(backend.get("alpaca").unwrap().is_some());
+
+        backend.set("databento", &single).unwrap();
+        assert!(kept(), "a set keeps the entry");
+        backend.clear("alpaca").unwrap();
+        assert!(kept(), "a clear of another keeps the entry");
+        assert_eq!(backend.get("alpaca").unwrap(), None);
+        assert_eq!(backend.get("databento").unwrap(), Some(single.clone()));
+
+        backend.set("new", &single).unwrap();
+        assert_eq!(backend.get("new").unwrap(), Some(single));
+        std::fs::write(&path, format!(r#"{{"new":{UNKNOWN}}}"#)).unwrap();
+        backend.clear("new").unwrap();
+        assert_eq!(backend.get("new").unwrap(), None);
+        assert!(!kept(), "a clear removes the entry");
     }
 
     /// A file that is not a map of credentials may hold anything, a key

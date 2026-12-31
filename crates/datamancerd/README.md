@@ -1551,6 +1551,9 @@ The store holds one credential per provider, and the provider's
   `"secret-service"`, `"credential-manager"`, `"file"`). Setting the `DATAMANCER_CREDENTIALS_FILE`
   env var forces the file backend at that path — a testing/ops escape hatch
   (see `datamancer-credentials/README.md`), not a supported config surface.
+  A key the daemon cannot read there, such as one of a shape a newer daemon
+  stored, leaves every other provider's key usable, and `set-credentials` or
+  `clear-credentials` for its provider replaces or removes it.
 - **Local-control-only, same-user gated.** The three credential ops are
   answered **only** on the local control surface (UDS/named pipe); a WebSocket
   peer is refused each of them `permission_denied`. Same-user enforcement
