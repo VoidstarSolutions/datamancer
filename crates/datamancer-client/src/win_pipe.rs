@@ -39,6 +39,8 @@ use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
+use crate::iceoryx2::Iceoryx2ClientError;
+
 /// Bounded `ERROR_PIPE_BUSY` retry: all instances busy is transient (the daemon
 /// pre-creates the next instance on each accept), so back off briefly and retry.
 /// ~20 × 50 ms ≈ 1 s ceiling.
@@ -90,8 +92,15 @@ fn verify_owner_is_self(handle: std::os::windows::io::RawHandle) -> io::Result<(
 
 /// Connect to the daemon's control pipe and verify integrity + owner before
 /// returning. Any failure is a hard connect error — the caller must send
-/// nothing.
-pub(crate) async fn connect_verified(path: &Path) -> io::Result<NamedPipeClient> {
+/// nothing. A failed check is an
+/// [`EndpointUnusable`](Iceoryx2ClientError::EndpointUnusable).
+pub(crate) async fn connect_verified(path: &Path) -> Result<NamedPipeClient, Iceoryx2ClientError> {
+    open_verified(path)
+        .await
+        .map_err(|fault| Iceoryx2ClientError::unconnected(path, fault))
+}
+
+async fn open_verified(path: &Path) -> io::Result<NamedPipeClient> {
     // Integrity self-check first: a clear message beats an opaque access-denied.
     let rid = datamancer_winsec::current_process_integrity()?;
     if !datamancer_winsec::integrity_ok(rid, integrity_override()) {

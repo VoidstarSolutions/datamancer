@@ -14,19 +14,21 @@
 #[cfg(windows)]
 use std::path::Path;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use zeroize::Zeroizing;
 
-use crate::iceoryx2::hung_up;
+#[cfg(windows)]
+use crate::iceoryx2::Iceoryx2ClientError;
+use crate::iceoryx2::write_request;
 use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId, ServerLine, control_line};
 use crate::reply_lines::ReplyLines;
 
-/// Failure talking to the daemon over the control pipe. Surfaced as the
-/// `AdminError` transport type by the Windows hybrid [`crate::app::AppHandle`]
-/// (`ClientError::Transport(PipeControlError)`); daemon rejections are mapped
-/// to `ClientError::Refused` at the facade, not represented here.
+/// Failure talking to the daemon over the control pipe. It is the
+/// `AdminError` of the Windows `AdminHandle`
+/// (`ClientError::Transport(PipeControlError)`); a daemon's refusal is
+/// `ClientError::Refused`, not represented here.
 #[derive(Debug, thiserror::Error)]
 pub enum PipeControlError {
     #[error("control pipe I/O: {0}")]
@@ -59,7 +61,7 @@ impl PipeControlClient<NamedPipeClient> {
     /// pipe's owner SID + this process's integrity are verified by
     /// [`crate::win_pipe::connect_verified`] before anything is sent, so
     /// credentials never flow to a foreign-owner endpoint.
-    pub(crate) async fn connect(path: &Path) -> Result<Self, PipeControlError> {
+    pub(crate) async fn connect(path: &Path) -> Result<Self, Iceoryx2ClientError> {
         let stream = crate::win_pipe::connect_verified(path).await?;
         Ok(Self::over(stream))
     }
@@ -95,12 +97,7 @@ impl<S: AsyncRead + AsyncWrite> PipeControlClient<S> {
         let id = RequestId::new(self.next_id);
         self.next_id += 1;
         let line = control_line(&RequestFrame::new(id, req.clone()))?;
-        let unsent = match self.send(line).await {
-            Ok(()) => None,
-            // What the daemon wrote before it closed is still to be read.
-            Err(e) if hung_up(&e) => Some(e),
-            Err(e) => return Err(e.into()),
-        };
+        let unsent = self.send(line).await?;
         loop {
             let Some(line) = self.lines.next().await? else {
                 return Err(unsent.map_or_else(
@@ -125,14 +122,18 @@ impl<S: AsyncRead + AsyncWrite> PipeControlClient<S> {
         }
     }
 
-    /// Write `line`. It may carry credentials, so its memory is cleared once
-    /// it is written, once the write fails, and when the call is dropped.
-    async fn send(&mut self, line: Zeroizing<Box<[u8]>>) -> std::io::Result<()> {
+    /// Write `line`, as [`write_request`] does. It may carry credentials, so
+    /// its memory is cleared once it is written, once the write fails, and when
+    /// the call is dropped.
+    async fn send(
+        &mut self,
+        line: Zeroizing<Box<[u8]>>,
+    ) -> std::io::Result<Option<std::io::Error>> {
         // Still set if the write fails or this call is dropped in it.
         self.partly_written = true;
-        self.write.write_all(&line).await?;
-        self.partly_written = false;
-        Ok(())
+        let unsent = write_request(&mut self.write, &line).await?;
+        self.partly_written = unsent.is_some();
+        Ok(unsent)
     }
 }
 
@@ -141,7 +142,9 @@ mod tests {
     use std::time::Duration;
 
     use futures::FutureExt as _;
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, DuplexStream};
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream,
+    };
 
     use super::*;
     use crate::codes::Code;
@@ -275,7 +278,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
     /// Exercises the request/reply **framing** over a real named pipe. The

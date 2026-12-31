@@ -1762,6 +1762,49 @@ fn ping_answers_during_a_cold_subscribe() {
     );
 }
 
+/// A `health` on a link's admin handle answers while a subscribe on the same
+/// link's client waits for a cold provider.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn admin_calls_run_beside_a_subscribe() {
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
+    use datamancer_client::{Client as _, Connect as _};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_cold_daemon(dir.path());
+    let mut spawn = SpawnConfig::new("/nonexistent");
+    spawn.log_path = Some(dir.path().join("ensure.log"));
+    let mut cfg = EnsureConfig::new(spawn, "beside");
+    cfg.control_socket = Some(daemon.socket().to_owned());
+    let link = Ensure::new(cfg).connect(1).await.expect("connect");
+    let client = link.client.clone();
+    let subscribe = tokio::spawn(async move {
+        let spec: datamancer_client::spec::SubscriptionSpec =
+            serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
+                .expect("spec");
+        let started = Instant::now();
+        let reply = client.subscribe(&spec).await;
+        (reply, started.elapsed())
+    });
+    let socket = daemon.socket().to_owned();
+    tokio::task::spawn_blocking(move || wait_for_subscribes(&socket, 1))
+        .await
+        .expect("the subscribe reaches the provider");
+
+    let health = tokio::time::timeout(Duration::from_secs(1), link.admin.health())
+        .await
+        .expect("health did not answer during a cold subscribe");
+    health.expect("health");
+    assert!(!subscribe.is_finished(), "the subscribe did not wait");
+
+    let (reply, took) = subscribe.await.expect("subscribe task");
+    reply.expect("subscribe");
+    assert!(
+        took >= COLD_CONNECT,
+        "the reply must wait for the provider: {took:?}"
+    );
+}
+
 /// A second client's subscribe to another pair, sent while the first
 /// client's subscribe waits for a cold provider, waits for its own connect
 /// only.
@@ -3284,20 +3327,26 @@ fn a_catalog_request_naming_a_disabled_provider_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exits_cleanly() {
-    use datamancer_client::app::{AppHandle, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
+    use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let mut daemon =
         spawn_scripted_daemon(dir.path(), "latest = false\nlive_interval_ms = 1\n", "");
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "self-stopped");
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.log_path = Some(dir.path().join("ensure.log"));
+    let mut cfg = EnsureConfig::new(spawn, "self-stopped");
     cfg.control_socket = Some(daemon.socket().to_path_buf());
-    cfg.log_path = Some(dir.path().join("ensure.log"));
-    let (handle, mut events) = AppHandle::ensure(cfg).await.expect("ensure");
+    let Link {
+        client,
+        admin,
+        mut events,
+    } = Ensure::new(cfg).connect(1).await.expect("ensure");
     let spec: datamancer_client::spec::SubscriptionSpec =
         serde_json::from_str(r#"{"provider":"scripted","symbol":"AAPL","kind":"trade"}"#)
             .expect("spec");
-    handle.subscribe(&spec).await.expect("subscribe");
+    client.subscribe(&spec).await.expect("subscribe");
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.next())
             .await
@@ -3308,7 +3357,7 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
         }
     }
 
-    let reply = tokio::time::timeout(Duration::from_secs(15), handle.shutdown_daemon())
+    let reply = tokio::time::timeout(Duration::from_secs(15), admin.shutdown_daemon())
         .await
         .expect("the shutdown is answered");
     reply.expect("the shutdown is accepted");
@@ -3326,7 +3375,7 @@ async fn a_shutdown_on_the_clients_own_connection_is_accepted_and_the_daemon_exi
     daemon
         .exits_cleanly_within(common::GRACEFUL_STOP)
         .expect("the daemon exits cleanly after a shutdown its client asked for");
-    let mut link = handle.link();
+    let mut link = client.link();
     let mut end = None;
     while let Some(status) = tokio::time::timeout(Duration::from_secs(10), link.changed())
         .await
@@ -3544,8 +3593,9 @@ fn no_request_across_a_shutdown_is_answered_internal() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs() {
     use datamancer_client::ClientError;
-    use datamancer_client::app::{AppHandle, EnsureConfig};
+    use datamancer_client::app::{Ensure, EnsureConfig, SpawnConfig};
     use datamancer_client::codes::Code;
+    use datamancer_client::{Client as _, Connect as _, Link};
     use futures::StreamExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3561,19 +3611,24 @@ async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs
     let made = std::process::Command::new("mkfifo").arg(&store).status();
     assert!(made.expect("mkfifo").success());
 
-    let mut config = EnsureConfig::new("/nonexistent", "hung");
+    let mut spawn = SpawnConfig::new("/nonexistent");
+    spawn.log_path = Some(dir.path().join("log"));
+    let mut config = EnsureConfig::new(spawn, "hung");
     config.control_socket = Some(daemon.socket().to_owned());
-    config.log_path = Some(dir.path().join("log"));
-    let (app, mut events) = AppHandle::ensure(config).await.expect("ensure");
-    let link = app.link();
+    let Link {
+        client,
+        admin,
+        mut events,
+    } = Ensure::new(config).connect(1).await.expect("ensure");
+    let link = client.link();
     let alpaca = datamancer::ProviderId::from_static("alpaca");
-    let hung = app.get_credentials(&alpaca);
+    let hung = admin.get_credentials(&alpaca);
     let ending = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // A request line past its bound: the daemon ends the session.
         let scripted = datamancer::ProviderId::from_static("scripted");
         let many = vec![datamancer::Instrument::from_static(scripted, "AAPL"); 40_000];
-        app.capabilities(&many).await.expect_err("refused");
+        client.capabilities(&many).await.expect_err("refused");
         while tokio::time::timeout(Duration::from_secs(10), events.next())
             .await
             .expect("the stream ends")

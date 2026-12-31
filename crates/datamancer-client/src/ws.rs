@@ -14,7 +14,9 @@ use datamancer_core::{
     Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
     SystemSnapshot,
 };
-use datamancer_transport_ws::{Decoded, EventFrame, WS_SUBPROTOCOL, from_wire};
+use datamancer_transport_ws::{
+    Decoded, EventFrame, WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, from_wire,
+};
 use futures::future::{Either, select};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
@@ -25,6 +27,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::Response;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::client::Client;
@@ -41,8 +44,29 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WsConfig {
-    /// `ws://host:port` (TLS terminates at a reverse proxy; see the daemon's
-    /// security posture).
+    /// `ws://host:port`, or `wss://host:port` for a reverse proxy that
+    /// terminates TLS (the daemon has none of its own; see its security
+    /// posture).
+    ///
+    /// `wss` needs a TLS feature of `tokio-tungstenite`, and none is on by
+    /// default. Either of these turns one on:
+    ///
+    /// - this crate's feature `ws-native-tls`, for the platform's own TLS library;
+    /// - the app's own dependency on the same version of `tokio-tungstenite`, with
+    ///   the TLS feature it wants: Cargo builds the crate once, with the features
+    ///   of all who depend on it. A `rustls` feature also needs a crypto provider,
+    ///   as *Panics* says.
+    ///
+    /// In a build with neither, a connect fails with [`WsClientError::Config`],
+    /// though only once something listens there: until then it fails as a refused
+    /// connection, which is retried.
+    ///
+    /// # Panics
+    ///
+    /// Never with `ws-native-tls` on. Without it, a `wss` connect panics, once
+    /// something listens there, if the app turns on one of the `rustls` features
+    /// of `tokio-tungstenite` and has neither installed a default `rustls` crypto
+    /// provider nor turned on exactly one of `rustls`'s provider features.
     pub url: String,
     /// Optional shared bearer token, sent as `Authorization: Bearer …` on the
     /// handshake.
@@ -58,7 +82,8 @@ pub struct WsConfig {
     /// socket, so a consumer that stops draining for long also delays its own
     /// in-flight control calls — size this bound for the burstiest gap the
     /// consumer expects to absorb. They fail with [`ClientError::Ended`] once
-    /// the daemon's end of the connection reaches this machine. While the
+    /// the daemon's end of the connection reaches this machine; over `wss`, only
+    /// once the stream is read up to it or dropped. While the
     /// socket itself is full of unread events it cannot, not even after the
     /// daemon has disconnected the consumer: the calls then wait until the
     /// stream is read on or dropped.
@@ -93,10 +118,101 @@ pub enum WsClientError {
     Socket(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("codec error: {0}")]
     Codec(#[from] serde_json::Error),
+    /// The [`WsConfig`] cannot be made into a request: its URL does not parse or
+    /// cannot be used for a WebSocket, or its auth token is not a valid header
+    /// value. A `wss` URL is one that cannot be used in a build where no TLS
+    /// feature of `tokio-tungstenite` is on, by either way [`WsConfig::url`]
+    /// gives. Connecting again with the same config fails the same way.
     #[error("invalid config: {0}")]
     Config(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
+    /// The daemon did not accept the event-frame wire version this client
+    /// offered at the handshake: it refused the handshake with status 400 over
+    /// that, or answered it with no subprotocol or with another than `client`. It
+    /// speaks another wire version, so connecting again fails the same way
+    /// until one side is replaced. The daemon's own version is not read.
+    ///
+    /// A refusal that reaches this client through something that splits it reads as
+    /// a [`Self::Socket`], and is retried, if the daemon is of a release that does
+    /// not state its version in the refusal's header.
+    #[error("the daemon speaks another wire version than {client}")]
+    WireVersion {
+        /// The subprotocol this client speaks.
+        client: &'static str,
+    },
+    /// The daemon refused the handshake with status 401: it asks for a bearer
+    /// token, and the [`WsConfig`] has none or a wrong one. Connecting again
+    /// with the same config fails the same way while the daemon's token is
+    /// the same.
+    #[error("the daemon refused the bearer token")]
+    Unauthorized,
+}
+
+/// Whether `refusal`, of status 400, is the daemon's of the wire version and not
+/// a proxy's own. The daemon states its version in the header; one that does not
+/// says so in the body, of which only a part may have been read.
+fn refuses_the_wire_version(refusal: &Response<Option<Vec<u8>>>) -> bool {
+    let body = refusal.body().as_deref().unwrap_or_default();
+    refusal.headers().contains_key("sec-websocket-protocol")
+        || body
+            .windows(WIRE_VERSION_REFUSAL.len())
+            .any(|said| said == WIRE_VERSION_REFUSAL.as_bytes())
+}
+
+#[cfg(feature = "feed")]
+impl From<WsClientError> for crate::ConnectError {
+    /// A [`WsClientError::Config`], a [`WsClientError::WireVersion`] and a
+    /// [`WsClientError::Unauthorized`] are not retried; every other failure
+    /// is. A `WireVersion` is a
+    /// [`ConnectCause::VersionSkew`](crate::ConnectCause::VersionSkew) whose
+    /// `daemon` names no version, since none is read; the others are a
+    /// [`ConnectCause::Transport`](crate::ConnectCause::Transport).
+    fn from(err: WsClientError) -> Self {
+        use crate::ConnectCause;
+        match err {
+            WsClientError::WireVersion { client } => Self::fatal(ConnectCause::VersionSkew {
+                daemon: "of another wire version".to_string(),
+                client: client.to_string(),
+            }),
+            WsClientError::Config(_) | WsClientError::Unauthorized => {
+                Self::fatal(ConnectCause::Transport(err.to_string()))
+            }
+            WsClientError::Socket(_) | WsClientError::Codec(_) | WsClientError::Protocol(_) => {
+                Self::retryable(ConnectCause::Transport(err.to_string()))
+            }
+        }
+    }
+}
+
+/// Why no WebSocket connection can be made to `uri`, if none can: the fault
+/// is in the URL alone, whatever listens at its address and however this was
+/// built. Never quotes the URL.
+fn url_fault(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&'static str> {
+    match uri.scheme_str() {
+        Some("ws" | "wss") => {}
+        Some(_) => return Some("its scheme is neither ws nor wss"),
+        None => return Some("it has no scheme"),
+    }
+    let authority = uri.authority()?.as_str();
+    let host = uri.host().unwrap_or_default();
+    if host.is_empty() {
+        return Some("it names no host");
+    }
+    // What follows the host is nothing, or a colon and a port. A port that
+    // is no port number would be dialed as the scheme's default one.
+    let after_host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_and_port)| host_and_port)
+        .strip_prefix(host)
+        .unwrap_or_default();
+    if after_host.len() > 1 && uri.port_u16().is_none() {
+        return Some("its port is not a port number");
+    }
+    if uri.port_u16() == Some(0) {
+        return Some("nothing can listen on its port, 0");
+    }
+    None
 }
 
 type WriteHalf = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -826,7 +942,13 @@ impl Client for WsClient {
             .url
             .as_str()
             .into_client_request()
-            .map_err(WsClientError::from)?;
+            .map_err(|e| WsClientError::Config(format!("url cannot be used: {e}")))?;
+        // Judged before anything is dialed: the dial comes first in
+        // `connect_async`, so with nothing listening these faults would read
+        // as a refused socket.
+        if let Some(fault) = url_fault(request.uri()) {
+            return Err(WsClientError::Config(format!("url cannot be used: {fault}")).into());
+        }
         if let Some(token) = &cfg.auth_token {
             let value = format!("Bearer {token}").parse().map_err(|_| {
                 WsClientError::Config("auth token is not a valid header value".to_string())
@@ -834,27 +956,45 @@ impl Client for WsClient {
             request.headers_mut().insert("authorization", value);
         }
         // Offer the event-frame wire version as a subprotocol. The daemon
-        // rejects the handshake outright on a mismatch; a pre-versioning
+        // refuses the handshake with a 400 of its own on a mismatch; a pre-versioning
         // daemon instead silently ignores the offer, which tungstenite's own
-        // echo validation turns into a handshake error — remapped here to
-        // name the actual problem.
+        // echo validation turns into a handshake error, as it does an answer
+        // other than the offer: all three are named here as the wire version.
         request.headers_mut().insert(
             "sec-websocket-protocol",
             WS_SUBPROTOCOL
                 .parse()
                 .expect("static token is a valid header value"),
         );
-        let (ws, _resp) = tokio_tungstenite::connect_async(request).await.map_err(
-            |e| match e {
-                tokio_tungstenite::tungstenite::Error::Protocol(
-                    tokio_tungstenite::tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(_),
-                ) => WsClientError::Protocol(format!(
-                    "server did not accept event-frame subprotocol {WS_SUBPROTOCOL}; \
-                     it likely speaks an older wire version"
-                )),
-                other => WsClientError::from(other),
-            },
-        )?;
+        let (ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| {
+                use tokio_tungstenite::tungstenite::Error;
+                use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
+                use tokio_tungstenite::tungstenite::http::StatusCode;
+
+                let wire_version = WsClientError::WireVersion {
+                    client: WS_SUBPROTOCOL,
+                };
+                match e {
+                    Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
+                    Error::Http(refusal)
+                        if refusal.status() == StatusCode::BAD_REQUEST
+                            && refuses_the_wire_version(&refusal) =>
+                    {
+                        wire_version
+                    }
+                    Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
+                        WsClientError::Unauthorized
+                    }
+                    // The URL parsed, but no WebSocket request can be made from
+                    // it: its scheme, its host, or `wss` with no TLS built in.
+                    Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
+                        WsClientError::Config(format!("url cannot be used: {fault}"))
+                    }
+                    other => WsClientError::from(other),
+                }
+            })?;
         let socket = second_handle(&ws);
         let (write, read) = ws.split();
         let (ev_tx, ev_rx) = mpsc::channel(cfg.event_buffer.max(1));
@@ -1047,6 +1187,259 @@ fn queries_unsupported() -> ClientError<WsClientError> {
 #[cfg(test)]
 mod tests {
     use crate::codes::{Code, Refusal, Verdict};
+    #[cfg(feature = "feed")]
+    #[test]
+    fn a_bad_ws_config_is_not_retried() {
+        use crate::ConnectError;
+
+        let config = ConnectError::from(WsClientError::Config("bad token".into()));
+        let protocol = ConnectError::from(WsClientError::Protocol("unreadable reply".into()));
+
+        assert!(!config.retry);
+        assert!(protocol.retry);
+    }
+
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_url_that_cannot_be_parsed_is_not_retried() {
+        use crate::{Attach, Connect};
+
+        for url in ["not a url", ""] {
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(url));
+            let err = attach.connect(1).await.expect_err("no such endpoint");
+            assert!(!err.retry, "{url:?} is retried: {err}");
+        }
+    }
+
+    /// A URL no WebSocket request can be made from is the same fault whether
+    /// or not anything listens at its address.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_url_that_cannot_be_used_is_not_retried_while_nothing_listens() {
+        use crate::{Attach, Connect, ConnectCause};
+
+        // A port that refuses: what a retry loop meets while the daemon is down.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for url in [
+            format!("http://{closed}"),         // not a WebSocket scheme
+            format!("{closed}"),                // no scheme
+            "ws://127.0.0.1:99999".to_string(), // a port that is none
+            "ws://127.0.0.1:0".to_string(),     // one nothing can listen on
+        ] {
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(url.clone()));
+            let err = attach.connect(1).await.expect_err("an unusable url");
+            assert!(!err.retry, "{url:?} is retried: {err}");
+            assert!(
+                matches!(&err.cause, ConnectCause::Transport(text)
+                    if text.contains("url cannot be used") && !text.contains("127.0.0.1")),
+                "{url:?}: {err:?}"
+            );
+        }
+    }
+
+    /// Whether TLS is built in is for the WebSocket library to say, which it
+    /// does once it has connected: a build without it is not retried then.
+    #[cfg(all(feature = "feed", not(feature = "ws-native-tls")))]
+    #[tokio::test]
+    async fn a_wss_url_is_dialed_and_not_retried_without_tls() {
+        use crate::{Attach, Connect, ConnectCause};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{addr}")));
+        let dialed = async { listener.accept().await.map(drop) };
+        let (dialed, failed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dialed, attach.connect(1))
+        })
+        .await
+        .expect("the url is dialed");
+
+        dialed.unwrap();
+        let err = failed.expect_err("no TLS is built in");
+        assert!(!err.retry, "retried: {err}");
+        assert!(
+            matches!(&err.cause, ConnectCause::Transport(text)
+                if text.contains("url cannot be used") && text.contains("TLS")),
+            "{err:?}"
+        );
+    }
+
+    /// The first byte of a TLS record that carries a handshake is 0x16, and the
+    /// sixth, the type of a handshake message, is 1 for a `ClientHello`.
+    #[cfg(feature = "ws-native-tls")]
+    #[tokio::test]
+    async fn a_wss_url_begins_a_tls_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut opening = [0; 6];
+            tcp.read_exact(&mut opening).await.map(|_| opening)
+        };
+        let (opening, failed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                peer,
+                WsClient::connect(WsConfig::new(format!("wss://{addr}")))
+            )
+        })
+        .await
+        .expect("the peer hangs up, which ends the connect");
+
+        let opening = opening.expect("the client writes first");
+        assert_eq!((opening[0], opening[5]), (0x16, 1), "{opening:?}");
+        assert!(
+            matches!(
+                &failed,
+                Err(ClientError::Transport(WsClientError::Socket(_)))
+            ),
+            "a handshake cut off is no fault of the config"
+        );
+    }
+
+    /// With nothing listening, `wss` fails as `ws` does.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_wss_url_is_retried_while_nothing_listens() {
+        use crate::{Attach, Connect, ConnectCause};
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{closed}")));
+        let err = attach.connect(1).await.expect_err("nothing listens");
+        assert!(err.retry, "not retried: {err}");
+        assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
+    }
+
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_subprotocol_mismatch_is_not_retried() {
+        use crate::{Attach, Connect, ConnectCause};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        // A daemon of another wire version answers the offer with no
+        // subprotocol, or with its own.
+        for answer in [None, Some("datamancer.v0")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                #[allow(clippy::result_large_err)]
+                let ws =
+                    tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut resp: Response| {
+                        if let Some(answer) = answer {
+                            resp.headers_mut()
+                                .insert("sec-websocket-protocol", answer.parse().unwrap());
+                        }
+                        Ok(resp)
+                    })
+                    .await;
+                let _ = ws; // hold until the client gives up
+            });
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("ws://{addr}")));
+            let err = attach.connect(1).await.expect_err("another wire version");
+            assert!(!err.retry, "{answer:?} is retried: {err}");
+            assert!(
+                matches!(
+                    &err.cause,
+                    ConnectCause::VersionSkew { client, .. }
+                        if client == datamancer_transport_ws::WS_SUBPROTOCOL
+                ),
+                "{answer:?}: {err:?}"
+            );
+        }
+    }
+
+    /// The failure of a connect to a server that answers the upgrade with
+    /// `status`, the header lines `headers` and `body`.
+    #[cfg(feature = "feed")]
+    async fn connect_answered(status: u16, headers: &str, body: &str) -> crate::ConnectError {
+        use crate::{Attach, Connect};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {status} Refused\r\n{headers}\r\n{body}");
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(tcp.read_u8().await.unwrap());
+            }
+            tcp.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(url));
+        attach.connect(1).await.expect_err("refused")
+    }
+
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_daemon_that_refuses_the_wire_version_is_not_retried() {
+        use crate::ConnectCause;
+
+        let refusal =
+            "unsupported event-frame wire version: this server speaks subprotocol datamancer.v3";
+        let stated = "Sec-WebSocket-Protocol: datamancer.v3\r\n";
+        for (of, headers, body) in [
+            ("a daemon", stated, refusal),
+            ("a daemon whose body is lost on its way", stated, ""),
+            ("a daemon that states it in the body alone", "", refusal),
+            (
+                "that daemon behind a proxy that sends the body in chunks",
+                "Transfer-Encoding: chunked\r\n",
+                &format!("52\r\n{refusal}\r\n0\r\n\r\n"),
+            ),
+        ] {
+            let err = connect_answered(400, headers, body).await;
+            assert!(!err.retry, "{of}: retried: {err}");
+            assert!(
+                matches!(
+                    &err.cause,
+                    ConnectCause::VersionSkew { client, .. }
+                        if client == datamancer_transport_ws::WS_SUBPROTOCOL
+                ),
+                "{of}: {err:?}"
+            );
+        }
+    }
+
+    /// A proxy whose TLS port is dialed with `ws://` answers so.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_400_that_is_not_the_daemons_is_no_version_skew() {
+        use crate::ConnectCause;
+
+        let page = "<html><title>400 The plain HTTP request was sent to HTTPS port</title></html>";
+        for body in [page, ""] {
+            let err = connect_answered(400, "", body).await;
+            assert!(err.retry, "{body:?}: not retried: {err}");
+            assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
+        }
+    }
+
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_daemon_that_refuses_the_token_is_not_retried() {
+        use crate::ConnectCause;
+
+        let err = connect_answered(401, "", "refused").await;
+        assert!(!err.retry, "retried: {err}");
+        assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
+    }
+
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_ws_daemon_that_refuses_with_another_status_is_retried() {
+        let err = connect_answered(503, "", "refused").await;
+        assert!(err.retry, "not retried: {err}");
+    }
+
     #[test]
     fn ws_config_new_sets_defaults() {
         let cfg = super::WsConfig::new("ws://127.0.0.1:9001");
@@ -1334,11 +1727,11 @@ mod tests {
             let _ = ws; // hold until the client gives up
         });
         match WsClient::connect(cfg(format!("ws://{addr}"))).await {
-            Err(ClientError::Transport(super::WsClientError::Protocol(msg))) => {
-                assert!(msg.contains("subprotocol"), "unexpected message: {msg}");
-            }
+            Err(ClientError::Transport(super::WsClientError::WireVersion {
+                client: datamancer_transport_ws::WS_SUBPROTOCOL,
+            })) => {}
             Err(other) => {
-                panic!("expected a protocol error on missing subprotocol echo, got {other:?}")
+                panic!("expected a wire version error on missing subprotocol echo, got {other:?}")
             }
             Ok(_) => panic!("connect must fail when the subprotocol echo is missing"),
         }

@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 use crate::client::Client;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
+use crate::faults::stands;
 use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
@@ -104,6 +105,34 @@ pub enum Iceoryx2ClientError {
     /// Control socket I/O failure.
     #[error("control socket i/o: {0}")]
     Io(#[from] std::io::Error),
+    /// The control socket cannot be used, and no daemon that starts changes
+    /// that: its path does not fit a socket address, does not end in a file's
+    /// name, leads through a symlink loop, a file or a directory this process
+    /// may not search, or names something that is not a socket; a sandbox keeps
+    /// this process from it; or on Windows this process may not use the control
+    /// pipe.
+    ///
+    /// A unix socket whose own permissions keep this process out is an
+    /// [`Self::Io`], since a daemon that starts replaces it.
+    #[error("the control endpoint at {path} cannot be used: {source}", path = path.display())]
+    EndpointUnusable {
+        /// The control socket's path, or on Windows the pipe's name.
+        path: PathBuf,
+        /// What is wrong with it.
+        #[source]
+        source: std::io::Error,
+    },
+    /// No daemon answers at the control socket: nothing is there, or nothing
+    /// listens on what is. macOS says the same of a daemon with too many
+    /// connections waiting. On Windows, there is no such pipe.
+    #[error("no daemon answers at {path}: {source}", path = path.display())]
+    NotRunning {
+        /// The control socket's path, or on Windows the pipe's name.
+        path: PathBuf,
+        /// How connecting to it failed.
+        #[source]
+        source: std::io::Error,
+    },
     /// Control-frame codec failure.
     #[error("control codec: {0}")]
     Codec(#[from] serde_json::Error),
@@ -131,6 +160,77 @@ pub enum Iceoryx2ClientError {
         /// This client's version.
         client: String,
     },
+}
+
+#[cfg(feature = "feed")]
+impl From<Iceoryx2ClientError> for crate::ConnectError {
+    /// An [`Iceoryx2ClientError::VersionSkew`] and an
+    /// [`Iceoryx2ClientError::EndpointUnusable`] are not retried, and are the
+    /// causes of the same names. Every other failure is: an
+    /// [`Iceoryx2ClientError::NotRunning`] as the cause of that name, and the
+    /// rest as a [`ConnectCause::Transport`](crate::ConnectCause::Transport).
+    fn from(err: Iceoryx2ClientError) -> Self {
+        use crate::ConnectCause;
+        match err {
+            Iceoryx2ClientError::VersionSkew { daemon, client } => {
+                Self::fatal(ConnectCause::VersionSkew { daemon, client })
+            }
+            Iceoryx2ClientError::EndpointUnusable { path, source } => {
+                Self::fatal(ConnectCause::EndpointUnusable {
+                    endpoint: path,
+                    reason: source.to_string(),
+                })
+            }
+            Iceoryx2ClientError::NotRunning { path, source } => {
+                Self::retryable(ConnectCause::NotRunning {
+                    endpoint: path,
+                    reason: source.to_string(),
+                })
+            }
+            Iceoryx2ClientError::Io(_)
+            | Iceoryx2ClientError::Codec(_)
+            | Iceoryx2ClientError::Protocol(_)
+            | Iceoryx2ClientError::Transport(_)
+            | Iceoryx2ClientError::Node(_) => {
+                Self::retryable(ConnectCause::Transport(err.to_string()))
+            }
+        }
+    }
+}
+
+impl Iceoryx2ClientError {
+    /// Why the control endpoint at `path` could not be connected to:
+    /// [`Self::EndpointUnusable`] for a `fault` that [stands](stands), but for
+    /// the `EACCES` of a unix socket this process may not open, which a daemon
+    /// that starts replaces. Of the sandboxes that allow no socket, those that
+    /// answer `EPERM` are told apart from that.
+    ///
+    /// [`Self::NotRunning`] is for "not found" and "refused" alone. Any other
+    /// fault, that `EACCES` and being out of file handles among them, does not
+    /// tell whether a daemon runs, and is an [`Self::Io`].
+    pub(crate) fn unconnected(path: &Path, fault: std::io::Error) -> Self {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+
+        const EACCES: i32 = 13;
+        let replaced = cfg!(unix) && fault.raw_os_error() == Some(EACCES);
+        if stands(&fault) && !replaced {
+            Self::unusable(path, fault)
+        } else if matches!(fault.kind(), NotFound | ConnectionRefused) {
+            Self::NotRunning {
+                path: path.to_path_buf(),
+                source: fault,
+            }
+        } else {
+            Self::Io(fault)
+        }
+    }
+
+    fn unusable(path: &Path, source: std::io::Error) -> Self {
+        Self::EndpointUnusable {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
 }
 
 /// Check that `daemon` is a version this client talks to.
@@ -500,12 +600,65 @@ type ControlWrite = OwnedWriteHalf;
 #[cfg(windows)]
 type ControlWrite = WriteHalf<NamedPipeClient>;
 
+/// Connect to the control socket at `path`.
+///
+/// # Errors
+///
+/// As [`Iceoryx2ClientError::unconnected`] says of the fault connecting gives,
+/// and [`Iceoryx2ClientError::EndpointUnusable`] for three that fault does not
+/// tell: `path` does not end in a file's name, what it names, symlinks followed,
+/// is there and is not a socket, or a directory on it may not be searched.
+#[cfg(unix)]
+pub(crate) async fn connect_socket(path: &Path) -> Result<UnixStream, Iceoryx2ClientError> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt as _;
+
+    const EACCES: i32 = 13;
+
+    let unusable = |kind, why: &str| Iceoryx2ClientError::unusable(path, Error::new(kind, why));
+    UnixStream::connect(path).await.map_err(|fault| {
+        if let Err(nameless) = crate::paths::file_name_it_ends_in(path) {
+            return Iceoryx2ClientError::unusable(path, nameless);
+        }
+        match std::fs::metadata(path) {
+            Ok(found) if !found.file_type().is_socket() => unusable(
+                ErrorKind::InvalidInput,
+                "the path is there and is not a socket",
+            ),
+            // A connect that gave another fault got past every directory, and a
+            // sandbox that hides the path answers the look with another code.
+            Err(hidden) if [&fault, &hidden].map(Error::raw_os_error) == [Some(EACCES); 2] => {
+                unusable(
+                    ErrorKind::PermissionDenied,
+                    "a directory on the path may not be searched",
+                )
+            }
+            _ => Iceoryx2ClientError::unconnected(path, fault),
+        }
+    })
+}
+
 /// Whether `error` says only that the peer closed the connection. Linux reports
 /// a close that left lines of ours unread as a reset, after what the peer had
 /// written is read.
 pub(crate) fn hung_up(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
     matches!(error.kind(), BrokenPipe | ConnectionReset)
+}
+
+/// Write a request's `line` to a daemon that may have closed the connection
+/// already, as one that refuses it does. What such a daemon wrote first is
+/// still to be read, so finding that it [hung up](hung_up) is no failure here:
+/// that error is returned as `Some`, for a caller that then reads no answer.
+pub(crate) async fn write_request(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &[u8],
+) -> std::io::Result<Option<std::io::Error>> {
+    match write.write_all(line).await {
+        Ok(()) => Ok(None),
+        Err(e) if hung_up(&e) => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The lines a control connection receives, in [memory that is
@@ -602,7 +755,7 @@ struct ControlConn {
 impl ControlConn {
     #[cfg(unix)]
     async fn connect(path: &Path) -> Result<Self, Iceoryx2ClientError> {
-        let stream = UnixStream::connect(path).await?;
+        let stream = connect_socket(path).await?;
         let (read, write) = stream.into_split();
         Ok(Self::over(read, write))
     }
@@ -632,12 +785,9 @@ impl ControlConn {
     /// Send `req` with no id and take the next reply as its own.
     async fn request(&mut self, req: &Request) -> Result<Reply, ClientError<Iceoryx2ClientError>> {
         let buf = control_line(req).map_err(|e| ClientError::Transport(e.into()))?;
-        match self.write.write_all(&buf).await {
-            Ok(()) => {}
-            // What the daemon wrote before it closed is still to be read.
-            Err(e) if hung_up(&e) => {}
-            Err(e) => return Err(ClientError::Transport(e.into())),
-        }
+        write_request(&mut self.write, &buf)
+            .await
+            .map_err(|e| ClientError::Transport(e.into()))?;
         self.read_reply().await
     }
 
@@ -1818,6 +1968,11 @@ impl Client for Iceoryx2Client {
     ///   if that reads an incompatible version, and the refusal otherwise.
     /// - [`ClientError::Ended`] when the daemon closes the connection before it
     ///   answers.
+    /// - [`ClientError::Transport`] with
+    ///   [`Iceoryx2ClientError::EndpointUnusable`] when the control socket
+    ///   cannot be used, whatever daemon starts.
+    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::NotRunning`] when
+    ///   no daemon answers there.
     /// - [`ClientError::Transport`] when the socket cannot be reached or read,
     ///   a reply cannot be used, or the data service cannot be attached.
     async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
@@ -2070,7 +2225,7 @@ impl Client for Iceoryx2Client {
 
 impl Iceoryx2Client {
     /// Control round-trip, with a refusal as the error. `pub(crate)` for the
-    /// `app` facade's admin methods too (see `crate::app::AppHandle`), whose
+    /// admin calls too (see `crate::app::AdminHandle`), whose
     /// ops are deliberately **not** part of the `Client` trait: they are
     /// same-host/UDS-only and must not appear on the transport-generic trait
     /// the WS client also implements.
@@ -2092,6 +2247,177 @@ mod tests {
         assert_eq!(cfg.client_name, "me");
         assert_eq!(cfg.poll_interval, std::time::Duration::from_millis(1));
         assert_eq!(cfg.event_buffer, 8192);
+    }
+
+    #[cfg(feature = "feed")]
+    #[test]
+    fn a_version_skew_met_at_connect_is_not_retried() {
+        use crate::{ConnectCause, ConnectError};
+
+        type Failure = crate::ClientError<super::Iceoryx2ClientError>;
+
+        let skew = Failure::Transport(super::check_version("0.0.1").unwrap_err());
+        let io =
+            Failure::Transport(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+
+        let skew = ConnectError::from(skew);
+        let io = ConnectError::from(io);
+
+        assert!(!skew.retry);
+        assert!(
+            matches!(&skew.cause, ConnectCause::VersionSkew { daemon, .. } if daemon == "0.0.1"),
+            "{skew:?}"
+        );
+        assert!(io.retry);
+        assert!(matches!(io.cause, ConnectCause::Transport(_)), "{io:?}");
+    }
+
+    /// A dead daemon's socket, and one that may not be opened, are retried though
+    /// a sandbox keeps this process from looking at them. The test runs itself
+    /// again in one.
+    #[cfg(all(target_os = "macos", feature = "feed"))]
+    #[tokio::test]
+    async fn a_socket_that_may_not_be_looked_at_is_retried() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::{Attach, Connect as _};
+
+        const SOCKET: &str = "DATAMANCER_TEST_SANDBOXED_SOCKET";
+        if let Some(socket) = std::env::var_os(SOCKET) {
+            let socket = std::path::PathBuf::from(socket);
+            let look = std::fs::metadata(&socket).expect_err("the sandbox hides it");
+            assert_eq!(look.kind(), std::io::ErrorKind::PermissionDenied);
+            let config = super::Iceoryx2Config::new(socket, "sandboxed");
+            let mut attach = Attach::<super::Iceoryx2Client>::new(config);
+            let err = attach.connect(1).await.expect_err("no daemon");
+            assert!(err.retry, "{err:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [dead, closed] = ["dead.sock", "closed.sock"].map(|name| root.join(name));
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        let _listener = std::os::unix::net::UnixListener::bind(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let profile = format!(
+            r#"(version 1)(allow default)(deny file-read-metadata (subpath "{}"))"#,
+            root.display()
+        );
+        for socket in [dead, closed] {
+            let again = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile])
+                .arg(std::env::current_exe().unwrap())
+                .arg("a_socket_that_may_not_be_looked_at_is_retried")
+                .env(SOCKET, &socket)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&again.stdout);
+            assert!(again.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+        }
+    }
+
+    /// Each of the rest may be met with a daemon running: the socket's own
+    /// permissions, being out of file handles, and a daemon that is busy.
+    #[test]
+    fn a_connect_that_does_not_tell_whether_a_daemon_runs_is_an_io_error() {
+        use std::io::{Error, ErrorKind};
+
+        let path = std::path::Path::new("/tmp/d.sock");
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+            let fault = super::Iceoryx2ClientError::unconnected(path, kind.into());
+            assert!(
+                matches!(&fault, super::Iceoryx2ClientError::NotRunning { path: at, .. }
+                    if at == path),
+                "{fault:?}"
+            );
+        }
+        let mut others: Vec<Error> = vec![ErrorKind::WouldBlock.into()];
+        if cfg!(unix) {
+            others.extend([13, 24].map(Error::from_raw_os_error));
+        }
+        for other in others {
+            let fault = super::Iceoryx2ClientError::unconnected(path, other);
+            assert!(
+                matches!(fault, super::Iceoryx2ClientError::Io(_)),
+                "{fault:?}"
+            );
+        }
+    }
+
+    /// A daemon may yet bind an absent socket or replace one that may not be
+    /// opened, and never bind one whose path is too long, leads through a
+    /// regular file or a directory that may not be searched, or names something
+    /// that is not a socket. What a dead daemon
+    /// left is a socket, by whatever name.
+    #[cfg(all(unix, feature = "feed"))]
+    #[tokio::test]
+    async fn attaching_is_retried_unless_the_sockets_path_is_unusable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::{Attach, Connect as _, ConnectCause, ConnectError};
+
+        async fn attach_to(socket: &std::path::Path) -> ConnectError {
+            let config = super::Iceoryx2Config::new(socket, "no-daemon");
+            let mut attach = Attach::<super::Iceoryx2Client>::new(config);
+            attach.connect(1).await.expect_err("no daemon")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "not a directory").unwrap();
+        let closed = dir.path().join("closed.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let stale = dir.path().join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let [stale_alias, plain_alias] =
+            ["stale-alias", "plain-alias"].map(|name| dir.path().join(name));
+        std::os::unix::fs::symlink(&stale, &stale_alias).unwrap();
+        std::os::unix::fs::symlink(&plain, &plain_alias).unwrap();
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let absent = dir.path().join("control.sock");
+        // It fits a socket address, and the longer path a daemon binds first does
+        // not. A daemon may serve the same socket by a shorter name.
+        let room = 100 - dir.path().as_os_str().len() - 1;
+        for socket in [
+            absent,
+            stale,
+            stale_alias,
+            dir.path().join("s".repeat(room)),
+            dir.path().join("gone/control.sock"),
+        ] {
+            let err = attach_to(&socket).await;
+            assert!(err.retry, "{}: {err:?}", socket.display());
+            assert!(
+                matches!(&err.cause, ConnectCause::NotRunning { endpoint, .. }
+                    if *endpoint == socket),
+                "{err:?}"
+            );
+        }
+        // A daemon may be running behind it.
+        let err = attach_to(&closed).await;
+        assert!(err.retry, "{err:?}");
+        assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+        for socket in [
+            hidden.join("control.sock"),
+            dir.path().join("control.sock/"),
+            dir.path().join("s".repeat(200)),
+            plain.join("control.sock"),
+            plain,
+            plain_alias,
+            dir.path().to_path_buf(),
+        ] {
+            let err = attach_to(&socket).await;
+            assert!(!err.retry, "{}: {err:?}", socket.display());
+            assert!(
+                matches!(&err.cause, ConnectCause::EndpointUnusable { endpoint, .. }
+                    if *endpoint == socket),
+                "{err:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

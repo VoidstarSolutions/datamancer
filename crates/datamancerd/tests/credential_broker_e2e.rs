@@ -9,8 +9,9 @@ mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use datamancer_client::app::{AppHandle, EnsureConfig};
+use datamancer_client::app::{AppClient, Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::spec::SubscriptionSpec;
+use datamancer_client::{Client as _, Connect as _, Link};
 use datamancer_core::{ConnectionState, ProviderId};
 use datamancer_provider::{ProviderCredentials, Secret};
 
@@ -45,19 +46,20 @@ publish_interval_ms = 200
 }
 
 fn ensure_cfg(dir: &std::path::Path, name: &str, socket: PathBuf, config: PathBuf) -> EnsureConfig {
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), name);
-    cfg.config_path = Some(config);
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.config_path = Some(config);
+    spawn.log_path = Some(dir.join("daemon.log"));
+    spawn.ready_timeout = Duration::from_secs(15);
+    let mut cfg = EnsureConfig::new(spawn, name);
     cfg.control_socket = Some(socket);
-    cfg.log_path = Some(dir.join("daemon.log"));
-    cfg.ready_timeout = Duration::from_secs(15);
     cfg
 }
 
 /// Poll the snapshot until `provider` is in `state`, for up to 20 s.
-async fn reaches_state(handle: &AppHandle, provider: &str, state: ConnectionState) -> bool {
+async fn reaches_state(client: &AppClient, provider: &str, state: ConnectionState) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let snapshot = handle.snapshot().await.expect("snapshot");
+        let snapshot = client.snapshot().await.expect("snapshot");
         if snapshot
             .providers
             .iter()
@@ -101,11 +103,16 @@ async fn broker_provisions_credentials_and_provider_connects() {
     //    via the socket rather than spawning a second one) and assert health:
     //    the provider is present and the credential backend is active.
     let cfg = ensure_cfg(dir.path(), "cred-e2e", socket.clone(), config.clone());
-    let (handle, _events) = AppHandle::ensure(cfg)
+    let Link {
+        client,
+        admin,
+        events: _events,
+    } = Ensure::new(cfg)
+        .connect(1)
         .await
         .expect("ensure must find the already-running daemon");
 
-    let health = handle.health().await.expect("health");
+    let health = admin.health().await.expect("health");
     assert!(
         !health.providers.is_empty(),
         "configured provider must appear in health"
@@ -118,7 +125,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
     // 3. Without any credentials provisioned (env scrubbed, nothing in the
     //    store yet), get-credentials answers that none are stored.
     assert_eq!(
-        handle
+        admin
             .get_credentials(&ALPACA_CRYPTO)
             .await
             .expect("get_credentials with none stored"),
@@ -135,7 +142,7 @@ async fn broker_provisions_credentials_and_provider_connects() {
         key_id: key_id.clone(),
         secret: Secret::new(secret.clone()),
     };
-    handle
+    admin
         .set_credentials(&ALPACA_CRYPTO, creds.clone())
         .await
         .expect("set_credentials");
@@ -145,29 +152,29 @@ async fn broker_provisions_credentials_and_provider_connects() {
     //    the streaming task connected with the brokered credentials.
     let btc_usd = datamancer_core::Instrument::from_static(ALPACA_CRYPTO, "BTC/USD");
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
-    handle.subscribe(&spec).await.expect("subscribe");
+    client.subscribe(&spec).await.expect("subscribe");
 
     assert!(
-        reaches_state(&handle, "alpaca-crypto", ConnectionState::Connected).await,
+        reaches_state(&client, "alpaca-crypto", ConnectionState::Connected).await,
         "provider never reached Connected within the bounded wait after set_credentials"
     );
 
     // 6. get_credentials round-trips the pair; clear_credentials ok; a
     //    second get finds none stored again, and the running provider
     //    has the key withdrawn: it ends unauthenticated and parks.
-    let got = handle
+    let got = admin
         .get_credentials(&ALPACA_CRYPTO)
         .await
         .expect("get_credentials");
     assert_eq!(got, Some(creds));
 
-    handle
+    admin
         .clear_credentials(&ALPACA_CRYPTO)
         .await
         .expect("clear_credentials");
 
     assert_eq!(
-        handle
+        admin
             .get_credentials(&ALPACA_CRYPTO)
             .await
             .expect("get_credentials after clear"),
@@ -177,12 +184,12 @@ async fn broker_provisions_credentials_and_provider_connects() {
     // Clear withdraws the key from the running provider: it leaves Connected
     // for Unauthenticated within a bounded wait.
     assert!(
-        reaches_state(&handle, "alpaca-crypto", ConnectionState::Unauthenticated).await,
+        reaches_state(&client, "alpaca-crypto", ConnectionState::Unauthenticated).await,
         "provider never reached Unauthenticated within the bounded wait after clear_credentials"
     );
 
     // 7. close, and stop the daemon.
-    handle.close().await;
+    client.close().await;
     let _ = child.kill();
     let _ = child.wait();
 }

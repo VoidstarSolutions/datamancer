@@ -16,5 +16,7 @@ mod writer;
 
 pub use error::{Result, WsTransportError};
 pub use sink::WsDataSink;
-pub use wire::{DecodeError, Decoded, EventFrame, WS_SUBPROTOCOL, from_wire, to_wire};
+pub use wire::{
+    DecodeError, Decoded, EventFrame, WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, from_wire, to_wire,
+};
 pub use writer::{WriterEnd, run_writer};

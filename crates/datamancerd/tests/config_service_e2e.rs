@@ -120,9 +120,10 @@ fn control_socket_path(dir: &Path) -> PathBuf {
 }
 
 use datamancer_client::ClientError;
-use datamancer_client::app::{AppHandle, Applied, EnsureConfig};
+use datamancer_client::app::{Applied, Ensure, EnsureConfig, SpawnConfig};
 use datamancer_client::codes::Code;
 use datamancer_client::spec::SubscriptionSpec;
+use datamancer_client::{Client as _, Connect as _, Link};
 use datamancer_core::{ConnectionState, ProviderId};
 use datamancer_provider::{ProviderCredentials, Secret};
 
@@ -258,18 +259,24 @@ async fn config_service_enables_and_disables_a_provider_live() {
     let (config, socket) = write_config_no_providers(dir.path());
     let mut child = spawn_daemon(&config, &socket);
 
-    let mut cfg = EnsureConfig::new(env!("CARGO_BIN_EXE_datamancerd"), "config-svc-e2e");
-    cfg.config_path = Some(config.clone());
+    let mut spawn = SpawnConfig::new(env!("CARGO_BIN_EXE_datamancerd"));
+    spawn.config_path = Some(config.clone());
+    spawn.log_path = Some(dir.path().join("daemon.log"));
+    spawn.ready_timeout = Duration::from_secs(15);
+    let mut cfg = EnsureConfig::new(spawn, "config-svc-e2e");
     cfg.control_socket = Some(socket.clone());
-    cfg.log_path = Some(dir.path().join("daemon.log"));
-    cfg.ready_timeout = Duration::from_secs(15);
 
-    let (handle, events) = AppHandle::ensure(cfg)
+    let Link {
+        client,
+        admin,
+        events,
+    } = Ensure::new(cfg)
+        .connect(1)
         .await
         .expect("ensure must find the already-running daemon");
 
     // 2. get-config: no provider sections enabled, no restart pending.
-    let got = handle.get_config().await.expect("get_config");
+    let got = admin.get_config().await.expect("get_config");
     assert!(!got.restart_required);
     assert!(got.config["provider"]["alpaca_crypto"].is_null());
 
@@ -278,7 +285,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     // provider must fail rather than silently succeed.
     let btc_usd = datamancer_core::Instrument::from_static(ALPACA_CRYPTO, "BTC/USD");
     let spec = SubscriptionSpec::new(btc_usd, datamancer_core::EventKind::Trade);
-    let pre_configure = handle.subscribe(&spec).await;
+    let pre_configure = client.subscribe(&spec).await;
     match pre_configure {
         Err(ClientError::Refused(_)) => {}
         other => panic!(
@@ -293,7 +300,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
         .expect("ALPACA_PAPER_API_KEY_ID must be set in the test's own environment");
     let secret = std::env::var("ALPACA_PAPER_API_SECRET_KEY")
         .expect("ALPACA_PAPER_API_SECRET_KEY must be set in the test's own environment");
-    handle
+    admin
         .set_credentials(
             &ALPACA_CRYPTO,
             ProviderCredentials::ApiKeyPair {
@@ -306,7 +313,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
 
     // 5. configure-provider enables it; provider.* is Hot, so this always
     // applies live.
-    let applied = handle
+    let applied = admin
         .configure_provider(
             &ALPACA_CRYPTO,
             serde_json::json!({"account_type": "paper", "venue": "us"}),
@@ -316,7 +323,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     assert_eq!(applied, Applied::Live);
 
     // 6. get-config: the section is now present (non-null).
-    let after_configure = handle.get_config().await.expect("get_config after enable");
+    let after_configure = admin.get_config().await.expect("get_config after enable");
     assert!(
         !after_configure.config["provider"]["alpaca_crypto"].is_null(),
         "configured provider section must appear (non-null) in get-config: {:?}",
@@ -325,7 +332,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
 
     // 7. Subscribe BTC/USD trades; within a bounded wait, the provider
     // reaches Connected and the subscribe succeeds.
-    handle
+    client
         .subscribe(&spec)
         .await
         .expect("subscribe after configure-provider");
@@ -336,7 +343,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     let connect_deadline = Instant::now() + Duration::from_secs(20);
     let mut connected = false;
     while Instant::now() < connect_deadline {
-        let snapshot = handle.snapshot().await.expect("snapshot");
+        let snapshot = client.snapshot().await.expect("snapshot");
         if snapshot
             .providers
             .iter()
@@ -354,13 +361,13 @@ async fn config_service_enables_and_disables_a_provider_live() {
 
     // 8. remove-provider disables it again; stored credentials are left in
     // place (documented, not re-asserted here — see credential_broker_e2e).
-    let removed = handle
+    let removed = admin
         .remove_provider(&ALPACA_CRYPTO)
         .await
         .expect("remove_provider");
     assert_eq!(removed, Applied::Live);
 
-    let after_remove = handle.get_config().await.expect("get_config after remove");
+    let after_remove = admin.get_config().await.expect("get_config after remove");
     assert!(
         after_remove.config["provider"]["alpaca_crypto"].is_null(),
         "removed provider section must be null again in get-config: {:?}",
@@ -369,7 +376,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
 
     // A get-credentials round trip still works: remove-provider does not
     // clear the store.
-    let creds = handle
+    let creds = admin
         .get_credentials(&ALPACA_CRYPTO)
         .await
         .expect("get_credentials must still work after remove-provider");
@@ -383,7 +390,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     );
 
     // A fresh subscribe on a fresh client now fails (disabled again).
-    match handle.subscribe(&spec).await {
+    match client.subscribe(&spec).await {
         Err(ClientError::Refused(_)) => {}
         other => panic!(
             "expected a control error subscribing to a just-disabled provider, got {other:?}"
@@ -397,7 +404,7 @@ async fn config_service_enables_and_disables_a_provider_live() {
     drop(events);
 
     // 9. shutdown -> ok, and the process exits cleanly.
-    handle.shutdown_daemon().await.expect("shutdown_daemon");
+    admin.shutdown_daemon().await.expect("shutdown_daemon");
 
     let status = child
         .wait()

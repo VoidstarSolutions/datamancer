@@ -1082,7 +1082,7 @@ and stamped **daemon-side**: `daemon.version`, `daemon.credential_backend`
 and `daemon.switch` are filled from the daemon's own crate version, active
 credential backend and live/paper switch, not the client's. It is **ungated** (like `snapshot`) and **UDS-only** — there
 is no WS equivalent; WS consumers reduce their own `snapshot` reply
-client-side. `AppHandle::health()` sends this op rather than reducing
+client-side. `AdminHandle::health()` sends this op rather than reducing
 `snapshot` itself, so the `HealthView.schema_version` field is the daemon's,
 not a client-side guess.
 

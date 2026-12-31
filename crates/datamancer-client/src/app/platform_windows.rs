@@ -4,19 +4,16 @@
 //! machine in [`super::lifecycle`] is untouched — it selects between the two
 //! at the single wiring point in [`super::mod`].
 
-use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
 use crate::app::lifecycle::{
-    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnedDaemon,
+    ControlEndpoint, DaemonHello, DaemonSpawner, ExitInfo, PingFailure, SpawnError, SpawnedDaemon,
+    open_log, ping_over,
 };
-use crate::protocol::uds::{Reply, Request};
 
 /// How much of the daemon log to quote in an exit diagnosis.
 const LOG_TAIL_BYTES: u64 = 2048;
@@ -41,54 +38,19 @@ impl ControlEndpoint for TokioEndpoint {
             // daemon's hello.
             let stream = crate::win_pipe::connect_verified(socket)
                 .await
-                .map_err(|e| PingFailure(format!("connect: {e}")))?;
-            let (read, mut write) = tokio::io::split(stream);
-            let mut line = serde_json::to_vec(&Request::Ping)
-                .map_err(|e| PingFailure(format!("encode: {e}")))?;
-            line.push(b'\n');
-            write
-                .write_all(&line)
-                .await
-                .map_err(|e| PingFailure(format!("write: {e}")))?;
-            let reply_line = BufReader::new(read)
-                .lines()
-                .next_line()
-                .await
-                .map_err(|e| PingFailure(format!("read: {e}")))?
-                .ok_or_else(|| PingFailure("eof before reply".to_string()))?;
-            let reply: Reply = serde_json::from_str(&reply_line)
-                .map_err(|e| PingFailure(format!("decode: {e}")))?;
-            match (reply.ok, reply.version) {
-                (true, Some(version)) => Ok(DaemonHello {
-                    version,
-                    credential_backend: reply.credential_backend,
-                }),
-                (true, None) => Err(PingFailure("ping reply missing version".to_string())),
-                (false, _) => Err(PingFailure(format!(
-                    "daemon rejected ping: {}: {}",
-                    reply.code.unwrap_or(crate::codes::Code::Unknown),
-                    reply.message.unwrap_or_default()
-                ))),
-            }
+                .map_err(PingFailure::unconnected)?;
+            ping_over(stream).await
         };
         tokio::time::timeout(timeout, attempt)
             .await
-            .map_err(|_| PingFailure("probe timed out".to_string()))?
+            .map_err(|_| PingFailure::Unanswered("probe timed out".to_string()))?
     }
 }
 
 /// Spawns the daemon **detached** (no inherited console, own process group),
 /// stdio appended to a log file — the daemon is a shared host service that
 /// must outlive the spawning app.
-pub(crate) struct ProcessSpawner {
-    log_path: PathBuf,
-}
-
-impl ProcessSpawner {
-    pub(crate) fn new(log_path: PathBuf) -> Self {
-        Self { log_path }
-    }
-}
+pub(crate) struct ProcessSpawner;
 
 pub(crate) struct WindowsDaemonProcess {
     child: Child,
@@ -99,26 +61,27 @@ pub(crate) struct WindowsDaemonProcess {
 impl DaemonSpawner for ProcessSpawner {
     type Proc = WindowsDaemonProcess;
 
-    fn spawn(&self, binary: &Path, config: Option<&Path>) -> std::io::Result<WindowsDaemonProcess> {
-        if let Some(parent) = self.log_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
+    fn spawn(
+        &self,
+        binary: &Path,
+        config: Option<&Path>,
+        log_path: &Path,
+    ) -> Result<WindowsDaemonProcess, SpawnError> {
+        let (stdout, stderr) = open_log(log_path)?;
         let mut cmd = Command::new(binary);
         if let Some(config) = config {
             cmd.arg("--config").arg(config);
         }
         cmd.stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
+            .stdout(stdout)
+            .stderr(stderr)
             .creation_flags(DETACHED_PROCESS);
-        let child = cmd.spawn()?;
+        let child = cmd
+            .spawn()
+            .map_err(|source| SpawnError::start(binary, source))?;
         Ok(WindowsDaemonProcess {
             child,
-            log_path: self.log_path.clone(),
+            log_path: log_path.to_path_buf(),
             exited: None,
         })
     }

@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use datamancer::traits::{EventSink, SinkFailure};
-use datamancer::transport_ws::{WS_SUBPROTOCOL, WriterEnd, WsDataSink, run_writer};
+use datamancer::transport_ws::{
+    WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, WriterEnd, WsDataSink, run_writer,
+};
 use datamancer::{ClientSession, Datamancer};
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::net::TcpStream;
@@ -21,6 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse, Request as HsRequest, Response as HsResponse,
 };
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::control::{Code, refusal, unsubscribe_refusal};
 use crate::server::{Held, publish_held};
@@ -403,20 +406,16 @@ async fn accept_with_auth(
             .iter()
             .filter_map(|v| v.to_str().ok())
             .any(|v| v.split(',').any(|p| p.trim() == WS_SUBPROTOCOL));
+        let spoken = HeaderValue::from_static(WS_SUBPROTOCOL);
         if !offered {
             let mut err = ErrorResponse::new(Some(format!(
-                "unsupported event-frame wire version: this server speaks \
-                 subprotocol {WS_SUBPROTOCOL}"
+                "{WIRE_VERSION_REFUSAL}: this server speaks subprotocol {WS_SUBPROTOCOL}"
             )));
             *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST;
+            err.headers_mut().insert("sec-websocket-protocol", spoken);
             return Err(err);
         }
-        resp.headers_mut().insert(
-            "sec-websocket-protocol",
-            WS_SUBPROTOCOL
-                .parse()
-                .expect("static token is a valid header value"),
-        );
+        resp.headers_mut().insert("sec-websocket-protocol", spoken);
         Ok(resp)
     })
     .await
@@ -1271,6 +1270,13 @@ mod tests {
                         response.status(),
                         tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST
                     );
+                    let stated = response.headers().get("sec-websocket-protocol");
+                    assert_eq!(
+                        stated.and_then(|v| v.to_str().ok()),
+                        Some(super::WS_SUBPROTOCOL)
+                    );
+                    let body = response.body().as_deref().unwrap_or_default();
+                    assert!(body.starts_with(super::WIRE_VERSION_REFUSAL.as_bytes()));
                 }
                 Err(e) => panic!("{offer}: {e}"),
             }

@@ -26,6 +26,10 @@ mod version;
 #[cfg(feature = "app")]
 pub mod app;
 pub mod codes;
+#[cfg(feature = "feed")]
+mod connect;
+#[cfg(feature = "iceoryx2")]
+mod faults;
 #[cfg(feature = "iceoryx2")]
 pub mod iceoryx2;
 // Who holds each subscribed pair, for both clients.
@@ -43,7 +47,7 @@ pub mod spec;
 mod win_pipe;
 // Standalone named-pipe control client for the Windows hybrid admin plane:
 // admin ops over the pipe, data over WS. `pub` so `PipeControlError`
-// (the admin-plane transport error surfaced by the Windows `AppHandle`) is a
+// (the transport error of the Windows `AdminHandle`) is a
 // publicly reachable type; `PipeControlClient` itself stays `pub(crate)`. Test
 // builds have it on every platform: only its `connect` needs a named pipe.
 #[cfg(all(any(windows, test), feature = "iceoryx2"))]
@@ -52,6 +56,8 @@ pub mod pipe_control;
 pub mod ws;
 
 pub use client::Client;
+#[cfg(feature = "feed")]
+pub use connect::{Attach, Connect, ConnectCause, ConnectError, Link, PathSetting};
 pub use datamancer_core::{LiveScope, STALL_LIMIT, ScopeMismatch, ScopeName, Subscribed};
 pub use datamancer_core::{ModeFrom, Switch};
 pub use datamancer_provider::{Mode, ProviderCredentials, Secret, UnknownMode};
