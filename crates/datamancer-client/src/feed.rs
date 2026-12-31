@@ -165,11 +165,13 @@
 //!   same point on every link.
 //! - Unsubscribing a pair, or wanting another spec for it, forgets the pair's
 //!   data: the next spec is sent as it was given.
-//! - A [`Gap`](datamancer_core::ControlKind::Gap) the daemon tells inside a
-//!   backfill, for a fetch that failed or events it dropped, leaves a hole
-//!   the backfill goes on after. A backfill taken up on a later link starts
-//!   after the data that followed the hole and does not go back for what
-//!   that `Gap` spans; the consumer was given the `Gap`.
+//! - A [`Gap`](datamancer_core::ControlKind::Gap) the link tells inside a
+//!   backfill leaves a hole the backfill goes on after. The daemon tells one for
+//!   a fetch that failed or events it dropped, and the WebSocket client for
+//!   events its own buffer had no room for (`WsConfig::event_buffer`). A
+//!   backfill taken up on a later link starts after the data that followed the
+//!   hole and does not go back for what that `Gap` spans; the consumer was
+//!   given the `Gap`.
 //! - A backfill the daemon held before and refuses as
 //!   [`backfill_too_old`](crate::codes::Code::BackfillTooOld) or
 //!   [`backfill_not_in_past`](crate::codes::Code::BackfillNotInPast) is asked
@@ -234,7 +236,8 @@
 //!   told: the events a link still holds after its end are given with no
 //!   gap of the feed's before them, and the subscription the next link
 //!   opens tells its own.
-//! - A `Gap` the daemon sends is forwarded as it is. Neither kind says a
+//! - A `Gap` the link tells, the daemon's or the WebSocket client's, is
+//!   forwarded as it is. Neither it nor the feed's own says a
 //!   pair's `seq` goes on: `seq` holds within one subscription, and
 //!   [`LinkState::Up::epoch`](LinkState::Up) says which link an event is of.
 //!
@@ -286,11 +289,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use datamancer_core::{MarketEvent, ProviderHealth, Subscribed, SubscriptionRef, Timestamp};
+use datamancer_core::{MarketEvent, ProviderHealth, Subscribed, SubscriptionRef};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::clock::wall_clock;
 use crate::codes::Refusal;
 use crate::connect::{Connect, ConnectCause};
 use crate::spec::SubscriptionSpec;
@@ -598,13 +602,6 @@ impl Future for Answer {
             .poll(cx)
             .map(|resolved| resolved.unwrap_or(Err(NoAnswer::Withdrawn)))
     }
-}
-
-/// The wall clock, as a state the feed adds is stamped.
-fn wall_clock() -> Timestamp {
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
-    let nanos = since_epoch.map_or(0, |elapsed| elapsed.as_nanos());
-    Timestamp(i64::try_from(nanos).unwrap_or(i64::MAX))
 }
 
 /// One thing a feed tells its consumer.

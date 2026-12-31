@@ -110,7 +110,12 @@ pub struct EnsureConfig {
     pub client_name: String,
     /// Forwarded to the iceoryx2 client (idle poll sleep).
     pub poll_interval: Duration,
-    /// Forwarded to the iceoryx2 client (local event buffer bound).
+    /// The bound on the events the link's client holds that are not yet read
+    /// from its event stream. It is the
+    /// [`event_buffer`](crate::iceoryx2::Iceoryx2Config::event_buffer) of the
+    /// iceoryx2 client off Windows, where a full one slows the daemon and drops
+    /// nothing, and that of the WebSocket client on Windows, where events past
+    /// [it](crate::ws::WsConfig::event_buffer) are dropped and told as a `Gap`.
     pub event_buffer: usize,
     /// Windows hybrid only: the WS-loopback data endpoint (`ws://host:port`)
     /// the data plane dials. `None` = the loopback default
@@ -128,7 +133,11 @@ impl EnsureConfig {
         crate::protocol::control::MAX_REMOTE_CLIENT_NAME - "-4294967295-4294967295".len();
 
     /// Find a running daemon, or start one as `spawn` says. Defaults: 1 ms poll,
-    /// 8192-event buffer, platform control socket.
+    /// platform control socket, and the event buffer of the client a link has:
+    /// [`Iceoryx2Config::DEFAULT_EVENT_BUFFER`](crate::iceoryx2::Iceoryx2Config::DEFAULT_EVENT_BUFFER)
+    /// off Windows, and the larger
+    /// [`WsConfig::DEFAULT_EVENT_BUFFER`](crate::ws::WsConfig::DEFAULT_EVENT_BUFFER)
+    /// on Windows.
     ///
     /// # Arguments
     ///
@@ -155,7 +164,11 @@ impl EnsureConfig {
             control_socket: None,
             client_name: client_name.into(),
             poll_interval: crate::iceoryx2::Iceoryx2Config::DEFAULT_POLL_INTERVAL,
-            event_buffer: crate::DEFAULT_EVENT_BUFFER,
+            event_buffer: if cfg!(windows) {
+                crate::ws::WsConfig::DEFAULT_EVENT_BUFFER
+            } else {
+                crate::iceoryx2::Iceoryx2Config::DEFAULT_EVENT_BUFFER
+            },
             #[cfg(windows)]
             ws_data_url: None,
         }
@@ -205,6 +218,13 @@ impl SpawnConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link's client starts with the event buffer of its transport.
+    #[test]
+    fn the_event_buffer_starts_as_the_platforms_client_has_it() {
+        let expected = if cfg!(windows) { 65_536 } else { 8192 };
+        assert_eq!(EnsureConfig::running_only("c").event_buffer, expected);
+    }
 
     #[test]
     fn skew_gate_produces_typed_error() {

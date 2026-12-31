@@ -4,7 +4,11 @@
 //! writer task then writes the requests, one at a time. A reader task demuxes
 //! inbound frames — replies resolve pending requests by their `id`; event
 //! frames decode through the transport crate's `from_wire` (one wire
-//! definition) onto a bounded channel that backs the event stream.
+//! definition) into the bounded buffer of the event stream. The reader never
+//! waits for room there: what a slow consumer has none for is told as lost.
+
+mod behind;
+mod events;
 
 use std::collections::HashMap;
 use std::pin::pin;
@@ -21,10 +25,8 @@ use datamancer_transport_ws::{
 use futures::future::{Either, select};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::Response;
@@ -42,6 +44,9 @@ use crate::protocol::control::{
     Push, Reply, Request, RequestFrame, RequestId, ServerLine, check_remote_client_name,
 };
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
+
+use events::EventsIn;
+pub use events::WsEvents;
 
 /// Connection parameters for [`WsClient`].
 #[derive(Debug, Clone)]
@@ -82,28 +87,48 @@ pub struct WsConfig {
     /// bytes and no control character: `connect` refuses any other with
     /// [`Code::BadRequest`], before it dials.
     pub client_name: String,
-    /// Bound on locally buffered, not-yet-consumed events. A consumer that
-    /// falls behind past the daemon's own channel is disconnected by the
-    /// daemon; this bound is the client-side mirror.
+    /// Bound on the events that wait to be read from the event stream
+    /// ([`WsEvents`]). Zero counts as one.
     ///
-    /// When this buffer is full the reader stops draining the socket, which
-    /// **deliberately** propagates backpressure to the daemon (whose
-    /// slow-consumer disconnect is the documented loss contract) rather than
-    /// silently dropping events client-side. Control replies share the
-    /// socket, so a consumer that stops draining for long also delays its own
-    /// in-flight control calls — size this bound for the burstiest gap the
-    /// consumer expects to absorb. They fail with [`ClientError::Ended`] once
-    /// the daemon's end of the connection reaches this machine; over `wss`, only
-    /// once the stream is read up to it or dropped. While the
-    /// socket itself is full of unread events it cannot, not even after the
-    /// daemon has disconnected the consumer: the calls then wait until the
-    /// stream is read on or dropped.
+    /// The connection is read on when they are that many, so an event stream
+    /// read slowly, or not at all, holds up no call and no health view, and the
+    /// daemon does not disconnect its client. An event there is no room for is
+    /// dropped, and its subscription is owed what it lost, which the stream
+    /// yields after the events that were waiting then, and ahead of any newer one
+    /// of the pair:
+    ///
+    /// - one [`Gap`](datamancer_core::ControlKind::Gap) over the `source_ts` of
+    ///   all the data dropped, stamped with this client's clock. A `Gap` of the
+    ///   daemon's that found no room is part of it, and makes its span `None`
+    ///   if it had none;
+    /// - the latest state, in place of those before it. It is left out when the
+    ///   stream was last told the same, and may be when the subscription has
+    ///   ended since;
+    /// - its [`Ended`](datamancer_core::SubscriptionState::Ended), which is never
+    ///   lost. Subscriptions of one pair that all ended unread are told as one,
+    ///   the loss of each in the one `Gap` before the newest `Ended`.
+    ///
+    /// The terminal [`SessionClosing`](datamancer_core::ControlKind::SessionClosing)
+    /// is never dropped either.
+    ///
+    /// The first event that finds no room is warned of by `tracing`, and the next
+    /// only once the stream has been read empty. That tells such a `Gap` from
+    /// one of the daemon's.
+    ///
+    /// Size this for the most that arrives while the consumer is busy. A
+    /// backfill counts: the daemon sends one as fast as the connection is read,
+    /// not as fast as the stream is, so one longer than this that is read slowly
+    /// becomes a `Gap`. A `Feed` goes on after what that `Gap` spans and does not
+    /// go back for it. Memory is taken only as events wait, so a large bound costs
+    /// a consumer that keeps up nothing.
     pub event_buffer: usize,
 }
 
 impl WsConfig {
-    /// The event buffer bound a new config starts with.
-    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+    /// The event buffer bound a new config starts with. It is more than the
+    /// same-host client's: there a full buffer slows the daemon and drops
+    /// nothing, and here it [loses data](Self::event_buffer).
+    pub const DEFAULT_EVENT_BUFFER: usize = 65_536;
 
     /// A config for `url` and `client_name`, with no auth token and a
     /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
@@ -441,8 +466,12 @@ enum Outgoing {
 /// Dropping the client, its last clone included, does not end its session: the
 /// connection stays open and the event stream goes on. Call
 /// [`close`](Client::close) to end it. The event stream of a closed session ends
-/// with the terminal `SessionClosing`, which a reader too slow for the daemon's
-/// teardown can lose, the events before it included.
+/// with the terminal `SessionClosing`, however slowly it is read, unless the
+/// connection is lost first.
+///
+/// A consumer that does not keep up with its events costs itself those that do
+/// not fit [`WsConfig::event_buffer`], which says how it is told of them. It
+/// holds up nothing else on the connection.
 ///
 /// [`link`](Client::link) reports from the socket: `Up` until the connection
 /// ends, then `Ended`, with [`LinkEnd::Closed`] if this client asked for the
@@ -451,13 +480,7 @@ enum Outgoing {
 /// client does not time the daemon's beats, so the link has no
 /// [`heartbeat`](LinkWatch::heartbeat), is never `Unresponsive`, and a daemon
 /// that has gone silent reads `Up`. Nor does it limit a call: one waits until it
-/// is answered or the connection ends, which a consumer that does not read its
-/// events can [hold up](WsConfig::event_buffer).
-///
-/// The daemon's health comes on that socket too, so such a consumer also holds up
-/// the views of a [health stream](Client::watch_health). The stream ends when the
-/// link does, though events are unread, and does not yield a view still behind
-/// them.
+/// is answered or the connection ends.
 ///
 /// A task on the runtime [`connect`](Client::connect) was called on writes the
 /// requests, one at a time and in the order the calls were first polled, so a
@@ -465,9 +488,7 @@ enum Outgoing {
 ///
 /// # Panics
 ///
-/// The client needs a tokio runtime with I/O enabled, and on Windows with time
-/// enabled too: without time the task that reads the connection can panic,
-/// which ends the connection.
+/// The client needs a tokio runtime with I/O enabled.
 #[derive(Clone)]
 pub struct WsClient(Arc<Shared>);
 
@@ -511,8 +532,7 @@ fn read_failure(error: &tokio_tungstenite::tungstenite::Error, server_closed: bo
 /// shutdown included.
 struct Readers {
     pending: Pending,
-    /// `None` once the consumer has dropped the stream.
-    events: Option<mpsc::Sender<MarketEvent>>,
+    events: EventsIn,
     reporter: LinkReporter,
     health: HealthReporter,
     /// Whether the write of a [`close`](Client::close) request has begun: the
@@ -585,8 +605,6 @@ impl Readers {
             Ok(ServerLine::Reply(reply)) => {
                 (reply.id, reply.into_result().map_err(ClientError::Refused))
             }
-            // Only the newest view is kept, so a slow health reader never holds
-            // up the socket, as one of events deliberately does.
             Ok(ServerLine::Push(Push::Health { view })) => return self.health.tell(view),
             Ok(ServerLine::Push(
                 Push::Beat { .. } | Push::Closing { .. } | Push::QueryEnd { .. } | Push::Unknown,
@@ -602,32 +620,6 @@ impl Readers {
         };
         self.deliver(id, answer, outgoing);
     }
-
-    /// Hand `event` to the stream, waiting until it has room. The socket is not
-    /// read meanwhile, which holds the server back, so its hang-up is looked
-    /// for on `socket`. It ends the link at once, and the event, with those still
-    /// to be read behind it, waits on for the stream.
-    async fn forward(&mut self, event: MarketEvent, socket: Option<&TcpStream>) {
-        let Some(tx) = &self.events else { return };
-        // Lets other tasks run once this one has used up its turn, which the
-        // send below does not look at.
-        tokio::task::coop::consume_budget().await;
-        // The send is polled first: with room, the socket is not looked at.
-        // Without `unconstrained`, a task that has used up its turn would be
-        // told to wait though there is room, and the hang-up would end the link
-        // ahead of what the server sent before it.
-        let sending = tokio::task::coop::unconstrained(tx.send(event));
-        let sent = match select(pin!(sending), pin!(read_closed(socket))).await {
-            Either::Left((sent, _)) => sent,
-            Either::Right(((), sending)) => {
-                self.ended(LinkEnd::lost(SERVER_CLOSED));
-                sending.await
-            }
-        };
-        if sent.is_err() {
-            self.events = None; // consumer dropped the stream
-        }
-    }
 }
 
 impl Drop for Readers {
@@ -638,42 +630,6 @@ impl Drop for Readers {
 
 /// Why a connection the server closed with no more said is lost.
 const SERVER_CLOSED: &str = "the server closed the connection";
-
-/// A second handle on the socket under `ws`, for [`read_closed`]. `None` if
-/// there is none to be had: a hang-up is then seen only by reading up to it.
-fn second_handle(ws: &Socket) -> Option<TcpStream> {
-    let MaybeTlsStream::Plain(socket) = ws.get_ref() else {
-        return None;
-    };
-    #[cfg(unix)]
-    let handle = std::os::fd::AsFd::as_fd(socket).try_clone_to_owned();
-    #[cfg(windows)]
-    let handle = std::os::windows::io::AsSocket::as_socket(socket).try_clone_to_owned();
-    let socket = std::net::TcpStream::from(handle.ok()?);
-    socket.set_nonblocking(true).ok()?;
-    TcpStream::from_std(socket).ok()
-}
-
-/// Wait until the peer's end of `socket` has reached this machine, behind
-/// whatever is still to be read, or for ever without a socket. Reads nothing.
-async fn read_closed(socket: Option<&TcpStream>) {
-    if let Some(socket) = socket {
-        while let Ok(ready) = socket.ready(Interest::READABLE).await {
-            if ready.is_read_closed() {
-                return;
-            }
-            // There is data to read, which would make every later wait return
-            // at once. `WouldBlock` has the next wait for something more.
-            let _ = socket.try_io(Interest::READABLE, || {
-                Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
-            });
-            // Windows says again that there is data.
-            #[cfg(windows)]
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-    std::future::pending::<()>().await;
-}
 
 /// Write what `outgoing` asks for, one thing at a time: the task that runs this
 /// owns the write half, so no caller holds it. It goes on until every clone of
@@ -750,20 +706,16 @@ async fn run_writer(
 
 /// Read the socket until it ends or sends what cannot be read, handing each
 /// frame to whoever waits for it in `readers`. The end is reported before any
-/// caller is let go, so each finds it. `socket` is the
-/// [second handle](second_handle) on what `read` reads, and `outgoing` leads to
-/// the [writer](run_writer), which closes the connection on lost data.
+/// caller is let go, so each finds it. `outgoing` leads to the
+/// [writer](run_writer), which closes the connection on lost data.
 async fn run_reader(
     mut read: SplitStream<Socket>,
-    socket: Option<TcpStream>,
     outgoing: mpsc::UnboundedSender<Outgoing>,
-    mut readers: Readers,
+    readers: Readers,
 ) {
-    // Dropping the event stream must not poison the control plane: the
-    // socket is still healthy and replies still need demuxing (the iceoryx2
-    // transport behaves this way too — its poll thread dying doesn't touch
-    // the control connection). So a failed event send disables forwarding
-    // but keeps this loop alive; only the socket dying, or lost data, ends it.
+    // Neither a slow event stream nor a dropped one ends this loop or holds it
+    // up: the socket carries the replies too. Only the socket dying, or data
+    // that cannot be read, ends it.
     let mut server_closed = false;
     let end = loop {
         let text = match read.next().await {
@@ -778,13 +730,16 @@ async fn run_reader(
         };
         match EventFrame::decode(&text) {
             Ok(Decoded::Frame(frame)) => {
-                readers.forward(from_wire(&frame), socket.as_ref()).await;
+                readers.events.put(from_wire(&frame));
+                // The socket hands over many frames without waiting: this lets
+                // other tasks run once this one has used up its turn.
+                tokio::task::coop::consume_budget().await;
                 continue;
             }
             // A text that is not JSON, or a known event frame this client
-            // cannot read, is lost data. Loss on WS is the connection's end
-            // (see `Client`): the reader stops and closes the connection
-            // below, so the daemon drops this client's subscriptions.
+            // cannot read, is lost data that names no subscription to tell it
+            // to. So it ends the connection (see `Client`): the reader stops and
+            // closes it below, and the daemon drops this client's subscriptions.
             Err(_) => {
                 break LinkEnd::unreadable(
                     "an event frame that does not decode, or a text that is not JSON",
@@ -1096,7 +1051,7 @@ fn protocol_error(what: impl Into<String>) -> ClientError<WsClientError> {
 impl Client for WsClient {
     type Config = WsConfig;
     type Error = WsClientError;
-    type Events = ReceiverStream<MarketEvent>;
+    type Events = WsEvents;
 
     /// Open the connection and say `hello` on it as [`WsConfig::client_name`].
     /// No time bounds the wait for the daemon's answer.
@@ -1113,10 +1068,9 @@ impl Client for WsClient {
     async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
         check_remote_client_name(&cfg.client_name).map_err(ClientError::Refused)?;
         let ws = dial(&cfg).await?;
-        let socket = second_handle(&ws);
         let (mut write, mut read) = ws.split();
         say_hello(&mut write, &mut read, cfg.client_name).await?;
-        let (ev_tx, ev_rx) = mpsc::channel(cfg.event_buffer.max(1));
+        let (events_in, events) = events::channel(cfg.event_buffer);
         let pending: Pending = Arc::new(Mutex::new(PendingTable::default()));
         let (reporter, link) = LinkWatch::channel(None);
         let (health_reporter, health) = HealthStream::channel(&link);
@@ -1131,11 +1085,10 @@ impl Client for WsClient {
         ));
         tokio::spawn(run_reader(
             read,
-            socket,
             outgoing.clone(),
             Readers {
                 pending: Arc::clone(&pending),
-                events: Some(ev_tx),
+                events: events_in,
                 reporter,
                 health: health_reporter,
                 closing,
@@ -1149,7 +1102,7 @@ impl Client for WsClient {
                 health,
                 link,
             })),
-            ReceiverStream::new(ev_rx),
+            events,
         ))
     }
 
@@ -1212,11 +1165,6 @@ impl Client for WsClient {
     /// its terminal `SessionClosing` last, and ends when the daemon closes the
     /// connection. A stream that ends without `SessionClosing` was cut short.
     ///
-    /// The answer comes on the socket the events do, so on a stream nobody
-    /// reads this can wait until the connection's end is seen, which
-    /// [a full socket](WsConfig::event_buffer) holds up until the stream is read
-    /// or dropped.
-    ///
     /// Requests are written one at a time. A `close` dropped while it waits for
     /// another call's to be written asks the daemon for nothing: the session goes
     /// on, and the link's end is not [`LinkEnd::Closed`] on its account. Dropped
@@ -1227,8 +1175,8 @@ impl Client for WsClient {
     /// Once its write has begun, no other request is written. Another `close`
     /// returns with this one's answer. Any other call, made since or still
     /// waiting to be written, fails with [`ClientError::Ended`] once the
-    /// connection has ended, which it does when the stream's tail has been sent.
-    /// So read the stream, or drop it, while waiting for such a call.
+    /// connection has ended, which it does when the stream's tail has been sent,
+    /// read or not.
     async fn close(&self) {
         // Whatever came of it, there is nothing more to ask: the link says how
         // the connection ends. Behind another `close` it is not sent, and that
@@ -1553,7 +1501,7 @@ mod tests {
         assert_eq!(cfg.url, "ws://127.0.0.1:9001");
         assert_eq!(cfg.client_name, "chart");
         assert_eq!(cfg.auth_token, None);
-        assert_eq!(cfg.event_buffer, 8192);
+        assert_eq!(cfg.event_buffer, 65_536);
     }
 
     #[test]
@@ -1579,7 +1527,10 @@ mod tests {
         MAX_REMOTE_CLIENT_NAME, Push, Reply, Request, RequestFrame, RequestId,
     };
     use crate::spec::SubscriptionSpec;
-    use datamancer_core::{LiveScope, MarketEvent, Price, Seq, Subscribed, Timestamp};
+    use datamancer_core::{
+        Control, ControlKind, EventKind, GapSpan, LiveScope, MarketEvent, Price, Seq, Subscribed,
+        SubscriptionRef, Timestamp,
+    };
     use datamancer_transport_ws::to_wire;
     use futures::{SinkExt as _, StreamExt as _};
     use std::time::Duration;
@@ -2136,8 +2087,6 @@ mod tests {
     /// the daemon sends after that, `SessionClosing` included.
     #[tokio::test]
     async fn the_event_stream_goes_on_after_a_close_and_after_a_drop() {
-        use datamancer_core::{Control, ControlKind};
-
         let closing = MarketEvent::Control(Control {
             at: Timestamp(1),
             kind: ControlKind::SessionClosing,
@@ -3529,28 +3478,194 @@ mod tests {
         }
     }
 
-    /// How many events [`hangs_up_on_an_unread_stream`] sends.
+    /// How many events a server sends to a stream that is not read, which has
+    /// room for one of them.
     const UNREAD: usize = 10;
+
+    /// Send [`UNREAD`] events, each a [`trade`].
+    async fn send_unread(ws: &mut ServerSocket) {
+        for _ in 0..UNREAD {
+            send_event(ws, &trade()).await;
+        }
+    }
+
+    async fn send_event(ws: &mut ServerSocket, event: &MarketEvent) {
+        let frame = serde_json::to_string(&to_wire(event).unwrap()).unwrap();
+        ws.send(Message::Text(frame.into())).await.unwrap();
+    }
+
+    /// Check that `given` is what a stream with room for one event yields of
+    /// [`UNREAD`] ones: the first, and the gap of the others.
+    fn assert_first_and_gap(given: &[MarketEvent]) {
+        let [first, MarketEvent::Control(gap)] = given else {
+            panic!("{given:?}")
+        };
+        assert_eq!(*first, trade());
+        assert_eq!(gap.kind, gap_of_trades(111, 112));
+    }
+
+    /// The gap of [`trade`]s made from `from` to before `to`.
+    fn gap_of_trades(from: i64, to: i64) -> ControlKind {
+        let MarketEvent::Trade(trade) = trade() else {
+            unreachable!()
+        };
+        ControlKind::Gap {
+            subscription: SubscriptionRef {
+                instrument: trade.instrument,
+                kind: EventKind::Trade,
+            },
+            span: Some(GapSpan::new(Timestamp(from), Timestamp(to))),
+        }
+    }
+
+    /// Connect to `url` with room for one event.
+    async fn connect_with_little_room(url: String) -> (WsClient, <WsClient as Client>::Events) {
+        let mut config = cfg(url);
+        config.event_buffer = 1;
+        WsClient::connect(config).await.expect("connect")
+    }
+
+    #[tokio::test]
+    async fn a_ws_reply_is_not_held_behind_unread_events() {
+        let url = fake_server(|mut ws| async move {
+            let (id, _) = next_request(&mut ws).await;
+            send_unread(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, mut events) = connect_with_little_room(url).await;
+
+        let spec = unseeded_spec().into();
+        answered(client.unsubscribe(&spec)).await.expect("answered");
+
+        assert_eq!(client.link().status(), LinkStatus::Up);
+        let given = [events.next().await.unwrap(), events.next().await.unwrap()];
+        assert_first_and_gap(&given);
+    }
+
+    #[tokio::test]
+    async fn a_ws_health_view_is_not_held_behind_unread_events() {
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            send_health(&mut ws, id, 1).await;
+            // The view is read before the next is sent.
+            refuse_snapshot(&mut ws).await;
+            send_unread(&mut ws).await;
+            push_health(&mut ws, 2).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = connect_with_little_room(url).await;
+        let mut health = answered(client.watch_health()).await.expect("a stream");
+        assert_eq!(answered(health.next()).await, Some(view(1)));
+        answered(client.snapshot()).await.expect_err("refused");
+        assert_eq!(answered(health.next()).await, Some(view(2)));
+    }
+
+    /// The tail of the session is sent to a stream nobody reads. `close`
+    /// returns, the link ends, and the stream then yields its
+    /// `SessionClosing`, last.
+    #[tokio::test]
+    async fn a_ws_close_and_the_links_end_wait_for_no_reader() {
+        let closing = MarketEvent::Control(Control {
+            at: Timestamp(1),
+            kind: ControlKind::SessionClosing,
+        });
+        let last = closing.clone();
+        let url = fake_server(|mut ws| async move {
+            let (id, _) = next_request(&mut ws).await;
+            send_unread(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            send_event(&mut ws, &last).await;
+            ws.close(None).await.unwrap();
+        })
+        .await;
+        let (client, events) = connect_with_little_room(url).await;
+
+        answered(client.close()).await;
+        assert_eq!(end_of(client.link()).await, LinkEnd::Closed);
+
+        let mut given: Vec<_> = answered(events.collect()).await;
+        assert_eq!(given.pop(), Some(closing));
+        assert_first_and_gap(&given);
+    }
+
+    /// A feed whose events are read too late gives the gap made here as it
+    /// gives the daemon's.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_feed_over_ws_gives_the_gap_of_what_it_read_too_late() {
+        use crate::feed::{Feed, FeedEvent, FeedPolicy};
+
+        let trade_at = |seq| {
+            let MarketEvent::Trade(first) = trade() else {
+                unreachable!()
+            };
+            MarketEvent::Trade(datamancer_core::Trade {
+                seq: Seq(seq),
+                source_ts: Timestamp(i64::try_from(100 + seq).unwrap()),
+                ..first
+            })
+        };
+        let url = fake_server(move |mut ws| async move {
+            loop {
+                match next_request(&mut ws).await {
+                    (id, Request::WatchHealth) => send_health(&mut ws, id, 1).await,
+                    (id, Request::Subscribe { .. }) => {
+                        for seq in 1..=9 {
+                            send_event(&mut ws, &trade_at(seq)).await;
+                        }
+                        let opened = Subscribed::created(LiveScope::unseeded());
+                        send_reply(&mut ws, id, Reply::from_subscribed(opened)).await;
+                        break;
+                    }
+                    (_, other) => panic!("{other:?}"),
+                }
+            }
+            let _ = ws.next().await;
+        })
+        .await;
+        let mut config = cfg(url);
+        config.event_buffer = 3;
+        let attach = crate::Attach::<WsClient>::new(config);
+        let (feed, mut events) = Feed::open(attach, FeedPolicy::default());
+
+        // The answer follows the trades, so the client has taken them all.
+        answered(feed.subscribe(unseeded_spec()))
+            .await
+            .expect("held");
+
+        let mut given = Vec::new();
+        while given.len() < 4 {
+            let event = answered(events.next()).await.expect("the feed goes on");
+            if let FeedEvent::Market(event) = event
+                && !matches!(&event, MarketEvent::Control(c) if matches!(c.kind, ControlKind::Stream { .. }))
+            {
+                given.push(event);
+            }
+        }
+        let gap = given.pop();
+        assert_eq!(given, [1, 2, 3].map(trade_at));
+        let Some(MarketEvent::Control(gap)) = gap else {
+            panic!("{gap:?}")
+        };
+        assert_eq!(gap.kind, gap_of_trades(104, 110));
+    }
 
     /// A client whose server reads one request, sends [`UNREAD`] events and
     /// hangs up. The event stream has room for one of them.
     async fn hangs_up_on_an_unread_stream() -> (WsClient, <WsClient as Client>::Events) {
         let url = fake_server(|mut ws| async move {
             ws.next().await.unwrap().unwrap();
-            let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
-            for _ in 0..UNREAD {
-                let frame = Message::Text(frame.clone().into());
-                ws.send(frame).await.unwrap();
-            }
+            send_unread(&mut ws).await;
         })
         .await;
-        let mut config = cfg(url);
-        config.event_buffer = 1;
-        WsClient::connect(config).await.expect("connect")
+        connect_with_little_room(url).await
     }
 
     /// The server's hang-up fails a waiting call though nobody reads the event
-    /// stream, which still yields every event sent before it.
+    /// stream, which then yields what it holds and the gap of the rest.
     #[tokio::test]
     async fn a_hang_up_fails_a_waiting_call_while_the_event_stream_is_unread() {
         let (client, events) = hangs_up_on_an_unread_stream().await;
@@ -3564,28 +3679,21 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
             .await
             .expect("the stream ends");
-        assert_eq!(received, vec![trade(); UNREAD]);
+        assert_first_and_gap(&received);
     }
 
     /// Nor does it hold a health stream open: that yields the view it was told
-    /// and ends, the link's end reported by then. The event stream still yields
-    /// every event sent before the hang-up.
+    /// and ends, the link's end reported by then.
     #[tokio::test]
     async fn a_ws_health_stream_ends_with_its_link_though_events_are_unread() {
         let url = fake_server(|mut ws| async move {
             let id = asked_for_health(&mut ws).await;
             send_health(&mut ws, id, 1).await;
-            let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
-            for _ in 0..UNREAD {
-                let frame = Message::Text(frame.clone().into());
-                ws.send(frame).await.unwrap();
-            }
+            send_unread(&mut ws).await;
             ws.close(None).await.unwrap();
         })
         .await;
-        let mut config = cfg(url);
-        config.event_buffer = 1;
-        let (client, events) = WsClient::connect(config).await.expect("connect");
+        let (client, events) = connect_with_little_room(url).await;
         let mut stream = answered(client.watch_health()).await.expect("a stream");
         assert_eq!(answered(stream.next()).await, Some(view(1)));
 
@@ -3600,7 +3708,7 @@ mod tests {
             "{status:?}"
         );
         let received = answered(events.collect::<Vec<_>>()).await;
-        assert_eq!(received, vec![trade(); UNREAD]);
+        assert_first_and_gap(&received);
     }
 
     /// So does it let `close` return.

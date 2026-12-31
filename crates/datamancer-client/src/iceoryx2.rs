@@ -68,7 +68,10 @@ pub struct Iceoryx2Config {
     /// Sleep between empty shm polls. The poll loop drains everything
     /// available each pass, so this bounds added latency only when idle.
     pub poll_interval: Duration,
-    /// Bound on locally buffered, not-yet-consumed events.
+    /// Bound on locally buffered, not-yet-consumed events. A full buffer drops
+    /// nothing: this client takes no more until there is room, and the events
+    /// wait in the daemon, which gives up on a reader that
+    /// [stops](Iceoryx2Client).
     pub event_buffer: usize,
 }
 
@@ -76,8 +79,10 @@ impl Iceoryx2Config {
     /// The sleep between empty shm polls a new config starts with.
     pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-    /// The event buffer bound a new config starts with.
-    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+    /// The event buffer bound a new config starts with. It is less than the
+    /// WebSocket client's, whose full buffer loses data where this one only
+    /// slows the daemon.
+    pub const DEFAULT_EVENT_BUFFER: usize = 8192;
 
     /// A config for `client_name` on `control_socket`, polling every
     /// [`Self::DEFAULT_POLL_INTERVAL`] with a
@@ -2251,6 +2256,8 @@ impl Iceoryx2Client {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use crate::test_log::logged;
     #[test]
     fn iceoryx2_config_new_sets_defaults() {
         let cfg = super::Iceoryx2Config::new("/tmp/d.sock", "me");
@@ -4170,41 +4177,6 @@ mod tests {
         let lines = seen.lock().unwrap().clone();
         let sent = request_in(lines.first().expect("a close was sent"));
         assert_eq!(sent, Request::Close);
-    }
-
-    /// What the test's thread logs, as text.
-    #[cfg(unix)]
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-
-    #[cfg(unix)]
-    impl std::io::Write for Logged {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Run `f` and return what it logged on this thread.
-    #[cfg(unix)]
-    fn logged(f: impl FnOnce()) -> String {
-        // With one dispatcher alive, tracing judges a callsite by the thread
-        // that first reaches it; a second makes every callsite ask each.
-        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-        let buffer = Logged::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = buffer.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
     }
 
     /// A sink on a service named after `test` and a subscriber to it, with

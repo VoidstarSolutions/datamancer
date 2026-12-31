@@ -168,9 +168,10 @@ struct SpecStart {
 /// other would start the next link's backfill after history the consumer
 /// was given no word of.
 ///
-/// A created subscription's backfill is not all of that history when the
-/// daemon tells a [`Gap`](ControlKind::Gap) inside it, for a fetch that
-/// failed or events it dropped: the backfill goes on after the hole, its
+/// A created subscription's backfill is not all of that history when a
+/// [`Gap`](ControlKind::Gap) is told inside it, by the daemon for a fetch that
+/// failed or events it dropped, or by the WebSocket client for events its
+/// buffer had no room for: the backfill goes on after the hole, its
 /// data counts, and the resume point moves past the hole. The consumer was
 /// given that `Gap`, which is forwarded as it is, and a backfill taken up
 /// from the resume point does not go back for what it spans.

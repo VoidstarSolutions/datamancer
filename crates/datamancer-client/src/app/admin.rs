@@ -422,11 +422,13 @@ impl AdminHandle {
     /// and the calls after that fail. The link's event stream goes on
     /// to its end: its last item is
     /// [`ControlKind::SessionClosing`], unless the drain is cut short. Keep
-    /// reading that stream, or drop it: one left unread can slow the daemon's
-    /// drain. Returns
-    /// `Ok` too when another shutdown or a stop signal got there first: the
-    /// daemon answers [`Code::ShuttingDown`], or closes the connection saying
-    /// that it is shutting down ([`LinkEnd::Shutdown`]).
+    /// reading that stream, or drop it, if it is of the same-host client
+    /// ([`Iceoryx2Client`](crate::iceoryx2::Iceoryx2Client)): one left unread
+    /// can slow the daemon's drain, as one of a WebSocket client cannot.
+    ///
+    /// Returns `Ok` too when another shutdown or a stop signal got there first:
+    /// the daemon answers [`Code::ShuttingDown`], or closes the connection
+    /// saying that it is shutting down ([`LinkEnd::Shutdown`]).
     ///
     /// # Errors
     ///

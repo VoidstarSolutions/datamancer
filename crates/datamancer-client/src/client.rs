@@ -44,14 +44,18 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   with [`ClientError::Ended`], which says the same. Over WebSocket a call
 ///   whose request could not be written can fail with
 ///   [`ClientError::Transport`] before the end is seen.
-/// - **Loss is never silent.** On iceoryx2, resume-buffer overflow surfaces
-///   in-band as `ControlKind::Gap` (a numbered `seq` hole). On both
-///   transports, a consumer that takes nothing for
-///   [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) is disconnected: the
-///   stream ends, and the daemon closes the control connection. On
-///   WebSocket, on an event frame of a
-///   known `type` that the client cannot decode, or a text that is not JSON,
-///   the client closes the connection, whose end reads
+/// - **Loss is never silent.** What a consumer that falls behind misses is
+///   told in-band as `ControlKind::Gap` (a numbered `seq` hole). On iceoryx2
+///   the daemon tells it, when its resume buffer overflows. On WebSocket the
+///   client also does, when its own event buffer does (`WsConfig::event_buffer`):
+///   it reads its connection on, so an event stream left unread holds up nothing
+///   and is not what a daemon disconnects a client for. A client that takes
+///   nothing for [`STALL_LIMIT`](datamancer_core::STALL_LIMIT) is disconnected,
+///   as an iceoryx2 one is whose stream is not read, and a WebSocket one whose
+///   runtime is blocked: the stream ends, and the daemon closes the control
+///   connection. On WebSocket, on an event frame of a known `type` that the
+///   client cannot decode, or a text that is not JSON, the client closes the
+///   connection, whose end reads
 ///   [`LinkEnd::Unreadable`](crate::LinkEnd::Unreadable): the stream ends,
 ///   pending and later control calls fail, and the daemon drops the client's subscriptions.
 ///   A frame of a `type` the client does not know (one
@@ -303,8 +307,8 @@ pub trait Client: Clone + Send + Sync + 'static {
     /// This returns when the teardown starts, not when it ends. The event stream
     /// goes on: it yields what the daemon still publishes for the session, then
     /// the terminal `SessionClosing`, and ends. It ends without one if the tail
-    /// was lost, as when the connection is lost first or the reader does not
-    /// keep up with the teardown. Read it to its end, or drop it.
+    /// was lost, as when the connection is lost first or, on iceoryx2, the reader
+    /// does not keep up with the teardown. Read it to its end, or drop it.
     ///
     /// Any other call made after this one is of no more use. On iceoryx2 the
     /// daemon may still answer it, a `subscribe` or an `unsubscribe` with
