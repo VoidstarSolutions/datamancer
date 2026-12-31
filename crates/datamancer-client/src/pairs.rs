@@ -6,8 +6,8 @@ use datamancer_core::{EventKind, Instrument};
 
 use crate::codes::{Code, Verdict};
 #[cfg(any(feature = "iceoryx2", test))]
-use crate::protocol::uds::Reply;
-use crate::protocol::uds::RequestId;
+use crate::protocol::control::Reply;
+use crate::protocol::control::RequestId;
 
 /// An instrument and the kind of its events: what a subscribe holds.
 pub(crate) type Pair = (Instrument, EventKind);
@@ -258,7 +258,7 @@ mod tests {
 
     use super::{Met, Pair, Pairs, SEEN_LIMIT, Says, TOLD_LIMIT};
     use crate::codes::{Code, Refusal, Verdict};
-    use crate::protocol::uds::{Reply, RequestId};
+    use crate::protocol::control::{Reply, RequestId};
 
     const FIRST: RequestId = RequestId::new(1);
     const SECOND: RequestId = RequestId::new(2);

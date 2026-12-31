@@ -171,7 +171,7 @@ mod tests {
     use super::super::SpawnConfig;
     use super::*;
     use crate::ConnectCause;
-    use crate::protocol::uds::{Reply, Request, RequestFrame};
+    use crate::protocol::control::{Reply, Request, RequestFrame};
 
     /// Answer the first request of the next connection to `listener` with
     /// `answer`, and give the request back.

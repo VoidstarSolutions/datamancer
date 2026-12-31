@@ -38,7 +38,7 @@ use common::{Conn, Daemon, session_as};
 use datamancer::transport::{DataServiceName, DataSubscriber, Polled};
 use datamancer::{ControlKind, MarketEvent};
 use datamancer_client::codes::{Code, Refusal, Verdict};
-use datamancer_client::protocol::uds::{Push, RequestId};
+use datamancer_client::protocol::control::{Push, RequestId};
 use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
 /// Spawn a hermetic daemon whose only provider is the scripted one, with the

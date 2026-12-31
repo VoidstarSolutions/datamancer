@@ -17,7 +17,7 @@ use crate::iceoryx2::Iceoryx2Client;
 use crate::link::LinkEnd;
 #[cfg(windows)]
 use crate::pipe_control::PipeControlClient;
-use crate::protocol::uds::{BrokerageStatus, Check, Reply, Request};
+use crate::protocol::control::{BrokerageStatus, Check, Reply, Request};
 
 /// The admin calls of one link: the daemon's health, its live/paper mode, its
 /// credentials, its providers and config, and its shutdown.
@@ -188,9 +188,9 @@ impl AdminHandle {
     /// Check `credentials` against `brokerage` for `mode`. Nothing is stored
     /// or applied, and the running providers are not touched. The daemon ends
     /// the check within
-    /// [`CHECK_DEADLINE`](crate::protocol::uds::CHECK_DEADLINE): a provider
+    /// [`CHECK_DEADLINE`](crate::protocol::control::CHECK_DEADLINE): a provider
     /// that has not answered by then gives
-    /// [`Outcome::Unreachable`](crate::protocol::uds::Outcome::Unreachable).
+    /// [`Outcome::Unreachable`](crate::protocol::control::Outcome::Unreachable).
     ///
     /// # Arguments
     ///
@@ -218,7 +218,7 @@ impl AdminHandle {
     /// Check the key `brokerage`'s entries hold for `mode`, as
     /// [`check_credentials`](Self::check_credentials) checks a given key.
     /// When no entry holds one, the check's outcome is
-    /// [`Outcome::NothingHeld`](crate::protocol::uds::Outcome::NothingHeld).
+    /// [`Outcome::NothingHeld`](crate::protocol::control::Outcome::NothingHeld).
     ///
     /// # Arguments
     ///

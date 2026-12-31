@@ -30,7 +30,7 @@ pub struct DaemonConfig {
     pub restart_required: bool,
 }
 
-pub use crate::protocol::uds::Applied;
+pub use crate::protocol::control::Applied;
 
 use std::path::PathBuf;
 use std::time::Duration;

@@ -36,7 +36,7 @@ use crate::error::ClientError;
 use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
-use crate::protocol::uds::RequestId;
+use crate::protocol::control::RequestId;
 use crate::protocol::ws::{WsHealthPush, WsReply, WsRequest};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 

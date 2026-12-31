@@ -731,7 +731,7 @@ pub(crate) mod tests {
     use datamancer::providers::{
         AccountType, AlpacaHistoryFeed, AlpacaSettings, alpaca, alpaca_crypto,
     };
-    use datamancer_client::protocol::uds::Applied;
+    use datamancer_client::protocol::control::Applied;
     use tokio::sync::watch;
 
     mod switch {

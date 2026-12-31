@@ -24,7 +24,7 @@ type Views = Pin<Box<dyn Stream<Item = HealthView> + Send + Sync>>;
 /// daemon sends one only when a provider or the live/paper switch changes, so
 /// the newest view's `streams` and its times may be behind: a stream that has
 /// since gone stale or quiet still reads as it did. The daemon's
-/// [`health`](crate::protocol::uds::Request::Health) request gives the current
+/// [`health`](crate::protocol::control::Request::Health) request gives the current
 /// view.
 ///
 /// It ends when its client's [link](crate::Client::link) has ended, after a view

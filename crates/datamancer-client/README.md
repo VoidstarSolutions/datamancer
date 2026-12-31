@@ -646,7 +646,7 @@ admin.clear_credentials(&alpaca).await?;
 - **`check_credentials`** checks a key against a brokerage (such as
   `alpaca`) for a `Mode`, and **`check_held_credentials`** the key the
   brokerage's entries hold (`NothingHeld` when none does); both change
-  nothing. Each answers a `protocol::uds::Check`: an
+  nothing. Each answers a `protocol::control::Check`: an
   `Outcome` (`Accepted`, `Rejected`, `Unreachable`, `NothingHeld`, or
   `Unknown` for one this build does not know), a stable code and the
   provider's bounded reason, and for a check of the held key that key's id
@@ -654,7 +654,7 @@ admin.clear_credentials(&alpaca).await?;
   `CheckKind` to match. The daemon ends a check within 10 seconds. The key
   is the same `ProviderCredentials` that `set_credentials` takes, so a key
   checked can be saved as it is.
-- **`provider_status`** answers one `protocol::uds::BrokerageStatus` per
+- **`provider_status`** answers one `protocol::control::BrokerageStatus` per
   brokerage: whether its key was accepted (`Keys`) and one `EntryStatus`
   per entry, with the key it holds (`Held`: key id and environment), its
   state and its detail. The full contracts are in `datamancerd/README.md`.

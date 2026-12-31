@@ -51,7 +51,7 @@ use datamancer::providers::runtime::wall_clock_ts;
 use datamancer::{Control, ControlKind, MarketEvent, QueryRequest};
 #[cfg(unix)]
 use datamancer_client::paths::{ControlSocketStaging, control_socket_staging};
-use datamancer_client::protocol::uds::control_line;
+use datamancer_client::protocol::control::control_line;
 // The specs and the query id are what [`SessionOp`] carries, on every platform.
 use datamancer_client::spec::{QueryId, QuerySpec, UnsubscribeSpec};
 // `PublishOutcome` and the `StreamExt` combinators drive the iceoryx2 per-client
@@ -5167,7 +5167,7 @@ mod tests {
     }
 
     use super::*;
-    use datamancer_client::protocol::uds::ServerLine;
+    use datamancer_client::protocol::control::ServerLine;
     #[cfg(not(windows))]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;

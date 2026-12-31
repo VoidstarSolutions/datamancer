@@ -1,5 +1,5 @@
 //! The stable codes a refusal carries in
-//! [`Reply::code`](crate::protocol::uds::Reply::code) and
+//! [`Reply::code`](crate::protocol::control::Reply::code) and
 //! [`WsReply::code`](crate::protocol::ws::WsReply::code). Their
 //! text is an operator-facing contract; changing one is a breaking change and
 //! is regression-guarded in tests.
@@ -64,7 +64,7 @@ codes! {
     SessionClosed => "session_closed",
     /// The client's session has no room for the request, or is still
     /// answering its last
-    /// [`Request::WatchHealth`](crate::protocol::uds::Request::WatchHealth).
+    /// [`Request::WatchHealth`](crate::protocol::control::Request::WatchHealth).
     /// The request was not taken; retry later.
     /// [`datamancer_core::Error::SessionBusy`] gives the causes of a session
     /// without room and when each clears.
@@ -113,17 +113,17 @@ codes! {
     ///
     /// Reading such a change back does not settle it, since it can be stored
     /// and not running:
-    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// [`Request::GetCredentials`](crate::protocol::control::Request::GetCredentials)
     /// answers the stored value, and
-    /// [`Request::GetConfig`](crate::protocol::uds::Request::GetConfig) and the
-    /// `switch` that [`Request::Ping`](crate::protocol::uds::Request::Ping) and
-    /// [`Request::Health`](crate::protocol::uds::Request::Health) report are
+    /// [`Request::GetConfig`](crate::protocol::control::Request::GetConfig) and the
+    /// `switch` that [`Request::Ping`](crate::protocol::control::Request::Ping) and
+    /// [`Request::Health`](crate::protocol::control::Request::Health) report are
     /// the running one.
     ///
     /// With [`Verdict::Later`] the connection goes on, and the same request
     /// may be sent again. A
-    /// [`Request::Snapshot`](crate::protocol::uds::Request::Snapshot) or
-    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// [`Request::Snapshot`](crate::protocol::control::Request::Snapshot) or
+    /// [`Request::GetCredentials`](crate::protocol::control::Request::GetCredentials)
     /// whose read ended without a result is refused so, since it changed
     /// nothing.
     Internal => "internal",
@@ -175,7 +175,7 @@ codes! {
     ConfigChanged => "config_changed",
     /// `set-credentials` or `provision` was given a key `check-credentials`
     /// would answer
-    /// [`key_unsendable`](crate::protocol::uds::CheckCode::KeyUnsendable) for
+    /// [`key_unsendable`](crate::protocol::control::CheckCode::KeyUnsendable) for
     /// (the rule is stated in the daemon's control protocol). Nothing was
     /// stored or applied; pasting the key again may fix it.
     KeyUnsendable => "key_unsendable",
@@ -243,7 +243,7 @@ impl fmt::Display for Verdict {
 
 /// A refused request: why, what it calls for, and the detail for a person.
 ///
-/// It is read from a reply's own fields ([`Reply::into_result`](crate::protocol::uds::Reply::into_result));
+/// It is read from a reply's own fields ([`Reply::into_result`](crate::protocol::control::Reply::into_result));
 /// it has no wire form of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {

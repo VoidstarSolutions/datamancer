@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 #[cfg(windows)]
 use crate::iceoryx2::Iceoryx2ClientError;
 use crate::iceoryx2::write_request;
-use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId, ServerLine, control_line};
+use crate::protocol::control::{Reply, Request, RequestFrame, RequestId, ServerLine, control_line};
 use crate::reply_lines::ReplyLines;
 
 /// Failure talking to the daemon over the control pipe. It is the

@@ -44,7 +44,7 @@ use crate::faults::stands;
 use crate::health::{HealthReporter, HealthStream};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
-use crate::protocol::uds::{
+use crate::protocol::control::{
     Push, Reply, Request, RequestFrame, RequestId, ServerLine, control_line,
 };
 use crate::reply_lines::ReplyLines;
@@ -2440,7 +2440,7 @@ mod tests {
     #[cfg(unix)]
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
     #[cfg(unix)]
-    use crate::protocol::uds::{Push, Reply, Request, RequestFrame, RequestId};
+    use crate::protocol::control::{Push, Reply, Request, RequestFrame, RequestId};
     #[cfg(unix)]
     use datamancer_core::{Control, ControlKind, MarketEvent, Seq, Timestamp};
     #[cfg(unix)]

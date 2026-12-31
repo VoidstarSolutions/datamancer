@@ -38,7 +38,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// # Examples
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId};
+/// use datamancer_client::protocol::control::{Request, RequestFrame, RequestId};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let frame = RequestFrame::new(RequestId::new(7), Request::Ping);
@@ -50,7 +50,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// A reply's own id does not cancel the query it opened:
 ///
 /// ```compile_fail,E0308
-/// use datamancer_client::protocol::uds::{Reply, Request};
+/// use datamancer_client::protocol::control::{Reply, Request};
 ///
 /// fn cancel(opened: &Reply) -> Option<Request> {
 ///     Some(Request::CancelQuery { query: opened.id()? })
@@ -60,7 +60,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// [`Reply::query`] does:
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Reply, Request};
+/// use datamancer_client::protocol::control::{Reply, Request};
 ///
 /// fn cancel(opened: &Reply) -> Option<Request> {
 ///     Some(Request::CancelQuery { query: opened.query()? })
@@ -81,7 +81,7 @@ impl RequestId {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::RequestId;
+    /// use datamancer_client::protocol::control::RequestId;
     ///
     /// assert_eq!(RequestId::new(7).to_string(), "7");
     /// ```
@@ -95,7 +95,7 @@ impl RequestId {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::RequestId;
+    /// use datamancer_client::protocol::control::RequestId;
     ///
     /// assert_eq!(RequestId::new(7).get(), 7);
     /// ```
@@ -413,7 +413,7 @@ impl ServerLine {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::{Push, RequestId, ServerLine};
+    /// use datamancer_client::protocol::control::{Push, RequestId, ServerLine};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut answered = Vec::new();
@@ -2038,7 +2038,7 @@ impl std::io::Write for ByteCount {
 /// # Examples
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId, control_line};
+/// use datamancer_client::protocol::control::{Request, RequestFrame, RequestId, control_line};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let line = control_line(&RequestFrame::new(RequestId::new(7), Request::Ping))?;

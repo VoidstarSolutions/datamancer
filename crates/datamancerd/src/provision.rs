@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datamancer::{AlpacaCredentials, ProviderId};
-use datamancer_client::protocol::uds::BrokerageProvision;
+use datamancer_client::protocol::control::BrokerageProvision;
 use datamancer_provider::Mode;
 
 use crate::brokerage::{self, BrokerageId};

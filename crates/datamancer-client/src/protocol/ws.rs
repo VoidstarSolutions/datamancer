@@ -170,7 +170,7 @@ impl WsReply {
     }
 
     /// The reply itself if it is a success, or else its refusal, read as
-    /// [`Reply::into_result`](super::uds::Reply::into_result) reads one.
+    /// [`Reply::into_result`](super::control::Reply::into_result) reads one.
     ///
     /// # Errors
     ///
