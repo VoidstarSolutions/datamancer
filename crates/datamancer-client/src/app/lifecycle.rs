@@ -15,7 +15,7 @@ use crate::app::error::{EnsureFailure, Unready};
 use crate::codes::Refusal;
 use crate::connect::PathSetting;
 use crate::iceoryx2::{Iceoryx2ClientError, write_request};
-use crate::protocol::uds::{Reply, Request, control_line};
+use crate::protocol::control::{Reply, Request, control_line};
 
 /// Interval between readiness probes while awaiting a spawned daemon.
 const READY_POLL: Duration = Duration::from_millis(100);

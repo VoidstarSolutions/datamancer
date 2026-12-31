@@ -20,11 +20,11 @@ type Views = Pin<Box<dyn Stream<Item = HealthView> + Send + Sync>>;
 /// It yields the newest view first, if there is one yet, then each later view.
 /// Only the newest is kept: a stream read too slowly skips the views between.
 ///
-/// A view is the daemon's health as of when the daemon sent it. On iceoryx2 the
+/// A view is the daemon's health as of when the daemon sent it. The
 /// daemon sends one only when a provider or the live/paper switch changes, so
 /// the newest view's `streams` and its times may be behind: a stream that has
 /// since gone stale or quiet still reads as it did. The daemon's
-/// [`health`](crate::protocol::uds::Request::Health) request gives the current
+/// [`health`](crate::protocol::control::Request::Health) request gives the current
 /// view.
 ///
 /// It ends when its client's [link](crate::Client::link) has ended, after a view
@@ -55,12 +55,14 @@ impl HealthStream {
     /// # Examples
     ///
     /// ```
+    /// use std::time::Duration;
+    ///
     /// use datamancer_client::{HealthStream, LinkEnd, LinkWatch};
     /// use futures::StreamExt as _;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// let (link_reporter, link) = LinkWatch::channel(None);
+    /// let (link_reporter, link) = LinkWatch::channel(Duration::from_secs(1));
     /// let (_reporter, mut stream) = HealthStream::channel(&link);
     /// link_reporter.end(LinkEnd::Closed);
     /// assert_eq!(stream.next().await, None);
@@ -180,10 +182,11 @@ pub(crate) mod tests {
 
     use super::{HealthReporter, HealthStream};
     use crate::link::{LinkEnd, LinkReporter, LinkWatch};
+    use crate::protocol::control::HEARTBEAT;
 
     /// A stream on a link that is up, and what reports on each.
     fn stream_on_a_link() -> (LinkReporter, HealthReporter, HealthStream) {
-        let (link_reporter, link) = LinkWatch::channel(None);
+        let (link_reporter, link) = LinkWatch::channel(HEARTBEAT);
         let (reporter, stream) = HealthStream::channel(&link);
         (link_reporter, reporter, stream)
     }
@@ -286,7 +289,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stream_made_on_an_ended_link_ends_at_once() {
-        let (link_reporter, link) = LinkWatch::channel(None);
+        let (link_reporter, link) = LinkWatch::channel(HEARTBEAT);
         link_reporter.end(LinkEnd::Closed);
         let (_reporter, mut stream) = HealthStream::channel(&link);
         assert_eq!(stream.next().now_or_never(), Some(None));

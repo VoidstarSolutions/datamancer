@@ -119,7 +119,13 @@ jobs:
           run_ignored ws_e2e \
             missing_bearer_token_is_rejected \
             missing_subprotocol_is_rejected \
-            correct_bearer_token_is_accepted
+            correct_bearer_token_is_accepted \
+            an_old_subprotocol_is_refused_at_the_handshake \
+            hello_is_required_first \
+            a_ws_session_beats_and_answers_with_ids \
+            a_closed_ws_session_ends_with_session_closing_then_the_close_frame \
+            a_slow_ws_call_hears_shutdown \
+            watch_health_on_a_ws_session_pushes_on_change_only
           run_ignored app_facade_e2e \
             ensure_spawns_daemon_and_health_reports_version \
             concurrent_ensures_share_one_daemon

@@ -68,10 +68,11 @@ fn leaf_paths(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
 /// differs, and `startup_session.<instrument key>.<kind>` (such as
 /// `startup_session.alpaca:AAPL.trade`) for each
 /// `always_on` startup session whose provider `baseline` lacks and `current`
-/// enables. Sorted, without duplicates; empty when no restart is required.
+/// enables. The session cap is one leaf, `server.max_clients`, whichever key
+/// set it. Sorted, without duplicates; empty when no restart is required.
 pub(crate) fn restart_divergence(baseline: &Config, current: &Config) -> Vec<String> {
-    let a = serde_json::to_value(baseline).expect("Config serializes");
-    let b = serde_json::to_value(current).expect("Config serializes");
+    let a = serde_json::to_value(baseline.clone().with_cap_stated()).expect("Config serializes");
+    let b = serde_json::to_value(current.clone().with_cap_stated()).expect("Config serializes");
     let mut paths = Vec::new();
     leaf_paths(&a, "", &mut paths);
     leaf_paths(&b, "", &mut paths);
@@ -138,6 +139,7 @@ adjustment = "split"
 admin_socket = "/tmp/dmc/admin.sock"
 service_prefix = "dmc"
 shutdown_timeout_secs = 5
+max_clients = 8
 allow_any_integrity = true
 
 [diagnostics]
@@ -146,6 +148,7 @@ cache_catalog_interval_ms = 10000
 
 [iceoryx2]
 max_clients = 8
+max_queries = 3
 
 [web_ui]
 enabled = true
@@ -154,6 +157,7 @@ assets_dir = "/tmp/dmc-assets"
 [ws]
 enabled = true
 auth_token = "t"
+keepalive_secs = 30
 
 [log]
 level = "debug"
@@ -217,6 +221,23 @@ persistence = "none"
         cold_changed.session.resume_buffer_events = 42;
         let diverged = restart_divergence(&boot, &cold_changed);
         assert_eq!(diverged, vec!["session.resume_buffer_events".to_string()]);
+    }
+
+    /// The same cap under its other key, or as the default left out, is no
+    /// change.
+    #[test]
+    fn restart_divergence_goes_by_the_session_cap_not_its_key() {
+        let config = |text: &str| Config::parse(text).expect("parse");
+        let unset = config("");
+        let old = config("[iceoryx2]\nmax_clients = 64\n");
+        let new = config("[server]\nmax_clients = 64\n");
+        assert!(restart_divergence(&unset, &new).is_empty());
+        assert!(restart_divergence(&old, &new).is_empty());
+        let raised = config("[iceoryx2]\nmax_clients = 65\n");
+        assert_eq!(
+            restart_divergence(&new, &raised),
+            vec!["server.max_clients".to_string()]
+        );
     }
 
     #[test]

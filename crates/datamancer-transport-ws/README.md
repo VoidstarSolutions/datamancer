@@ -1,10 +1,10 @@
 # datamancer-transport-ws
 
 A remote WebSocket client transport for datamancer. One bidirectional WS
-connection is one client: inbound JSON control frames drive that client's
+connection is one session of the daemon: inbound JSON control lines drive its
 `ClientSession`, and its multiplexed `EventStream` is serialized outbound as
-JSON event frames. This crate owns the wire format, the channel-backed
-`WsDataSink`, and the single-writer socket task; `datamancerd` (feature `ws`)
+JSON event frames. This crate owns the event frames, the subprotocol token, the
+channel-backed `WsDataSink`, and the single-writer socket task; `datamancerd` (feature `ws`)
 owns the listener and the per-connection glue that touches the orchestrator
 (`crates/datamancerd/src/ws/`).
 
@@ -16,69 +16,49 @@ theoretical.
 
 ## Connection model
 
-- **One connection = one client.** There is no separate `hello` request:
-  connecting the socket implicitly opens the client, as `hello` does on the UDS
-  control surface but without a name to negotiate.
+- **One connection = one session.** The client names itself with `hello`, as on
+  the daemon's control socket, and the session's events come on the connection.
 - **Single writer per connection.** Outbound event frames (from the sink) and
-  outbound control replies both enqueue JSON strings onto one bounded channel;
-  one writer task (`run_writer`) drains it to the socket. This guarantees
+  outbound control lines (replies and pushes) both enqueue JSON strings onto one
+  bounded channel, which `outbound(depth)` makes; one writer task (`run_writer`), the
+  only taker of its lines, drains it to the socket. This guarantees
   frames never interleave mid-write and that reply/event ordering on the wire
   is deterministic (whatever order they were enqueued in). A send the socket
   does not take within the library's stall limit (`STALL_LIMIT`, 30 s, the
   bound `EventSink::publish` states) ends the
   writer and closes its channel. The writer logs nothing: it returns how it
-  ended as a `WriterEnd` (drained, a send failed, or a send or the closing
-  handshake stalled) for its caller to tell. A caller that watches the
-  channel's `closed()` (as `datamancerd` does) then ends the connection, so a
+  ended as a `WriterEnd` (drained, a line over 64 MiB, a send failed, or a send
+  or the closing handshake stalled) for its caller to tell. Between frames it
+  sends pings, by time and by how much text it has sent (`PING_EVERY`). A caller that watches the
+  `closed()` of the channel's sender (as `datamancerd` does) then ends the connection, so a
   peer that stops reading but keeps its connection open is cut off rather
   than held for ever.
 
-## Inbound control: `WsRequest`
+## Control lines
 
-Reuses the UDS control vocabulary — the same `SubscriptionSpec` body and the
-same stable `codes` error table (`datamancer-client`'s `codes`, re-imported by
-`datamancerd`) — but
-has no `hello`. As on a same-host session, the connection identifies the
-client and every request carries a correlation `id` that its reply echoes;
-here event frames and replies interleave on the shared socket.
-
-Requests are tagged JSON, `op` field, kebab-case:
-
-```jsonc
-{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
-{"id":2,"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
-{"id":3,"op":"snapshot"}
-{"id":4,"op":"close-client"}
-```
-
-Replies echo the request `id`:
-
-```jsonc
-{"id":1,"ok":true,"scope":"live"}
-{"id":3,"ok":true,"snapshot":{ /* SystemSnapshot */ }}
-{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}
-```
-
-`close-client` with `ok:true` triggers a graceful close of this connection's
-session (terminal `session_closing` frame, then a clean WS Close). There is no
-`service` field on any WS reply — unlike the UDS `hello` reply, there is
-no separate per-client iceoryx2 service to name; the event stream *is* this
-socket.
+Beside the event frames a connection carries the daemon's control vocabulary, one
+JSON object per text frame: requests inbound, replies and pushes outbound. The
+vocabulary is `datamancer-client`'s (`protocol::control`), which `datamancerd`
+re-imports; this crate knows none of it. An event frame has a `type` key and no
+control line has one. The
+[daemon's README](../datamancerd/README.md#the-websocket-session) says what a
+connection sends and is answered, and when the daemon ends it.
 
 ## Outbound events: `EventFrame`
 
 Unlike the iceoryx2 POD, the `Instrument` is carried **inline** on every
 frame — JSON is self-describing, so there is no `SymbolId` interning or
 announcement-ordering race to manage. Prices cross the wire as raw `i64` and
-sizes/volumes as raw `u64` `Quantity` units, both `1e-9` fixed-point (core
-`Price`/`Quantity` do not derive `Serialize`). A data frame's timestamp
-triple (`source_ts`/`seq`/`rx_ts`) is preserved end-to-end, and `rx_ts` is
-never synthesized on decode. A control frame carries its `at` and no `seq`.
+sizes/volumes as raw `u64` `Quantity` units, both `1e-9` fixed-point. A data
+frame's timestamp triple (`source_ts`/`seq`/`rx_ts`) is preserved end-to-end, and
+`rx_ts` is never synthesized on decode. A control frame carries its `at` and no
+`seq`.
 
 ### Wire version negotiation
 
-The event-frame version is negotiated as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v4`, `WS_SUBPROTOCOL`). The daemon
+The version of what a connection carries, event frames and control lines, is
+negotiated as the WebSocket subprotocol
+(`Sec-WebSocket-Protocol: datamancer.v5`, `WS_SUBPROTOCOL`). The daemon
 rejects a handshake that does not offer it (HTTP 400) and echoes it on
 acceptance; tungstenite-based clients get the echo validated for free. This
 exists because the JSON shape alone cannot reject a *reinterpretation* of a
@@ -87,7 +67,9 @@ units, v2 carries raw `1e-9` units, and `{"size":100}` parses fine under
 either reading — off by 1e9x under the wrong one. v3 spelled event kinds and
 bar intervals as core's text and dropped the asset class from an instrument;
 v4 replaced the `subscription_changed` and `market_data_state` frames with
-one `stream` frame carrying a subscription's whole state.
+one `stream` frame carrying a subscription's whole state; v5 carries the
+daemon's control vocabulary, whose first request is `hello`, and leaves the event
+frames as v4 has them.
 
 ### 64-bit integers, exactly
 
@@ -125,7 +107,7 @@ frame type a newer server added into an error, which ends the stream, where
 the subprotocol promises a skip. `EventFrame::decode` is the only way to read
 one. It reads one inbound text into a `Decoded`: a `Frame` of a
 type this version knows, `NotAnEventFrame` (JSON that is not an object, or an
-object with no `type`: control replies share the socket), or `UnknownType`
+object with no `type`: control lines share the socket), or `UnknownType`
 (skip it). A text that is not JSON, or a frame of a known type whose body does
 not decode, is a `DecodeError`: its data is lost, and `datamancer-client`
 closes the connection, which ends the event stream.
@@ -139,14 +121,16 @@ A subscription's state (`stream`) and its `Gap`s, and the terminal
 ## Backpressure
 
 Each connection's outbound channel is bounded (`[ws].channel_depth`,
-default 1024). A full channel makes `publish` wait up to 30 s (`STALL_LIMIT`), so a replay runs
-at the speed the consumer reads. If the channel is still full, `publish` returns
-`PublishOutcome::Failed` and the connection is **torn down**; so does a
-failure for an event the sink cannot encode or a connection whose writer is
-gone. The sink never returns `PublishOutcome::Rejected`. A consumer that
+default 1024). A full channel makes `publish` wait for as long as the writer
+runs, so a replay runs at the speed the consumer reads. The writer ends once the
+consumer has taken nothing for 30 s (`STALL_LIMIT`); `publish` then returns
+`PublishOutcome::Failed` and the connection is **torn down**, as it is for an
+event the sink cannot encode. The sink never returns `PublishOutcome::Rejected`. A consumer that
 keeps reading but falls behind stays connected, and its loss arrives as a `Gap`.
-Frames are never silently dropped. A reconnecting client gets a fresh session
-with no attempt at replay-from-overrun in this crate.
+Frames are never silently dropped. `datamancer-client` reads its connection
+whether or not its events are read, so a slow reader of its event stream is not
+such a peer: see `WsConfig::event_buffer`. A reconnecting client gets a fresh
+session with no attempt at replay-from-overrun in this crate.
 
 ## Security posture
 
@@ -154,7 +138,9 @@ This surface is **mutating and network-reachable** — a different posture from
 the loopback, read-only web UI. It is guarded by an optional shared bearer
 token (`[ws].auth_token`) checked at the WS handshake: a missing or wrong
 `Authorization: Bearer …` header on a configured deployment gets an HTTP 401
-before the WS upgrade completes. Running without a token logs a warning
+before the WS upgrade completes. One that passes that check, or meets none, and
+carries an `Origin` header, as every browser's does, gets an HTTP 403, so no web
+page can be a client. Running without a token logs a warning
 (louder when bound off-loopback). TLS is explicitly **out of scope** for this
 crate/surface — terminate TLS at a reverse proxy if the deployment needs it.
 

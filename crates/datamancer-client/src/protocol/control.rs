@@ -1,5 +1,5 @@
 //! The control-surface protocol: newline-delimited JSON over a Unix-domain
-//! socket.
+//! socket, and the same lines over a WebSocket connection.
 //!
 //! One long-lived connection per client, which [`hello`](Request::Hello) makes
 //! its session. Each line sent is one [`RequestFrame`], answered with one
@@ -9,15 +9,19 @@
 //! contract guarded by regression tests.
 //!
 //! The socket is owner-only (0600) and its directory is the operator's to
-//! keep: see "Control transport" in `datamancerd`'s README. This is **not** a
+//! keep: see "Control transport" in `datamancerd`'s README. It is **not** a
 //! network-safe surface.
+//!
+//! On a WebSocket connection each line is one text frame, with no line break in
+//! it, and the session's events come as frames beside the lines, told from them
+//! by their `type` key. Its peer is a remote one, to which the daemon answers
+//! only the part of the vocabulary [`Request`] says.
 
-use datamancer_core::{HealthView, Subscribed, Switch, SystemSnapshot};
+use datamancer_core::{HealthView, LiveScope, Subscribed, Switch, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-use super::SubscribedFields;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
@@ -27,6 +31,84 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 /// from this rather than a number of its own: a check also waits for the
 /// credential, config and mode calls sent before it on its connection.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the daemon sends a session a beat. The reply to `hello` states it
+/// ([`Reply::heartbeat_ms`]), and a client with a session goes by that.
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the daemon takes at most to answer a request, counted from taking
+/// its line: past that the answer is the refusal [`Code::TimedOut`]. The reply
+/// to `hello` states it ([`Reply::answer_within_ms`]), and a client with a
+/// session goes by that.
+pub const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// `duration` in whole milliseconds, as `hello` tells it.
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The longest request line the daemon takes, in bytes: the JSON of a
+/// [`RequestFrame`], which is the whole text frame on a WebSocket connection and
+/// all that comes before the newline on the control socket.
+///
+/// The daemon refuses a longer one with [`Code::BadRequest`] and ends the
+/// connection it came on. The clients of this crate send none of such a request:
+/// the call fails with
+/// [`ClientError::RequestTooLong`](crate::ClientError::RequestTooLong), and their
+/// connection goes on.
+pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
+
+/// Fail a request whose line has `length` bytes, its newline aside, if the
+/// daemon would not take it.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
+pub(crate) fn check_request_length<E: std::error::Error>(
+    length: usize,
+) -> Result<(), crate::ClientError<E>> {
+    if length <= MAX_REQUEST_LINE {
+        return Ok(());
+    }
+    Err(crate::ClientError::RequestTooLong {
+        length,
+        max: MAX_REQUEST_LINE,
+    })
+}
+
+/// The longest name a client may say `hello` with on a WebSocket connection, in
+/// bytes. [`check_remote_client_name`] is the whole rule.
+pub const MAX_REMOTE_CLIENT_NAME: usize = 128;
+
+/// Refuse `name` if the daemon takes no client of that name on a WebSocket
+/// connection: it takes 1 to [`MAX_REMOTE_CLIENT_NAME`] bytes and no control
+/// character. The control socket takes any name.
+///
+/// # Arguments
+///
+/// * `name` - the client name a `hello` would carry.
+///
+/// # Errors
+///
+/// A [`Refusal`] with [`Code::BadRequest`], the one the daemon answers such a
+/// `hello` with.
+///
+/// # Examples
+///
+/// ```
+/// use datamancer_client::protocol::control::check_remote_client_name;
+///
+/// assert!(check_remote_client_name("chart").is_ok());
+/// assert!(check_remote_client_name("").is_err());
+/// assert!(check_remote_client_name("two\nlines").is_err());
+/// ```
+pub fn check_remote_client_name(name: &str) -> Result<(), Refusal> {
+    if (1..=MAX_REMOTE_CLIENT_NAME).contains(&name.len()) && !name.contains(char::is_control) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        Code::BadRequest,
+        Verdict::Refused,
+        format!("a client's name is 1 to {MAX_REMOTE_CLIENT_NAME} bytes with no control character"),
+    ))
+}
 
 /// Tells one control request's reply from the others its sender waits on.
 ///
@@ -38,7 +120,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// # Examples
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId};
+/// use datamancer_client::protocol::control::{Request, RequestFrame, RequestId};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let frame = RequestFrame::new(RequestId::new(7), Request::Ping);
@@ -50,7 +132,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// A reply's own id does not cancel the query it opened:
 ///
 /// ```compile_fail,E0308
-/// use datamancer_client::protocol::uds::{Reply, Request};
+/// use datamancer_client::protocol::control::{Reply, Request};
 ///
 /// fn cancel(opened: &Reply) -> Option<Request> {
 ///     Some(Request::CancelQuery { query: opened.id()? })
@@ -60,7 +142,7 @@ pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// [`Reply::query`] does:
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Reply, Request};
+/// use datamancer_client::protocol::control::{Reply, Request};
 ///
 /// fn cancel(opened: &Reply) -> Option<Request> {
 ///     Some(Request::CancelQuery { query: opened.query()? })
@@ -81,7 +163,7 @@ impl RequestId {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::RequestId;
+    /// use datamancer_client::protocol::control::RequestId;
     ///
     /// assert_eq!(RequestId::new(7).to_string(), "7");
     /// ```
@@ -95,7 +177,7 @@ impl RequestId {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::RequestId;
+    /// use datamancer_client::protocol::control::RequestId;
     ///
     /// assert_eq!(RequestId::new(7).get(), 7);
     /// ```
@@ -240,7 +322,10 @@ impl RequestFrame {
 #[non_exhaustive]
 pub enum Push {
     /// The daemon is shutting down. The data plane still delivers its tail,
-    /// and the daemon closes the connection after it.
+    /// and the daemon closes the connection after it. It comes in no fixed order
+    /// with the
+    /// [`SessionClosing`](datamancer_core::ControlKind::SessionClosing) that
+    /// ends the event stream, and neither says that the other has come or will.
     #[non_exhaustive]
     Closing {},
     /// The daemon is alive. It says so on every session each `heartbeat_ms`
@@ -380,7 +465,7 @@ mod fetch_outcome {
         Ok(if ok {
             Ok(())
         } else {
-            Err(crate::protocol::refusal_read(code, verdict, message))
+            Err(super::refusal_read(code, verdict, message))
         })
     }
 }
@@ -413,7 +498,7 @@ impl ServerLine {
     /// # Examples
     ///
     /// ```
-    /// use datamancer_client::protocol::uds::{Push, RequestId, ServerLine};
+    /// use datamancer_client::protocol::control::{Push, RequestId, ServerLine};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut answered = Vec::new();
@@ -524,12 +609,26 @@ pub struct UnreadableLine {
 /// ([`Reply::answer_within_ms`]). That code says what may still take effect.
 /// The connection goes on, unless a credential, config or mode call refused so
 /// then ends without a result: the connection ends then, with no second reply.
+/// A WebSocket connection whose [`Hello`](Self::Hello) is refused so ends too.
+///
+/// A peer on a WebSocket connection is a remote one. It is served nothing before
+/// its [`Hello`](Self::Hello), which any other request is refused
+/// [`Code::BadRequest`] for want of, and after it these:
+/// [`Close`](Self::Close), [`Subscribe`](Self::Subscribe),
+/// [`Unsubscribe`](Self::Unsubscribe), [`Snapshot`](Self::Snapshot),
+/// [`Instruments`](Self::Instruments), [`Capabilities`](Self::Capabilities),
+/// [`Ping`](Self::Ping), [`Health`](Self::Health) and
+/// [`WatchHealth`](Self::WatchHealth). The query calls it is refused
+/// [`Code::UnsupportedTransport`], and every other request
+/// [`Code::PermissionDenied`], whatever token it connected with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
-    /// Make this connection a session and create its data-plane service. The
-    /// reply carries the daemon's version, `heartbeat_ms`, `answer_within_ms`
-    /// and the service name.
+    /// Make this connection a session. The reply carries the daemon's version,
+    /// `heartbeat_ms`, `answer_within_ms` and, on the control socket, the name
+    /// of the data-plane service created for the session. A WebSocket
+    /// connection's session has no such service, and the reply no `service`: its
+    /// events come on the connection itself.
     ///
     /// Refused:
     ///
@@ -540,8 +639,8 @@ pub enum Request {
     /// - [`Code::ServiceCapExceeded`]: `max_clients` sessions are live or still
     ///   closing;
     /// - [`Code::Internal`]: the session's data service could not be created;
-    /// - [`Code::UnsupportedOnWindows`]: the daemon runs on Windows, where no
-    ///   connection becomes a session.
+    /// - [`Code::UnsupportedOnWindows`]: the daemon runs on Windows, where only
+    ///   a WebSocket connection becomes a session.
     Hello {
         /// The name the session goes by, unique among live sessions: one a
         /// live session holds is refused [`Code::DuplicateClient`].
@@ -1530,7 +1629,7 @@ pub struct Reply {
     pub(crate) brokerages: Option<Vec<BrokerageStatus>>,
     /// What the subscription opened (on `subscribe`).
     #[serde(flatten)]
-    pub(crate) subscribed: SubscribedFields,
+    subscribed: SubscribedFields,
 }
 
 impl Reply {
@@ -1567,26 +1666,20 @@ impl Reply {
         }
     }
 
-    /// The answer to `hello`.
+    /// The answer to `hello`. It states [`HEARTBEAT`] and [`ANSWER_WITHIN`].
     ///
     /// # Arguments
     ///
     /// - `version`: the daemon's crate version.
-    /// - `heartbeat_ms`: the beat interval to state, in milliseconds.
-    /// - `answer_within_ms`: the answer bound to state, in milliseconds.
-    /// - `service`: the session's data-plane service name.
+    /// - `service`: the session's data-plane service name; `None` when its
+    ///   events come on the connection itself.
     #[must_use]
-    pub fn welcome(
-        version: impl Into<String>,
-        heartbeat_ms: u64,
-        answer_within_ms: u64,
-        service: impl Into<String>,
-    ) -> Self {
+    pub fn welcome(version: impl Into<String>, service: Option<String>) -> Self {
         Self {
             version: Some(version.into()),
-            heartbeat_ms: Some(heartbeat_ms),
-            answer_within_ms: Some(answer_within_ms),
-            service: Some(service.into()),
+            heartbeat_ms: Some(millis(HEARTBEAT)),
+            answer_within_ms: Some(millis(ANSWER_WITHIN)),
+            service,
             ..Self::ok()
         }
     }
@@ -1789,8 +1882,9 @@ impl Reply {
         self.ok
     }
 
-    /// The session's data-plane service name (on `hello`), or the query's
-    /// result service (on `open-query`).
+    /// The session's data-plane service name (on `hello`; `None` when the
+    /// session's events come on its connection), or the query's result service
+    /// (on `open-query`).
     #[must_use]
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
@@ -1932,7 +2026,7 @@ impl Reply {
         if self.ok {
             return Ok(self);
         }
-        Err(super::refusal_read(self.code, self.verdict, self.message))
+        Err(refusal_read(self.code, self.verdict, self.message))
     }
 
     /// Success carrying the daemon config and whether it takes a restart to
@@ -1990,15 +2084,81 @@ impl Reply {
     /// pure-live session.
     #[must_use]
     pub fn subscribed(&self) -> Option<Subscribed> {
-        self.subscribed.said(self.ok, self.code)
+        let held =
+            self.code == Some(Code::DuplicateSubscription) && self.subscribed.scope.is_some();
+        (self.ok || held).then(|| Subscribed::from(&self.subscribed))
     }
 
     /// The subscribe fields as they stand, for a reply known to be a
     /// subscribe's.
-    #[cfg(feature = "iceoryx2")]
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
     pub(crate) fn opened(&self) -> Subscribed {
         Subscribed::from(&self.subscribed)
     }
+}
+
+/// The fields a `subscribe` reply adds to a [`Reply`]. An absent `scope`
+/// means live; the fields must agree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SubscribedFields {
+    #[serde(flatten, deserialize_with = "LiveScope::deserialize_optional")]
+    scope: Option<LiveScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    joined: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backfill_in_flight: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seed_pending: bool,
+}
+
+impl From<Subscribed> for SubscribedFields {
+    fn from(subscribed: Subscribed) -> Self {
+        Self {
+            scope: Some(subscribed.session_scope()),
+            joined: matches!(subscribed, Subscribed::Joined { .. }),
+            backfill_in_flight: matches!(
+                subscribed,
+                Subscribed::Joined {
+                    backfill_in_flight: true,
+                    ..
+                }
+            ),
+            seed_pending: matches!(
+                subscribed,
+                Subscribed::Joined {
+                    seed_pending: true,
+                    ..
+                }
+            ),
+        }
+    }
+}
+
+impl From<&SubscribedFields> for Subscribed {
+    fn from(fields: &SubscribedFields) -> Self {
+        let session = fields.scope.unwrap_or_default();
+        if !fields.joined {
+            return Self::created(session);
+        }
+        let mut joined = Self::joined(session);
+        if fields.backfill_in_flight {
+            joined = joined.with_backfill_in_flight();
+        }
+        if fields.seed_pending {
+            joined = joined.with_seed_pending();
+        }
+        joined
+    }
+}
+
+/// The refusal a reply that is not `ok` carries: an absent code reads
+/// [`Code::Unknown`], an absent verdict [`Verdict::Refused`].
+fn refusal_read(code: Option<Code>, verdict: Option<Verdict>, message: Option<String>) -> Refusal {
+    Refusal::new(
+        code.unwrap_or(Code::Unknown),
+        verdict.unwrap_or_default(),
+        message.unwrap_or_default(),
+    )
 }
 
 /// Counts the bytes written to it and keeps none.
@@ -2038,7 +2198,7 @@ impl std::io::Write for ByteCount {
 /// # Examples
 ///
 /// ```
-/// use datamancer_client::protocol::uds::{Request, RequestFrame, RequestId, control_line};
+/// use datamancer_client::protocol::control::{Request, RequestFrame, RequestId, control_line};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let line = control_line(&RequestFrame::new(RequestId::new(7), Request::Ping))?;
@@ -2072,11 +2232,37 @@ pub fn control_line(value: &impl Serialize) -> serde_json::Result<Zeroizing<Box<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spec::PersistenceCfg;
     use datamancer_core::{EventKind, Instrument, ProviderId};
     use datamancer_core::{LiveScope, Timestamp};
+
+    /// A request that makes a line of `length` bytes when sent with an id of one
+    /// digit.
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
+    pub(crate) fn request_of_length(length: usize) -> Request {
+        let hello = |client| Request::Hello { client };
+        let shortest = RequestFrame::new(RequestId::new(1), hello(String::new()));
+        let shortest = serde_json::to_string(&shortest).expect("encodes").len();
+        hello("x".repeat(length - shortest))
+    }
+
+    /// Check that `answer` is a client's own to a line one byte too long.
+    #[cfg(any(feature = "ws", feature = "iceoryx2"))]
+    #[track_caller]
+    pub(crate) fn assert_too_long<T: std::fmt::Debug, E: std::error::Error>(
+        answer: &Result<T, crate::ClientError<E>>,
+    ) {
+        assert!(
+            matches!(
+                answer,
+                Err(crate::ClientError::RequestTooLong { length, max: MAX_REQUEST_LINE })
+                    if *length == MAX_REQUEST_LINE + 1
+            ),
+            "{answer:?}"
+        );
+    }
 
     /// Secrets whose lines differ in length and in how much is escaped.
     fn secrets() -> [String; 3] {
@@ -3457,7 +3643,7 @@ mod tests {
     /// the service, and an echoed id leads the line.
     #[test]
     fn hello_answers_the_version_the_beat_and_the_answer_bound() {
-        let reply = Reply::welcome("0.11.0", 1_000, 35_000, "dm/1-2/v6/data/0")
+        let reply = Reply::welcome("0.11.0", Some("dm/1-2/v6/data/0".to_string()))
             .with_id(Some(RequestId::new(4)));
         assert_eq!(
             serde_json::to_string(&reply).expect("ser"),

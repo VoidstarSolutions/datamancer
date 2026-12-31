@@ -1,6 +1,5 @@
 //! The stable codes a refusal carries in
-//! [`Reply::code`](crate::protocol::uds::Reply::code) and
-//! [`WsReply::code`](crate::protocol::ws::WsReply::code). Their
+//! [`Reply::code`](crate::protocol::control::Reply::code). Their
 //! text is an operator-facing contract; changing one is a breaking change and
 //! is regression-guarded in tests.
 
@@ -64,7 +63,7 @@ codes! {
     SessionClosed => "session_closed",
     /// The client's session has no room for the request, or is still
     /// answering its last
-    /// [`Request::WatchHealth`](crate::protocol::uds::Request::WatchHealth).
+    /// [`Request::WatchHealth`](crate::protocol::control::Request::WatchHealth).
     /// The request was not taken; retry later.
     /// [`datamancer_core::Error::SessionBusy`] gives the causes of a session
     /// without room and when each clears.
@@ -95,7 +94,10 @@ codes! {
     /// (live sessions plus ended ones still holding their slots), or the query
     /// cap by this `open-query`.
     ServiceCapExceeded => "service_cap_exceeded",
-    /// The request was malformed or named an unsupported op.
+    /// The request was malformed or named an unsupported op, came before the
+    /// `hello` it needs, or is one the daemon takes from no client: too long, or
+    /// a `hello` under a name not allowed on its connection. A client of this
+    /// crate refuses the last two itself.
     BadRequest => "bad_request",
     /// The daemon is shutting down and is no longer accepting requests.
     ShuttingDown => "shutting_down",
@@ -113,23 +115,24 @@ codes! {
     ///
     /// Reading such a change back does not settle it, since it can be stored
     /// and not running:
-    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// [`Request::GetCredentials`](crate::protocol::control::Request::GetCredentials)
     /// answers the stored value, and
-    /// [`Request::GetConfig`](crate::protocol::uds::Request::GetConfig) and the
-    /// `switch` that [`Request::Ping`](crate::protocol::uds::Request::Ping) and
-    /// [`Request::Health`](crate::protocol::uds::Request::Health) report are
+    /// [`Request::GetConfig`](crate::protocol::control::Request::GetConfig) and the
+    /// `switch` that [`Request::Ping`](crate::protocol::control::Request::Ping) and
+    /// [`Request::Health`](crate::protocol::control::Request::Health) report are
     /// the running one.
     ///
     /// With [`Verdict::Later`] the connection goes on, and the same request
     /// may be sent again. A
-    /// [`Request::Snapshot`](crate::protocol::uds::Request::Snapshot) or
-    /// [`Request::GetCredentials`](crate::protocol::uds::Request::GetCredentials)
+    /// [`Request::Snapshot`](crate::protocol::control::Request::Snapshot) or
+    /// [`Request::GetCredentials`](crate::protocol::control::Request::GetCredentials)
     /// whose read ended without a result is refused so, since it changed
     /// nothing.
     Internal => "internal",
     /// The credential-store backend failed or is unavailable.
     CredentialBackendUnavailable => "credential_backend_unavailable",
-    /// The connection's peer credentials failed the same-uid check.
+    /// The op is answered only to the daemon's owner, or is not answered to a
+    /// remote peer.
     PermissionDenied => "permission_denied",
     /// A configure-provider payload carried a field the provider's config
     /// section does not define, or a `provision` an option the brokerage does
@@ -138,16 +141,17 @@ codes! {
     /// The connected process is not at Medium integrity, so the control channel
     /// refuses it (Windows only).
     IntegrityRejected => "integrity_rejected",
-    /// The requested op is not available on Windows. Returned for `hello`
-    /// (the iceoryx2 same-host data flow): on Windows the control plane is the
-    /// admin surface only and data rides the WS-loopback transport.
+    /// The requested op is not available on Windows. Returned for a
+    /// `hello` on the control pipe (the iceoryx2 same-host data flow): on
+    /// Windows that pipe is the admin surface only and data rides the
+    /// WS-loopback transport.
     UnsupportedOnWindows => "unsupported_on_windows",
     /// `cancel-query` named a query id the daemon does not have in flight (already
     /// completed, already cancelled, or never issued).
     UnknownQuery => "unknown_query",
-    /// The op is not available on this transport. Currently returned by the
-    /// WebSocket client for historical queries, which are iceoryx2-only until the
-    /// WS query envelope lands.
+    /// The op is not available on this transport: historical queries over
+    /// WebSocket, which the daemon refuses there and the WebSocket client does
+    /// not ask for.
     UnsupportedTransport => "unsupported_transport",
     /// The pair's shared session tore down under the subscribe; nothing was
     /// subscribed and the client's session stands.
@@ -175,7 +179,7 @@ codes! {
     ConfigChanged => "config_changed",
     /// `set-credentials` or `provision` was given a key `check-credentials`
     /// would answer
-    /// [`key_unsendable`](crate::protocol::uds::CheckCode::KeyUnsendable) for
+    /// [`key_unsendable`](crate::protocol::control::CheckCode::KeyUnsendable) for
     /// (the rule is stated in the daemon's control protocol). Nothing was
     /// stored or applied; pasting the key again may fix it.
     KeyUnsendable => "key_unsendable",
@@ -243,7 +247,7 @@ impl fmt::Display for Verdict {
 
 /// A refused request: why, what it calls for, and the detail for a person.
 ///
-/// It is read from a reply's own fields ([`Reply::into_result`](crate::protocol::uds::Reply::into_result));
+/// It is read from a reply's own fields ([`Reply::into_result`](crate::protocol::control::Reply::into_result));
 /// it has no wire form of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {

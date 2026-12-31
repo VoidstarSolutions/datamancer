@@ -1,10 +1,12 @@
 # datamancer-transport-ws
 
 Remote WebSocket client transport for datamancer. One WS connection is one
-client: inbound JSON control frames drive a `ClientSession`; its multiplexed
-`EventStream` is serialized outbound as JSON `EventFrame`s. This crate owns
-the wire format (`wire.rs`), the channel-backed `EventSink` (`sink.rs`), and
-the single-writer socket task (`writer.rs`). `datamancerd` (feature `ws`)
+session of the daemon, which starts with `hello`: inbound JSON control lines
+drive a `ClientSession`; its multiplexed `EventStream` is serialized outbound
+as JSON `EventFrame`s. The control vocabulary is `datamancer-client`'s, and
+this crate knows none of it. This crate owns the event frames and the
+subprotocol token, `datamancer.v5` (`wire.rs`), the channel-backed
+`EventSink` (`sink.rs`), and the single-writer socket task (`writer.rs`). `datamancerd` (feature `ws`)
 owns the listener and the per-connection orchestrator glue
 (`crates/datamancerd/src/ws/`) — it is the only consumer today.
 
@@ -30,10 +32,10 @@ owns the listener and the per-connection orchestrator glue
   between versions. `to_wire`/`from_wire` are the supported conversion path
   between `MarketEvent` and the wire type — always go through them rather
   than constructing/matching `EventFrame` by hand.
-- **Prices cross as raw `i64`.** Core `Price` does not derive `Serialize`;
-  `to_wire`/`from_wire` do the `Price(i64)` unwrap/wrap explicitly. Do not add
-  a `Serialize` impl to `Price` in core to route around this — the newtype
-  staying opaque outside I/O boundaries is deliberate.
+- **Prices cross as raw `i64`, quantities as raw `u64`.** `EventFrame` holds the
+  plain integers and `to_wire`/`from_wire` do the `Price(i64)`/`Quantity(u64)`
+  unwrap/wrap explicitly. Core's `Price` and `Quantity` derive `Serialize` with
+  the same raw integer form.
 - **Instrument is carried inline, not interned.** JSON is self-describing, so
   unlike the iceoryx2 POD payload there is no `SymbolId`/announcement plane
   and no announcement-race to hold-buffer against.
@@ -48,15 +50,18 @@ owns the listener and the per-connection orchestrator glue
   `to_wire` returns `None` only for a future data variant (`MarketEvent` is
   `#[non_exhaustive]`), which `WsDataSink::publish` hands back as `Failed`
   rather than swallowing.
-- **Single-writer task ordering.** `WsDataSink::publish` and control replies
+- **Single-writer task ordering.** `WsDataSink::publish` and control lines
   both enqueue onto the *same* per-connection string channel; exactly one
-  task (`run_writer`) drains it to the socket. Never add a second writer onto
-  the same connection — two writers racing on one `WebSocketStream` half can
-  interleave partial frames.
+  task (`run_writer`) drains it to the socket. `outbound(depth)` makes the
+  channel's two ends together, and only `run_writer` can take from the second
+  (`OutboundLines`): a sink waits for room without a limit of its own, so a
+  channel drained by anything else could hold a publish for ever. Never add a
+  second writer onto the same connection — two writers racing on one
+  `WebSocketStream` half can interleave partial frames.
 - **Lossy-on-overrun, by disconnection.** The sink's outbound channel is
-  bounded; `publish` waits for room within the stall limit `EventSink::publish`
-  states (its "Stall limit" rustdoc is the rule), then fails rather than silently
-  dropping. The caller (`datamancerd`'s pump) treats a failure as "stop the
+  bounded; `publish` waits for room for as long as the connection's `run_writer`
+  runs, which holds the consumer to the stall limit `EventSink::publish` states,
+  then fails rather than silently dropping. The caller (`datamancerd`'s pump) treats a failure as "stop the
   pump, tear the connection down." The sink never returns `Rejected`. There is no drop-oldest/drop-newest buffering inside this
   crate. A consumer that keeps reading stays connected, and its loss arrives
   as an upstream `Gap`.

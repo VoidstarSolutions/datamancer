@@ -5,7 +5,7 @@
 //! `(provider, symbol, kind)`, and prints each live event frame the
 //! daemon serves. This is the exact path validated in the Windows live bring-up:
 //! the daemon boots WS-only on Windows and serves real market data to an
-//! external client over the `datamancer.v4` subprotocol.
+//! external client over the `datamancer.v5` subprotocol.
 //!
 //! Requires the `ws` feature. Run against a daemon started with `--features ws`
 //! and `[ws] enabled = true` (see the "Live bring-up (WS)" section of
@@ -35,8 +35,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Args::parse();
 
-    // The daemon requires the event-frame wire version as a WS subprotocol; a
-    // client that omits it is rejected at the handshake (400).
+    // The daemon requires the wire version as a WS subprotocol; a client that
+    // omits it is rejected at the handshake (400).
     let url = format!("ws://127.0.0.1:{}/", cfg.port);
     let mut request = url.as_str().into_client_request()?;
     request.headers_mut().insert(
@@ -47,6 +47,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut ws, _resp) = connect_async(request).await?;
     eprintln!("[ws_consumer] connected to {url}");
 
+    // A connection says `hello` before anything else, under a name no other live
+    // session has.
+    let hello = serde_json::json!({
+        "id": 0,
+        "op": "hello",
+        "client": format!("ws-consumer-{}", std::process::id()),
+    });
+    ws.send(Message::text(hello.to_string())).await?;
     let subscribe = serde_json::json!({
         "id": 1,
         "op": "subscribe",
@@ -56,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     ws.send(Message::text(subscribe.to_string())).await?;
     eprintln!(
-        "[ws_consumer] subscribed {} {} {} — waiting for live frames (Ctrl-C to stop)",
+        "[ws_consumer] asked for {} {} {} — waiting for live frames (Ctrl-C to stop)",
         cfg.provider, cfg.symbol, cfg.kind
     );
 
@@ -69,22 +77,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
 
-        // Control replies (subscribe ack, etc.) carry `id`; event frames carry
-        // `type`. See `datamancer-transport-ws::wire::EventFrame`.
-        if frame.get("id").is_some() {
+        // Control replies carry `id`, event frames `type`, and what the daemon
+        // says unasked (its beats) `push`. See
+        // `datamancer-transport-ws::wire::EventFrame`.
+        if let Some(id) = frame.get("id") {
+            let asked = if id == 0 { "hello" } else { "subscribe" };
             let ok = frame.get("ok").and_then(serde_json::Value::as_bool);
             if ok == Some(true) {
-                eprintln!("[ws_consumer] subscribe accepted");
+                eprintln!("[ws_consumer] {asked} accepted");
                 continue;
             }
-            // A rejected subscribe (e.g. a disabled/unconfigured provider, or an
-            // unknown symbol/kind) never produces event frames — report it and
-            // exit rather than block forever waiting for data that never comes.
+            // A rejected `hello` (its name is taken, say) or subscribe (e.g. a
+            // disabled/unconfigured provider, or an unknown symbol/kind) never
+            // produces event frames — report it and exit rather than block
+            // forever waiting for data that never comes.
             let code = frame
                 .get("code")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
-            eprintln!("[ws_consumer] subscribe rejected (code={code}); exiting");
+            eprintln!("[ws_consumer] {asked} rejected (code={code}); exiting");
             std::process::exit(1);
         }
 

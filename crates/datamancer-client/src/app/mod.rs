@@ -30,7 +30,7 @@ pub struct DaemonConfig {
     pub restart_required: bool,
 }
 
-pub use crate::protocol::uds::Applied;
+pub use crate::protocol::control::Applied;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -98,14 +98,24 @@ pub struct EnsureConfig {
     /// long for the daemon to bind, which the error names. One that answers there
     /// all the same is connected to.
     pub control_socket: Option<PathBuf>,
-    /// What this client's name starts with. Off Windows each connect says
+    /// What this client's name starts with. Each connect says
     /// `hello` as `{client_name}-{pid}-{attempt}`, with this process's id and
     /// the attempt [`Connect::connect`](crate::Connect::connect) was given,
-    /// and the daemon refuses a name one of its live sessions has.
+    /// and the daemon refuses a name one of its live sessions has. A connect
+    /// fails at once, on every platform and with no daemon started, unless the
+    /// whole name passes
+    /// [`check_remote_client_name`](crate::protocol::control::check_remote_client_name)
+    /// at the longest process id and attempt: this may be up to
+    /// [`Self::MAX_CLIENT_NAME`] bytes, with no control character.
     pub client_name: String,
     /// Forwarded to the iceoryx2 client (idle poll sleep).
     pub poll_interval: Duration,
-    /// Forwarded to the iceoryx2 client (local event buffer bound).
+    /// The bound on the events the link's client holds that are not yet read
+    /// from its event stream. It is the
+    /// [`event_buffer`](crate::iceoryx2::Iceoryx2Config::event_buffer) of the
+    /// iceoryx2 client off Windows, where a full one slows the daemon and drops
+    /// nothing, and that of the WebSocket client on Windows, where events past
+    /// [it](crate::ws::WsConfig::event_buffer) are dropped and told as a `Gap`.
     pub event_buffer: usize,
     /// Windows hybrid only: the WS-loopback data endpoint (`ws://host:port`)
     /// the data plane dials. `None` = the loopback default
@@ -117,8 +127,17 @@ pub struct EnsureConfig {
 }
 
 impl EnsureConfig {
+    /// The longest [`Self::client_name`], in bytes: the name of the longest
+    /// process id and attempt is then one the daemon takes on every platform.
+    pub const MAX_CLIENT_NAME: usize =
+        crate::protocol::control::MAX_REMOTE_CLIENT_NAME - "-4294967295-4294967295".len();
+
     /// Find a running daemon, or start one as `spawn` says. Defaults: 1 ms poll,
-    /// 8192-event buffer, platform control socket.
+    /// platform control socket, and the event buffer of the client a link has:
+    /// [`Iceoryx2Config::DEFAULT_EVENT_BUFFER`](crate::iceoryx2::Iceoryx2Config::DEFAULT_EVENT_BUFFER)
+    /// off Windows, and the larger
+    /// [`WsConfig::DEFAULT_EVENT_BUFFER`](crate::ws::WsConfig::DEFAULT_EVENT_BUFFER)
+    /// on Windows.
     ///
     /// # Arguments
     ///
@@ -145,7 +164,11 @@ impl EnsureConfig {
             control_socket: None,
             client_name: client_name.into(),
             poll_interval: crate::iceoryx2::Iceoryx2Config::DEFAULT_POLL_INTERVAL,
-            event_buffer: crate::DEFAULT_EVENT_BUFFER,
+            event_buffer: if cfg!(windows) {
+                crate::ws::WsConfig::DEFAULT_EVENT_BUFFER
+            } else {
+                crate::iceoryx2::Iceoryx2Config::DEFAULT_EVENT_BUFFER
+            },
             #[cfg(windows)]
             ws_data_url: None,
         }
@@ -195,6 +218,13 @@ impl SpawnConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link's client starts with the event buffer of its transport.
+    #[test]
+    fn the_event_buffer_starts_as_the_platforms_client_has_it() {
+        let expected = if cfg!(windows) { 65_536 } else { 8192 };
+        assert_eq!(EnsureConfig::running_only("c").event_buffer, expected);
+    }
 
     #[test]
     fn skew_gate_produces_typed_error() {

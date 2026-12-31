@@ -1,44 +1,59 @@
-//! The WebSocket client: one socket carries control requests, correlated
-//! replies, and event frames. A writer task writes the requests, one at a time.
-//! A reader task demuxes inbound frames — replies resolve pending requests by
-//! correlation `id`; event frames decode through the transport crate's
-//! `from_wire` (one wire definition) onto a bounded channel that backs the
-//! event stream.
+//! The WebSocket client: one socket carries the control vocabulary of
+//! [`protocol::control`](crate::protocol::control), one line per text frame, and the
+//! session's event frames. The connection says `hello` before anything else. A
+//! writer task then writes the requests, one at a time. A reader task demuxes
+//! inbound frames — replies resolve pending requests by their `id`; event
+//! frames decode through the transport crate's `from_wire` (one wire
+//! definition) into the bounded buffer of the event stream. The reader never
+//! waits for room there: what a slow consumer has none for is told as lost. It
+//! also times the daemon's silence, and reads on after a close until the daemon
+//! ends the connection or one call's time is up.
 
-use std::collections::HashMap;
+mod behind;
+mod events;
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use datamancer_core::{
     Instrument, InstrumentCatalog, InstrumentEntry, MarketEvent, ProviderId, Subscribed,
     SystemSnapshot,
 };
 use datamancer_transport_ws::{
-    Decoded, EventFrame, WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, from_wire,
+    Decoded, EventFrame, MAX_LINE, WIRE_VERSION_REFUSAL, WS_SUBPROTOCOL, from_wire,
 };
 use futures::future::{Either, select};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
-use serde::Deserialize;
-use tokio::io::Interest;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::Response;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::Secret;
 use crate::client::Client;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
 use crate::health::{HealthReporter, HealthStream};
+use crate::hello::{Figures, HelloFault, daemon_end, daemon_version};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
-use crate::protocol::uds::RequestId;
-use crate::protocol::ws::{WsHealthPush, WsReply, WsRequest};
+use crate::protocol::control::{
+    ANSWER_WITHIN, HEARTBEAT, Push, Reply, Request, RequestFrame, RequestId, ServerLine,
+    check_remote_client_name, check_request_length,
+};
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
+
+use events::EventsIn;
+pub use events::WsEvents;
 
 /// Connection parameters for [`WsClient`].
 #[derive(Debug, Clone)]
@@ -46,7 +61,8 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 pub struct WsConfig {
     /// `ws://host:port`, or `wss://host:port` for a reverse proxy that
     /// terminates TLS (the daemon has none of its own; see its security
-    /// posture).
+    /// posture). A `Debug` prints it whole: the token belongs in
+    /// [`auth_token`](Self::auth_token), not here.
     ///
     /// `wss` needs a TLS feature of `tokio-tungstenite`, and none is on by
     /// default. Either of these turns one on:
@@ -69,42 +85,71 @@ pub struct WsConfig {
     /// provider nor turned on exactly one of `rustls`'s provider features.
     pub url: String,
     /// Optional shared bearer token, sent as `Authorization: Bearer …` on the
-    /// handshake.
-    pub auth_token: Option<String>,
-    /// Bound on locally buffered, not-yet-consumed events. A consumer that
-    /// falls behind past the daemon's own channel is disconnected by the
-    /// daemon; this bound is the client-side mirror.
+    /// handshake. The WebSocket library logs that request, token included, at
+    /// `log`'s `trace` level: keep `tungstenite` above it in a log others read.
+    pub auth_token: Option<Secret>,
+    /// The name this client says `hello` with; unique among the daemon's live
+    /// sessions. It has 1 to
+    /// [`MAX_REMOTE_CLIENT_NAME`](crate::protocol::control::MAX_REMOTE_CLIENT_NAME)
+    /// bytes and no control character: `connect` refuses any other with
+    /// [`Code::BadRequest`], before it dials.
+    pub client_name: String,
+    /// Bound on the events that wait to be read from the event stream
+    /// ([`WsEvents`]). Zero counts as one.
     ///
-    /// When this buffer is full the reader stops draining the socket, which
-    /// **deliberately** propagates backpressure to the daemon (whose
-    /// slow-consumer disconnect is the documented loss contract) rather than
-    /// silently dropping events client-side. Control replies share the
-    /// socket, so a consumer that stops draining for long also delays its own
-    /// in-flight control calls — size this bound for the burstiest gap the
-    /// consumer expects to absorb. They fail with [`ClientError::Ended`] once
-    /// the daemon's end of the connection reaches this machine; over `wss`, only
-    /// once the stream is read up to it or dropped. While the
-    /// socket itself is full of unread events it cannot, not even after the
-    /// daemon has disconnected the consumer: the calls then wait until the
-    /// stream is read on or dropped.
+    /// The connection is read on when they are that many, so an event stream
+    /// read slowly, or not at all, holds up no call and no health view, and the
+    /// daemon does not disconnect its client. An event there is no room for is
+    /// dropped, and its subscription is owed what it lost, which the stream
+    /// yields after the events that were waiting then, and ahead of any newer one
+    /// of the pair:
+    ///
+    /// - one [`Gap`](datamancer_core::ControlKind::Gap) over the `source_ts` of
+    ///   all the data dropped, stamped with this client's clock. A `Gap` of the
+    ///   daemon's that found no room is part of it, and makes its span `None`
+    ///   if it had none;
+    /// - the latest state, in place of those before it. It is left out when the
+    ///   stream was last told the same, and may be when the subscription has
+    ///   ended since;
+    /// - its [`Ended`](datamancer_core::SubscriptionState::Ended), which is never
+    ///   lost. Subscriptions of one pair that all ended unread are told as one,
+    ///   the loss of each in the one `Gap` before the newest `Ended`.
+    ///
+    /// The terminal [`SessionClosing`](datamancer_core::ControlKind::SessionClosing)
+    /// is never dropped either.
+    ///
+    /// The first event that finds no room is warned of by `tracing`, and the next
+    /// only once the stream has been read empty. That tells such a `Gap` from
+    /// one of the daemon's.
+    ///
+    /// Size this for the most that arrives while the consumer is busy. A
+    /// backfill counts: the daemon sends one as fast as the connection is read,
+    /// not as fast as the stream is, so one longer than this that is read slowly
+    /// becomes a `Gap`. A `Feed` goes on after what that `Gap` spans and does not
+    /// go back for it. Memory is taken only as events wait, so a large bound costs
+    /// a consumer that keeps up nothing.
     pub event_buffer: usize,
 }
 
 impl WsConfig {
-    /// The event buffer bound a new config starts with.
-    pub const DEFAULT_EVENT_BUFFER: usize = crate::DEFAULT_EVENT_BUFFER;
+    /// The event buffer bound a new config starts with. It is more than the
+    /// same-host client's: there a full buffer slows the daemon and drops
+    /// nothing, and here it [loses data](Self::event_buffer).
+    pub const DEFAULT_EVENT_BUFFER: usize = 65_536;
 
-    /// A config for `url` with no auth token and a
+    /// A config for `url` and `client_name`, with no auth token and a
     /// [`Self::DEFAULT_EVENT_BUFFER`]-event buffer.
     ///
     /// # Arguments
     ///
     /// * `url` - the daemon's WS endpoint.
+    /// * `client_name` - the client's name; see [`Self::client_name`].
     #[must_use]
-    pub fn new(url: impl Into<String>) -> Self {
+    pub fn new(url: impl Into<String>, client_name: impl Into<String>) -> Self {
         Self {
             url: url.into(),
             auth_token: None,
+            client_name: client_name.into(),
             event_buffer: Self::DEFAULT_EVENT_BUFFER,
         }
     }
@@ -127,11 +172,11 @@ pub enum WsClientError {
     Config(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
-    /// The daemon did not accept the event-frame wire version this client
-    /// offered at the handshake: it refused the handshake with status 400 over
-    /// that, or answered it with no subprotocol or with another than `client`. It
-    /// speaks another wire version, so connecting again fails the same way
-    /// until one side is replaced. The daemon's own version is not read.
+    /// The daemon did not accept the wire version this client offered at the
+    /// handshake: it refused the handshake with status 400 over that, or answered
+    /// it with no subprotocol or with another than `client`. It speaks another
+    /// wire version, so connecting again fails the same way until one side is
+    /// replaced. The daemon's own version is not read.
     ///
     /// A refusal that reaches this client through something that splits it reads as
     /// a [`Self::Socket`], and is retried, if the daemon is of a release that does
@@ -147,6 +192,17 @@ pub enum WsClientError {
     /// the same.
     #[error("the daemon refused the bearer token")]
     Unauthorized,
+    /// The daemon speaks this client's wire version and accepted its `hello`,
+    /// but is of a version this client does not talk to: the major versions
+    /// differ, or the minor ones while the major is 0. Connecting again fails
+    /// the same way until one side is replaced.
+    #[error("the daemon is of version {daemon}, which client version {client} does not talk to")]
+    VersionSkew {
+        /// The daemon's version, from its answer to `hello`.
+        daemon: String,
+        /// This client's version.
+        client: String,
+    },
 }
 
 /// Whether `refusal`, of status 400, is the daemon's of the wire version and not
@@ -162,12 +218,13 @@ fn refuses_the_wire_version(refusal: &Response<Option<Vec<u8>>>) -> bool {
 
 #[cfg(feature = "feed")]
 impl From<WsClientError> for crate::ConnectError {
-    /// A [`WsClientError::Config`], a [`WsClientError::WireVersion`] and a
-    /// [`WsClientError::Unauthorized`] are not retried; every other failure
-    /// is. A `WireVersion` is a
-    /// [`ConnectCause::VersionSkew`](crate::ConnectCause::VersionSkew) whose
-    /// `daemon` names no version, since none is read; the others are a
-    /// [`ConnectCause::Transport`](crate::ConnectCause::Transport).
+    /// A [`WsClientError::Config`], a [`WsClientError::WireVersion`], a
+    /// [`WsClientError::Unauthorized`] and a [`WsClientError::VersionSkew`]
+    /// are not retried; every other failure is. A `WireVersion` and a
+    /// `VersionSkew` are a
+    /// [`ConnectCause::VersionSkew`](crate::ConnectCause::VersionSkew), whose
+    /// `daemon` names no version for a `WireVersion`, since none is read; the
+    /// others are a [`ConnectCause::Transport`](crate::ConnectCause::Transport).
     fn from(err: WsClientError) -> Self {
         use crate::ConnectCause;
         match err {
@@ -175,12 +232,24 @@ impl From<WsClientError> for crate::ConnectError {
                 daemon: "of another wire version".to_string(),
                 client: client.to_string(),
             }),
+            WsClientError::VersionSkew { daemon, client } => {
+                Self::fatal(ConnectCause::VersionSkew { daemon, client })
+            }
             WsClientError::Config(_) | WsClientError::Unauthorized => {
                 Self::fatal(ConnectCause::Transport(err.to_string()))
             }
             WsClientError::Socket(_) | WsClientError::Codec(_) | WsClientError::Protocol(_) => {
                 Self::retryable(ConnectCause::Transport(err.to_string()))
             }
+        }
+    }
+}
+
+impl From<HelloFault> for WsClientError {
+    fn from(fault: HelloFault) -> Self {
+        match fault {
+            HelloFault::VersionSkew { daemon, client } => Self::VersionSkew { daemon, client },
+            HelloFault::Protocol(what) => Self::Protocol(what),
         }
     }
 }
@@ -215,50 +284,118 @@ fn url_fault(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&'static
     None
 }
 
-type WriteHalf = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+type WriteHalf<S> = SplitSink<WebSocketStream<S>, Message>;
 
 /// The pending-request table plus a `closed` latch, both behind the one
-/// mutex. The reader task sets `closed` and clears the map atomically (with
+/// mutex. The reader task sets `closed` and clears the table atomically (with
 /// respect to this lock) when the read half dies; `request()` checks
 /// `closed` before inserting under the same lock. That ordering closes the
 /// half-open-socket race: without it, a request registered *after* the
 /// reader has already exited (read half dead, write buffer still accepting)
-/// would `rx.await` forever, since nothing will ever clear its entry again.
+/// would wait out its limit, since nothing would clear its entry before.
 #[derive(Default)]
 struct PendingTable {
-    map: HashMap<u64, Waiting>,
+    /// Where each call that waits for its answer is told it.
+    map: HashMap<RequestId, oneshot::Sender<Answer>>,
     closed: bool,
-    /// Requests handed to the [writer](run_writer) that it has not finished
-    /// with.
-    unwritten: usize,
+    /// The requests to be written, in order.
+    queue: VecDeque<Outgoing>,
+    /// Wakes the [writer](run_writer), for a request queued.
+    queued: Arc<Notify>,
     /// The pairs asked for, to know which to give back.
     pairs: Pairs,
     /// The subscribes and unsubscribes not answered, whether or not their
     /// callers still wait.
-    asked: HashMap<u64, Asked>,
+    asked: HashMap<RequestId, Asked>,
+    /// Those of `asked` that were written and whose callers have gone: the
+    /// latest [`GIVEN_UP_LIMIT`].
+    given_up: BTreeSet<RequestId>,
     /// How many subscribes and unsubscribes were registered.
     asked_so_far: u64,
     /// The `close` whose write has begun. No request is written behind it.
-    last: Option<u64>,
+    last: Option<RequestId>,
     /// Whether `last` was answered, or its write failed.
     last_answered: watch::Sender<bool>,
+    /// Whether this client is ending its session: a `close` was queued, or every
+    /// clone of the client has gone.
+    closed_here: watch::Sender<bool>,
     health: HealthAsk,
 }
 
+/// How many subscribes and unsubscribes whose callers have gone are kept until
+/// their answers come. One more, and the oldest counts as answered with nothing
+/// that says what became of it.
+const GIVEN_UP_LIMIT: usize = 256;
+
 impl PendingTable {
+    /// Queue `request` behind those before it. A `close` counts from here,
+    /// however long the daemon takes to read what is ahead of it.
+    fn push(&mut self, request: Outgoing) {
+        if request.is_close {
+            self.closed_here.send_replace(true);
+        }
+        self.queue.push_back(request);
+        self.queued.notify_one();
+    }
+
+    /// The request to write next, if there is one: none behind a `close`.
+    fn next_to_write(&mut self) -> Option<Outgoing> {
+        if self.closed || self.last.is_some() {
+            return None;
+        }
+        let next = self.queue.pop_front()?;
+        if next.is_close {
+            self.last = Some(next.id);
+        }
+        Some(next)
+    }
+
+    /// Request `id` has `answer`, or can have none for the failure it is: tell
+    /// its caller, if it still waits. What the answer has given back is queued
+    /// first, ahead of that caller's next request.
+    fn answered(&mut self, id: RequestId, answer: Answer) {
+        if self.health.is_asked_as(id) {
+            return self.health.settle(answer.map(|_| ()));
+        }
+        let waiting = self.map.remove(&id);
+        self.settle(id, Some(&answer), waiting.is_some());
+        if self.last == Some(id) {
+            self.last_answered.send_replace(true);
+        }
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// The caller of request `id` has gone, dropped or for its limit. A request
+    /// not written is not sent, unless it is a `close`. False, with nothing done,
+    /// if the caller was sent its answer or the connection has ended.
+    fn give_up(&mut self, id: RequestId) -> bool {
+        if self.map.remove(&id).is_none() {
+            return false;
+        }
+        let unsent = |next: &Outgoing| next.id == id && !next.is_close;
+        if let Some(at) = self.queue.iter().position(unsent) {
+            self.queue.remove(at);
+            self.settle(id, None, false);
+        } else if self.asked.contains_key(&id) {
+            self.given_up.insert(id);
+            if self.given_up.len() > GIVEN_UP_LIMIT
+                && let Some(oldest) = self.given_up.pop_first()
+            {
+                self.settle(oldest, Some(&Err(ClientError::TimedOut)), false);
+            }
+        }
+        true
+    }
+
     /// Subscribe or unsubscribe `id` got `answer`, or was not sent if `None`:
-    /// queue an unsubscribe on `outgoing` if that leaves its pair to be given
-    /// back. A pair is given back over a subscribe whose caller, which still
-    /// `waits`, cannot use the reply, unless another caller holds it. A caller
-    /// that has gone counts as holding what its subscribe opened, or may have
-    /// opened if the reply cannot be read, since a dropped call is not undone.
-    fn settle(
-        &mut self,
-        id: u64,
-        answer: Option<&Answer>,
-        waits: bool,
-        outgoing: &mpsc::UnboundedSender<Outgoing>,
-    ) {
+    /// queue an unsubscribe if that leaves its pair to be given back. A pair is
+    /// given back over a subscribe whose caller no longer `waits` or cannot use
+    /// the reply, unless another caller holds it.
+    fn settle(&mut self, id: RequestId, answer: Option<&Answer>, waits: bool) {
         let Some(Asked {
             place,
             pair,
@@ -267,19 +404,19 @@ impl PendingTable {
         else {
             return;
         };
+        self.given_up.remove(&id);
         let give_back = if let Some(spec) = subscribe {
-            let mut met = Met::Claimed;
+            let mut met = if waits { Met::Claimed } else { Met::Unclaimed };
             let says = match answer {
                 Some(Ok(reply)) => {
                     let honored = spec.check_subscribed::<WsClientError>(&reply.opened());
-                    if waits && honored.is_err() {
+                    if honored.is_err() {
                         met = Met::Unclaimed;
                     }
                     Says::Opened
                 }
                 Some(Err(ClientError::Refused(r))) => Says::refused(Some(r.code), Some(r.verdict)),
-                Some(Err(_)) if waits => Says::Unreadable,
-                Some(Err(_)) => Says::AlreadySo,
+                Some(Err(_)) => Says::Unreadable,
                 None => Says::Refused,
             };
             self.pairs.answered(&pair, place, says, met)
@@ -293,17 +430,43 @@ impl PendingTable {
                 None => self.pairs.not_let_go(&pair, place, false),
             }
         };
-        let spec = UnsubscribeSpec::new(pair.0, pair.1);
-        let undo = WsRequest::Unsubscribe { id: NOBODY, spec };
-        if give_back && let Ok(text) = serde_json::to_string(&undo) {
-            self.unwritten += 1;
-            let _ = outgoing.send(Outgoing::Request {
+        if give_back {
+            self.unsubscribe(pair);
+        }
+    }
+
+    /// Queue an unsubscribe of the pair that nobody waits for.
+    fn unsubscribe(&mut self, (instrument, kind): Pair) {
+        let spec = UnsubscribeSpec::new(instrument, kind);
+        self.push_for_nobody(Request::Unsubscribe { spec });
+    }
+
+    /// Ask the daemon to end the session, unless it was asked.
+    fn end_session(&mut self) {
+        if self.closed || *self.closed_here.borrow() {
+            return;
+        }
+        self.push_for_nobody(Request::Close);
+    }
+
+    /// Queue `request`, whose answer nobody waits for.
+    fn push_for_nobody(&mut self, request: Request) {
+        let is_close = matches!(request, Request::Close);
+        if let Ok(text) = request_text(&RequestFrame::new(NOBODY, request)) {
+            self.push(Outgoing {
                 id: NOBODY,
-                begun: Some(text),
-                is_close: false,
+                text,
+                is_close,
             });
         }
     }
+}
+
+/// The text frame of `request`, unless it is longer than the daemon takes.
+fn request_text(request: &RequestFrame) -> Result<String, ClientError<WsClientError>> {
+    let text = serde_json::to_string(request).map_err(WsClientError::from)?;
+    check_request_length(text.len())?;
+    Ok(text)
 }
 
 /// Where a caller of [`Client::watch_health`] waits to hear how it went. One let
@@ -322,7 +485,7 @@ enum HealthAsk {
     /// Request `id` has no answer yet, for which its `asker` and those that
     /// `joined` it wait.
     Asked {
-        id: u64,
+        id: RequestId,
         asker: HealthCaller,
         joined: Vec<HealthCaller>,
     },
@@ -332,7 +495,7 @@ enum HealthAsk {
 
 impl HealthAsk {
     /// Whether `id` is the request with no answer yet.
-    fn is_asked_as(&self, id: u64) -> bool {
+    fn is_asked_as(&self, id: RequestId) -> bool {
         matches!(self, Self::Asked { id: asked, .. } if *asked == id)
     }
 
@@ -358,8 +521,15 @@ impl HealthAsk {
     }
 }
 
-/// The id of a request whose answer nobody waits for. A call's is above it.
-const NOBODY: u64 = 0;
+/// The id of a request whose answer nobody waits for.
+const NOBODY: RequestId = RequestId::new(0);
+
+/// The id the connection's `hello` is sent with.
+const HELLO: RequestId = RequestId::new(1);
+
+/// The number of the id a client's first call is sent with. Each later call's
+/// is the next.
+const FIRST_CALL: u64 = 2;
 
 /// A subscribe or an unsubscribe that is not answered.
 struct Asked {
@@ -373,54 +543,58 @@ struct Asked {
 type Pending = Arc<Mutex<PendingTable>>;
 
 /// What a request's caller waits for: its reply, or why there is none.
-type Answer = Result<WsReply, ClientError<WsClientError>>;
+type Answer = Result<Reply, ClientError<WsClientError>>;
 
-/// A call that waits for its answer.
-struct Waiting {
-    answer: oneshot::Sender<Answer>,
-    /// The request's text while it waits behind another to be written. It goes
-    /// with this entry, so a call dropped by then is not sent.
-    unsent: Option<String>,
-}
-
-/// What the [writer](run_writer) is to do.
-enum Outgoing {
-    /// Write the request registered under `id`.
-    Request {
-        id: u64,
-        /// The request's text, if nothing was ahead of it or it is to stand
-        /// whatever is: its write then counts as begun, and it is sent though
-        /// its caller has gone.
-        begun: Option<String>,
-        is_close: bool,
-    },
-    /// Close the connection, which sent what cannot be read.
-    CloseConnection,
+/// A request for the [writer](run_writer).
+struct Outgoing {
+    id: RequestId,
+    text: String,
+    is_close: bool,
 }
 
 /// A connected WebSocket client. See [`Client`] for the transport-agnostic
 /// contract.
 ///
-/// Dropping the client, its last clone included, does not end its session: the
-/// connection stays open and the event stream goes on. Call
-/// [`close`](Client::close) to end it. The event stream of a closed session ends
-/// with the terminal `SessionClosing`, which a reader too slow for the daemon's
-/// teardown can lose, the events before it included.
+/// [`close`](Client::close) ends the session, and so does dropping the last
+/// clone, wherever that is done: the daemon is asked to end it. The event stream
+/// goes on, and ends with the terminal `SessionClosing`, however slowly it is
+/// read. It ends without one if the connection is lost first, or is too slow to
+/// carry what the daemon has yet to send in the few seconds it gives a session's
+/// end. Whoever reads the stream of a session that is to last holds a clone. A
+/// [`HealthStream`] or a [`LinkWatch`] keeps no session open.
 ///
-/// [`link`](Client::link) reports from the socket: `Up` until the connection
-/// ends, then `Ended`, with [`LinkEnd::Closed`] if this client asked for the
-/// close, [`LinkEnd::Unreadable`] if it closed the connection over data it could
-/// not read, and [`LinkEnd::Lost`] otherwise, a daemon's shutdown included. The
-/// daemon sends no beat on this transport, so the link has no
-/// [`heartbeat`](LinkWatch::heartbeat), is never `Unresponsive`, and a daemon
-/// that has gone silent reads `Up`. Nor has a call a limit: it waits until it
-/// is answered or the connection ends, which a consumer that does not read its
-/// events can [hold up](WsConfig::event_buffer).
+/// A consumer that does not keep up with its events costs itself those that do
+/// not fit [`WsConfig::event_buffer`], which says how it is told of them. It
+/// holds up nothing else on the connection.
 ///
-/// The daemon's health comes on that socket too, so such a consumer also holds up
-/// the views of a [health stream](Client::watch_health). The stream ends when the
-/// link does, though events are unread, and does not yield a view still behind
-/// them.
+/// [`link`](Client::link) reports from the socket. It is
+/// [`Unresponsive`](crate::LinkStatus::Unresponsive) once nothing has come for
+/// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of the beats the daemon states,
+/// which ends no stream and no call, and `Up` again at the next frame, whatever
+/// it carries. A frame counts once it has arrived whole, so a very large reply on
+/// a slow connection can read as silence. When the connection ends it is
+/// `Ended`, with the first of these that holds:
+///
+/// - [`LinkEnd::Closed`]: this client was closed, or its last clone dropped;
+/// - [`LinkEnd::Shutdown`]: the daemon had said that it was shutting down;
+/// - [`LinkEnd::Unreadable`]: the client closed the connection over data it could
+///   not read;
+/// - [`LinkEnd::Lost`]: any other end.
+///
+/// A call waits for its answer for the bound the daemon states and
+/// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) beats more, then fails with
+/// [`ClientError::TimedOut`], which ends no connection and no stream. One whose
+/// request waits its turn to be written is not sent then, unless it is a
+/// [`close`](Client::close). A call whose future is dropped is let go of in the
+/// same way. What the daemon opened, or still opens, for a subscribe that failed
+/// so or was dropped is given back, unless another call on this client was told
+/// that it holds the pair.
+///
+/// The daemon closes the connection of a session that is ending. The client
+/// reads on until then, dropped or not, for as long as a call waits for its
+/// answer, from its own close or from the daemon's word that it is shutting
+/// down. It then ends the connection itself, once it has read what had come by
+/// then.
 ///
 /// A task on the runtime [`connect`](Client::connect) was called on writes the
 /// requests, one at a time and in the order the calls were first polled, so a
@@ -428,33 +602,33 @@ enum Outgoing {
 ///
 /// # Panics
 ///
-/// The client needs a tokio runtime with I/O enabled, and on Windows with time
-/// enabled too: without time the task that reads the connection can panic,
-/// which ends the connection.
+/// The client needs a tokio runtime with I/O and time enabled. Dropping it needs
+/// none.
 #[derive(Clone)]
 pub struct WsClient(Arc<Shared>);
 
 /// What the clones of a [`WsClient`] share.
 struct Shared {
-    /// Where [`run_writer`] is told what to write.
-    outgoing: mpsc::UnboundedSender<Outgoing>,
     pending: Pending,
-    /// The id the next request is sent with.
+    /// The number of the id the next request is sent with.
     next_id: AtomicU64,
     /// What this client's health streams are cloned from.
     health: HealthStream,
     link: LinkWatch,
+    /// The version the daemon stated in its answer to `hello`.
+    version: String,
+    figures: Figures,
 }
 
-/// Inbound non-event frame demux: replies carry `"id"`/`"ok"` and a health
-/// push carries only `"view"`; the untagged union tries in that order, and
-/// the two shapes are disjoint so order is safe. Event frames are read first,
-/// by their `"type"` tag ([`EventFrame::decode`]).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Inbound {
-    Reply(WsReply),
-    Health(WsHealthPush),
+/// Dropping the last clone of a client ends its session, as a
+/// [`close`](Client::close) does.
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // A poisoned table is of no use to anyone, and a drop must not panic.
+        if let Ok(mut table) = self.pending.lock() {
+            table.end_session();
+        }
+    }
 }
 
 /// The end that a failed read of the socket is: [`LinkEnd::Unreadable`] when what
@@ -485,23 +659,25 @@ fn read_failure(error: &tokio_tungstenite::tungstenite::Error, server_closed: bo
 /// shutdown included.
 struct Readers {
     pending: Pending,
-    /// `None` once the consumer has dropped the stream.
-    events: Option<mpsc::Sender<MarketEvent>>,
+    events: EventsIn,
     reporter: LinkReporter,
     health: HealthReporter,
-    /// Whether the write of a [`close`](Client::close) request has begun: the
-    /// connection's end is then this client's own.
-    closing: Arc<AtomicBool>,
+    /// Whether the daemon has said that it is shutting down.
+    closing: bool,
 }
 
 impl Readers {
-    /// The connection has ended, as `seen` unless this client asked the server
-    /// for the close.
+    /// The connection has ended: by this client if it asked for that, else by
+    /// the daemon's shutdown if it said so, else as `seen`.
     fn ended(&self, seen: LinkEnd) {
-        self.end_link(if self.closing.load(Ordering::Acquire) {
+        let closed_here = {
+            let table = self.pending.lock().expect("pending poisoned");
+            *table.closed_here.borrow()
+        };
+        self.end_link(if closed_here {
             LinkEnd::Closed
         } else {
-            seen
+            daemon_end(self.closing, seen)
         });
     }
 
@@ -519,52 +695,84 @@ impl Readers {
         table.closed = true;
         self.reporter.end(end);
         table.map.clear();
+        table.queue.clear();
+        table.asked.clear();
+        table.given_up.clear();
+        table.pairs = Pairs::default();
         table.health = HealthAsk::NotAsked;
     }
 
-    /// Hand `answer` to the caller of request `id`, if it still waits. What it
-    /// has given back is queued on `outgoing` first, ahead of that caller's
-    /// next request.
-    fn deliver(&self, id: u64, answer: Answer, outgoing: &mpsc::UnboundedSender<Outgoing>) {
+    /// Hand `answer` to the caller of request `id`, if it still waits. The view
+    /// that answers a `watch-health` goes to the health streams, ahead of those
+    /// callers.
+    fn deliver(&self, id: RequestId, mut answer: Answer) {
         let mut table = self.pending.lock().expect("pending poisoned");
         if table.health.is_asked_as(id) {
-            table.health.settle(answer.map(|_| ()));
-            return;
+            answer = answer.and_then(|mut reply| {
+                let view = reply.health.take().ok_or_else(|| {
+                    protocol_error("ok watch-health reply missing health payload")
+                })?;
+                self.health.tell(view);
+                Ok(reply)
+            });
         }
-        let waiting = table.map.remove(&id);
-        table.settle(id, Some(&answer), waiting.is_some(), outgoing);
-        if table.last == Some(id) {
-            table.last_answered.send_replace(true);
-        }
-        if let Some(waiting) = waiting {
-            let _ = waiting.answer.send(answer);
-        }
+        table.answered(id, answer);
     }
 
-    /// Hand `event` to the stream, waiting until it has room. The socket is not
-    /// read meanwhile, which holds the server back, so its hang-up is looked
-    /// for on `socket`. It ends the link at once, and the event, with those still
-    /// to be read behind it, waits on for the stream.
-    async fn forward(&mut self, event: MarketEvent, socket: Option<&TcpStream>) {
-        let Some(tx) = &self.events else { return };
-        // Lets other tasks run once this one has used up its turn, which the
-        // send below does not look at.
-        tokio::task::coop::consume_budget().await;
-        // The send is polled first: with room, the socket is not looked at.
-        // Without `unconstrained`, a task that has used up its turn would be
-        // told to wait though there is room, and the hang-up would end the link
-        // ahead of what the server sent before it.
-        let sending = tokio::task::coop::unconstrained(tx.send(event));
-        let sent = match select(pin!(sending), pin!(read_closed(socket))).await {
-            Either::Left((sent, _)) => sent,
-            Either::Right(((), sending)) => {
-                self.ended(LinkEnd::lost(SERVER_CLOSED));
-                sending.await
+    /// Hand one line from the daemon to whoever waits for it: a reply to its
+    /// caller, and a health view to every health stream; or record that the
+    /// daemon is closing if it says so. A reply that does not decode still says
+    /// whose it is, and fails that call. A line that names no request, which may
+    /// be the refusal a caller waits for, is dropped with a warning that quotes
+    /// none of it.
+    fn route(&mut self, line: &str) {
+        let (id, answer) = match ServerLine::parse(line) {
+            Ok(ServerLine::Reply(reply)) => {
+                (reply.id, reply.into_result().map_err(ClientError::Refused))
+            }
+            Ok(ServerLine::Push(Push::Health { view })) => return self.health.tell(view),
+            Ok(ServerLine::Push(Push::Closing { .. })) => {
+                self.closing = true;
+                return;
+            }
+            Ok(ServerLine::Push(Push::Beat { .. } | Push::QueryEnd { .. } | Push::Unknown)) => {
+                return;
+            }
+            Err(unreadable) => {
+                let error = protocol_error(format!("unreadable reply: {}", unreadable.source));
+                (unreadable.id, Err(error))
             }
         };
-        if sent.is_err() {
-            self.events = None; // consumer dropped the stream
+        let Some(id) = id else {
+            tracing::warn!("dropped a control line that names no request");
+            return;
+        };
+        self.deliver(id, answer);
+    }
+
+    /// Hand on one text from the daemon, an event frame or a line of the control
+    /// vocabulary. Fails with the link's end over one that cannot be read.
+    async fn take(&mut self, text: &str) -> Result<(), LinkEnd> {
+        match EventFrame::decode(text) {
+            Ok(Decoded::Frame(frame)) => {
+                self.events.put(from_wire(&frame));
+                // The socket hands over many frames without waiting: this lets
+                // other tasks run once this one has used up its turn.
+                tokio::task::coop::consume_budget().await;
+            }
+            // A frame type from a newer server: skipped.
+            Ok(Decoded::UnknownType) => {}
+            Ok(Decoded::NotAnEventFrame) => self.route(text),
+            // Lost data that names no subscription to tell it to, so it ends
+            // the connection (see `Client`), and the daemon drops this client's
+            // subscriptions.
+            Err(_) => {
+                return Err(LinkEnd::unreadable(
+                    "an event frame that does not decode, or a text that is not JSON",
+                ));
+            }
         }
+        Ok(())
     }
 }
 
@@ -577,278 +785,265 @@ impl Drop for Readers {
 /// Why a connection the server closed with no more said is lost.
 const SERVER_CLOSED: &str = "the server closed the connection";
 
-/// A second handle on the socket under `ws`, for [`read_closed`]. `None` if
-/// there is none to be had: a hang-up is then seen only by reading up to it.
-fn second_handle(ws: &WebSocketStream<MaybeTlsStream<TcpStream>>) -> Option<TcpStream> {
-    let MaybeTlsStream::Plain(socket) = ws.get_ref() else {
-        return None;
-    };
-    #[cfg(unix)]
-    let handle = std::os::fd::AsFd::as_fd(socket).try_clone_to_owned();
-    #[cfg(windows)]
-    let handle = std::os::windows::io::AsSocket::as_socket(socket).try_clone_to_owned();
-    let socket = std::net::TcpStream::from(handle.ok()?);
-    socket.set_nonblocking(true).ok()?;
-    TcpStream::from_std(socket).ok()
+/// The end of a connection that the daemon did not close in time.
+fn kept_open(server_closed: bool) -> LinkEnd {
+    LinkEnd::lost(if server_closed {
+        SERVER_CLOSED
+    } else {
+        "the daemon did not close the connection in time"
+    })
 }
 
-/// Wait until the peer's end of `socket` has reached this machine, behind
-/// whatever is still to be read, or for ever without a socket. Reads nothing.
-async fn read_closed(socket: Option<&TcpStream>) {
-    if let Some(socket) = socket {
-        while let Ok(ready) = socket.ready(Interest::READABLE).await {
-            if ready.is_read_closed() {
-                return;
-            }
-            // There is data to read, which would make every later wait return
-            // at once. `WouldBlock` has the next wait for something more.
-            let _ = socket.try_io(Interest::READABLE, || {
-                Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
-            });
-            // Windows says again that there is data.
-            #[cfg(windows)]
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
-/// Write what `outgoing` asks for, one thing at a time: the task that runs this
-/// owns the write half, so no caller holds it. It goes on until every clone of
-/// the client and the reader have let go of `outgoing`, so dropping the clones
-/// ends neither the connection nor a write under way. Once `link` has ended it
-/// writes no request, one half written included, nor any behind a `close`: the
-/// daemon reads none after it, and a socket closed on unread data can lose what
-/// was sent on it. `closing` is set once a `close` is about to be written.
-async fn run_writer(
-    mut write: WriteHalf,
-    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+/// Write the requests queued in `pending`, one at a time: the task that runs this
+/// owns the write half, so no caller holds it. It goes on until `link` has
+/// ended, and writes no request then, one half written included. Behind a
+/// `close` it writes none either: the daemon reads none after it, and a socket
+/// closed on unread data can lose what was sent on it. It then closes the
+/// connection, waiting for the daemon to take that for no longer than `silence`.
+async fn run_writer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut write: WriteHalf<S>,
     pending: Pending,
     link: LinkWatch,
-    closing: Arc<AtomicBool>,
+    silence: Duration,
 ) {
-    while let Some(next) = outgoing.recv().await {
-        let Outgoing::Request {
-            id,
-            begun,
-            is_close,
-        } = next
-        else {
-            // Best effort: a socket that is already failing has nothing to
-            // close.
-            let _ = write.close().await;
-            continue;
+    let queued = Arc::clone(&pending.lock().expect("pending poisoned").queued);
+    let mut ended = pin!(link.ended());
+    loop {
+        let next = pending.lock().expect("pending poisoned").next_to_write();
+        let Some(Outgoing { id, text, .. }) = next else {
+            match select(ended.as_mut(), pin!(queued.notified())).await {
+                Either::Left(_) => break,
+                Either::Right(_) => continue,
+            }
         };
-        let text = {
+        let writing = write.send(Message::Text(text.into()));
+        let written = match select(ended.as_mut(), writing).await {
+            Either::Left(_) => break,
+            Either::Right((written, _)) => written,
+        };
+        if let Err(e) = written {
+            let failed = Err(ClientError::Transport(e.into()));
             let mut table = pending.lock().expect("pending poisoned");
-            let waiting = table.map.get_mut(&id);
-            let text = begun.or_else(|| waiting.and_then(|waiting| waiting.unsent.take()));
-            let text = text.filter(|_| !table.closed && table.last.is_none());
-            if is_close && text.is_some() {
-                table.last = Some(id);
-            }
-            text
-        };
-        let mut failed = None;
-        if let Some(text) = text {
-            let writing = async {
-                write.feed(Message::Text(text.into())).await?;
-                // The write half holds the request, which nothing takes back
-                // from here on, and has written none of it, so however soon the
-                // server ends the connection over a `close`, the reader finds
-                // this.
-                if is_close {
-                    closing.store(true, Ordering::Release);
-                }
-                write.flush().await
-            };
-            // A server that does not read holds up the write for as long as it
-            // likes, and the reader may ask for the connection to be closed.
-            if let Either::Left((Err(e), _)) = select(pin!(writing), pin!(link.ended())).await {
-                failed = Some(e);
-            }
-        }
-        let mut table = pending.lock().expect("pending poisoned");
-        table.unwritten -= 1;
-        if is_close && failed.is_some() {
-            table.last_answered.send_replace(true);
-        }
-        if let Some(e) = failed {
-            let error = ClientError::Transport(e.into());
-            if table.health.is_asked_as(id) {
-                table.health.settle(Err(error));
-            } else if let Some(waiting) = table.map.remove(&id) {
-                let _ = waiting.answer.send(Err(error));
-            }
-            // Neither if the connection has ended meanwhile, which the callers
-            // are told.
+            table.answered(id, failed);
         }
     }
+    // Best effort: a socket that has failed has nothing to close.
+    let _ = timeout(silence, write.close()).await;
+}
+
+/// Ready once `at` has come and the runtime has looked at its sockets since. A
+/// `select!` that polls this behind a read so finds what was received before
+/// `at`, however late its task runs.
+async fn overdue(at: Instant) {
+    sleep_until(at).await;
+    tokio::task::yield_now().await;
 }
 
 /// Read the socket until it ends or sends what cannot be read, handing each
-/// frame to whoever waits for it in `readers`. The end is reported before any
-/// caller is let go, so each finds it. `socket` is the
-/// [second handle](second_handle) on what `read` reads, and `outgoing` leads to
-/// the [writer](run_writer), which closes the connection on lost data.
-async fn run_reader(
-    mut read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    socket: Option<TcpStream>,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
+/// frame to whoever waits for it in `readers` and judging the daemon's silence
+/// by `figures`. A session that is ending, whichever side ends it, has the time
+/// of one call for the daemon to close the connection, which no frame renews.
+/// The client then ends it, once it has read what it had received, for which it
+/// takes no longer than the daemon may be silent. The end is reported before any
+/// caller is let go, so each finds it.
+async fn run_reader<S: AsyncRead + AsyncWrite + Unpin>(
+    mut read: SplitStream<WebSocketStream<S>>,
     mut readers: Readers,
+    mut closed_here: watch::Receiver<bool>,
+    figures: Figures,
 ) {
-    // Dropping the event stream must not poison the control plane: the
-    // socket is still healthy and replies still need demuxing (the iceoryx2
-    // transport behaves this way too — its poll thread dying doesn't touch
-    // the control connection). So a failed event send disables forwarding
-    // but keeps this loop alive; only the socket dying, or lost data, ends it.
+    // Neither a slow event stream nor a dropped one ends this loop or holds it
+    // up: the socket carries the replies too.
     let mut server_closed = false;
+    let mut heard = Instant::now();
+    let mut silent = false;
+    // When the daemon's time to close the connection of an ending session is
+    // up, and when reading what had come by then is to be over.
+    let mut limit: Option<Instant> = None;
+    let mut read_out = None;
     let end = loop {
-        let text = match read.next().await {
-            Some(Ok(Message::Text(text))) => text,
-            Some(Ok(Message::Close(_))) => {
-                server_closed = true;
-                continue;
+        if *closed_here.borrow_and_update() || readers.closing || server_closed {
+            let now = Instant::now();
+            let at = *limit.get_or_insert(now + figures.call());
+            if at <= now && *read_out.get_or_insert(now + figures.silence()) <= now {
+                break kept_open(server_closed);
             }
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => break read_failure(&e, server_closed),
-            None => break LinkEnd::lost(SERVER_CLOSED),
-        };
-        match EventFrame::decode(&text) {
-            Ok(Decoded::Frame(frame)) => {
-                readers.forward(from_wire(&frame), socket.as_ref()).await;
-                continue;
-            }
-            // A text that is not JSON, or a known event frame this client
-            // cannot read, is lost data. Loss on WS is the connection's end
-            // (see `Client`): the reader stops and closes the connection
-            // below, so the daemon drops this client's subscriptions.
-            Err(_) => {
-                break LinkEnd::unreadable(
-                    "an event frame that does not decode, or a text that is not JSON",
-                );
-            }
-            // A frame type from a newer server: skipped.
-            Ok(Decoded::UnknownType) => continue,
-            // A reply or a health push.
-            Ok(Decoded::NotAnEventFrame) => {}
         }
-        match serde_json::from_str::<Inbound>(&text) {
-            Ok(Inbound::Reply(reply)) => {
-                let id = reply.id;
-                let answer = reply.into_result().map_err(ClientError::Refused);
-                readers.deliver(id, answer, &outgoing);
+        tokio::select! {
+            // The socket first, so that a frame already received is read before
+            // the silence or the limit is judged.
+            biased;
+            frame = read.next() => {
+                let frame = match frame {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(e)) => break read_failure(&e, server_closed),
+                    None => break LinkEnd::lost(SERVER_CLOSED),
+                };
+                heard = Instant::now();
+                if std::mem::take(&mut silent) {
+                    readers.reporter.up();
+                }
+                match frame {
+                    Message::Text(text) => {
+                        if let Err(end) = readers.take(&text).await {
+                            break end;
+                        }
+                    }
+                    Message::Close(_) => server_closed = true,
+                    _ => {}
+                }
             }
-            // Only the newest view is kept, so a slow health reader never holds
-            // up the socket, as one of events deliberately does.
-            Ok(Inbound::Health(push)) => readers.health.tell(push.view),
-            // Another unknown frame shape: skipped, so old clients stay
-            // readable, unless it is the reply a request is waiting on.
-            Err(_) => fail_unreadable_reply(&text, &readers, &outgoing),
+            Ok(()) = closed_here.changed() => {}
+            () = overdue(heard + figures.silence()), if !silent => {
+                silent = true;
+                readers.reporter.unresponsive();
+            }
+            () = overdue(limit.unwrap_or(heard)), if limit.is_some() => {
+                break kept_open(server_closed);
+            }
         }
     };
-    let unreadable = matches!(end, LinkEnd::Unreadable { .. });
     readers.ended(end);
-    // Socket gone or data lost: let every caller and the stream go.
-    drop(readers);
-    if unreadable {
-        let _ = outgoing.send(Outgoing::CloseConnection);
-    }
 }
 
-/// Fail the request an unreadable reply answers, so its caller gets an error
-/// instead of waiting on a reply that has already arrived.
-fn fail_unreadable_reply(
-    text: &str,
-    readers: &Readers,
-    outgoing: &mpsc::UnboundedSender<Outgoing>,
-) {
-    let Err(error) = serde_json::from_str::<WsReply>(text) else {
-        return;
-    };
-    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
-        return;
-    };
-    if frame.get("ok").is_none() {
-        return;
-    }
-    let Some(id) = frame.get("id").and_then(serde_json::Value::as_u64) else {
-        return;
-    };
-    let unreadable = WsClientError::Protocol(format!("unreadable reply: {error}"));
-    readers.deliver(id, Err(ClientError::Transport(unreadable)), outgoing);
-}
-
-/// Takes a request's entry out of the pending table when dropped, if it is
-/// still there. The reader takes out only the ones that are answered.
-struct PendingEntry<'a> {
+/// A call that waits for its answer. Dropped without having taken it, it gives
+/// up on the request, and gives back the pair of a delivered one that nobody else
+/// holds.
+struct Awaited<'a> {
     shared: &'a Shared,
-    id: u64,
+    id: RequestId,
+    answer: oneshot::Receiver<Answer>,
+    /// The pair a subscribe or an unsubscribe is of, and its place among them.
+    asked: Option<(Pair, RequestId)>,
 }
 
-impl Drop for PendingEntry<'_> {
+impl Drop for Awaited<'_> {
     fn drop(&mut self) {
-        // A poisoned table is of no use to anyone, and a drop must not panic.
-        if let Ok(mut table) = self.shared.pending.lock()
-            && let Some(waiting) = table.map.remove(&self.id)
-            && waiting.unsent.is_some()
+        // As for `Shared`.
+        let Ok(mut table) = self.shared.pending.lock() else {
+            return;
+        };
+        if !table.give_up(self.id)
+            && self.answer.try_recv().is_ok()
+            && let Some((pair, place)) = self.asked.take()
+            && table.pairs.unread(&pair, place)
         {
-            table.settle(self.id, None, false, &self.shared.outgoing);
+            table.unsubscribe(pair);
         }
     }
 }
+
+/// What limits a [`connect`](Client::connect), which has yet to hear the figures
+/// its daemon states.
+const CONNECT: Figures = Figures {
+    heartbeat: HEARTBEAT,
+    answer_within: ANSWER_WITHIN,
+};
 
 impl WsClient {
-    async fn request(&self, req: &WsRequest) -> Result<WsReply, ClientError<WsClientError>> {
-        let id = req.id();
-        // Serialize before registering: a codec failure must not leave a
-        // stale entry in `pending`.
-        let json = serde_json::to_string(req).map_err(WsClientError::from)?;
-        let (tx, rx) = oneshot::channel();
-        // Its entry goes with this call, however the call ends: answered,
-        // failed to send, or dropped before or after it was sent.
-        let _entry = PendingEntry {
-            shared: &self.0,
-            id,
-        };
-        if !self.hand_over(req, json, tx) {
-            return Err(self.ended().await);
+    /// Say `hello` as `client_name` on `ws`, a connection just made, and start the
+    /// tasks that serve it.
+    async fn over<S>(
+        ws: WebSocketStream<S>,
+        client_name: String,
+        event_buffer: usize,
+    ) -> Result<(Self, WsEvents), ClientError<WsClientError>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut write, mut read) = ws.split();
+        let Welcome {
+            version,
+            figures,
+            ahead,
+        } = say_hello(&mut write, &mut read, client_name).await?;
+        let (events_in, events) = events::channel(event_buffer);
+        if let Some(event) = ahead.last_event {
+            events_in.put(event);
         }
-        match rx.await {
-            Ok(answer) => answer,
-            Err(_) => Err(self.ended().await),
+        let pending = Pending::default();
+        let closed_here = pending
+            .lock()
+            .expect("pending poisoned")
+            .closed_here
+            .subscribe();
+        let (reporter, link) = LinkWatch::channel(figures.heartbeat);
+        let (health_reporter, health) = HealthStream::channel(&link);
+        tokio::spawn(run_writer(
+            write,
+            Arc::clone(&pending),
+            link.clone(),
+            figures.silence(),
+        ));
+        let readers = Readers {
+            pending: Arc::clone(&pending),
+            events: events_in,
+            reporter,
+            health: health_reporter,
+            closing: ahead.closing,
+        };
+        tokio::spawn(run_reader(read, readers, closed_here, figures));
+        let shared = Shared {
+            pending,
+            next_id: AtomicU64::new(FIRST_CALL),
+            health,
+            link,
+            version,
+            figures,
+        };
+        Ok((Self(Arc::new(shared)), events))
+    }
+
+    async fn request(&self, request: Request) -> Result<Reply, ClientError<WsClientError>> {
+        let id = self.next_id();
+        let frame = RequestFrame::new(id, request);
+        // Before registering: a request that cannot be sent must not leave a
+        // stale entry in `pending`.
+        let json = request_text(&frame)?;
+        let Some(mut awaited) = self.hand_over(id, &frame.request, json) else {
+            return Err(self.ended().await);
+        };
+        let in_time = timeout(self.0.figures.call(), &mut awaited.answer).await;
+        let answer = if let Ok(answer) = in_time {
+            answer.ok()
+        } else {
+            if self.table().give_up(id) {
+                return Err(ClientError::TimedOut);
+            }
+            // It came with the limit, or the connection ended with it.
+            awaited.answer.try_recv().ok()
+        };
+        match answer {
+            Some(answer) => answer,
+            None => Err(self.ended().await),
         }
     }
 
-    /// Register `req`, whose text is `json`, and hand it to the writer. False,
-    /// with neither done, once the connection has ended.
-    fn hand_over(&self, req: &WsRequest, json: String, answer: oneshot::Sender<Answer>) -> bool {
-        let id = req.id();
-        let mut table = self.0.pending.lock().expect("pending poisoned");
+    fn table(&self) -> MutexGuard<'_, PendingTable> {
+        self.0.pending.lock().expect("pending poisoned")
+    }
+
+    /// Register `request` under `id`, its text being `json`, and queue it for the
+    /// writer. `None`, with neither done, once the connection has ended.
+    fn hand_over(&self, id: RequestId, request: &Request, json: String) -> Option<Awaited<'_>> {
+        let (tx, answer) = oneshot::channel();
+        let mut table = self.table();
         // Once the reader has exited (read half dead), a write can still
         // succeed on a half-open socket (write buffer accepting, read
-        // direction dead), so nothing would ever clear this entry and its
-        // caller would wait forever. Fail fast instead of registering.
+        // direction dead), so nothing would clear this entry before its caller
+        // gave up. Fail fast instead of registering.
         if table.closed {
-            return false;
+            return None;
         }
-        let (begun, unsent) = if table.unwritten == 0 {
-            (Some(json), None)
-        } else {
-            (None, Some(json))
-        };
-        table.unwritten += 1;
-        table.map.insert(id, Waiting { answer, unsent });
-        let asked = match req {
-            WsRequest::Subscribe { spec, .. } => {
+        table.map.insert(id, tx);
+        let asked = match request {
+            Request::Subscribe { spec } => {
                 Some(((spec.instrument.clone(), spec.kind), Some(spec.clone())))
             }
-            WsRequest::Unsubscribe { spec, .. } => {
-                Some(((spec.instrument.clone(), spec.kind), None))
-            }
+            Request::Unsubscribe { spec } => Some(((spec.instrument.clone(), spec.kind), None)),
             _ => None,
         };
-        if let Some((pair, subscribe)) = asked {
+        let asked = asked.map(|(pair, subscribe)| {
             table.pairs.asked(pair.clone());
             table.asked_so_far += 1;
             let place = RequestId::new(table.asked_so_far);
@@ -856,20 +1051,26 @@ impl WsClient {
                 id,
                 Asked {
                     place,
-                    pair,
+                    pair: pair.clone(),
                     subscribe,
                 },
             );
-        }
-        // Under the lock, so that requests are written in the order they are
-        // registered. It fails only if the writer went with its runtime, which
-        // takes the reader too and so lets this call go.
-        let _ = self.0.outgoing.send(Outgoing::Request {
-            id,
-            begun,
-            is_close: matches!(req, WsRequest::CloseClient { .. }),
+            (pair, place)
         });
-        true
+        // Under the lock, so that requests are written in the order they are
+        // registered.
+        let is_close = matches!(request, Request::Close);
+        table.push(Outgoing {
+            id,
+            text: json,
+            is_close,
+        });
+        Some(Awaited {
+            shared: &self.0,
+            id,
+            answer,
+            asked,
+        })
     }
 
     /// The connection's end as the error of a call it left without an answer.
@@ -881,23 +1082,20 @@ impl WsClient {
 
     /// Wait until the last request there is, a `close`, was answered.
     async fn last_answered(&self) {
-        let mut answered = {
-            let table = self.0.pending.lock().expect("pending poisoned");
-            table.last_answered.subscribe()
-        };
+        let mut answered = self.table().last_answered.subscribe();
         // Does not fail: the table holds the sender, and this holds the table.
         let _ = answered.wait_for(|answered| *answered).await;
     }
 
-    fn next_id(&self) -> u64 {
-        self.0.next_id.fetch_add(1, Ordering::Relaxed)
+    fn next_id(&self) -> RequestId {
+        RequestId::new(self.0.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Ask the daemon to send its health, unless it was asked already, and have
     /// `caller` told how that went. False, with neither done, once the
     /// connection has ended.
     fn ask_health(&self, caller: HealthCaller) -> Result<bool, ClientError<WsClientError>> {
-        let mut table = self.0.pending.lock().expect("pending poisoned");
+        let mut table = self.table();
         if table.closed {
             return Ok(false);
         }
@@ -911,19 +1109,15 @@ impl WsClient {
             }
             HealthAsk::NotAsked => {
                 let id = self.next_id();
-                let json = serde_json::to_string(&WsRequest::WatchHealth { id })
-                    .map_err(WsClientError::from)?;
+                let text = request_text(&RequestFrame::new(id, Request::WatchHealth))?;
                 table.health = HealthAsk::Asked {
                     id,
                     asker: caller,
                     joined: Vec::new(),
                 };
-                table.unwritten += 1;
-                // As `hand_over` sends its own: it fails only with the runtime
-                // gone, which lets the callers go.
-                let _ = self.0.outgoing.send(Outgoing::Request {
+                table.push(Outgoing {
                     id,
-                    begun: Some(json),
+                    text,
                     is_close: false,
                 });
             }
@@ -932,155 +1126,228 @@ impl WsClient {
     }
 }
 
+/// Dial `cfg.url`, offering this client's wire version and `cfg.auth_token`.
+async fn dial(cfg: &WsConfig) -> Result<Socket, WsClientError> {
+    let mut request = cfg
+        .url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| WsClientError::Config(format!("url cannot be used: {e}")))?;
+    // Judged before anything is dialed: the dial comes first in
+    // `connect_async`, so with nothing listening these faults would read
+    // as a refused socket.
+    if let Some(fault) = url_fault(request.uri()) {
+        return Err(WsClientError::Config(format!(
+            "url cannot be used: {fault}"
+        )));
+    }
+    if let Some(token) = &cfg.auth_token {
+        let value = format!("Bearer {}", token.expose()).parse().map_err(|_| {
+            WsClientError::Config("auth token is not a valid header value".to_string())
+        })?;
+        request.headers_mut().insert("authorization", value);
+    }
+    // Offer the wire version as a subprotocol. The daemon refuses the handshake
+    // with a 400 of its own on a mismatch; a pre-versioning daemon instead
+    // silently ignores the offer, which tungstenite's own echo validation turns
+    // into a handshake error, as it does an answer other than the offer: all
+    // three are named here as the wire version.
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        WS_SUBPROTOCOL
+            .parse()
+            .expect("static token is a valid header value"),
+    );
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_LINE))
+        .max_frame_size(Some(MAX_LINE));
+    tokio_tungstenite::connect_async_with_config(request, Some(limits), false)
+        .await
+        .map(|(ws, _response)| ws)
+        .map_err(|e| {
+            use tokio_tungstenite::tungstenite::Error;
+            use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
+            use tokio_tungstenite::tungstenite::http::StatusCode;
+
+            let wire_version = WsClientError::WireVersion {
+                client: WS_SUBPROTOCOL,
+            };
+            match e {
+                Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
+                Error::Http(refusal)
+                    if refusal.status() == StatusCode::BAD_REQUEST
+                        && refuses_the_wire_version(&refusal) =>
+                {
+                    wire_version
+                }
+                Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
+                    WsClientError::Unauthorized
+                }
+                // The URL parsed, but no WebSocket request can be made from
+                // it: its scheme, its host, or `wss` with no TLS built in.
+                Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
+                    WsClientError::Config(format!("url cannot be used: {fault}"))
+                }
+                other => WsClientError::from(other),
+            }
+        })
+}
+
+/// What the daemon says in accepting a `hello`.
+struct Welcome {
+    version: String,
+    figures: Figures,
+    ahead: Ahead,
+}
+
+/// What a daemon that is shutting down said ahead of its reply to `hello`.
+#[derive(Default)]
+struct Ahead {
+    /// Whether it said that it is shutting down.
+    closing: bool,
+    /// The session's `SessionClosing`.
+    last_event: Option<MarketEvent>,
+}
+
+/// Say `hello` as `client` on a connection just made, and check that the daemon
+/// is of a version this client talks to.
+async fn say_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    write: &mut WriteHalf<S>,
+    read: &mut SplitStream<WebSocketStream<S>>,
+    client: String,
+) -> Result<Welcome, ClientError<WsClientError>> {
+    let hello = RequestFrame::new(HELLO, Request::Hello { client });
+    let hello = request_text(&hello)?;
+    write
+        .send(Message::Text(hello.into()))
+        .await
+        .map_err(WsClientError::from)?;
+    let mut ahead = Ahead::default();
+    let reply = hello_reply(read, &mut ahead).await?;
+    let reply = reply.into_result().map_err(ClientError::Refused)?;
+    let version = daemon_version(&reply).map_err(WsClientError::from)?;
+    Ok(Welcome {
+        version: version.to_string(),
+        figures: Figures::stated_in(&reply).map_err(WsClientError::from)?,
+        ahead,
+    })
+}
+
+/// The daemon's reply to `hello`, the one request there is, with what comes
+/// before it put in `ahead`. The session has no subscription yet, so an event
+/// frame ahead of the reply can only be its `SessionClosing`.
+async fn hello_reply<S: AsyncRead + AsyncWrite + Unpin>(
+    read: &mut SplitStream<WebSocketStream<S>>,
+    ahead: &mut Ahead,
+) -> Result<Reply, ClientError<WsClientError>> {
+    let mut server_closed = false;
+    let seen = loop {
+        let text = match read.next().await {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Close(_))) => {
+                server_closed = true;
+                continue;
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => break read_failure(&e, server_closed),
+            None => break LinkEnd::lost(SERVER_CLOSED),
+        };
+        match EventFrame::decode(&text) {
+            Ok(Decoded::Frame(frame)) => {
+                ahead.last_event = Some(from_wire(&frame));
+                continue;
+            }
+            Ok(Decoded::UnknownType) => continue,
+            Ok(Decoded::NotAnEventFrame) | Err(_) => {}
+        }
+        match ServerLine::parse(&text) {
+            Ok(ServerLine::Reply(reply)) => return Ok(*reply),
+            Ok(ServerLine::Push(push)) => {
+                ahead.closing |= matches!(push, Push::Closing { .. });
+            }
+            Err(unreadable) => {
+                let reason = format!("unreadable reply to hello: {}", unreadable.source);
+                return Err(protocol_error(reason));
+            }
+        }
+    };
+    Err(ClientError::Ended(daemon_end(ahead.closing, seen)))
+}
+
+/// The failure of a call over `what` the daemon sent.
+fn protocol_error(what: impl Into<String>) -> ClientError<WsClientError> {
+    ClientError::Transport(WsClientError::Protocol(what.into()))
+}
+
 impl Client for WsClient {
     type Config = WsConfig;
     type Error = WsClientError;
-    type Events = ReceiverStream<MarketEvent>;
+    type Events = WsEvents;
 
+    /// Open the connection and say `hello` on it as [`WsConfig::client_name`].
+    /// The whole of it, the dial, the WebSocket handshake and the answer to
+    /// `hello`, takes at most [`ANSWER_WITHIN`] and
+    /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of [`HEARTBEAT`]. A connect that
+    /// failed or was dropped leaves no connection behind.
+    ///
+    /// # Errors
+    ///
+    /// - [`ClientError::Transport`]: the connection could not be made, or the
+    ///   daemon answered `hello` from a version this client does not talk to
+    ///   ([`WsClientError::VersionSkew`]).
+    /// - [`ClientError::Refused`]: the daemon refused the `hello`, as it does a
+    ///   name one of its live sessions has; or the name is
+    ///   [one it would not take](WsConfig::client_name), and nothing was dialed.
+    /// - [`ClientError::Ended`]: the connection ended before the answer.
+    /// - [`ClientError::TimedOut`]: there was no answer in time.
     async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
-        let mut request = cfg
-            .url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| WsClientError::Config(format!("url cannot be used: {e}")))?;
-        // Judged before anything is dialed: the dial comes first in
-        // `connect_async`, so with nothing listening these faults would read
-        // as a refused socket.
-        if let Some(fault) = url_fault(request.uri()) {
-            return Err(WsClientError::Config(format!("url cannot be used: {fault}")).into());
-        }
-        if let Some(token) = &cfg.auth_token {
-            let value = format!("Bearer {token}").parse().map_err(|_| {
-                WsClientError::Config("auth token is not a valid header value".to_string())
-            })?;
-            request.headers_mut().insert("authorization", value);
-        }
-        // Offer the event-frame wire version as a subprotocol. The daemon
-        // refuses the handshake with a 400 of its own on a mismatch; a pre-versioning
-        // daemon instead silently ignores the offer, which tungstenite's own
-        // echo validation turns into a handshake error, as it does an answer
-        // other than the offer: all three are named here as the wire version.
-        request.headers_mut().insert(
-            "sec-websocket-protocol",
-            WS_SUBPROTOCOL
-                .parse()
-                .expect("static token is a valid header value"),
-        );
-        let (ws, _resp) = tokio_tungstenite::connect_async(request)
+        check_remote_client_name(&cfg.client_name).map_err(ClientError::Refused)?;
+        // Dropped by its limit or its caller, this has started no task, and the
+        // socket goes with it.
+        let connecting = async {
+            let ws = dial(&cfg).await?;
+            Self::over(ws, cfg.client_name, cfg.event_buffer).await
+        };
+        timeout(CONNECT.call(), connecting)
             .await
-            .map_err(|e| {
-                use tokio_tungstenite::tungstenite::Error;
-                use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
-                use tokio_tungstenite::tungstenite::http::StatusCode;
-
-                let wire_version = WsClientError::WireVersion {
-                    client: WS_SUBPROTOCOL,
-                };
-                match e {
-                    Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
-                    Error::Http(refusal)
-                        if refusal.status() == StatusCode::BAD_REQUEST
-                            && refuses_the_wire_version(&refusal) =>
-                    {
-                        wire_version
-                    }
-                    Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
-                        WsClientError::Unauthorized
-                    }
-                    // The URL parsed, but no WebSocket request can be made from
-                    // it: its scheme, its host, or `wss` with no TLS built in.
-                    Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
-                        WsClientError::Config(format!("url cannot be used: {fault}"))
-                    }
-                    other => WsClientError::from(other),
-                }
-            })?;
-        let socket = second_handle(&ws);
-        let (write, read) = ws.split();
-        let (ev_tx, ev_rx) = mpsc::channel(cfg.event_buffer.max(1));
-        let pending: Pending = Arc::new(Mutex::new(PendingTable::default()));
-        let (reporter, link) = LinkWatch::channel(None);
-        let (health_reporter, health) = HealthStream::channel(&link);
-        let closing = Arc::new(AtomicBool::new(false));
-        let (outgoing, to_write) = mpsc::unbounded_channel();
-        tokio::spawn(run_writer(
-            write,
-            to_write,
-            Arc::clone(&pending),
-            link.clone(),
-            Arc::clone(&closing),
-        ));
-        tokio::spawn(run_reader(
-            read,
-            socket,
-            outgoing.clone(),
-            Readers {
-                pending: Arc::clone(&pending),
-                events: Some(ev_tx),
-                reporter,
-                health: health_reporter,
-                closing,
-            },
-        ));
-        Ok((
-            WsClient(Arc::new(Shared {
-                outgoing,
-                pending,
-                next_id: AtomicU64::new(1),
-                health,
-                link,
-            })),
-            ReceiverStream::new(ev_rx),
-        ))
+            .unwrap_or(Err(ClientError::TimedOut))
     }
 
     async fn subscribe(
         &self,
         spec: &SubscriptionSpec,
     ) -> Result<Subscribed, ClientError<Self::Error>> {
-        let req = WsRequest::Subscribe {
-            id: self.next_id(),
-            spec: spec.clone(),
-        };
+        let request = Request::Subscribe { spec: spec.clone() };
         // The reader gives back a pair whose reply cannot be read, or says that
         // it was not opened as asked.
-        let subscribed = self.request(&req).await?.opened();
+        let subscribed = self.request(request).await?.opened();
         spec.check_subscribed(&subscribed)?;
         Ok(subscribed)
     }
 
     async fn unsubscribe(&self, spec: &UnsubscribeSpec) -> Result<(), ClientError<Self::Error>> {
-        let req = WsRequest::Unsubscribe {
-            id: self.next_id(),
-            spec: spec.clone(),
-        };
-        self.request(&req).await.map(|_| ())
+        let request = Request::Unsubscribe { spec: spec.clone() };
+        self.request(request).await.map(|_| ())
     }
 
     async fn snapshot(&self) -> Result<SystemSnapshot, ClientError<Self::Error>> {
-        let req = WsRequest::Snapshot { id: self.next_id() };
-        let reply = self.request(&req).await?;
-        reply.snapshot.ok_or_else(|| {
-            ClientError::Transport(WsClientError::Protocol(
-                "ok snapshot reply missing snapshot payload".to_string(),
-            ))
-        })
+        let reply = self.request(Request::Snapshot).await?;
+        reply
+            .snapshot
+            .ok_or_else(|| protocol_error("ok snapshot reply missing snapshot payload"))
     }
 
     async fn instruments(
         &self,
         provider: Option<&ProviderId>,
     ) -> Result<InstrumentCatalog, ClientError<Self::Error>> {
-        let req = WsRequest::Instruments {
-            id: self.next_id(),
+        let request = Request::Instruments {
             provider: provider.cloned(),
         };
-        let reply = self.request(&req).await?;
-        let instruments = reply.instruments.ok_or_else(|| {
-            ClientError::Transport(WsClientError::Protocol(
-                "ok instruments reply missing instruments payload".to_string(),
-            ))
-        })?;
+        let reply = self.request(request).await?;
+        let instruments = reply
+            .instruments
+            .ok_or_else(|| protocol_error("ok instruments reply missing instruments payload"))?;
         Ok(InstrumentCatalog::new(
             instruments,
             reply.notes.unwrap_or_default(),
@@ -1091,52 +1358,43 @@ impl Client for WsClient {
         &self,
         instruments: &[Instrument],
     ) -> Result<Vec<InstrumentEntry>, ClientError<Self::Error>> {
-        let req = WsRequest::Capabilities {
-            id: self.next_id(),
+        let request = Request::Capabilities {
             instruments: instruments.to_vec(),
         };
-        let reply = self.request(&req).await?;
-        reply.capabilities.ok_or_else(|| {
-            ClientError::Transport(WsClientError::Protocol(
-                "ok capabilities reply missing capabilities payload".to_string(),
-            ))
-        })
+        let reply = self.request(request).await?;
+        reply
+            .capabilities
+            .ok_or_else(|| protocol_error("ok capabilities reply missing capabilities payload"))
     }
 
-    /// Ask the daemon to end the session, and return once it has answered. The
+    /// Ask the daemon to end the session, and return once it has answered, or
+    /// once the connection has ended. With neither in the time a call has, this
+    /// ends the connection itself, as [`LinkEnd::Closed`], and returns. The
     /// event stream goes on after that: it yields what the daemon still sends,
     /// its terminal `SessionClosing` last, and ends when the daemon closes the
     /// connection. A stream that ends without `SessionClosing` was cut short.
     ///
-    /// The answer comes on the socket the events do, so on a stream nobody
-    /// reads this can wait until the connection's end is seen, which
-    /// [a full socket](WsConfig::event_buffer) holds up until the stream is read
-    /// or dropped.
+    /// No request is written behind it. Another `close` returns with this one's
+    /// answer. Any other call made since fails with [`ClientError::Ended`] once the
+    /// connection has ended, which it does when the stream's tail has been sent,
+    /// read or not, or with [`ClientError::TimedOut`] if its own limit comes
+    /// first.
     ///
-    /// Requests are written one at a time. A `close` dropped while it waits for
-    /// another call's to be written asks the daemon for nothing: the session goes
-    /// on, and the link's end is not [`LinkEnd::Closed`] on its account. Dropped
-    /// once its own write has begun, as it has from the first poll if nothing is
-    /// ahead of it, it stands: it is written to its end, and the link ends
-    /// [`LinkEnd::Closed`].
-    ///
-    /// Once its write has begun, no other request is written. Another `close`
-    /// returns with this one's answer. Any other call, made since or still
-    /// waiting to be written, fails with [`ClientError::Ended`] once the
-    /// connection has ended, which it does when the stream's tail has been sent.
-    /// So read the stream, or drop it, while waiting for such a call.
+    /// Dropping the client's last clone does the same, and does not wait.
     async fn close(&self) {
-        let req = WsRequest::CloseClient { id: self.next_id() };
         // Whatever came of it, there is nothing more to ask: the link says how
-        // the connection ends. Behind another `close` it is not sent, and that
-        // one's answer is its own.
-        select(pin!(self.request(&req)), pin!(self.last_answered())).await;
+        // the connection ends.
+        tokio::select! {
+            biased;
+            _ = self.request(Request::Close) => {}
+            // Behind another `close` it is not sent, and that one's answer is
+            // its own.
+            () = self.last_answered() => {}
+        }
     }
 
-    /// `"unknown"`: the WebSocket connection does not carry the daemon's
-    /// version.
-    fn daemon_version(&self) -> &'static str {
-        "unknown"
+    fn daemon_version(&self) -> &str {
+        &self.0.version
     }
 
     fn link(&self) -> LinkWatch {
@@ -1144,22 +1402,27 @@ impl Client for WsClient {
     }
 
     async fn watch_health(&self) -> Result<HealthStream, ClientError<Self::Error>> {
-        loop {
-            let (caller, told) = oneshot::channel();
-            if !self.ask_health(caller)? {
-                return Err(self.ended().await);
+        let watching = async {
+            loop {
+                let (caller, told) = oneshot::channel();
+                if !self.ask_health(caller)? {
+                    return Err(self.ended().await);
+                }
+                // Let go of untold, it goes round: the request it joined failed,
+                // or the connection has ended.
+                if let Ok(outcome) = told.await {
+                    return outcome.map(|()| self.0.health.clone());
+                }
             }
-            // Let go of untold, it goes round: the request it joined failed, or
-            // the connection has ended.
-            if let Ok(outcome) = told.await {
-                return outcome.map(|()| self.0.health.clone());
-            }
-        }
+        };
+        timeout(self.0.figures.call(), watching)
+            .await
+            .unwrap_or(Err(ClientError::TimedOut))
     }
 
-    /// WS carries events on the same socket as control replies and its
-    /// `EventFrame` has no query id, so queries need a disjoint envelope frame
-    /// that does not exist yet. Until then, queries are iceoryx2-only.
+    /// The session's events come on the socket itself and an `EventFrame` names
+    /// no query, so a query's events could not be told from them: queries are
+    /// iceoryx2-only.
     type Query = futures::stream::Empty<Result<MarketEvent, ClientError<WsClientError>>>;
 
     async fn query(
@@ -1185,6 +1448,9 @@ fn queries_unsupported() -> ClientError<WsClientError> {
 }
 
 #[cfg(test)]
+mod link_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::codes::{Code, Refusal, Verdict};
     #[cfg(feature = "feed")]
@@ -1205,7 +1471,7 @@ mod tests {
         use crate::{Attach, Connect};
 
         for url in ["not a url", ""] {
-            let mut attach = Attach::<WsClient>::new(WsConfig::new(url));
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(url, "test"));
             let err = attach.connect(1).await.expect_err("no such endpoint");
             assert!(!err.retry, "{url:?} is retried: {err}");
         }
@@ -1229,7 +1495,7 @@ mod tests {
             "ws://127.0.0.1:99999".to_string(), // a port that is none
             "ws://127.0.0.1:0".to_string(),     // one nothing can listen on
         ] {
-            let mut attach = Attach::<WsClient>::new(WsConfig::new(url.clone()));
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(url.clone(), "test"));
             let err = attach.connect(1).await.expect_err("an unusable url");
             assert!(!err.retry, "{url:?} is retried: {err}");
             assert!(
@@ -1249,7 +1515,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{addr}")));
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{addr}"), "test"));
         let dialed = async { listener.accept().await.map(drop) };
         let (dialed, failed) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(dialed, attach.connect(1))
@@ -1284,7 +1550,7 @@ mod tests {
         let (opening, failed) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 peer,
-                WsClient::connect(WsConfig::new(format!("wss://{addr}")))
+                WsClient::connect(WsConfig::new(format!("wss://{addr}"), "test"))
             )
         })
         .await
@@ -1311,7 +1577,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{closed}")));
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("wss://{closed}"), "test"));
         let err = attach.connect(1).await.expect_err("nothing listens");
         assert!(err.retry, "not retried: {err}");
         assert!(matches!(&err.cause, ConnectCause::Transport(_)), "{err:?}");
@@ -1342,7 +1608,7 @@ mod tests {
                     .await;
                 let _ = ws; // hold until the client gives up
             });
-            let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("ws://{addr}")));
+            let mut attach = Attach::<WsClient>::new(WsConfig::new(format!("ws://{addr}"), "test"));
             let err = attach.connect(1).await.expect_err("another wire version");
             assert!(!err.retry, "{answer:?} is retried: {err}");
             assert!(
@@ -1374,7 +1640,7 @@ mod tests {
             }
             tcp.write_all(answer.as_bytes()).await.unwrap();
         });
-        let mut attach = Attach::<WsClient>::new(WsConfig::new(url));
+        let mut attach = Attach::<WsClient>::new(WsConfig::new(url, "test"));
         attach.connect(1).await.expect_err("refused")
     }
 
@@ -1442,10 +1708,24 @@ mod tests {
 
     #[test]
     fn ws_config_new_sets_defaults() {
-        let cfg = super::WsConfig::new("ws://127.0.0.1:9001");
+        let cfg = super::WsConfig::new("ws://127.0.0.1:9001", "chart");
         assert_eq!(cfg.url, "ws://127.0.0.1:9001");
+        assert_eq!(cfg.client_name, "chart");
         assert_eq!(cfg.auth_token, None);
-        assert_eq!(cfg.event_buffer, 8192);
+        assert_eq!(cfg.event_buffer, 65_536);
+    }
+
+    #[test]
+    fn a_ws_config_prints_whether_a_token_is_set_and_never_its_text() {
+        let mut cfg = super::WsConfig::new("ws://127.0.0.1:9001", "chart");
+        let unset = format!("{cfg:?}");
+        cfg.auth_token = Some(crate::Secret::new("s3cr3t".to_owned()));
+        let set = format!("{cfg:?} {cfg:#?}");
+
+        assert!(unset.contains("auth_token: None"), "{unset}");
+        assert!(set.contains("auth_token: Some("), "{set}");
+        assert!(!set.contains("s3cr3t"), "{set}");
+        assert!(set.contains("chart"), "{set}");
     }
 
     use super::{WsClient, WsClientError, WsConfig};
@@ -1454,18 +1734,69 @@ mod tests {
     use crate::health::HealthStream;
     use crate::health::tests::{assert_waits, view};
     use crate::link::{LinkEnd, LinkStatus, LinkWatch};
-    use crate::protocol::ws::{WsHealthPush, WsReply, WsRequest};
+    use crate::protocol::control::tests::{assert_too_long, request_of_length};
+    use crate::protocol::control::{
+        HEARTBEAT, MAX_REMOTE_CLIENT_NAME, MAX_REQUEST_LINE, Push, Reply, Request, RequestFrame,
+        RequestId,
+    };
     use crate::spec::SubscriptionSpec;
-    use datamancer_core::{LiveScope, MarketEvent, Price, Seq, Subscribed, Timestamp};
+    use datamancer_core::{
+        Control, ControlKind, EventKind, GapSpan, LiveScope, MarketEvent, Price, Seq, Subscribed,
+        SubscriptionRef, Timestamp,
+    };
     use datamancer_transport_ws::to_wire;
     use futures::{SinkExt as _, StreamExt as _};
     use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
     use tokio::net::TcpListener;
+    use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// [`raw_server`], with the client's `hello` answered before `role` runs.
+    async fn fake_server<F, Fut>(role: F) -> String
+    where
+        F: FnOnce(ServerSocket) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        raw_server(|mut ws| async move {
+            answer_hello(&mut ws).await;
+            role(ws).await;
+        })
+        .await
+    }
+
+    /// Answer the client's `hello`, which comes first.
+    async fn answer_hello<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) {
+        let (id, hello) = next_request(ws).await;
+        assert!(
+            matches!(&hello, Request::Hello { client } if client == "test"),
+            "{hello:?}"
+        );
+        send_reply(ws, id, welcome(crate::VERSION)).await;
+    }
+
+    /// A client whose server is `role`, on a connection that takes in a few
+    /// kilobytes while the server does not read.
+    async fn client_on_a_small_pipe<F, Fut>(role: F) -> WsClient
+    where
+        F: FnOnce(WebSocketStream<DuplexStream>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let ours = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+        let mut theirs = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+        tokio::spawn(async move {
+            answer_hello(&mut theirs).await;
+            role(theirs).await;
+        });
+        let connected = WsClient::over(ours, "test".to_string(), 64).await;
+        connected.expect("connect").0
+    }
 
     /// Spawn a fake daemon endpoint: accepts one WS connection and hands the
     /// stream to `role`. Returns the `ws://` URL.
-    async fn fake_server<F, Fut>(role: F) -> String
+    pub(super) async fn raw_server<F, Fut>(role: F) -> String
     where
         F: FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Fut
             + Send
@@ -1502,15 +1833,16 @@ mod tests {
         format!("ws://{addr}")
     }
 
-    fn cfg(url: String) -> WsConfig {
+    pub(super) fn cfg(url: String) -> WsConfig {
         WsConfig {
             url,
             auth_token: None,
+            client_name: "test".to_string(),
             event_buffer: 64,
         }
     }
 
-    fn trade() -> MarketEvent {
+    pub(super) fn trade() -> MarketEvent {
         use datamancer_core::{Instrument, ProviderId, Trade};
         MarketEvent::Trade(Trade {
             instrument: Instrument::from_static(
@@ -1529,11 +1861,8 @@ mod tests {
     async fn subscribe_correlates_reply_and_events_flow() {
         let url = fake_server(|mut ws| async move {
             // Expect a subscribe; ack it; then push one event frame.
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected subscribe frame")
-            };
-            let req: WsRequest = serde_json::from_str(&text).unwrap();
-            let WsRequest::Subscribe { id, spec } = req else {
+            let (id, req) = next_request(&mut ws).await;
+            let Request::Subscribe { spec } = req else {
                 panic!("expected subscribe")
             };
             assert_eq!(spec.instrument.symbol(), "BTC/USD");
@@ -1543,16 +1872,12 @@ mod tests {
             ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
                 .await
                 .unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&WsReply::from_subscribed(
-                    id,
-                    Subscribed::created(LiveScope::default()),
-                ))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            send_reply(
+                &mut ws,
+                id,
+                Reply::from_subscribed(Subscribed::created(LiveScope::default())),
+            )
+            .await;
             // Hold the socket open until the client is done.
             let _ = ws.next().await;
         })
@@ -1570,41 +1895,85 @@ mod tests {
         assert_eq!(ev, trade()); // timestamp triple verbatim, price intact
     }
 
+    /// A request one byte over the longest line is refused here: nothing is sent
+    /// or kept of it, and the session goes on to send one of just that length.
+    #[tokio::test]
+    async fn a_ws_request_over_the_line_limit_is_refused_and_not_sent() {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let url = fake_server(|mut ws| async move {
+            let Some(Ok(Message::Text(first))) = ws.next().await else {
+                panic!("expected a request")
+            };
+            let (id, _) = read_request(&first);
+            tell.send(first.len()).unwrap();
+            send_reply(&mut ws, id, Reply::ok()).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+
+        let refused = client
+            .request(request_of_length(MAX_REQUEST_LINE + 1))
+            .await;
+
+        assert_too_long(&refused);
+        {
+            let table = client.table();
+            assert!(table.map.is_empty() && table.queue.is_empty());
+        }
+        let longest = client.request(request_of_length(MAX_REQUEST_LINE)).await;
+        assert!(longest.expect("answered").is_ok());
+        assert_eq!(told.await.unwrap(), MAX_REQUEST_LINE);
+    }
+
+    /// A name the daemon would not take is refused before anything is dialed:
+    /// nothing listens at the URL here.
+    #[tokio::test]
+    async fn a_name_the_daemon_would_not_take_is_refused_undialed() {
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", nobody.local_addr().unwrap());
+        drop(nobody);
+
+        for name in ["", "a\nb", &"x".repeat(MAX_REMOTE_CLIENT_NAME + 1)] {
+            let config = super::WsConfig::new(url.clone(), name);
+            let refused = WsClient::connect(config).await.map(|_| ());
+            assert!(
+                matches!(&refused, Err(ClientError::Refused(r)) if r.code == Code::BadRequest),
+                "{name:?}: {refused:?}"
+            );
+        }
+
+        let longest = super::WsConfig::new(url, "x".repeat(MAX_REMOTE_CLIENT_NAME));
+        let dialed = WsClient::connect(longest).await.map(|_| ());
+        assert!(
+            matches!(dialed, Err(ClientError::Transport(_))),
+            "{dialed:?}"
+        );
+    }
+
     /// A fake daemon that answers one subscribe with `reply` and reports the
     /// next frame the client sends, if any, within a second.
     async fn answer_subscribe(
         reply: Subscribed,
-    ) -> (String, tokio::sync::oneshot::Receiver<Option<WsRequest>>) {
-        answer_subscribe_with(move |id| {
-            serde_json::to_string(&WsReply::from_subscribed(id, reply)).unwrap()
-        })
-        .await
+    ) -> (String, tokio::sync::oneshot::Receiver<Option<Request>>) {
+        answer_subscribe_with(move |id| reply_text(id, Reply::from_subscribed(reply))).await
     }
 
     /// A fake daemon that answers a subscribe with `reply(id)`, then reports
     /// the next request, if one comes within a second, and answers it ok.
     async fn answer_subscribe_with(
-        reply: impl FnOnce(u64) -> String + Send + 'static,
-    ) -> (String, tokio::sync::oneshot::Receiver<Option<WsRequest>>) {
+        reply: impl FnOnce(RequestId) -> String + Send + 'static,
+    ) -> (String, tokio::sync::oneshot::Receiver<Option<Request>>) {
         let (next_tx, next_rx) = tokio::sync::oneshot::channel();
         let url = fake_server(move |mut ws| async move {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected subscribe frame")
-            };
-            let WsRequest::Subscribe { id, .. } = serde_json::from_str(&text).unwrap() else {
+            let (id, Request::Subscribe { .. }) = next_request(&mut ws).await else {
                 panic!("expected subscribe")
             };
             ws.send(Message::Text(reply(id).into())).await.unwrap();
             let next = match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => {
-                    let request: WsRequest = serde_json::from_str(&text).unwrap();
-                    ws.send(Message::Text(
-                        serde_json::to_string(&WsReply::ok(request.id()))
-                            .unwrap()
-                            .into(),
-                    ))
-                    .await
-                    .unwrap();
+                    let (id, request) = read_request(&text);
+                    send_reply(&mut ws, id, Reply::ok()).await;
                     Some(request)
                 }
                 _ => None,
@@ -1616,7 +1985,7 @@ mod tests {
         (url, next_rx)
     }
 
-    fn unseeded_spec() -> SubscriptionSpec {
+    pub(super) fn unseeded_spec() -> SubscriptionSpec {
         serde_json::from_str::<SubscriptionSpec>(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
         )
@@ -1636,7 +2005,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
+            matches!(&next, Some(Request::Unsubscribe { spec }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }
@@ -1644,11 +2013,10 @@ mod tests {
     #[tokio::test]
     async fn a_reply_with_an_unreadable_scope_unsubscribes_first() {
         let (url, next) = answer_subscribe_with(|id| {
-            serde_json::to_string(&WsReply::from_subscribed(
+            reply_text(
                 id,
-                Subscribed::created(LiveScope::live()),
-            ))
-            .unwrap()
+                Reply::from_subscribed(Subscribed::created(LiveScope::live())),
+            )
             .replace(r#""scope":"live""#, r#""scope":"live_forever""#)
         })
         .await;
@@ -1661,7 +2029,7 @@ mod tests {
         }
         let next = next.await.unwrap();
         assert!(
-            matches!(&next, Some(WsRequest::Unsubscribe { spec, .. }) if spec.instrument.symbol() == "BTC/USD"),
+            matches!(&next, Some(Request::Unsubscribe { spec }) if spec.instrument.symbol() == "BTC/USD"),
             "the client unsubscribes first: {next:?}"
         );
     }
@@ -1672,31 +2040,23 @@ mod tests {
         let (url, next) = answer_subscribe(joined).await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         assert_eq!(client.subscribe(&unseeded_spec()).await.unwrap(), joined);
-        drop(client);
         assert!(next.await.unwrap().is_none(), "no unsubscribe on a join");
     }
 
     #[tokio::test]
     async fn error_reply_maps_to_control_error() {
         let url = fake_server(|mut ws| async move {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected frame")
-            };
-            let req: WsRequest = serde_json::from_str(&text).unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&WsReply::refused(
-                    req.id(),
-                    Refusal::new(
-                        Code::DuplicateSubscription,
-                        Verdict::AlreadySo,
-                        "already subscribed",
-                    ),
-                ))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            let (id, _) = next_request(&mut ws).await;
+            send_reply(
+                &mut ws,
+                id,
+                Reply::refused(Refusal::new(
+                    Code::DuplicateSubscription,
+                    Verdict::AlreadySo,
+                    "already subscribed",
+                )),
+            )
+            .await;
             let _ = ws.next().await;
         })
         .await;
@@ -1768,7 +2128,8 @@ mod tests {
         });
         let cfg = WsConfig {
             url: format!("ws://{addr}"),
-            auth_token: Some("s3cr3t".to_string()),
+            auth_token: Some(crate::Secret::new("s3cr3t".to_string())),
+            client_name: "test".to_string(),
             event_buffer: 8,
         };
         let _ = WsClient::connect(cfg).await; // may error on immediate drop; header assert is the test
@@ -1785,24 +2146,17 @@ mod tests {
         // loop there, latched `closed`, and cleared `pending`, so the
         // subscribe below failed as `Ended` on a healthy socket.
         let url = fake_server(|mut ws| async move {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected subscribe frame")
-            };
-            let req: WsRequest = serde_json::from_str(&text).unwrap();
+            let (id, _) = next_request(&mut ws).await;
             let frame = to_wire(&trade()).unwrap();
             ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
                 .await
                 .unwrap();
-            ws.send(Message::Text(
-                serde_json::to_string(&WsReply::from_subscribed(
-                    req.id(),
-                    Subscribed::created(LiveScope::default()),
-                ))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            send_reply(
+                &mut ws,
+                id,
+                Reply::from_subscribed(Subscribed::created(LiveScope::default())),
+            )
+            .await;
             let _ = ws.next().await;
         })
         .await;
@@ -1961,11 +2315,8 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_reply_fails_its_request() {
         let url = fake_server(|mut ws| async move {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected frame")
-            };
-            let req: WsRequest = serde_json::from_str(&text).unwrap();
-            let reply = format!(r#"{{"id":{},"ok":true,"scope":"live_backfill"}}"#, req.id());
+            let (id, _) = next_request(&mut ws).await;
+            let reply = format!(r#"{{"id":{id},"ok":true,"scope":"live_backfill"}}"#);
             ws.send(Message::Text(reply.into())).await.unwrap();
             let _ = ws.next().await;
         })
@@ -1990,20 +2341,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_sends_close_client_and_awaits_ack() {
+    async fn close_sends_close_and_awaits_ack() {
         let url = fake_server(|mut ws| async move {
-            let Some(Ok(Message::Text(text))) = ws.next().await else {
-                panic!("expected frame")
-            };
-            let req: WsRequest = serde_json::from_str(&text).unwrap();
-            assert!(matches!(req, WsRequest::CloseClient { .. }));
-            ws.send(Message::Text(
-                serde_json::to_string(&WsReply::ok(req.id()))
-                    .unwrap()
-                    .into(),
-            ))
-            .await
-            .unwrap();
+            let (id, req) = next_request(&mut ws).await;
+            assert!(matches!(req, Request::Close), "{req:?}");
+            send_reply(&mut ws, id, Reply::ok()).await;
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
@@ -2014,8 +2356,6 @@ mod tests {
     /// the daemon sends after that, `SessionClosing` included.
     #[tokio::test]
     async fn the_event_stream_goes_on_after_a_close_and_after_a_drop() {
-        use datamancer_core::{Control, ControlKind};
-
         let closing = MarketEvent::Control(Control {
             at: Timestamp(1),
             kind: ControlKind::SessionClosing,
@@ -2024,14 +2364,9 @@ mod tests {
             let (gone_tx, gone_rx) = tokio::sync::oneshot::channel::<()>();
             let last = closing.clone();
             let url = fake_server(move |mut ws| async move {
-                if close {
-                    let Some(Ok(Message::Text(text))) = ws.next().await else {
-                        panic!("expected frame")
-                    };
-                    let req: WsRequest = serde_json::from_str(&text).unwrap();
-                    let ack = serde_json::to_string(&WsReply::ok(req.id())).unwrap();
-                    ws.send(Message::Text(ack.into())).await.unwrap();
-                }
+                let (id, req) = next_request(&mut ws).await;
+                assert!(matches!(req, Request::Close), "{req:?}");
+                send_reply(&mut ws, id, Reply::ok()).await;
                 gone_rx.await.unwrap();
                 for event in [trade(), last] {
                     let frame = serde_json::to_string(&to_wire(&event).unwrap()).unwrap();
@@ -2061,7 +2396,7 @@ mod tests {
         use super::PendingTable;
         use std::sync::{Arc, Mutex};
 
-        let url = fake_server(|mut ws| async move {
+        let url = raw_server(|mut ws| async move {
             let _ = ws.next().await;
         })
         .await;
@@ -2077,7 +2412,7 @@ mod tests {
         write.close().await.unwrap();
         drop(read);
         let pending = Arc::new(Mutex::new(PendingTable::default()));
-        let (_reporter, link) = LinkWatch::channel(None);
+        let (_reporter, link) = LinkWatch::channel(HEARTBEAT);
         let client = client_of(write, Arc::clone(&pending), link);
         let spec: SubscriptionSpec = serde_json::from_str(
             r#"{"provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}"#,
@@ -2098,7 +2433,7 @@ mod tests {
     /// makes another, as the next call does.
     #[tokio::test]
     async fn a_ws_watch_health_that_cannot_be_written_may_be_asked_again() {
-        let url = fake_server(|mut ws| async move {
+        let url = raw_server(|mut ws| async move {
             let _ = ws.next().await;
         })
         .await;
@@ -2107,7 +2442,7 @@ mod tests {
             .unwrap();
         let (mut write, _read) = ws.split();
         write.close().await.unwrap();
-        let (_reporter, link) = LinkWatch::channel(None);
+        let (_reporter, link) = LinkWatch::channel(HEARTBEAT);
         let client = client_of(write, super::Pending::default(), link);
         for _ in 0..2 {
             let (first, second) =
@@ -2134,10 +2469,8 @@ mod tests {
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
-        let writing = another_call_written(&client);
         assert!(client.instruments(None).now_or_never().is_none());
         assert!(client.0.pending.lock().unwrap().map.is_empty());
-        drop(writing);
     }
 
     /// A write that fails on a connection that has ended while the call waited
@@ -2147,7 +2480,7 @@ mod tests {
         use super::PendingTable;
         use std::sync::{Arc, Mutex};
 
-        let url = fake_server(|mut ws| async move {
+        let url = raw_server(|mut ws| async move {
             let _ = ws.next().await;
         })
         .await;
@@ -2157,10 +2490,9 @@ mod tests {
         let (mut write, _read) = ws.split();
         write.close().await.unwrap();
         let pending = Arc::new(Mutex::new(PendingTable::default()));
-        let (reporter, link) = LinkWatch::channel(None);
+        let (reporter, link) = LinkWatch::channel(HEARTBEAT);
         let client = client_of(write, Arc::clone(&pending), link);
 
-        let writing = another_call_written(&client);
         let mut call = std::pin::pin!(client.instruments(None));
         assert!(futures::poll!(call.as_mut()).is_pending());
         // The end, as the reader reports it.
@@ -2170,7 +2502,6 @@ mod tests {
             reporter.end(LinkEnd::Shutdown);
             table.map.clear();
         }
-        drop(writing);
         let outcome = call.await;
         assert!(
             matches!(outcome, Err(ClientError::Ended(LinkEnd::Shutdown))),
@@ -2179,54 +2510,79 @@ mod tests {
     }
 
     /// A client of these parts, with a writer task and no reader task.
-    fn client_of(write: super::WriteHalf, pending: super::Pending, link: LinkWatch) -> WsClient {
-        let (outgoing, to_write) = tokio::sync::mpsc::unbounded_channel();
+    fn client_of(
+        write: super::WriteHalf<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        pending: super::Pending,
+        link: LinkWatch,
+    ) -> WsClient {
+        let figures = super::CONNECT;
         tokio::spawn(super::run_writer(
             write,
-            to_write,
             std::sync::Arc::clone(&pending),
             link.clone(),
-            std::sync::Arc::default(),
+            figures.silence(),
         ));
         WsClient(std::sync::Arc::new(super::Shared {
-            outgoing,
             pending,
             next_id: std::sync::atomic::AtomicU64::new(1),
             health: HealthStream::channel(&link).1,
             link,
+            version: crate::VERSION.to_string(),
+            figures,
         }))
     }
 
-    /// Stands for another call whose request is being written: until it is
-    /// dropped, a call's request waits behind it. The writer does not run before
-    /// the test's own task waits.
-    struct AnotherCall(super::Pending);
-
-    fn another_call_written(client: &WsClient) -> AnotherCall {
-        client.0.pending.lock().unwrap().unwritten += 1;
-        AnotherCall(std::sync::Arc::clone(&client.0.pending))
-    }
-
-    impl Drop for AnotherCall {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().unwritten -= 1;
-        }
-    }
-
     /// A [`fake_server`]'s end of the socket.
-    type ServerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    type ServerSocket = WebSocketStream<tokio::net::TcpStream>;
 
     /// The request the client sends next.
-    async fn next_request(ws: &mut ServerSocket) -> WsRequest {
+    async fn next_request<S: AsyncRead + AsyncWrite + Unpin>(
+        ws: &mut WebSocketStream<S>,
+    ) -> (RequestId, Request) {
         let Some(Ok(Message::Text(text))) = ws.next().await else {
             panic!("expected frame")
         };
-        serde_json::from_str(&text).unwrap()
+        read_request(&text)
     }
 
-    async fn send_reply(ws: &mut ServerSocket, reply: &WsReply) {
-        let reply = serde_json::to_string(reply).unwrap();
+    pub(super) fn read_request(text: &str) -> (RequestId, Request) {
+        let frame: RequestFrame = serde_json::from_str(text).unwrap();
+        (frame.id.expect("an id"), frame.request)
+    }
+
+    async fn send_reply<S: AsyncRead + AsyncWrite + Unpin>(
+        ws: &mut WebSocketStream<S>,
+        id: RequestId,
+        reply: Reply,
+    ) {
+        let reply = reply_text(id, reply);
         ws.send(Message::Text(reply.into())).await.unwrap();
+    }
+
+    pub(super) fn reply_text(id: RequestId, reply: Reply) -> String {
+        serde_json::to_string(&reply.with_id(Some(id))).unwrap()
+    }
+
+    /// The daemon's answer to a `hello`, from `version`.
+    pub(super) fn welcome(version: &str) -> Reply {
+        Reply::welcome(version, None)
+    }
+
+    /// A line longer than the WebSocket library's own bound on a frame is read, as
+    /// a large catalog's is.
+    #[tokio::test]
+    async fn a_line_of_more_than_16_mib_is_read() {
+        let url = fake_server(|mut ws| async move {
+            let long = format!(r#"{{"type":"long","pad":"{}"}}"#, "x".repeat(17 << 20));
+            ws.send(Message::text(long)).await.unwrap();
+            let (id, _) = next_request(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+        let (client, _events) = WsClient::connect(WsConfig::new(url, "test")).await.unwrap();
+        let answered = client.request(Request::Ping {}).await;
+        assert!(answered.is_ok(), "{answered:?}");
     }
 
     /// The end of the connection, seen within five seconds.
@@ -2246,16 +2602,14 @@ mod tests {
     #[tokio::test]
     async fn the_link_of_a_closed_client_ends_closed() {
         let url = fake_server(|mut ws| async move {
-            let req = next_request(&mut ws).await;
-            send_reply(&mut ws, &WsReply::ok(req.id())).await;
+            let (id, _) = next_request(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
             ws.close(None).await.unwrap();
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         let link = client.link();
         assert_eq!(link.status(), LinkStatus::Up);
-        assert_eq!(link.heartbeat(), None);
-        assert_eq!(client.daemon_version(), "unknown");
 
         client.close().await;
 
@@ -2356,66 +2710,13 @@ mod tests {
         }
     }
 
-    /// The end of a link whose client dropped a `close` that was waiting to
-    /// write behind another call. The session goes on, serving the next call,
-    /// until the server sends `last`, if any, and hangs up.
-    async fn end_after_an_unsent_close(last: Option<&'static str>) -> LinkEnd {
-        let (end, ending) = tokio::sync::oneshot::channel::<()>();
-        let url = fake_server(move |mut ws| async move {
-            let request = next_request(&mut ws).await;
-            assert!(
-                matches!(request, WsRequest::Unsubscribe { .. }),
-                "{request:?}"
-            );
-            send_reply(&mut ws, &WsReply::ok(request.id())).await;
-            ending.await.unwrap();
-            if let Some(last) = last {
-                ws.send(Message::Text(last.into())).await.unwrap();
-            }
-        })
-        .await;
-        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
-
-        let writing = another_call_written(&client);
-        let mut close = Box::pin(client.close());
-        assert!(futures::poll!(&mut close).is_pending());
-        drop(close);
-        drop(writing);
-
-        let spec = unseeded_spec().into();
-        answered(client.unsubscribe(&spec))
-            .await
-            .expect("unsubscribed");
-        assert_eq!(client.link().status(), LinkStatus::Up);
-        end.send(()).unwrap();
-        end_of(client.link()).await
-    }
-
-    /// A `close` dropped before it was sent asked the server for nothing, so a
-    /// connection that breaks later was lost.
-    #[tokio::test]
-    async fn a_loss_after_an_unsent_close_ends_the_link_lost() {
-        let end = end_after_an_unsent_close(None).await;
-        assert!(matches!(end, LinkEnd::Lost { .. }), "{end:?}");
-    }
-
-    /// Nor does it hide that the connection ended over unreadable data.
-    #[tokio::test]
-    async fn unreadable_data_after_an_unsent_close_ends_the_link_unreadable() {
-        let end = end_after_an_unsent_close(Some("not json")).await;
-        assert!(matches!(end, LinkEnd::Unreadable { .. }), "{end:?}");
-    }
-
     /// A `close` dropped once it was sent stands: the server ends the
     /// connection over it, as this client asked.
     #[tokio::test]
     async fn a_close_dropped_after_it_was_sent_ends_the_link_closed() {
         let url = fake_server(|mut ws| async move {
-            let request = next_request(&mut ws).await;
-            assert!(
-                matches!(request, WsRequest::CloseClient { .. }),
-                "{request:?}"
-            );
+            let (_, request) = next_request(&mut ws).await;
+            assert!(matches!(request, Request::Close), "{request:?}");
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
@@ -2431,7 +2732,7 @@ mod tests {
     async fn a_close_dropped_with_the_last_clone_is_sent() {
         let (sent_tx, sent) = tokio::sync::oneshot::channel();
         let url = fake_server(|mut ws| async move {
-            let _ = sent_tx.send(next_request(&mut ws).await);
+            let _ = sent_tx.send(next_request(&mut ws).await.1);
         })
         .await;
         let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
@@ -2441,7 +2742,7 @@ mod tests {
         drop(close);
         drop(client);
         let sent = answered(sent).await.expect("a request");
-        assert!(matches!(sent, WsRequest::CloseClient { .. }), "{sent:?}");
+        assert!(matches!(sent, Request::Close), "{sent:?}");
         assert_eq!(end_of(link).await, LinkEnd::Closed);
     }
 
@@ -2456,10 +2757,10 @@ mod tests {
         let (hang_up, ending) = tokio::sync::oneshot::channel::<()>();
         let (behind_tx, behind) = tokio::sync::oneshot::channel();
         let url = fake_server(|mut ws| async move {
-            let close = next_request(&mut ws).await;
+            let (close, _) = next_request(&mut ws).await;
             asked_tx.send(()).unwrap();
             answering.await.unwrap();
-            send_reply(&mut ws, &WsReply::ok(close.id())).await;
+            send_reply(&mut ws, close, Reply::ok()).await;
             ending.await.unwrap();
             ws.close(None).await.unwrap();
             let mut read = Vec::new();
@@ -2513,14 +2814,14 @@ mod tests {
             while asked.len() < 2 {
                 asked.push(next_request(&mut ws).await);
             }
-            for request in asked.iter().rev() {
+            for (id, request) in asked.into_iter().rev() {
                 let reply = match request {
-                    WsRequest::Instruments { id, .. } => {
-                        WsReply::refused(*id, Refusal::new(Code::Provider, Verdict::Later, "no"))
+                    Request::Instruments { .. } => {
+                        Reply::refused(Refusal::new(Code::Provider, Verdict::Later, "no"))
                     }
-                    other => WsReply::ok(other.id()),
+                    _ => Reply::ok(),
                 };
-                send_reply(&mut ws, &reply).await;
+                send_reply(&mut ws, id, reply).await;
             }
             let _ = ws.next().await;
         })
@@ -2545,9 +2846,9 @@ mod tests {
         let url = fake_server(|mut ws| async move {
             let mut asked = Vec::new();
             while asked.len() < 2 {
-                let request = next_request(&mut ws).await;
-                asked.push(matches!(request, WsRequest::Unsubscribe { .. }));
-                send_reply(&mut ws, &WsReply::ok(request.id())).await;
+                let (id, request) = next_request(&mut ws).await;
+                asked.push(matches!(request, Request::Unsubscribe { .. }));
+                send_reply(&mut ws, id, Reply::ok()).await;
             }
             let _ = sent_tx.send(asked);
             let _ = ws.next().await;
@@ -2558,13 +2859,11 @@ mod tests {
         let mut first = Box::pin(client.unsubscribe(&spec));
         let mut second = Box::pin(tokio::task::coop::unconstrained(client.snapshot()));
 
-        let writing = another_call_written(&client);
         while tokio::task::coop::has_budget_remaining() {
             tokio::task::coop::consume_budget().await;
         }
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
-        drop(writing);
 
         let both = async { tokio::join!(first, second) };
         let (unsubscribed, _) = answered(both).await;
@@ -2616,25 +2915,29 @@ mod tests {
     }
 
     /// The id of the client's next request, which is a `watch-health`.
-    async fn asked_for_health(ws: &mut ServerSocket) -> u64 {
-        let req = next_request(ws).await;
-        assert!(matches!(req, WsRequest::WatchHealth { .. }), "{req:?}");
-        req.id()
+    async fn asked_for_health(ws: &mut ServerSocket) -> RequestId {
+        let (id, req) = next_request(ws).await;
+        assert!(matches!(req, Request::WatchHealth), "{req:?}");
+        id
+    }
+
+    /// Answer a `watch-health` as the daemon does, with its view.
+    async fn send_health(ws: &mut ServerSocket, id: RequestId, captured_at: i64) {
+        send_reply(ws, id, Reply::from_health(view(captured_at))).await;
     }
 
     async fn push_health(ws: &mut ServerSocket, captured_at: i64) {
-        let view = view(captured_at);
-        let push = serde_json::to_string(&WsHealthPush { view }).unwrap();
+        let push = serde_json::to_string(&Push::health(view(captured_at))).unwrap();
         ws.send(Message::Text(push.into())).await.unwrap();
     }
 
     /// Answer the `snapshot` that is the client's next request with a refusal.
     /// The caller then knows that what was sent before has been read.
     async fn refuse_snapshot(ws: &mut ServerSocket) {
-        let req = next_request(ws).await;
-        assert!(matches!(req, WsRequest::Snapshot { .. }), "{req:?}");
+        let (id, req) = next_request(ws).await;
+        assert!(matches!(req, Request::Snapshot), "{req:?}");
         let refusal = Refusal::new(Code::Storage, Verdict::Later, "no");
-        send_reply(ws, &WsReply::refused(req.id(), refusal)).await;
+        send_reply(ws, id, Reply::refused(refusal)).await;
     }
 
     /// Calls at once and calls after the answer share one request, and each
@@ -2643,7 +2946,7 @@ mod tests {
     async fn ws_watch_health_asks_once_and_every_stream_reads_the_latest() {
         let url = fake_server(|mut ws| async move {
             let id = asked_for_health(&mut ws).await;
-            send_reply(&mut ws, &WsReply::ok(id)).await;
+            send_health(&mut ws, id, 0).await;
             for pushed in 1..4 {
                 push_health(&mut ws, pushed).await;
             }
@@ -2674,8 +2977,7 @@ mod tests {
             asked_tx.send(()).unwrap();
             // The next request is not another `watch-health`.
             refuse_snapshot(&mut ws).await;
-            send_reply(&mut ws, &WsReply::ok(id)).await;
-            push_health(&mut ws, 1).await;
+            send_health(&mut ws, id, 1).await;
             let _ = ws.next().await;
         })
         .await;
@@ -2699,9 +3001,9 @@ mod tests {
         let url = fake_server(|mut ws| async move {
             let id = asked_for_health(&mut ws).await;
             let refusal = Refusal::new(Code::Internal, Verdict::Later, "no");
-            send_reply(&mut ws, &WsReply::refused(id, refusal)).await;
+            send_reply(&mut ws, id, Reply::refused(refusal)).await;
             let id = asked_for_health(&mut ws).await;
-            send_reply(&mut ws, &WsReply::ok(id)).await;
+            send_health(&mut ws, id, 0).await;
             let _ = ws.next().await;
         })
         .await;
@@ -2736,7 +3038,7 @@ mod tests {
                 if link_ends {
                     ws.close(None).await.unwrap();
                 } else {
-                    send_reply(&mut ws, &WsReply::ok(id)).await;
+                    send_health(&mut ws, id, 0).await;
                     let _ = ws.next().await;
                 }
             })
@@ -2819,8 +3121,7 @@ mod tests {
             let url = fake_server(move |mut ws| async move {
                 let id = asked_for_health(&mut ws).await;
                 if is_answered {
-                    send_reply(&mut ws, &WsReply::ok(id)).await;
-                    push_health(&mut ws, 1).await;
+                    send_health(&mut ws, id, 1).await;
                 }
                 ws.close(None).await.unwrap();
             })
@@ -2873,6 +3174,132 @@ mod tests {
         }
     }
 
+    /// How connecting to a daemon that answers the `hello` with `answer` fails.
+    async fn hello_answered(answer: Reply) -> ClientError<WsClientError> {
+        let url = raw_server(|mut ws| async move {
+            let (id, _) = next_request(&mut ws).await;
+            // Frames that may come first, none of them the answer.
+            for early in [
+                r#"{"push":"closing"}"#,
+                r#"{"type":"session_closing","at":1}"#,
+            ] {
+                ws.send(Message::Text(early.into())).await.unwrap();
+            }
+            send_reply(&mut ws, id, answer).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        match answered(WsClient::connect(cfg(url))).await {
+            Err(error) => error,
+            Ok(_) => panic!("connected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_hello_fails_the_connect_with_the_refusal() {
+        let refusal = Refusal::new(Code::DuplicateClient, Verdict::Later, "taken");
+        let error = hello_answered(Reply::refused(refusal)).await;
+        assert!(
+            matches!(&error, ClientError::Refused(r) if r.code == Code::DuplicateClient),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_of_another_version_is_a_skew() {
+        let error = hello_answered(welcome("0.0.1")).await;
+        assert!(
+            matches!(
+                &error,
+                ClientError::Transport(WsClientError::VersionSkew { daemon, client })
+                    if daemon == "0.0.1" && client == crate::VERSION
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A daemon that does not say its version cannot be held to one.
+    #[tokio::test]
+    async fn a_hello_answer_with_no_version_fails_the_connect() {
+        let error = hello_answered(Reply::ok()).await;
+        assert!(
+            matches!(&error, ClientError::Transport(WsClientError::Protocol(_))),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_before_the_hello_is_answered_is_an_end() {
+        let url = raw_server(|mut ws| async move {
+            next_request(&mut ws).await;
+            ws.close(None).await.unwrap();
+        })
+        .await;
+        let outcome = answered(WsClient::connect(cfg(url))).await.map(|_| ());
+        assert!(
+            matches!(outcome, Err(ClientError::Ended(LinkEnd::Lost { .. }))),
+            "{outcome:?}"
+        );
+    }
+
+    #[cfg(feature = "feed")]
+    #[test]
+    fn a_version_skew_is_not_retried() {
+        use crate::{ConnectCause, ConnectError};
+
+        let skew = WsClientError::VersionSkew {
+            daemon: "0.0.1".into(),
+            client: "9.0.0".into(),
+        };
+        assert_eq!(
+            ConnectError::from(skew),
+            ConnectError::fatal(ConnectCause::VersionSkew {
+                daemon: "0.0.1".into(),
+                client: "9.0.0".into(),
+            })
+        );
+    }
+
+    /// Beats, the word that the daemon is closing and a push of a kind this
+    /// build does not know are read past, and answer no call.
+    #[tokio::test]
+    async fn other_pushes_are_read_past() {
+        let url = fake_server(|mut ws| async move {
+            for push in ["beat", "closing", "later-kind"] {
+                let push = format!(r#"{{"push":"{push}"}}"#);
+                ws.send(Message::Text(push.into())).await.unwrap();
+            }
+            refuse_snapshot(&mut ws).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let refused = answered(client.snapshot()).await.expect_err("refused");
+        assert!(matches!(refused, ClientError::Refused(_)), "{refused:?}");
+        assert_eq!(client.link().status(), LinkStatus::Up);
+    }
+
+    /// An answer to `watch-health` with no view starts no watch.
+    #[tokio::test]
+    async fn a_ws_watch_health_answer_with_no_view_is_an_error() {
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            let id = asked_for_health(&mut ws).await;
+            send_health(&mut ws, id, 1).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
+        let error = answered(client.watch_health()).await.expect_err("no view");
+        assert!(
+            matches!(&error, ClientError::Transport(WsClientError::Protocol(_))),
+            "{error:?}"
+        );
+        let mut stream = answered(client.watch_health()).await.expect("a stream");
+        assert_eq!(answered(stream.next()).await, Some(view(1)));
+    }
+
     /// A request on a client whose table is closed sends nothing, though the
     /// socket would take it, registers nothing and fails with the link's end.
     #[tokio::test]
@@ -2881,7 +3308,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-        let url = fake_server(|mut ws| async move {
+        let url = raw_server(|mut ws| async move {
             let next = ws.next().await;
             let _ = seen_tx.send(matches!(next, Some(Ok(Message::Text(_)))));
         })
@@ -2894,7 +3321,7 @@ mod tests {
             closed: true,
             ..PendingTable::default()
         }));
-        let (reporter, link) = LinkWatch::channel(None);
+        let (reporter, link) = LinkWatch::channel(HEARTBEAT);
         reporter.end(LinkEnd::Shutdown);
         let client = client_of(write, Arc::clone(&pending), link);
 
@@ -2917,7 +3344,7 @@ mod tests {
         let (garble_tx, garble_rx) = tokio::sync::oneshot::channel::<()>();
         let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
-        let url = fake_server(|mut ws| async move {
+        let client = client_on_a_small_pipe(|mut ws| async move {
             garble_rx.await.unwrap();
             ws.send(Message::Text("not json".into())).await.unwrap();
             read_rx.await.unwrap();
@@ -2925,11 +3352,7 @@ mod tests {
             closed_tx.send(()).unwrap();
         })
         .await;
-        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
-        // More than the socket takes in while the server does not read.
-        let provider = datamancer_core::ProviderId::from_static("alpaca-crypto");
-        let instrument = datamancer_core::Instrument::from_static(provider, "BTC/USD");
-        let many = vec![instrument; 200_000];
+        let many = many_instruments();
         let mut call = Box::pin(client.capabilities(&many));
         assert!(futures::poll!(&mut call).is_pending());
 
@@ -2950,31 +3373,30 @@ mod tests {
             .unwrap();
     }
 
-    /// Instruments whose request is more than the socket takes in while the
-    /// server does not read.
+    /// Instruments whose request is more than a
+    /// [small pipe](client_on_a_small_pipe) takes in.
     fn many_instruments() -> Vec<datamancer_core::Instrument> {
         let provider = datamancer_core::ProviderId::from_static("alpaca-crypto");
         let instrument = datamancer_core::Instrument::from_static(provider, "BTC/USD");
-        vec![instrument; 100_000]
+        vec![instrument; 1_000]
     }
 
     /// A client whose server reads nothing until told to on the sender, then
     /// answers every request.
     async fn read_when_told() -> (WsClient, tokio::sync::oneshot::Sender<()>) {
         let (tell, told) = tokio::sync::oneshot::channel();
-        let url = fake_server(move |mut ws| async move {
+        let client = client_on_a_small_pipe(move |mut ws| async move {
             told.await.unwrap();
             while let Some(Ok(Message::Text(text))) = ws.next().await {
-                let request: WsRequest = serde_json::from_str(&text).unwrap();
-                let reply = match &request {
-                    WsRequest::Capabilities { id, .. } => WsReply::capabilities(*id, Vec::new()),
-                    other => WsReply::ok(other.id()),
+                let (id, request) = read_request(&text);
+                let reply = match request {
+                    Request::Capabilities { .. } => Reply::from_capabilities(Vec::new()),
+                    _ => Reply::ok(),
                 };
-                send_reply(&mut ws, &reply).await;
+                send_reply(&mut ws, id, reply).await;
             }
         })
         .await;
-        let (client, _events) = WsClient::connect(cfg(url)).await.expect("connect");
         (client, tell)
     }
 
@@ -3067,17 +3489,16 @@ mod tests {
             }
             let mut subscribes = 0;
             loop {
-                let request = match asked.pop_front() {
+                let (id, request) = match asked.pop_front() {
                     Some(request) => request,
                     None => match ws.next().await {
-                        Some(Ok(Message::Text(text))) => serde_json::from_str(&text).unwrap(),
+                        Some(Ok(Message::Text(text))) => read_request(&text),
                         _ => return,
                     },
                 };
-                let id = request.id();
                 let mut spoil = None;
                 let reply = match request {
-                    WsRequest::Subscribe { spec, .. } => {
+                    Request::Subscribe { spec } => {
                         spoil = (subscribes == nth).then_some(spoilt);
                         subscribes += 1;
                         let scope = match spoil {
@@ -3086,18 +3507,18 @@ mod tests {
                         };
                         let opened = Subscribed::created(scope);
                         if holds.send_replace(true) {
-                            WsReply::already_subscribed(id, "already subscribed", opened)
+                            Reply::already_subscribed("already subscribed", opened)
                         } else {
-                            WsReply::from_subscribed(id, opened)
+                            Reply::from_subscribed(opened)
                         }
                     }
-                    WsRequest::Unsubscribe { .. } => {
+                    Request::Unsubscribe { .. } => {
                         holds.send_replace(false);
-                        WsReply::ok(id)
+                        Reply::ok()
                     }
-                    _ => WsReply::ok(id),
+                    _ => Reply::ok(),
                 };
-                let mut text = serde_json::to_string(&reply).unwrap();
+                let mut text = reply_text(id, reply);
                 if spoil == Some(Spoilt::Unreadable) {
                     text = text.replace(r#""scope":"live""#, r#""scope":"live_forever""#);
                 }
@@ -3189,36 +3610,36 @@ mod tests {
         assert!(is_held(&client, &held).await, "the pair is gone");
     }
 
-    /// A subscribe dropped once it was sent is not undone, and what it opened
-    /// stays when the reply to a later one cannot be read.
+    /// A subscribe dropped once it was sent is undone: nobody holds what it
+    /// opened.
     #[tokio::test]
-    async fn a_dropped_subscribe_keeps_its_pair() {
+    async fn a_dropped_subscribe_gives_its_pair_back() {
         let (client, held) = one_session(0, (1, Spoilt::Unreadable)).await;
         let spec = unseeded_spec();
         let mut dropped = Box::pin(client.subscribe(&spec));
         assert!(futures::poll!(&mut dropped).is_pending());
+        // Lets it be written.
+        tokio::task::yield_now().await;
         drop(dropped);
-        assert!(is_held(&client, &held).await, "the pair is gone");
-        let failed = answered(client.subscribe(&spec)).await;
-        assert_failed_over(&failed, Spoilt::Unreadable);
-        assert!(is_held(&client, &held).await, "the pair is gone");
+        // The undo is sent behind the first of these, once the answer has come.
+        is_held(&client, &held).await;
+        assert!(!is_held(&client, &held).await, "the pair stays");
     }
 
-    /// So does what it may have opened, its own reply unreadable too.
+    /// So is what it may have opened, its own reply unreadable.
     #[tokio::test]
-    async fn a_dropped_subscribe_whose_reply_cannot_be_read_keeps_its_pair() {
+    async fn a_dropped_subscribe_whose_reply_cannot_be_read_gives_its_pair_back() {
         let (holds, held) = tokio::sync::watch::channel(false);
         let url = fake_server(move |mut ws| async move {
             while let Some(Ok(Message::Text(text))) = ws.next().await {
-                let request: WsRequest = serde_json::from_str(&text).unwrap();
-                let id = request.id();
-                let mut reply = serde_json::to_string(&WsReply::ok(id)).unwrap();
+                let (id, request) = read_request(&text);
+                let mut reply = reply_text(id, Reply::ok());
                 match request {
-                    WsRequest::Subscribe { .. } => {
+                    Request::Subscribe { .. } => {
                         holds.send_replace(true);
                         reply = format!(r#"{{"id":{id},"ok":true,"scope":"live_forever"}}"#);
                     }
-                    WsRequest::Unsubscribe { .. } => {
+                    Request::Unsubscribe { .. } => {
                         holds.send_replace(false);
                     }
                     _ => {}
@@ -3231,11 +3652,10 @@ mod tests {
         let spec = unseeded_spec();
         let mut dropped = Box::pin(client.subscribe(&spec));
         assert!(futures::poll!(&mut dropped).is_pending());
+        tokio::task::yield_now().await;
         drop(dropped);
-        assert!(is_held(&client, &held).await, "the pair was not opened");
-        let failed = answered(client.subscribe(&spec)).await;
-        assert_failed_over(&failed, Spoilt::Unreadable);
-        assert!(is_held(&client, &held).await, "the pair is gone");
+        is_held(&client, &held).await;
+        assert!(!is_held(&client, &held).await, "the pair stays");
     }
 
     /// A subscribe dropped before it was sent holds nothing, so the pair that a
@@ -3245,39 +3665,203 @@ mod tests {
         for spoilt in [Spoilt::Unreadable, Spoilt::NotHonored] {
             let (client, held) = one_session(0, (0, spoilt)).await;
             let spec = unseeded_spec();
-            let writing = another_call_written(&client);
             let mut dropped = Box::pin(client.subscribe(&spec));
             assert!(futures::poll!(&mut dropped).is_pending());
             drop(dropped);
-            drop(writing);
             let failed = answered(client.subscribe(&spec)).await;
             assert_failed_over(&failed, spoilt);
             assert!(!is_held(&client, &held).await, "{spoilt:?}: the pair stays");
         }
     }
 
-    /// How many events [`hangs_up_on_an_unread_stream`] sends.
+    /// How many events a server sends to a stream that is not read, which has
+    /// room for one of them.
     const UNREAD: usize = 10;
+
+    /// Send [`UNREAD`] events, each a [`trade`].
+    async fn send_unread(ws: &mut ServerSocket) {
+        for _ in 0..UNREAD {
+            send_event(ws, &trade()).await;
+        }
+    }
+
+    async fn send_event(ws: &mut ServerSocket, event: &MarketEvent) {
+        let frame = serde_json::to_string(&to_wire(event).unwrap()).unwrap();
+        ws.send(Message::Text(frame.into())).await.unwrap();
+    }
+
+    /// Check that `given` is what a stream with room for one event yields of
+    /// [`UNREAD`] ones: the first, and the gap of the others.
+    fn assert_first_and_gap(given: &[MarketEvent]) {
+        let [first, MarketEvent::Control(gap)] = given else {
+            panic!("{given:?}")
+        };
+        assert_eq!(*first, trade());
+        assert_eq!(gap.kind, gap_of_trades(111, 112));
+    }
+
+    /// The gap of [`trade`]s made from `from` to before `to`.
+    fn gap_of_trades(from: i64, to: i64) -> ControlKind {
+        let MarketEvent::Trade(trade) = trade() else {
+            unreachable!()
+        };
+        ControlKind::Gap {
+            subscription: SubscriptionRef {
+                instrument: trade.instrument,
+                kind: EventKind::Trade,
+            },
+            span: Some(GapSpan::new(Timestamp(from), Timestamp(to))),
+        }
+    }
+
+    /// Connect to `url` with room for one event.
+    async fn connect_with_little_room(url: String) -> (WsClient, <WsClient as Client>::Events) {
+        let mut config = cfg(url);
+        config.event_buffer = 1;
+        WsClient::connect(config).await.expect("connect")
+    }
+
+    #[tokio::test]
+    async fn a_ws_reply_is_not_held_behind_unread_events() {
+        let url = fake_server(|mut ws| async move {
+            let (id, _) = next_request(&mut ws).await;
+            send_unread(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, mut events) = connect_with_little_room(url).await;
+
+        let spec = unseeded_spec().into();
+        answered(client.unsubscribe(&spec)).await.expect("answered");
+
+        assert_eq!(client.link().status(), LinkStatus::Up);
+        let given = [events.next().await.unwrap(), events.next().await.unwrap()];
+        assert_first_and_gap(&given);
+    }
+
+    #[tokio::test]
+    async fn a_ws_health_view_is_not_held_behind_unread_events() {
+        let url = fake_server(|mut ws| async move {
+            let id = asked_for_health(&mut ws).await;
+            send_health(&mut ws, id, 1).await;
+            // The view is read before the next is sent.
+            refuse_snapshot(&mut ws).await;
+            send_unread(&mut ws).await;
+            push_health(&mut ws, 2).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let (client, _events) = connect_with_little_room(url).await;
+        let mut health = answered(client.watch_health()).await.expect("a stream");
+        assert_eq!(answered(health.next()).await, Some(view(1)));
+        answered(client.snapshot()).await.expect_err("refused");
+        assert_eq!(answered(health.next()).await, Some(view(2)));
+    }
+
+    /// The tail of the session is sent to a stream nobody reads. `close`
+    /// returns, the link ends, and the stream then yields its
+    /// `SessionClosing`, last.
+    #[tokio::test]
+    async fn a_ws_close_and_the_links_end_wait_for_no_reader() {
+        let closing = MarketEvent::Control(Control {
+            at: Timestamp(1),
+            kind: ControlKind::SessionClosing,
+        });
+        let last = closing.clone();
+        let url = fake_server(|mut ws| async move {
+            let (id, _) = next_request(&mut ws).await;
+            send_unread(&mut ws).await;
+            send_reply(&mut ws, id, Reply::ok()).await;
+            send_event(&mut ws, &last).await;
+            ws.close(None).await.unwrap();
+        })
+        .await;
+        let (client, events) = connect_with_little_room(url).await;
+
+        answered(client.close()).await;
+        assert_eq!(end_of(client.link()).await, LinkEnd::Closed);
+
+        let mut given: Vec<_> = answered(events.collect()).await;
+        assert_eq!(given.pop(), Some(closing));
+        assert_first_and_gap(&given);
+    }
+
+    /// A feed whose events are read too late gives the gap made here as it
+    /// gives the daemon's.
+    #[cfg(feature = "feed")]
+    #[tokio::test]
+    async fn a_feed_over_ws_gives_the_gap_of_what_it_read_too_late() {
+        use crate::feed::{Feed, FeedEvent, FeedPolicy};
+
+        let trade_at = |seq| {
+            let MarketEvent::Trade(first) = trade() else {
+                unreachable!()
+            };
+            MarketEvent::Trade(datamancer_core::Trade {
+                seq: Seq(seq),
+                source_ts: Timestamp(i64::try_from(100 + seq).unwrap()),
+                ..first
+            })
+        };
+        let url = fake_server(move |mut ws| async move {
+            loop {
+                match next_request(&mut ws).await {
+                    (id, Request::WatchHealth) => send_health(&mut ws, id, 1).await,
+                    (id, Request::Subscribe { .. }) => {
+                        for seq in 1..=9 {
+                            send_event(&mut ws, &trade_at(seq)).await;
+                        }
+                        let opened = Subscribed::created(LiveScope::unseeded());
+                        send_reply(&mut ws, id, Reply::from_subscribed(opened)).await;
+                        break;
+                    }
+                    (_, other) => panic!("{other:?}"),
+                }
+            }
+            let _ = ws.next().await;
+        })
+        .await;
+        let mut config = cfg(url);
+        config.event_buffer = 3;
+        let attach = crate::Attach::<WsClient>::new(config);
+        let (feed, mut events) = Feed::open(attach, FeedPolicy::default());
+
+        // The answer follows the trades, so the client has taken them all.
+        answered(feed.subscribe(unseeded_spec()))
+            .await
+            .expect("held");
+
+        let mut given = Vec::new();
+        while given.len() < 4 {
+            let event = answered(events.next()).await.expect("the feed goes on");
+            if let FeedEvent::Market(event) = event
+                && !matches!(&event, MarketEvent::Control(c) if matches!(c.kind, ControlKind::Stream { .. }))
+            {
+                given.push(event);
+            }
+        }
+        let gap = given.pop();
+        assert_eq!(given, [1, 2, 3].map(trade_at));
+        let Some(MarketEvent::Control(gap)) = gap else {
+            panic!("{gap:?}")
+        };
+        assert_eq!(gap.kind, gap_of_trades(104, 110));
+    }
 
     /// A client whose server reads one request, sends [`UNREAD`] events and
     /// hangs up. The event stream has room for one of them.
     async fn hangs_up_on_an_unread_stream() -> (WsClient, <WsClient as Client>::Events) {
         let url = fake_server(|mut ws| async move {
             ws.next().await.unwrap().unwrap();
-            let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
-            for _ in 0..UNREAD {
-                let frame = Message::Text(frame.clone().into());
-                ws.send(frame).await.unwrap();
-            }
+            send_unread(&mut ws).await;
         })
         .await;
-        let mut config = cfg(url);
-        config.event_buffer = 1;
-        WsClient::connect(config).await.expect("connect")
+        connect_with_little_room(url).await
     }
 
     /// The server's hang-up fails a waiting call though nobody reads the event
-    /// stream, which still yields every event sent before it.
+    /// stream, which then yields what it holds and the gap of the rest.
     #[tokio::test]
     async fn a_hang_up_fails_a_waiting_call_while_the_event_stream_is_unread() {
         let (client, events) = hangs_up_on_an_unread_stream().await;
@@ -3291,29 +3875,21 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(5), events.collect::<Vec<_>>())
             .await
             .expect("the stream ends");
-        assert_eq!(received, vec![trade(); UNREAD]);
+        assert_first_and_gap(&received);
     }
 
     /// Nor does it hold a health stream open: that yields the view it was told
-    /// and ends, the link's end reported by then. The event stream still yields
-    /// every event sent before the hang-up.
+    /// and ends, the link's end reported by then.
     #[tokio::test]
     async fn a_ws_health_stream_ends_with_its_link_though_events_are_unread() {
         let url = fake_server(|mut ws| async move {
             let id = asked_for_health(&mut ws).await;
-            send_reply(&mut ws, &WsReply::ok(id)).await;
-            push_health(&mut ws, 1).await;
-            let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
-            for _ in 0..UNREAD {
-                let frame = Message::Text(frame.clone().into());
-                ws.send(frame).await.unwrap();
-            }
+            send_health(&mut ws, id, 1).await;
+            send_unread(&mut ws).await;
             ws.close(None).await.unwrap();
         })
         .await;
-        let mut config = cfg(url);
-        config.event_buffer = 1;
-        let (client, events) = WsClient::connect(config).await.expect("connect");
+        let (client, events) = connect_with_little_room(url).await;
         let mut stream = answered(client.watch_health()).await.expect("a stream");
         assert_eq!(answered(stream.next()).await, Some(view(1)));
 
@@ -3328,7 +3904,7 @@ mod tests {
             "{status:?}"
         );
         let received = answered(events.collect::<Vec<_>>()).await;
-        assert_eq!(received, vec![trade(); UNREAD]);
+        assert_first_and_gap(&received);
     }
 
     /// So does it let `close` return.
@@ -3347,10 +3923,10 @@ mod tests {
     /// A client whose server reads one request, sends [`MANY`] events, then
     /// `last(id)`, and hangs up. The event stream has room for all of them.
     async fn hangs_up_with_room_to_spare(
-        last: impl FnOnce(u64) -> String + Send + 'static,
+        last: impl FnOnce(RequestId) -> String + Send + 'static,
     ) -> (WsClient, <WsClient as Client>::Events) {
         let url = fake_server(move |mut ws| async move {
-            let id = next_request(&mut ws).await.id();
+            let id = next_request(&mut ws).await.0;
             let frame = serde_json::to_string(&to_wire(&trade()).unwrap()).unwrap();
             for _ in 0..MANY {
                 ws.feed(Message::Text(frame.clone().into())).await.unwrap();
@@ -3367,9 +3943,7 @@ mod tests {
     /// hung up reaches its call, and every event reaches the stream.
     #[tokio::test]
     async fn an_answer_behind_many_events_is_delivered_though_the_server_hung_up() {
-        let (client, events) =
-            hangs_up_with_room_to_spare(|id| serde_json::to_string(&WsReply::ok(id)).unwrap())
-                .await;
+        let (client, events) = hangs_up_with_room_to_spare(|id| reply_text(id, Reply::ok())).await;
         let spec = unseeded_spec().into();
         let answer = tokio::time::timeout(Duration::from_secs(5), client.unsubscribe(&spec))
             .await

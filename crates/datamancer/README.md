@@ -582,10 +582,10 @@ The POD payload preserves the timestamp triple end-to-end — `rx_ts` stays
 
 The optional `transport-ws` feature (`datamancer::transport_ws`, the
 `datamancer-transport-ws` crate) is the second worked example of the same seam: a
-network-reachable transport where one connection is one client, carrying JSON control and
-event frames, under the WebSocket subprotocol `datamancer.v4`, every JSON name in
-snake case. It does **no** symbol interning — the `Instrument` rides inline on every
-frame — and it is not zero-copy. Prices and sizes stay fixed-point `i64`/`u64` on the wire,
+network-reachable transport where one connection is one session of the daemon, carrying
+JSON control lines and event frames, under the WebSocket subprotocol `datamancer.v5`, every
+JSON name of an event frame in snake case. It does **no** symbol interning — the
+`Instrument` rides inline on every frame — and it is not zero-copy. Prices and sizes stay fixed-point `i64`/`u64` on the wire,
 so a consumer that parses them as IEEE doubles silently corrupts values.
 
 It exists for two reasons: remote consumers, and Windows, where iceoryx2's shared memory is

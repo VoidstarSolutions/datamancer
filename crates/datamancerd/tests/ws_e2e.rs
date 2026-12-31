@@ -6,18 +6,20 @@
 //! cargo test -p datamancerd --features ws --test ws_e2e -- --ignored
 //! ```
 //!
-//! They exercise wiring (handshake/auth, snapshot reply + id echo, subscribe
-//! reply + id echo, teardown), not live market data. The tests that subscribe
+//! They exercise wiring (handshake/auth, `hello`, replies under their ids,
+//! beats, pushed health, teardown), not live market data. The tests that subscribe
 //! need `ALPACA_PAPER_API_KEY_ID` / `ALPACA_PAPER_API_SECRET_KEY` in the
 //! environment (each test's `#[ignore]` reason says which, and each checks for
 //! the pair before it spawns anything). The spawned daemon is the binary built
 //! WITH the `ws` feature, so it runs the ws listener. Every daemon starts from
 //! `common::daemon_command` and is owned by a [`common::DaemonGuard`].
 //!
+//! The tests of a slow call and of pushed health also need the feature
+//! `scripted-provider`.
+//!
 //! **Windows note:** on Windows the daemon boots **WS-only** (no iceoryx2 node),
 //! so `windows_ws_only_boot_smoke` needs no iceoryx2 runtime — it is the
-//! end-to-end proof that the daemon runs on Windows and serves the WS data +
-//! health pushes.
+//! end-to-end proof that the daemon runs on Windows and serves a WS session.
 
 #![cfg(feature = "ws")]
 
@@ -70,6 +72,18 @@ fn spawn_daemon_full(
     auth_token: Option<&str>,
     channel_depth: Option<usize>,
 ) -> DaemonGuard {
+    const CRYPTO: &str = "[provider.alpaca_crypto]\naccount_type = \"paper\"\nvenue = \"us\"\n";
+    spawn_daemon_with(dir, port, CRYPTO, auth_token, channel_depth)
+}
+
+/// As `spawn_daemon_full`, with `provider` as the config's provider section.
+fn spawn_daemon_with(
+    dir: &std::path::Path,
+    port: u16,
+    provider: &str,
+    auth_token: Option<&str>,
+    channel_depth: Option<usize>,
+) -> DaemonGuard {
     let socket = dir.join("admin.sock");
     let config_path = dir.join("datamancerd.toml");
     let auth_line = match auth_token {
@@ -82,10 +96,7 @@ fn spawn_daemon_full(
     };
     let config = format!(
         r#"
-[provider.alpaca_crypto]
-account_type = "paper"
-venue = "us"
-
+{provider}
 [server]
 admin_socket = "{socket}"
 service_prefix = "datamancerd-ws-e2e-{port}"
@@ -108,8 +119,12 @@ port = {port}
     DaemonGuard::new(child, socket)
 }
 
-/// Build a client request for the daemon: the event-frame wire version rides
-/// the handshake as a required subprotocol.
+/// A raw connection to the daemon's WS listener.
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Build a client request for the daemon: the wire version rides the handshake
+/// as a required subprotocol.
 fn ws_request(url: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let mut request = url.into_client_request().expect("build request");
@@ -123,9 +138,7 @@ fn ws_request(url: &str) -> tokio_tungstenite::tungstenite::handshake::client::R
 }
 
 /// Retry `connect_async` until the ws listener is up or the deadline elapses.
-async fn connect_when_ready(
-    port: u16,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+async fn connect_when_ready(port: u16) -> Ws {
     let url = format!("ws://127.0.0.1:{port}/");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -140,7 +153,7 @@ async fn connect_when_ready(
 }
 
 /// Read text frames until one parses to a JSON object whose `id` equals
-/// `want_id`, returning that value. Skips interleaved event frames.
+/// `want_id`, returning that value. Skips interleaved event frames and pushes.
 async fn read_reply<S>(ws: &mut S, want_id: u64) -> serde_json::Value
 where
     S: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -162,6 +175,281 @@ where
     panic!("no reply with id {want_id} arrived");
 }
 
+/// Send `frame` as one text frame.
+async fn send<S>(ws: &mut S, frame: &str)
+where
+    S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    ws.send(Message::text(frame)).await.expect("send");
+}
+
+/// Say `hello` as `client` under id 0; the reply.
+async fn say_hello<S>(ws: &mut S, client: &str) -> serde_json::Value
+where
+    S: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    send(
+        ws,
+        &format!(r#"{{"op":"hello","client":"{client}","id":0}}"#),
+    )
+    .await;
+    read_reply(ws, 0).await
+}
+
+/// A connection that is a session named `client`.
+async fn session_when_ready(port: u16, client: &str) -> Ws {
+    let mut ws = connect_when_ready(port).await;
+    let welcome = say_hello(&mut ws, client).await;
+    assert_eq!(welcome["ok"], true, "hello refused: {welcome}");
+    ws
+}
+
+/// Every text frame up to the daemon's Close frame, each read within 10 s.
+/// Fails if the connection ends without one.
+async fn read_to_close(ws: &mut Ws) -> Vec<serde_json::Value> {
+    let mut frames = Vec::new();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("neither a frame nor a close")
+            .expect("ended with no Close frame")
+            .expect("ws error");
+        match message {
+            Message::Text(text) => frames.push(serde_json::from_str(&text).expect("parse frame")),
+            Message::Close(_) => return frames,
+            _ => {}
+        }
+    }
+}
+
+/// How many of `frames` hold `value` under `key`.
+fn count(frames: &[serde_json::Value], key: &str, value: &str) -> usize {
+    frames.iter().filter(|frame| frame[key] == value).count()
+}
+
+/// A connection that has not said `hello` is refused everything else, stays
+/// open, and is a session once it has.
+#[tokio::test]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn hello_is_required_first() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19017;
+    let _daemon = spawn_daemon(dir.path(), port, None);
+    let mut ws = connect_when_ready(port).await;
+
+    for (id, op) in [(1, "snapshot"), (2, "ping"), (3, "close"), (4, "shutdown")] {
+        send(&mut ws, &format!(r#"{{"op":"{op}","id":{id}}}"#)).await;
+        let refused = read_reply(&mut ws, id).await;
+        assert_eq!(refused["ok"], false, "{op}: {refused}");
+        assert_eq!(refused["code"], "bad_request", "{op}: {refused}");
+    }
+
+    let welcome = say_hello(&mut ws, "late").await;
+    assert_eq!(welcome["ok"], true, "{welcome}");
+    assert_eq!(welcome["version"], env!("CARGO_PKG_VERSION"), "{welcome}");
+    assert!(welcome.get("service").is_none(), "{welcome}");
+    send(&mut ws, r#"{"op":"snapshot","id":5}"#).await;
+    let snapshot = read_reply(&mut ws, 5).await;
+    assert!(snapshot["snapshot"].is_object(), "{snapshot}");
+}
+
+/// A session is sent a beat about once a second, told its figures, and has
+/// each request answered under its own id.
+#[tokio::test]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn a_ws_session_beats_and_answers_with_ids() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19018;
+    let _daemon = spawn_daemon(dir.path(), port, None);
+    let mut ws = connect_when_ready(port).await;
+    let welcome = say_hello(&mut ws, "beats").await;
+    assert_eq!(welcome["heartbeat_ms"], 1000, "{welcome}");
+    assert!(welcome["answer_within_ms"].is_u64(), "{welcome}");
+
+    for id in [7, 8] {
+        send(&mut ws, &format!(r#"{{"op":"ping","id":{id}}}"#)).await;
+    }
+    let mut beats = 0;
+    let mut answered = Vec::new();
+    let read = async {
+        while beats < 2 || answered.len() < 2 {
+            let message = ws.next().await.expect("open").expect("ws error");
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&text).expect("parse frame");
+            if frame["push"] == "beat" {
+                beats += 1;
+            } else {
+                assert_eq!(frame["ok"], true, "{frame}");
+                answered.push(frame["id"].as_u64().expect("an id"));
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("two beats and two replies in time");
+    answered.sort_unstable();
+    assert_eq!(answered, [7, 8]);
+}
+
+/// `close` ends the session's stream with its `session_closing` frame, and
+/// the connection with a Close frame behind it.
+#[tokio::test]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn a_closed_ws_session_ends_with_session_closing_then_the_close_frame() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19019;
+    let _daemon = spawn_daemon(dir.path(), port, None);
+    let mut ws = session_when_ready(port, "closes").await;
+
+    send(&mut ws, r#"{"op":"close","id":1}"#).await;
+
+    let frames = read_to_close(&mut ws).await;
+    assert_eq!(count(&frames, "type", "session_closing"), 1, "{frames:?}");
+    let closed = frames.iter().find(|frame| frame["id"] == 1);
+    assert_eq!(closed.expect("answered")["ok"], true, "{frames:?}");
+    assert_eq!(count(&frames, "push", "closing"), 0, "{frames:?}");
+}
+
+/// A `subscribe` waiting on its provider holds up neither a request sent
+/// behind it nor the daemon's shutdown, which tells the session `closing`,
+/// ends its stream with `session_closing`, and then closes the connection.
+#[cfg(all(unix, feature = "scripted-provider"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn a_slow_ws_call_hears_shutdown() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19020;
+    let provider = "[provider.scripted]\nconnect_delay_ms = 60000\n";
+    let daemon = spawn_daemon_with(dir.path(), port, provider, None, None);
+    let mut ws = session_when_ready(port, "slow").await;
+
+    send(
+        &mut ws,
+        r#"{"op":"subscribe","provider":"scripted","symbol":"AAPL","kind":"trade","id":1}"#,
+    )
+    .await;
+    send(&mut ws, r#"{"op":"instruments","id":2}"#).await;
+    // Read past anything but this: the subscribe is not answered before it.
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("held up by the subscribe")
+            .expect("open")
+            .expect("ws error");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).expect("parse frame");
+        assert_ne!(frame["id"], 1, "the subscribe was answered first: {frame}");
+        if frame["id"] == 2 {
+            assert_eq!(frame["ok"], true, "{frame}");
+            break;
+        }
+    }
+
+    let asked = common::round_trip(daemon.control_endpoint(), r#"{"op":"shutdown"}"#);
+    assert_eq!(asked["ok"], true, "{asked}");
+
+    let frames = read_to_close(&mut ws).await;
+    assert_eq!(count(&frames, "push", "closing"), 1, "{frames:?}");
+    assert_eq!(count(&frames, "type", "session_closing"), 1, "{frames:?}");
+    let subscribe = frames.iter().find(|frame| frame["id"] == 1);
+    let subscribe = subscribe.expect("the subscribe is answered");
+    assert_eq!(subscribe["code"], "session_closed", "{subscribe}");
+}
+
+/// The scripted provider's state in the health view `view`.
+#[cfg(all(unix, feature = "scripted-provider"))]
+fn scripted_state(view: &serde_json::Value) -> &serde_json::Value {
+    let providers = view["providers"].as_array().expect("providers");
+    let mut scripted = providers.iter().filter(|p| p["provider"] == "scripted");
+    &scripted.next().expect("scripted is enumerated")["state"]
+}
+
+/// A session watching health is answered the view, and pushed one when a
+/// provider changes and not as the daemon's intervals pass.
+#[cfg(all(unix, feature = "scripted-provider"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn watch_health_on_a_ws_session_pushes_on_change_only() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19024;
+    let daemon = spawn_daemon_with(dir.path(), port, "[provider.scripted]\n", None, None);
+    let mut ws = session_when_ready(port, "watcher").await;
+
+    send(&mut ws, r#"{"op":"watch-health","id":1}"#).await;
+    let watching = read_reply(&mut ws, 1).await;
+    assert_eq!(watching["ok"], true, "{watching}");
+    assert_ne!(
+        scripted_state(&watching["health"]),
+        "disabled",
+        "{watching}"
+    );
+
+    // Several of the daemon's 200 ms intervals, with nothing changed.
+    let quiet = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(message) = tokio::time::timeout_at(quiet, ws.next()).await {
+        let text = message.expect("open").expect("ws error");
+        let text = text.to_text().expect("text");
+        assert!(!text.contains(r#""push":"health""#), "no change: {text}");
+    }
+
+    let removed = common::round_trip(
+        daemon.control_endpoint(),
+        r#"{"op":"remove-provider","provider":"scripted"}"#,
+    );
+    assert_eq!(removed["ok"], true, "{removed}");
+    let pushed = async {
+        loop {
+            let message = ws.next().await.expect("open").expect("ws error");
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&text).expect("parse frame");
+            if frame["push"] == "health" && scripted_state(&frame["view"]) == "disabled" {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), pushed)
+        .await
+        .expect("the change is pushed");
+}
+
+/// A client that offers only the version before this one is refused the
+/// handshake with 400.
+#[tokio::test]
+#[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
+async fn an_old_subprotocol_is_refused_at_the_handshake() {
+    let _guard = DAEMON_LOCK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19025;
+    let _daemon = spawn_daemon(dir.path(), port, None);
+    drop(connect_when_ready(port).await);
+
+    let mut request = ws_request(&format!("ws://127.0.0.1:{port}/"));
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "datamancer.v4".parse().expect("header"),
+    );
+    match connect_async(request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => assert_eq!(
+            response.status(),
+            tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST
+        ),
+        other => panic!("not refused: {:?}", other.map(|_| ())),
+    }
+}
+
 #[tokio::test]
 #[ignore = "spawns the binary; needs a live iceoryx2 runtime and Alpaca paper credentials in the environment; run with --ignored"]
 async fn subscribe_reply_echoes_id_and_snapshot_returns() {
@@ -171,7 +459,7 @@ async fn subscribe_reply_echoes_id_and_snapshot_returns() {
     let port = 19011;
     let _daemon = spawn_daemon(dir.path(), port, None);
 
-    let mut ws = connect_when_ready(port).await;
+    let mut ws = session_when_ready(port, "paper").await;
     common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
     // snapshot -> reply echoes id 7 with a snapshot object.
@@ -204,10 +492,9 @@ async fn subscribe_reply_echoes_id_and_snapshot_returns() {
 
 /// SIGTERM the daemon while a live WS client is connected and assert the client
 /// observes a graceful close (a `Close` frame or a clean end-of-stream) — not a
-/// hang. This exercises the daemon-shutdown → per-connection teardown path
-/// (`ws_shutdown` → listener drains `JoinSet` → each `handle_connection` breaks
-/// its read loop → `session.close()` → writer emits the WS Close). All reads are
-/// bounded so a regression FAILS instead of hanging.
+/// hang: the drain closes the connection's session, and the socket's writer
+/// sends the Close frame behind its last event. All reads are bounded so a
+/// regression FAILS instead of hanging.
 // SIGTERM is a Unix concept; this test drives graceful drain via
 // `libc::kill(SIGTERM)`. The Windows graceful-drain equivalent (CTRL_SHUTDOWN /
 // the `shutdown` control op) is covered separately, so this one is Unix-only —
@@ -222,7 +509,7 @@ async fn graceful_shutdown_closes_live_connection() {
     let port = 19013;
     let mut daemon = spawn_daemon(dir.path(), port, None);
 
-    let mut ws = connect_when_ready(port).await;
+    let mut ws = session_when_ready(port, "paper").await;
     common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
     // Subscribe so the connection holds a live client session before shutdown.
@@ -330,9 +617,8 @@ async fn missing_bearer_token_is_rejected() {
     );
 }
 
-/// A client that does not offer the event-frame wire-version subprotocol must
-/// be rejected at the handshake with 400 — it would otherwise misinterpret
-/// every size/volume field. (Pre-versioning clients are exactly this shape.)
+/// A client that does not offer the wire-version subprotocol must be rejected
+/// at the handshake with 400: nothing says it reads this version's frames.
 #[tokio::test]
 #[ignore = "spawns the binary; needs a live iceoryx2 runtime; run with --ignored"]
 async fn missing_subprotocol_is_rejected() {
@@ -397,6 +683,8 @@ async fn correct_bearer_token_is_accepted() {
         }
     };
 
+    let welcome = say_hello(&mut ws, "authorized").await;
+    assert_eq!(welcome["ok"], true, "hello refused: {welcome}");
     // snapshot -> reply echoes id 3 with ok=true and a snapshot object.
     ws.send(Message::text(r#"{"id":3,"op":"snapshot"}"#))
         .await
@@ -414,8 +702,8 @@ async fn correct_bearer_token_is_accepted() {
 
 /// Slow-consumer overrun tears the connection down (I-1). With a tiny
 /// `channel_depth = 1`, subscribing to an active symbol and then NOT reading
-/// fills the bounded outbound channel; the pump's `Failed` must cancel the
-/// read loop, which runs the shared teardown and closes the socket. The client's
+/// fills the bounded outbound channel; the pump's `Failed`, or the socket
+/// writer's end, must end the session and close the socket. The client's
 /// read side must observe a Close / EOF / transport error within a bounded
 /// window — a regression that silently stalls would time out and FAIL.
 ///
@@ -431,7 +719,7 @@ async fn correct_bearer_token_is_accepted() {
 /// bounded warm-up read phase after subscribing: it reads frames and COUNTS
 /// real event frames (an `EventFrame`-tagged object, i.e. one with a `"type"`
 /// field such as `"trade"`/`"quote"`/`"bar"` — as opposed to the subscribe's
-/// own `WsReply`, which has `"id"`/`"ok"` and no `"type"`). A single lone trade
+/// own reply, which has `"id"`/`"ok"` and no `"type"`). A single lone trade
 /// is NOT enough: forcing the depth-1 channel + tiny rcvbuf to overrun needs a
 /// SUSTAINED burst, so the warm-up must observe at least
 /// `MIN_EVENTS_TO_PROVE_FLOW` events before the overrun assertion is trusted.
@@ -487,6 +775,8 @@ async fn slow_consumer_overrun_tears_down_connection() {
         }
     };
 
+    let welcome = say_hello(&mut ws, "overrun").await;
+    assert_eq!(welcome["ok"], true, "hello refused: {welcome}");
     // The listener answered, so the control socket is up too.
     common::provision_paper(&dir.path().join("admin.sock"), "alpaca-crypto").await;
 
@@ -538,7 +828,7 @@ async fn slow_consumer_overrun_tears_down_connection() {
     }
 
     // Deliberately stop reading past the sink's 30 s wait so the pump fills the
-    // depth-1 channel and hits `Failed`, cancelling the read loop into teardown.
+    // depth-1 channel and hits `Failed`, or the socket's writer gives up.
     tokio::time::sleep(Duration::from_mins(1)).await;
 
     // Now the server should be tearing us down: within ~15s the read side must
@@ -564,15 +854,10 @@ async fn slow_consumer_overrun_tears_down_connection() {
     );
 }
 
-/// The Windows WS-only boot proof (native-Windows Phase 4 / daemon-boot design).
-/// Unlike the tests above (which need a live iceoryx2 runtime on unix), on
-/// Windows the daemon boots with **no iceoryx2 node** — so this exercises the
-/// full path that was previously impossible: spawn `datamancerd --features ws`,
-/// which now boots WS-only, then over the WS surface (1) `snapshot` returns an
-/// ok reply, and (2) `watch-health` yields at least one pushed `HealthView`
-/// (the `{"view":…}` frame) within a diagnostics interval. No provider is
-/// configured — the point is boot, the data plane and the health push, not
-/// market data.
+/// On Windows the daemon boots with no iceoryx2 node and serves its data over
+/// the WS surface alone: a session's `snapshot` is answered, and
+/// `watch-health` answers the health view. No provider is configured: the
+/// point is boot and the session, not market data.
 ///
 /// `#[ignore]`d: it spawns the real binary and binds a loopback port; run with
 ///   `cargo test -p datamancerd --features ws --test ws_e2e windows_ws_only_boot_smoke -- --ignored`
@@ -618,12 +903,10 @@ publish_interval_ms = 200
         std::path::PathBuf::from(r"\\.\pipe\datamancerd-winboot-smoke"),
     );
 
-    let mut ws = connect_when_ready(port).await;
+    let mut ws = session_when_ready(port, "smoke").await;
 
     // (1) Data plane: snapshot returns an ok reply with a snapshot object.
-    ws.send(Message::text(r#"{"id":1,"op":"snapshot"}"#))
-        .await
-        .expect("send snapshot");
+    send(&mut ws, r#"{"id":1,"op":"snapshot"}"#).await;
     let snap = read_reply(&mut ws, 1).await;
     assert_eq!(
         snap["ok"],
@@ -632,36 +915,17 @@ publish_interval_ms = 200
     );
     assert!(snap["snapshot"].is_object(), "expected snapshot object");
 
-    // (2) Health push: subscribe to the push, then a `{"view":…}` frame must
-    // arrive within a couple of diagnostics intervals.
-    ws.send(Message::text(r#"{"id":2,"op":"watch-health"}"#))
-        .await
-        .expect("send watch-health");
-    let ack = read_reply(&mut ws, 2).await;
+    // (2) Health: watching it answers the view as it stands.
+    send(&mut ws, r#"{"id":2,"op":"watch-health"}"#).await;
+    let watching = read_reply(&mut ws, 2).await;
     assert_eq!(
-        ack["ok"],
+        watching["ok"],
         serde_json::Value::Bool(true),
-        "watch-health ack: {ack}"
+        "watch-health: {watching}"
     );
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_health = false;
-    while Instant::now() < deadline {
-        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await
-        else {
-            break;
-        };
-        if let Message::Text(t) = msg
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&t)
-            && v.get("view").is_some()
-        {
-            saw_health = true;
-            break;
-        }
-    }
     assert!(
-        saw_health,
-        "no pushed HealthView (`{{\"view\":…}}`) arrived after watch-health"
+        watching["health"]["daemon"].is_object(),
+        "expected the health view: {watching}"
     );
 
     let _ = ws.close(None).await;

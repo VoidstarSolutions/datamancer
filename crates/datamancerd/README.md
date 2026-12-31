@@ -12,9 +12,10 @@ sessions (and their recording) and read a single multiplexed stream each.
 > **Security:** the control surface is same-host only, guarded by OS access
 > control — an owner-only (`0600`) Unix-domain socket on Unix, or an
 > **owner-only-DACL named pipe** on Windows (only the daemon's own user can
-> open it). There is no network transport. This is **not** a network-safe
-> surface; run it same-host, single-operator. See
-> [Control transport](#control-transport-platform).
+> open it). This is **not** a network-safe surface; run it same-host,
+> single-operator. See [Control transport](#control-transport-platform). The one
+> network-reachable surface is the optional
+> [WebSocket one](#websocket-client-surface-feature-ws), off by default.
 
 > **Ordering:** determinism is **per `(instrument, kind)` pair** only. The daemon
 > computes **no** cross-pair or global order. Two clients of the same pair observe
@@ -173,17 +174,20 @@ max_backfill_days = 7             # oldest start a client's live_backfill may as
 # boot and on a settings save.
 service_prefix = "datamancerd"
 # Seconds the whole exit may take after SIGTERM/SIGINT, every drain step
-# included. At least 1; the web and WS drains take at most half of it.
+# included. At least 1; the web UI's stop takes at most half of it.
 # Over 38, a `datamancer-client` consumer may stop waiting first (see Shutdown).
 shutdown_timeout_secs = 30
 max_concurrent_backfills = 2      # client backfills fetching history at once
+# Sessions open or closing at once, WebSocket sessions included; a `hello` past
+# it is refused. `[iceoryx2] max_clients` is its old key: still read, with a
+# warning at boot, and a config that sets both is refused.
+max_clients = 64
 
 [diagnostics]
 publish_interval_ms = 1000
 cache_catalog_interval_ms = 30000
 
 [iceoryx2]
-max_clients = 64                  # per-client data-plane service cap
 max_queries = 2                   # concurrent in-flight historical-query cap
 
 [web_ui]                          # optional; requires the `web-ui` feature (default on)
@@ -297,6 +301,11 @@ crashed predecessor's names either, even with the same config (see
 "Recovering from a crashed predecessor" below). There is strictly **one sink
 per client** (never shared), so per-client resume/gap accounting stays
 isolated.
+
+A [WebSocket](#websocket-client-surface-feature-ws) connection becomes a session
+by the same `hello`. It has no data service: its events come on the connection
+itself. What this section says of a session's name, its `max_clients` slot and
+its end holds there too.
 
 A client data service takes one subscriber; a second is refused at open
 while the first is attached, or after it crashed until iceoryx2 cleans up
@@ -614,8 +623,8 @@ not.
     Setting the client override without also setting it on the daemon does not
     let an elevated client through.
   - **Scope.** The named-pipe *control* surface is native-Windows (#29). The
-    same-host *data* plane (iceoryx2) does not yet run on Windows; a portable
-    WS-loopback data path is a later phase.
+    same-host *data* plane (iceoryx2) does not run on Windows; data rides the
+    [WebSocket surface](#websocket-client-surface-feature-ws) over loopback there.
 
 ## Control protocol (newline-JSON)
 
@@ -703,7 +712,8 @@ its request:
 - **Session calls.** `subscribe`, `unsubscribe`, `open-query`, `cancel-query`,
   `watch-health` and `close` act on the session of the connection that sends them
   and name no client. Without a session each is `bad_request`.
-- **Every other call but `hello`** is served with or without a session.
+- **Every other call but `hello`** is served with or without a session on the
+  control socket. A WebSocket connection is served nothing before its `hello`.
 - **`close`** ends the session. The daemon closes the connection once the
   session's stream is flushed.
 
@@ -730,10 +740,11 @@ order the answers do, so match them by `id`:
 
 **Timed out.** A request with no answer within `answer_within_ms` of its line
 being taken is refused `timed_out` (verdict `later`), with a session or without.
-The connection goes on, and its session with it, but for one case: a credential,
-config or mode call answered so that then ends without a result ends them both
-(below). A line the daemon has not taken yet, at the bound of 256 say, has no
-clock running. What becomes of the request:
+The connection goes on, and its session with it, but for two cases: a
+credential, config or mode call answered so that then ends without a result ends
+them both (below), and a `hello` answered so on a WebSocket ends its connection.
+A line the daemon has not taken yet, at the bound of 256 say, has no clock
+running. What becomes of the request:
 
 | Request | After `timed_out` |
 |---|---|
@@ -952,8 +963,8 @@ the catalog gets that read's answer rather than reading again.
   arrivals, then the live tail. A joiner that needs the whole history uses
   `open-query`, and with the flag set must expect the overlap.
 
-An unknown key in a control frame or in any WS request frame is
-`bad_request`, and so is a key given twice in one object of either.
+An unknown key in a request is `bad_request`, and so is a key given twice in one
+object of it.
 
 How a backfill seams into the live tail is in the
 [library README](../datamancer/README.md#subscriptions).
@@ -1005,15 +1016,14 @@ EOF, or the daemon ending it. `list-queries` returns every currently in-flight q
 id, daemon-wide (not scoped to the caller's connection) — the `list-clients`
 analogue. Concurrency is capped by `[iceoryx2] max_queries`
 (default 2); an `open-query` past the cap answers `service_cap_exceeded`.
-Queries are **unavailable over the WebSocket control surface** (feature `ws`;
-see [below](#websocket-client-surface-feature-ws)): the WS protocol has no
-query ops at all, so there is nothing to send. `WsClient::query` /
-`cancel_query` fail locally with `unsupported_transport` without any wire
-traffic — the daemon never sees the request and never emits that code. On
-**Windows**, where the daemon has no iceoryx2 node, the local control surface
-refuses `open-query`/`cancel-query` as `bad_request`, since no connection there
-is a session; `list-queries` instead answers with an empty list, since there can never be
-an in-flight query to report.
+Queries are **unavailable over [WebSocket](#websocket-client-surface-feature-ws)**
+(feature `ws`): the daemon refuses `open-query` and `cancel-query` there with
+`unsupported_transport`. `WsClient::query` / `cancel_query` fail locally with the
+same code and send nothing. On **Windows**, where the daemon has no iceoryx2
+node, the local control surface refuses `open-query`/`cancel-query` as
+`bad_request`, since no connection to it is a session; `list-queries` instead
+answers with an empty list, since there can never be an in-flight query to
+report.
 
 `instruments` enumerates the discoverable catalog and, per entry, the
 `EventKind`s that instrument supports; `provider` is optional and restricts
@@ -1072,18 +1082,17 @@ reference-data surface the entry has no `asset_class`. Alpaca resolves only
 its own listed spelling of a symbol (`AAPL`, `BTC/USD`): an asset id, or
 `BTCUSD` for `BTC/USD`, is not found and comes back as asked.
 
-`ping` needs no session and reports the daemon's crate version plus
-the active credential-store backend; the app facade uses it for
+`ping` needs no session on the control socket, and reports the daemon's crate
+version plus the active credential-store backend; the app facade uses it for
 spawn-readiness and version-skew detection.
 
 `health` returns the app-facing `HealthView` (the versioned, per-pair-only
 reduction of `SystemSnapshot` — see `datamancer-core`'s `health.rs`), reduced
 and stamped **daemon-side**: `daemon.version`, `daemon.credential_backend`
 and `daemon.switch` are filled from the daemon's own crate version, active
-credential backend and live/paper switch, not the client's. It is **ungated** (like `snapshot`) and **UDS-only** — there
-is no WS equivalent; WS consumers reduce their own `snapshot` reply
-client-side. `AdminHandle::health()` sends this op rather than reducing
-`snapshot` itself, so the `HealthView.schema_version` field is the daemon's,
+credential backend and live/paper switch, not the client's. It is **ungated**
+(like `snapshot`), and a WebSocket session may ask for it too.
+`AdminHandle::health()` sends this op rather than reducing `snapshot` itself, so the `HealthView.schema_version` field is the daemon's,
 not a client-side guess.
 
 Each provider entry also carries `surfaces`: `history` and `live`, each the
@@ -1173,9 +1182,8 @@ to the session's last one, `session_closed` once the session is closing, and
   a long line.
 
 On Windows the local control surface has no sessions, so `watch-health` is
-`bad_request` there. The [WebSocket surface](#websocket-client-surface-feature-ws)
-has a `watch-health` of its own, which sends the view every
-`publish_interval_ms`, changed or not.
+`bad_request` there. A [WebSocket](#websocket-client-surface-feature-ws) session
+watches health as any other does, on Windows too.
 
 ### Recovering from a crashed predecessor (iceoryx2)
 
@@ -1259,9 +1267,9 @@ config save not made from the config as it now stands: it names no current
 revision, or keeps a secret the file no longer holds; see the web UI's
 `PUT /api/config`), `unknown_query` (`cancel-query`
 named an id that is not one of the session's in flight),
-`unsupported_on_windows` (`hello` on a Windows daemon, which has no iceoryx2
-node), `unsupported_transport` (stated by the `datamancer-client` library for a
-query over WebSocket, never by the daemon)). These are an operator
+`unsupported_on_windows` (`hello` on a Windows daemon's control pipe, which has
+no iceoryx2 node to carry its events), `unsupported_transport` (`open-query` or
+`cancel-query` over WebSocket)). These are an operator
 contract and are regression-guarded. (`restart_required` is not an error code
 — it is the boolean `get-config`/`get`/`PUT /api/config` field and the string
 value a mutating config op's `applied` field carries when the config takes a
@@ -1298,7 +1306,7 @@ file means paper (`from: default`); a file it cannot read, or anything at the
 path that is not a regular file of at most 4 KiB (a link whose target has
 gone included), means paper
 (`from: unreadable`) and one warning naming the path. `set-mode` moves no
-config revision: the mode is not part of the config. There is no HTTP or WS
+config revision: the mode is not part of the config. There is no HTTP
 equivalent.
 
 No provider acts on the mode yet: today's data providers are the same in
@@ -1534,9 +1542,9 @@ provider, and the provider's `account_type` selects the endpoints.
   `"secret-service"`, `"credential-manager"`, `"file"`). Setting the `DATAMANCER_CREDENTIALS_FILE`
   env var forces the file backend at that path — a testing/ops escape hatch
   (see `datamancer-credentials/README.md`), not a supported config surface.
-- **Local-control-only, same-user gated.** The three credential ops exist
-  **only** on the local control surface (UDS/named pipe) — never on the WS
-  surface (its frame vocabulary simply has no such ops). Same-user enforcement
+- **Local-control-only, same-user gated.** The three credential ops are
+  answered **only** on the local control surface (UDS/named pipe); a WebSocket
+  peer is refused each of them `permission_denied`. Same-user enforcement
   is platform-native: on Unix each credential op checks the connection's
   kernel-reported peer uid (`SO_PEERCRED`/`getpeereid`) against the daemon's own
   effective uid, and a mismatch — or an unreadable peer — gets
@@ -1639,16 +1647,18 @@ UI's `PUT` checks). Only a restart picks up a hand edit safely.
   -> {"ok":true}
 ```
 
-- **Gating.** `get-config` is ungated — any connection can read it,
+- **Gating.** `get-config` is ungated — any control-socket connection can read it,
   same posture as `snapshot`/`list-clients`. Credentials never live in the
   config; the one secret-shaped field, `[ws].auth_token`, is redacted
   (replaced with a fixed placeholder) in every `get-config` reply, so
-  ungating it does not leak the token. `configure-provider`,
+  ungating it does not leak the token. The session cap reads as
+  `[server].max_clients`, whichever of its keys set it, or neither.
+  `configure-provider`,
   `remove-provider`, and `shutdown` are **mutating** and gated exactly like
   the credential ops: the connection's kernel-reported peer uid must match
-  the daemon's own effective uid (`permission_denied` otherwise). None of
-  the four ops exist on the WS client surface — its frame vocabulary has no
-  config-service equivalent.
+  the daemon's own effective uid (`permission_denied` otherwise). A
+  [WebSocket](#websocket-client-surface-feature-ws) peer is refused all four
+  `permission_denied`.
 - **Hot/cold classification.** Whether a change applies live or needs a
   restart is determined by a per-dotted-path classification table in
   `crates/datamancerd/src/config_class.rs` (`CLASSIFICATION`, matched by
@@ -1703,18 +1713,20 @@ UI's `PUT` checks). Only a restart picks up a hand edit safely.
 ## WebSocket client surface (feature `ws`)
 
 An optional remote client transport: a TCP WebSocket listener where **one
-connection is one client** (no `hello` — connecting implicitly
-opens it). It reuses the UDS control vocabulary and `codes` table but is a
+connection is one session**. The connection is a [session](#sessions) of the
+daemon, as one on the control socket is: it says `hello`, sends the same requests
+and is refused with the same codes, and its events come on the connection too
+(see [The WebSocket session](#the-websocket-session)). It is a
 genuinely separate, network-reachable, mutating surface from the loopback
 read-only web UI — treat its security posture independently. Gate it behind
 the `ws` cargo feature (off by default) and `[ws] enabled = true` in config.
 The surface needs a build with `--features ws`, which the release archive is
 not (see [Binary artifacts](../../RELEASING.md#binary-artifacts)).
 It is one of two worked client-transport examples alongside the iceoryx2 data
-plane; see `crates/datamancer-transport-ws/README.md` for the wire format.
+plane; see `crates/datamancer-transport-ws/README.md` for the event frames.
 
-Clients must offer the event-frame wire version as the WebSocket subprotocol
-(`Sec-WebSocket-Protocol: datamancer.v4`); the handshake is rejected with 400
+Clients must offer the wire version as the WebSocket subprotocol
+(`Sec-WebSocket-Protocol: datamancer.v5`); the handshake is rejected with 400
 otherwise, and the daemon echoes the token on acceptance. This is what keeps a
 client built against a different wire version from silently misreading the
 raw fixed-point size/volume fields (see the transport README for the version
@@ -1727,27 +1739,36 @@ bind = "127.0.0.1"                 # an IP address (not a host name); loopback d
 port = 9001
 auth_token = "change-me"           # optional shared bearer token; omit to disable auth
 channel_depth = 1024               # bounded per-connection outbound channel; must be > 0
-max_connections = 64               # hard cap on concurrent clients (must be > 0); accepts past this close immediately
-keepalive_secs = 30                # reserved; see caveat below
+max_connections = 32               # hard cap on concurrent connections (must be > 0); accepts past this close immediately
 ```
 
 A peer has 5 s to complete the WS handshake, and is dropped after that. A
 connection counts against `max_connections` until its socket is done with: one
 whose peer has stopped reading keeps its place until the queued frames are
 sent, TCP fails the socket, or a frame waits 30 s (the library's stall limit,
-`STALL_LIMIT`) to be taken, which ends the connection with a warn.
+`STALL_LIMIT`) to be taken, which ends the connection with a warn. Its session
+takes one of the `[server] max_clients` slots as well, which it shares with the
+control socket's sessions. The defaults, 32 of 64, leave half the slots to
+clients on the daemon's host; `max_connections` raised to `max_clients` gives that
+up, and the daemon warns of it at boot. Raise both to serve more clients.
 
-> **Security:** this surface is mutating (subscribe/unsubscribe/close-client)
+> **Security:** this surface is mutating (subscribe/unsubscribe)
 > and, unlike the web UI, may be bound off-loopback. `auth_token`, when set,
 > is checked as a bearer token at the WS handshake
 > (`Authorization: Bearer <token>`); a missing or wrong token gets an HTTP 401
 > before the WS upgrade completes. A token must be visible ASCII, with spaces
 > or tabs only between visible characters, since a header carries it; any
-> other (an empty one included) is a config error. Running with no `auth_token` logs a
-> warning, louder when `bind` is not loopback (unauthenticated remote
-> access). TLS is **out of scope**: terminate it at a reverse proxy if the
-> deployment needs it. This is a worked example of a remote client surface,
-> not yet a hardened public endpoint.
+> other (an empty one included) is a config error. A handshake with an `Origin`
+> header gets an HTTP 403 once its token is right or none is set, whatever the
+> header names (a proxy in front must pass it on): a browser sends one, and
+> would let a page of any site open a session here. So no web page can be a
+> client, and a client whose WebSocket library sends an `Origin` must turn that
+> off. Running with no `auth_token` logs a warning, louder when `bind` is not
+> loopback (unauthenticated remote access). TLS is **out of scope**: terminate
+> it at a reverse proxy if the deployment needs it. This is a worked example of
+> a remote client surface, not yet a hardened public endpoint. The token makes
+> nobody the daemon's owner:
+> credentials, config, the mode and `shutdown` are refused to every peer here.
 
 When the section is enabled, a `bind` and `port` that do not make an
 address (a host name such as `localhost`, say) are a config error: the
@@ -1761,10 +1782,15 @@ as the web UI's does.
 > single-publisher service regardless of whether `ws` is enabled — this is a
 > pre-existing daemon-wide constraint, not specific to the WS surface.
 
-`keepalive_secs` is **reserved**: the daemon does not currently send
-server-initiated pings. `tokio-tungstenite` auto-pongs inbound client pings,
-so a client that pings on its own schedule gets working keepalive today;
-server-initiated keepalive is not yet implemented.
+The daemon sends a WebSocket ping every 10 s, and at least one in every 64 KiB it sends,
+which WebSocket libraries answer by themselves when read on. A connection on which
+not a byte comes for 40 s, not even of that answer, has lost its peer (its network dropped, or its machine sleeps): it is
+closed, and its session ends and gives its name back. No key changes these
+figures: `[ws] keepalive_secs` is read and has no effect, which the daemon warns
+of at boot. A ping frame from the client is
+answered with a pong. A connection holds at most 64 MiB of pongs that its
+peer has not read; past that, only the latest ping is answered. A line longer
+than 64 MiB is not sent: it ends the connection, with a warning in the log.
 
 #### Live bring-up (WS)
 
@@ -1807,34 +1833,104 @@ counterpart to `datamancer`'s in-process `crypto_ticker`.
        --port 9001 --symbol BTC/USD --kind trade
    ```
 
-   The consumer prints the subscribe ack, then live `trade`/`quote` frames
-   (prices/sizes unscaled from the `1e9` fixed-point) interleaved with the
-   in-band `stream` control that carries each subscription's state. On Windows, run at Medium integrity
-   (not elevated) so the control-pipe gate is satisfied without
-   `allow_any_integrity`.
+   The consumer prints that `hello` and the subscribe were accepted, then live
+   `trade`/`quote` frames (prices/sizes unscaled from the `1e9` fixed-point)
+   interleaved with the in-band `stream` control that carries each subscription's
+   state. On Windows, run at Medium integrity (not elevated) so the control-pipe
+   gate is satisfied without `allow_any_integrity`.
 
-Control frames are JSON, tag field `op`, kebab-case, each carrying a
-correlation `id` that the reply echoes (there is no `client` field — the
-connection identifies the client):
+### The WebSocket session
+
+The daemon does not look at the path of the URL a client connects to.
+
+Each text message holds one JSON object, with no newline in it (the daemon sends
+one over 64 KiB in several frames, which WebSocket libraries join): a line of the
+[control protocol](#control-protocol-newline-json), or an event frame. Ids,
+concurrent answers, the pushes, `timed_out` and the refusals are as
+[Sessions](#sessions) says, and the requests as [Operations](#operations) says.
+One exchange:
 
 ```jsonc
-{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live","persistence":"cached_with_tap"}
-  -> {"id":1,"ok":true,"scope":"live"}
-{"id":2,"op":"snapshot"}
-  -> {"id":2,"ok":true,"snapshot":{ /* SystemSnapshot */ }}
-{"id":3,"op":"unsubscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade"}
-{"id":4,"op":"close-client"}
-  -> {"id":4,"ok":true}
-{"id":5,"op":"instruments","provider":"alpaca-crypto"}
-  -> {"id":5,"ok":true,"instruments":[{"instrument":{ /* Instrument */ },"live_kinds":["trade"],"history_kinds":[]}]}
-{"id":6,"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"},{"provider":"alpaca","symbol":"MSFT"}]}
-  -> {"id":6,"ok":true,"capabilities":[{"instrument":{ /* Instrument */ },"capabilities":{ /* InstrumentCapabilities, optional */ }}]}
+{"id":0,"op":"hello","client":"chart-1"}
+  -> {"ok":true,"id":0,"version":"<crate version>","heartbeat_ms":1000,"answer_within_ms":35000}
+{"id":1,"op":"subscribe","provider":"alpaca-crypto","symbol":"BTC/USD","kind":"trade","scope":"live"}
+  -> {"type":"stream","instrument":{"provider":"alpaca-crypto","symbol":"BTC/USD"},"kind":"trade","at":…,"state":"pending"}
+  -> {"ok":true,"id":1,"scope":"live"}
+  -> {"type":"stream","instrument":{"provider":"alpaca-crypto","symbol":"BTC/USD"},"kind":"trade","at":…,"state":{"up":{"data":"realtime"}}}
+  -> {"type":"trade","instrument":{"provider":"alpaca-crypto","symbol":"BTC/USD"},"seq":0,"source_ts":…,"rx_ts":…,"price":…,"size":…}
+// once a second the daemon says, unasked, that it is alive:
+  -> {"push":"beat"}
+{"id":2,"op":"get-config"}
+  -> {"ok":false,"id":2,"code":"permission_denied","verdict":"refused","message":"…"}
+{"id":3,"op":"close"}
+  -> {"ok":true,"id":3}
+  -> {"type":"session_closing","at":…}
+// then a WebSocket Close frame
 ```
 
-Like on the UDS surface, `instruments` (optional `provider` filter) and
-`capabilities` (an `instruments` list) are dispatched per-connection
-rather than through any shared actor, so they never block other connections
-while they await a live provider REST call.
+- **Tell frames apart by their keys.** An event frame has `type`, a push has
+  `push`, and anything else is a reply, with `ok` and the request's `id`; a
+  refusal of a request whose `id` could not be read has none. Skip a `type` or a
+  `push` you do not know. Replies and events come in no fixed order: the first
+  events of a subscription can come ahead of its reply, and `session_closing`
+  ahead of the reply to `close`.
+- **`hello` comes first.** Any other request before it is `bad_request`, and the
+  connection goes on. The reply names no `service`. Client names are unique among
+  all live sessions, the control socket's included, and here are 1 to 128 bytes
+  with no control character; any other is `bad_request`. After that refusal,
+  `duplicate_client` or `service_cap_exceeded` the connection may say `hello`
+  again.
+- **A peer here is a remote one**, whatever token it gave. Four of its
+  connection's `instruments` and `capabilities` lookups run at a time, and the
+  others wait their turn within the answer bound. With 256 requests unanswered
+  the daemon reads nothing more of the connection until one is. After `hello` it
+  is answered so:
+
+  | Request | Answer |
+  |---|---|
+  | `subscribe`, `unsubscribe`, `snapshot`, `instruments`, `capabilities`, `ping`, `health`, `watch-health`, `close` | served as on the control socket |
+  | `open-query`, `cancel-query` | `unsupported_transport` |
+  | `get-config`, `list-clients`, `list-queries`, `set-credentials`, `get-credentials`, `clear-credentials`, `check-credentials`, `provider-status`, `configure-provider`, `remove-provider`, `set-mode`, `provision`, `shutdown` | `permission_denied` |
+
+- **Liveness.** From the `hello` reply on, a daemon that is alive sends something
+  every `heartbeat_ms`: a beat, or the frames that left no room for one.
+  `datamancer-client` takes the daemon for silent after three beats with nothing
+  heard.
+- **Read all the time.** Replies, pushes and events share the connection's queue
+  (`channel_depth`), so a reply waits behind the events queued ahead of it.
+- Binary frames are ignored, and so is a blank text frame with no newline in it.
+
+The daemon ends the connection with a WebSocket Close frame, which has no status
+code, except where a shutdown cuts it off (below). It then waits for the peer's
+own, reading and dropping what else the peer sends, for 40 s at most: answer it,
+as WebSocket libraries do when read on, and the socket is shut at once. If it has
+a session, the rest of the session's stream and its `session_closing` go ahead of the Close frame.
+The daemon gives a session's end a few seconds, and less when its own shutdown is
+short of time: a peer that has not taken a long backlog by then loses the rest of
+the stream and `session_closing`. It still gets the Close frame, except in a
+shutdown, where a connection still being written when the daemon's time is up is
+cut off with none. The daemon ends a connection:
+
+- after a `close`;
+- when it shuts down, which it tells a session with `{"push":"closing"}`, if the
+  connection has room for it. Nothing else tells a shutdown apart from another
+  end. That push and `session_closing` come in no fixed order, and neither says
+  that the other has come or will;
+- after a request it cannot take. One over 1 MiB (1048576 bytes), or a text frame
+  with a newline in it, is refused `bad_request` first, with its `id` where that
+  can be read. One more than 64 KiB past that bound gets no refusal;
+- after a `hello` refused `timed_out`;
+- 10 s after the handshake, if no `hello` was accepted by then. One refused does
+  not put that off, and one still unanswered then is waited for;
+- after a request refused `internal` with `relink`, whose answer was lost;
+- when nothing has come from the peer for 40 s, not even the answer to a ping;
+- when a line to send is over 64 MiB, which it is not told. Of what is queued
+  behind that line, only the Close frame is sent.
+
+A peer that does not take a frame within 30 s is cut off with no such end. A stream that
+ends without `session_closing` may be missing its last events, whatever ended it.
+A client that closes the connection ends its session. One that shuts only its
+sending side, with no Close frame, has closed it too, and is sent nothing more.
 
 ### `instruments` rows: `live_kinds` and `history_kinds`
 
@@ -1852,21 +1948,50 @@ field has a default, so a pre-0.8.0 payload now fails to parse rather than
 silently deserializing as "supports nothing." `datamancer-client` and
 `datamancerd` bump in lockstep and the `ping` version gate rejects the skew.
 
-Errors reuse the **same stable codes and verdicts** as the UDS control surface
-(`{"id":5,"ok":false,"code":"unsupported_event_kind","verdict":"refused","message":"…"}`),
-`timed_out` aside: this surface sends no beat and states no bound on an answer.
-Event frames (JSON, tag field `type`: `trade`/`quote`/`bar`/`gap`/`stream`/
-`session_closing`) and control replies share the one outbound socket, ordered by
-a single per-connection writer task — a client distinguishes them by the
-presence of `type` vs. `id`/`ok`. A provider's errors are no control and have no
-frame; read them, and connectivity, in the `snapshot` reply (the provider's
-`last_error` and `notices`).
+### Event frames
+
+Event frames are JSON, tag field `type`: the data frames `trade`, `quote` and
+`bar`, and the control frames `gap`, `stream` and `session_closing`. A provider's
+errors are no control and have no frame; read them, and connectivity, in the
+`health` view (the provider's `detail` and `notices`) or the `snapshot` reply
+(its `last_error` and `notices`).
+
+Every data frame carries `instrument` (its `provider` and `symbol`), `seq`,
+`source_ts` (the provider's time of the event) and `rx_ts` (when datamancer
+received it; for observation only), and beside them:
+
+| `type` | Fields |
+|---|---|
+| `trade` | `price`, `size` |
+| `quote` | `bid`, `bid_size`, `ask`, `ask_size` |
+| `bar` | `interval`, `open`, `high`, `low`, `close`, `volume` |
+
+```json
+{"type":"bar","instrument":{"provider":"alpaca","symbol":"AAPL"},"interval":"1m","seq":7,"source_ts":1767225600000000000,"rx_ts":1767225660012000000,"open":187500000000,"high":187620000000,"low":187480000000,"close":187600000000,"volume":1200000000000}
+```
+
+- **Prices** (`price`, `bid`, `ask`, `open`, `high`, `low`, `close`) are signed
+  64-bit integers, and **sizes** (`size`, `bid_size`, `ask_size`, `volume`)
+  unsigned ones, both in units of 1e-9: `187500000000` is 187.5.
+- **Times**, `at` and the ends of a `span` included, are signed 64-bit integers:
+  nanoseconds since the Unix epoch.
+- Read all of these as 64-bit integers. A parser that reads JSON numbers as
+  doubles, as JavaScript's does, corrupts them silently above 2^53.
+- **A data frame belongs to the subscription of its `instrument` and kind.** The
+  kind of a `trade` or a `quote` is its `type`. A `bar` carries its `interval`
+  (`1s`, `1m`, `5m`, `15m`, `1h` or `1d`) and no `kind`: its subscription's kind
+  is `bar` and the interval, `bar1m` for `1m`. A bar's `source_ts` is the start of
+  its period.
+- **`seq` is consecutive** over one subscription's data: a number left out is lost
+  data. A subscription may start at any number, and one opened again may start
+  over.
 
 A control frame carries its `at` and no `seq`. A `gap` or `stream` frame names
 its subscription by `instrument` and `kind`, and its provider only inside its
 `instrument`:
 `{"type":"gap","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"span":{"from_source_ts":…,"to_source_ts":…}}`
-(`"span":null` when the lost span is not known),
+(the span includes `from_source_ts` and excludes `to_source_ts`; `"span":null`
+when the lost span is not known),
 `{"type":"stream","instrument":{"provider":"alpaca","symbol":"AAPL"},"kind":"trade","at":…,"state":{"up":{"data":"delayed"}}}`.
 
 A `stream` frame carries the subscription's whole state, in snake case:
@@ -1888,23 +2013,16 @@ remote consumer that has still not read is disconnected. One that keeps reading
 but falls behind the live feed stays connected, and what it misses arrives as a
 `gap`.
 
-Graceful daemon shutdown tears down live WS connections before the UDS-client
-drain: each connection's `session.close()` emits a terminal
-`session_closing` frame, the pump drains it under a bound, then the socket
-gets a clean WS Close frame — honoring the same tap-log-flush-before-drop
-ordering as every other consumer.
-
 ## Shutdown
 
 SIGTERM, SIGINT or the `shutdown` op triggers a bounded drain. First the daemon
 queues `{"push":"closing"}` for every live session whose connection has room for
 it (a session already ending is not told). Beats go on through the drain, until
 each connection closes. Then: drain the web server (if enabled) →
-**stop accepting new WS connections and tear down in-flight ones** (feature
-`ws`; a surface past its limit is aborted, and its sessions get up to a second
-to end) → **abort every in-flight historical query** (its service is released;
-queries are aborted, not drained) → stop accepting control requests → stop the
-diagnostics ticker → close every client concurrently, each draining its pump
+**abort every in-flight historical query** (its service is released;
+queries are aborted, not drained) → stop accepting control and WebSocket
+connections → stop the diagnostics ticker → close every client, the WebSocket
+ones among them, concurrently, each draining its pump
 (so a terminal `SessionClosing` reaches the sink instead of being severed) →
 drop the startup anchors → **flush the tap log** (the durable record) → flush
 it once more → per client flush the sink → drop the clients/sinks. The client
@@ -1921,23 +2039,26 @@ The drain's last step closes each session's control connection, after every
 sink is flushed and its service dropped, so nothing is published for a session
 once its connection has closed. Whether its stream is whole is told by the
 stream's `SessionClosing`, not by that close. The connection that asked for the
-`shutdown` closes at that step too, session or not. A drain that
+`shutdown` closes at that step too, session or not. A WebSocket connection with
+no session closes after that step, and the daemon waits up to 3 s for the
+WebSocket connections still open to write what they were sent. A drain that
 runs past `server.shutdown_timeout_secs` is cut off and keeps no such order:
 the connections close as the process exits, with no promise that
 `SessionClosing` was sent, nor that it was not. The closes publish it early
 and the cut-off usually lands later (in a stalled tap-log flush, say), so a
 client may hold its `SessionClosing` before its connection closes: one that
 received it reads a graceful close, one that did not reads a lost connection.
-A `datamancer-client` consumer on iceoryx2 waits 38 s from the `closing` it reads
+A `datamancer-client` consumer waits 38 s from the `closing` it reads
 (`answer_within_ms` and three beats) and then ends the connection itself, beats
 or not. Its stream has normally ended well before: the steps ahead of the client
-closes take about 12 s at most, and a close about 4 s. With
+closes take about 6 s at most, and a close about 4 s. With
 `server.shutdown_timeout_secs` over 38, a slow tap-log or sink flush can hold the
 daemon's close of the connection past those 38 s, and the client then ends the
 connection first.
 The tap log flushes **before** the best-effort per-client sink flushes (the
 load-bearing tap-log-before-sink-flush contract). `server.shutdown_timeout_secs`
 (at least 1) bounds the whole exit, counted from the signal or the `shutdown`
-request: the web and WS drains (5 s each at most, and half the budget together), the drain and the
-runtime's own shutdown share that one deadline, so a disk-stalled tap-log flush
+request: the web server's drain (5 s at most, and half the budget), the drain,
+the wait for the WebSocket connections and the runtime's own shutdown share that
+one deadline, so a disk-stalled tap-log flush
 cannot hang shutdown forever (it is logged and the process force-exits).

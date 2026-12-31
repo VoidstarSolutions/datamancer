@@ -57,10 +57,9 @@ const LIMIT_BEATS: u32 = 3;
 pub struct FeedPolicy {
     /// How long a link may stay
     /// [`Unresponsive`](crate::LinkStatus::Unresponsive) before the feed ends
-    /// it and connects again. On a link with a
-    /// [heartbeat](crate::LinkWatch::heartbeat) the limit in force is never
-    /// below three beats: a shorter one is raised to that for the link, with
-    /// one warning logged. The default is 10 s.
+    /// it and connects again. The limit in force is never below three of the
+    /// link's [beats](crate::LinkWatch::heartbeat): a shorter one is raised to
+    /// that for the link, with one warning logged. The default is 10 s.
     pub unresponsive_limit: Duration,
     /// The wait before a first retry. Zero retries at once, every time. The
     /// default is 500 ms.
@@ -125,16 +124,11 @@ impl Backoff {
 /// # Arguments
 ///
 /// * `policy` - the feed's policy, whose `unresponsive_limit` is asked for.
-/// * `heartbeat` - the link's beat, `None` for a link that has none.
-pub(super) fn unresponsive_limit(
-    policy: &FeedPolicy,
-    heartbeat: Option<Duration>,
-) -> (Duration, bool) {
+/// * `heartbeat` - the link's beat.
+pub(super) fn unresponsive_limit(policy: &FeedPolicy, heartbeat: Duration) -> (Duration, bool) {
     let asked = policy.unresponsive_limit;
-    match heartbeat.map(|beat| beat.saturating_mul(LIMIT_BEATS)) {
-        Some(floor) if asked < floor => (floor, true),
-        _ => (asked, false),
-    }
+    let floor = heartbeat.saturating_mul(LIMIT_BEATS);
+    (asked.max(floor), asked < floor)
 }
 
 #[cfg(test)]
@@ -208,21 +202,15 @@ mod tests {
 
     #[test]
     fn a_limit_below_three_beats_is_raised_to_three_beats() {
-        let limit = unresponsive_limit(&limit_of(ms(1_000)), Some(ms(1_000)));
+        let limit = unresponsive_limit(&limit_of(ms(1_000)), ms(1_000));
         assert_eq!(limit, (ms(3_000), true));
     }
 
     #[test]
     fn a_limit_at_or_above_three_beats_stands() {
-        let at = unresponsive_limit(&limit_of(ms(3_000)), Some(ms(1_000)));
+        let at = unresponsive_limit(&limit_of(ms(3_000)), ms(1_000));
         assert_eq!(at, (ms(3_000), false));
-        let above = unresponsive_limit(&FeedPolicy::default(), Some(ms(1_000)));
+        let above = unresponsive_limit(&FeedPolicy::default(), ms(1_000));
         assert_eq!(above, (ms(10_000), false));
-    }
-
-    #[test]
-    fn a_link_with_no_heartbeat_keeps_the_limit_as_given() {
-        let limit = unresponsive_limit(&limit_of(ms(1)), None);
-        assert_eq!(limit, (ms(1), false));
     }
 }

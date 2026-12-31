@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use datamancer_client::protocol::uds::{Push, RequestId, ServerLine};
+use datamancer_client::protocol::control::{Push, RequestId, ServerLine};
 
 /// The variables a daemon's environment could carry Alpaca keys in.
 #[allow(
@@ -69,7 +69,7 @@ pub fn daemon_command(config_path: &Path) -> Command {
     reason = "not every suite that includes this module uses it"
 )]
 pub async fn provision_paper(socket: &Path, provider: &str) {
-    use datamancer_client::protocol::uds::{Reply, Request};
+    use datamancer_client::protocol::control::{Reply, Request};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     let var = |name: &str| {
@@ -645,7 +645,7 @@ impl Drop for DaemonGuard {
 /// Why the daemon did not accept it.
 #[cfg(unix)]
 fn request_shutdown(socket: &Path) -> Result<(), NotAccepted> {
-    use datamancer_client::protocol::uds::{Reply, Request};
+    use datamancer_client::protocol::control::{Reply, Request};
 
     let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

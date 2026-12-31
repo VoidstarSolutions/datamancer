@@ -3,8 +3,9 @@
 //! Unlike the iceoryx2 POD, the instrument is carried **inline** on every frame
 //! (JSON is self-describing; no `SymbolId` interning / announcement race).
 //! Prices and quantities cross as raw fixed-point integers (`price` as `i64`,
-//! sizes/`volume` as `u64`) because core `Price`/`Quantity` do not derive
-//! `Serialize` — the plain field names carry raw 1e-9 units, not whole units.
+//! sizes/`volume` as `u64`), which is also the serde form of core
+//! `Price`/`Quantity` — the plain field names carry raw 1e-9 units, not whole
+//! units.
 //! Control kinds are flattened into top-level `type` tags, and every control
 //! has a frame. A provider's errors are no control, so no frame carries them;
 //! a remote client reads them from the `snapshot` reply, as the provider's
@@ -16,8 +17,9 @@ use datamancer_core::{
 };
 use serde::{Deserialize, Serialize};
 
-/// WebSocket subprotocol token naming this wire format's version, negotiated
-/// on the handshake (`Sec-WebSocket-Protocol`) so mixed-version peers are
+/// WebSocket subprotocol token naming the version of what a connection
+/// carries, the event frames and the control lines beside them, negotiated on
+/// the handshake (`Sec-WebSocket-Protocol`) so mixed-version peers are
 /// rejected before any frame crosses. The JSON field names alone cannot
 /// protect against a *reinterpretation* of a field (`size: 100` parses fine
 /// whether it means whole units or raw 1e-9 units). History: v1 (implicit —
@@ -28,8 +30,10 @@ use serde::{Deserialize, Serialize};
 /// in one `stream` frame (replacing `subscription_changed` and
 /// `market_data_state`), its state and down cause in snake case, gives a
 /// `gap` its subscription's kind and an optional span, and gives a control
-/// frame its `at` and no `seq`. A `gap` or `stream` frame names its
-/// provider only inside its instrument.
+/// frame its `at` and no `seq`; v5 carries the daemon's control vocabulary, one
+/// line per text frame, whose first request is `hello`, and leaves the event
+/// frames as v4 has them. A `gap` or `stream` frame names its provider only
+/// inside its instrument.
 ///
 /// A new frame `type` is not such a reinterpretation and does not change the
 /// token: a client that does not know the type skips the frame. A frame of a
@@ -41,12 +45,17 @@ use serde::{Deserialize, Serialize};
 /// Servers must require and echo this token; clients must offer it and verify
 /// the echo (a pre-versioning server silently ignores the offer, so the
 /// missing echo is the only mismatch signal on the client side).
-pub const WS_SUBPROTOCOL: &str = "datamancer.v4";
+pub const WS_SUBPROTOCOL: &str = "datamancer.v5";
+
+/// The longest line a daemon sends, in bytes, and the longest message a client
+/// reads.
+pub const MAX_LINE: usize = 64 * 1024 * 1024;
 
 /// What the body says of the status 400 with which a server refuses a handshake
 /// that does not offer [`WS_SUBPROTOCOL`]. The server states the version it speaks
 /// in that answer's `Sec-WebSocket-Protocol` header too. A 400 with neither is
-/// not about the wire version: a proxy sends its own.
+/// not about the wire version: a proxy sends its own. A client knows by these
+/// words a server that states no version in that header, so they do not change.
 pub const WIRE_VERSION_REFUSAL: &str = "unsupported event-frame wire version";
 
 /// The tagged JSON event frame. One `type` per data/control kind.
@@ -601,8 +610,8 @@ fn control_from_wire(frame: &EventFrame) -> MarketEvent {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_subprotocol_names_v4() {
-        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v4");
+    fn the_subprotocol_names_v5() {
+        assert_eq!(super::WS_SUBPROTOCOL, "datamancer.v5");
     }
 
     use super::{Decoded, EventFrame, FrameType, from_wire, to_wire};

@@ -11,7 +11,9 @@ use datamancer::providers::AccountType;
 use datamancer::providers::alpaca::{self, KeyCheck};
 use datamancer::providers::runtime::wall_clock_ts;
 use datamancer::{AlpacaCredentials, KeyIdentity, Refusals};
-use datamancer_client::protocol::uds::{BrokerageStatus, Check, EntryStatus, Held, Judged, Reason};
+use datamancer_client::protocol::control::{
+    BrokerageStatus, Check, EntryStatus, Held, Judged, Reason,
+};
 use datamancer_core::{HealthView, ProviderHealth, ProviderId, ProviderState, Timestamp};
 use datamancer_provider::{Mode, ProviderCredentials};
 
@@ -24,7 +26,7 @@ use crate::provider_entries;
 
 /// How long a check may take before its outcome is `unreachable`: the
 /// daemon's promise, which the client vocabulary publishes.
-const DEADLINE: Duration = datamancer_client::protocol::uds::CHECK_DEADLINE;
+const DEADLINE: Duration = datamancer_client::protocol::control::CHECK_DEADLINE;
 
 /// A brokerage's last decisive check: the key it checked, by its identity
 /// (so a check of another secret under the same id is told apart, and no
@@ -388,8 +390,8 @@ mod tests {
     use datamancer::providers::{alpaca, alpaca_crypto};
     use datamancer::{AlpacaCredentials, KeyIdentity};
     use datamancer_client::codes::Code;
-    use datamancer_client::protocol::uds::CheckCode;
-    use datamancer_client::protocol::uds::{Check, Outcome, Reply};
+    use datamancer_client::protocol::control::CheckCode;
+    use datamancer_client::protocol::control::{Check, Outcome, Reply};
     use datamancer_core::ProviderId;
     use datamancer_provider::{Mode, ProviderCredentials, Secret};
 
@@ -754,7 +756,7 @@ mod tests {
 
     mod status {
         use datamancer::providers::{alpaca, alpaca_crypto};
-        use datamancer_client::protocol::uds::Keys;
+        use datamancer_client::protocol::control::Keys;
         use datamancer_core::{ProviderHealth, Timestamp};
         use datamancer_provider::{Mode, ProviderCredentials, Secret};
 
@@ -1219,7 +1221,7 @@ mod tests {
             let judged: Vec<bool> = rows[0]
                 .entries()
                 .iter()
-                .map(datamancer_client::protocol::uds::EntryStatus::holds_judged_key)
+                .map(datamancer_client::protocol::control::EntryStatus::holds_judged_key)
                 .collect();
             assert_eq!(judged, [true, false], "the same id with another secret");
         }

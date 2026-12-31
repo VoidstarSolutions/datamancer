@@ -12,11 +12,12 @@
 //! one that subscribes a refused pair again when its provider is configured,
 //! one whose backfill takes up across a restart where its data stopped and
 //! one whose daemon stalls past the feed's unresponsive limit, and, with
-//! feature `ws`, the backfill seam over WS, a stream read to its end behind a
-//! WS `close` and `capabilities` asked by instrument over both transports. The daemon runs with
-//! `[provider.scripted]` as its only provider, a credential store in the
-//! test's tempdir, and no `ALPACA_*` variables, so the suite needs no network
-//! and no credentials.
+//! feature `ws`, the backfill seam over WS, a shutdown that keeps what WS
+//! sessions teed, a shutdown with a WS peer that reads nothing, a stream read
+//! to its end behind a WS `close` and `capabilities` asked by instrument over
+//! both transports. The daemon runs with `[provider.scripted]` as its only
+//! provider, a credential store in the test's tempdir, and no `ALPACA_*`
+//! variables, so the suite needs no network and no credentials.
 //!
 //! The daemon tests need a live **iceoryx2 runtime** and are `#[ignore]`d;
 //! they share the daemon's single-instance lock, so run them one at a time:
@@ -38,7 +39,7 @@ use common::{Conn, Daemon, session_as};
 use datamancer::transport::{DataServiceName, DataSubscriber, Polled};
 use datamancer::{ControlKind, MarketEvent};
 use datamancer_client::codes::{Code, Refusal, Verdict};
-use datamancer_client::protocol::uds::{Push, RequestId};
+use datamancer_client::protocol::control::{Push, RequestId};
 use iceoryx2::prelude::{Node, NodeBuilder, ipc_threadsafe};
 
 /// Spawn a hermetic daemon whose only provider is the scripted one, with the
@@ -1097,6 +1098,15 @@ async fn next_trade(
         .expect("no trade arrived")
 }
 
+/// A name no other WS connection of this run says `hello` with.
+#[cfg(feature = "ws")]
+fn ws_client_name() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NAMED: AtomicU32 = AtomicU32::new(0);
+    format!("ws-{}", NAMED.fetch_add(1, Ordering::Relaxed))
+}
+
 /// A typed client connected to the scripted daemon's WS listener, once it is
 /// up.
 #[cfg(feature = "ws")]
@@ -1111,7 +1121,7 @@ async fn connect_ws(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut config = WsConfig::new(format!("ws://127.0.0.1:{port}/"));
+        let mut config = WsConfig::new(format!("ws://127.0.0.1:{port}/"), ws_client_name());
         config.event_buffer = 256;
         match WsClient::connect(config).await {
             Ok(connected) => return connected,
@@ -1126,7 +1136,8 @@ async fn connect_ws(
 /// `subscribe` over WS against the scripted provider: the creator reads the
 /// backfill it opened, then its history and a live print under one `seq` whose
 /// only hole is the provider's connect control; a pure-live joiner reads the
-/// session's scope and receives trades.
+/// session's scope and receives trades. Dropping the joiner's client ends its
+/// session, whose stream ends with its `SessionClosing`.
 #[tokio::test]
 #[cfg(feature = "ws")]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
@@ -1168,6 +1179,9 @@ async fn ws_subscribe_replies_with_the_scope_and_streams_history_then_live() {
         assert_eq!(trade.seq.0, seq, "{trade:?}");
     }
     next_trade(&mut joiner_events).await;
+
+    drop(joiner);
+    trades_to_the_closing(joiner_events).await;
 }
 
 /// Subscribe `conn`'s session pure-live to scripted `AAPL` trades.
@@ -1525,6 +1539,106 @@ fn shutdown_exits_with_a_stalled_client_consumer() {
     daemon
         .shutdown_within(Duration::from_secs(4))
         .expect("the daemon shuts down cleanly within 4 s");
+}
+
+/// A WebSocket connection to the daemon that is the session `client` and takes
+/// little that it has not read.
+#[cfg(feature = "ws")]
+async fn raw_ws_session(
+    port: u16,
+    client: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tcp = loop {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(2048).expect("receive buffer");
+        match socket.connect(addr).await {
+            Ok(tcp) => break tcp,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("ws never became ready: {e}"),
+        }
+    };
+    let mut request = format!("ws://{addr}/")
+        .into_client_request()
+        .expect("request");
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        datamancer::transport_ws::WS_SUBPROTOCOL
+            .parse()
+            .expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::client_async(request, tcp)
+        .await
+        .expect("handshake");
+    let hello = format!(r#"{{"op":"hello","client":"{client}","id":1}}"#);
+    ws.send(Message::text(hello)).await.expect("send");
+    let welcome = ws.next().await.expect("open").expect("read");
+    let welcome: serde_json::Value =
+        serde_json::from_str(welcome.to_text().expect("text")).expect("json");
+    assert_eq!(welcome["ok"], true, "{welcome}");
+    ws
+}
+
+/// Wait until a subscription has lost events its one session had no room for.
+#[cfg(feature = "ws")]
+fn wait_until_events_are_lost(socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let reply = common::round_trip(socket, r#"{"op":"snapshot"}"#);
+        let lost = &reply["snapshot"]["authoritative_sessions"][0]["fanout_lost"];
+        if lost.as_u64().is_some_and(|lost| lost > 0) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no event was lost: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A WS session whose peer has stopped reading, so that its close cannot send
+/// the tail of its stream, does not keep the daemon from exiting on `shutdown`:
+/// `shutdown_timeout_secs` (4 s here) bounds the whole exit, so it is gone
+/// within 5 s.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "ws")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn shutdown_exits_with_a_ws_session_whose_peer_reads_nothing() {
+    use futures::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = 19047;
+    let mut daemon = common::spawn_daemon_with_server(
+        dir.path(),
+        common::unique_prefix(),
+        "[provider.scripted]\nlatest = false\nlive_interval_ms = 1\n",
+        "shutdown_timeout_secs = 4",
+        &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\nchannel_depth = 1\n"),
+        logged_command,
+    );
+    let mut peer = raw_ws_session(port, "stalled").await;
+    for id in 2..18 {
+        let subscribe = format!(
+            r#"{{"op":"subscribe","provider":"scripted","symbol":"S{id}","kind":"trade","id":{id}}}"#
+        );
+        peer.send(Message::text(subscribe)).await.expect("send");
+    }
+    wait_until_events_are_lost(daemon.socket());
+
+    daemon
+        .shutdown_within(Duration::from_secs(5))
+        .expect("the daemon shuts down cleanly within its budget");
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
+    assert!(
+        log.contains("client-close-timeout"),
+        "the session's stream was not held up: {log}"
+    );
 }
 
 /// A client whose subscriber holds its port and stops reading leaves no pump
@@ -2093,10 +2207,13 @@ fn shutdown_flushes_the_tap_log_with_a_subscribe_in_flight() {
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
 fn a_client_closed_mid_subscribe_frees_its_slot_and_leaves_no_provider_subscription() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = spawn_scripted_daemon(
+    let daemon = common::spawn_daemon_with_server(
         dir.path(),
-        "connect_delay_ms = 3000\n",
-        "[iceoryx2]\nmax_clients = 1\n",
+        common::unique_prefix(),
+        "[provider.scripted]\nconnect_delay_ms = 3000\n",
+        "max_clients = 1\n",
+        "",
+        common::daemon_command,
     );
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
@@ -2308,109 +2425,182 @@ fn a_session_call_without_hello_is_refused() {
     }
 }
 
-/// With feature `ws`, a connection still waiting on a provider past the WS
-/// step's limit is aborted, and the drain flushes the tap log again after the
-/// closes, since that connection may release its session after the first
-/// flush.
-#[tokio::test(flavor = "multi_thread")]
+/// A WS client subscribed to scripted `symbol` trades that are teed to the tap
+/// log, one of which has arrived.
 #[cfg(feature = "ws")]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-async fn shutdown_flushes_the_tap_log_again_after_aborting_a_ws_connection() {
-    use datamancer::{EventKind, Instrument, ProviderId};
+async fn ws_tapped(
+    port: u16,
+    symbol: &'static str,
+) -> (
+    datamancer_client::ws::WsClient,
+    <datamancer_client::ws::WsClient as datamancer_client::Client>::Events,
+) {
     use datamancer_client::Client as _;
-    use datamancer_client::spec::SubscriptionSpec;
 
-    const PORT: u16 = 19027;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut daemon = common::spawn_daemon_with_server(
-        dir.path(),
-        common::unique_prefix(),
-        "[provider.scripted]\nconnect_delay_ms = 60000\n",
-        "shutdown_timeout_secs = 10",
-        &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
-        logged_command,
-    );
-    let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
-    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
-    let (client, _events) = connect_ws(PORT).await;
-    let _subscribing = tokio::spawn(async move {
-        let _ = client.subscribe(&spec).await;
-        client
-    });
-    wait_for_subscribes(daemon.socket(), 1);
-
-    daemon
-        .shutdown_within(Duration::from_secs(9))
-        .expect("the daemon shuts down cleanly within 9 s");
-    let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
-    let phases = log
-        .lines()
-        .find(|line| line.contains("drain phases"))
-        .unwrap_or_else(|| panic!("no drain phases logged:\n{log}"));
-    assert_eq!(
-        phases.matches("tap-log-flush").count(),
-        2,
-        "the tap log is flushed again after the aborted connection: {phases}"
-    );
+    let (client, mut events) = connect_ws(port).await;
+    let spec = serde_json::from_value(serde_json::json!({
+        "provider": "scripted", "symbol": symbol, "kind": "trade", "persistence": "tap_only",
+    }))
+    .expect("spec");
+    client.subscribe(&spec).await.expect("subscribed");
+    next_trade(&mut events).await;
+    (client, events)
 }
 
-/// With `shutdown_timeout_secs = 2` the WS step is aborted at 1 s, and the
-/// wait for its sessions ends at that same deadline: the drain keeps its
-/// half of the budget, closes the open client and flushes the tap log twice.
-#[tokio::test(flavor = "multi_thread")]
+/// The `seq`s of the trades still to come on `events`, which ends with its
+/// `SessionClosing`.
 #[cfg(feature = "ws")]
-#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
-async fn a_short_shutdown_still_drains_after_aborting_a_ws_connection() {
-    use datamancer::{EventKind, Instrument, ProviderId};
-    use datamancer_client::Client as _;
-    use datamancer_client::spec::SubscriptionSpec;
+async fn trades_to_the_closing(
+    events: impl futures::Stream<Item = MarketEvent> + Unpin,
+) -> Vec<u64> {
+    use futures::StreamExt as _;
 
-    const PORT: u16 = 19041;
+    let events: Vec<_> = tokio::time::timeout(Duration::from_secs(5), events.collect())
+        .await
+        .expect("the stream ends with the daemon");
+    assert!(
+        matches!(events.last(), Some(MarketEvent::Control(c)) if c.kind == ControlKind::SessionClosing),
+        "the stream lost its tail, {:?} came last",
+        events.last()
+    );
+    let trades = events.iter().filter_map(|event| match event {
+        MarketEvent::Trade(trade) => Some(trade.seq.0),
+        _ => None,
+    });
+    trades.collect()
+}
+
+/// The `seq`s of the scripted `symbol` trades in the tap log at `path`.
+#[cfg(feature = "ws")]
+async fn tapped_trades(path: &Path, symbol: &'static str) -> std::collections::HashSet<u64> {
+    use datamancer::storage::{TursoTapLog, TursoTapLogConfig};
+    use datamancer::{EventKind, Instrument, ProviderId, ReplayRequest, TapLog as _, Timestamp};
+    use futures::StreamExt as _;
+
+    let log = TursoTapLog::open(TursoTapLogConfig::embedded(path))
+        .await
+        .expect("open tap log");
+    let mut replay = log
+        .as_replay_source()
+        .open(ReplayRequest {
+            instruments: vec![Instrument::from_static(
+                ProviderId::from_static("scripted"),
+                symbol,
+            )],
+            kinds: vec![EventKind::Trade],
+            from: Timestamp(0),
+            to: Timestamp(i64::MAX),
+        })
+        .await
+        .expect("replay");
+    let mut seqs = std::collections::HashSet::new();
+    while let Some(event) = replay.next().await.transpose().expect("replay") {
+        if let MarketEvent::Trade(trade) = event {
+            seqs.insert(trade.seq.0);
+        }
+    }
+    seqs
+}
+
+/// Shut a daemon down within `shutdown_timeout_secs = budget` while two WS
+/// sessions tee trades to the tap log, one of them with a subscribe still
+/// waiting on a provider whose connect takes a minute, beside an idle iceoryx2
+/// session. Checks that the drain ends every session within the budget, that
+/// each WS stream ends with its `SessionClosing` and its link as shut down, and
+/// that every trade it gave is in the tap log.
+#[cfg(feature = "ws")]
+async fn assert_a_shutdown_keeps_what_ws_sessions_teed(port: u16, budget: u64) {
+    use datamancer::{EventKind, Instrument, ProviderId};
+    use datamancer_client::spec::SubscriptionSpec;
+    use datamancer_client::{Client as _, LinkEnd};
 
     let dir = tempfile::tempdir().expect("tempdir");
+    let tap_path = dir.path().join("taplog.db");
     let mut daemon = common::spawn_daemon_with_server(
         dir.path(),
         common::unique_prefix(),
-        "[provider.scripted]\nconnect_delay_ms = 60000\n",
-        "shutdown_timeout_secs = 2",
-        &format!("[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {PORT}\n"),
+        "[provider.scripted]\nlatest = false\nlive_interval_ms = 20\n",
+        &format!("shutdown_timeout_secs = {budget}"),
+        &format!(
+            "[ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n\n\
+             [tap_log]\nbackend = \"embedded\"\npath = \"{}\"\n",
+            tap_path.display()
+        ),
         logged_command,
     );
-    // An idle iceoryx2 client, which the drain has to close and flush.
     let node = NodeBuilder::new()
         .create::<ipc_threadsafe::Service>()
         .expect("iceoryx2 node");
     let mut conn = Conn::connect(daemon.socket());
     let _subscriber = conn.open_session("idle", &node);
-
-    let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "AAPL");
-    let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
-    let (client, _events) = connect_ws(PORT).await;
-    let _subscribing = tokio::spawn(async move {
-        let _ = client.subscribe(&spec).await;
-        client
-    });
-    wait_for_subscribes(daemon.socket(), 1);
-
-    daemon
-        .shutdown_within(Duration::from_secs(9))
-        .expect("the daemon shuts down cleanly within 9 s");
-    let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
-    assert!(
-        !log.contains("shutdown drain exceeded timeout"),
-        "the drain was cut off:\n{log}"
+    let (streaming, streaming_events) = ws_tapped(port, "AAPL").await;
+    let (waiting, waiting_events) = ws_tapped(port, "MSFT").await;
+    let reply = conn.request(
+        r#"{"op":"configure-provider","provider":"scripted","settings":{"latest":false,"live_interval_ms":20,"connect_delay_ms":60000}}"#,
     );
+    assert_eq!(reply["ok"], true, "{reply}");
+    // `waiting` is held here too: its session is the daemon's to end.
+    let subscribing = tokio::spawn({
+        let waiting = waiting.clone();
+        async move {
+            let instrument = Instrument::from_static(ProviderId::from_static("scripted"), "GOOG");
+            let spec = SubscriptionSpec::new(instrument, EventKind::Trade);
+            waiting.subscribe(&spec).await
+        }
+    });
+    wait_for_subscribes(daemon.socket(), 3);
+    // Some trades of both sessions with that subscribe waiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let streams = tokio::spawn(async move {
+        tokio::join!(
+            trades_to_the_closing(streaming_events),
+            trades_to_the_closing(waiting_events)
+        )
+    });
+    daemon
+        .shutdown_within(Duration::from_secs(budget))
+        .expect("the daemon shuts down cleanly within its budget");
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).expect("daemon log");
+    assert!(!log.contains("drain exceeded timeout"), "{log}");
     let phases = log
         .lines()
         .find(|line| line.contains("drain phases"))
         .unwrap_or_else(|| panic!("no drain phases logged:\n{log}"));
-    assert_eq!(
-        phases.matches("tap-log-flush").count(),
-        2,
-        "both tap-log flushes ran: {phases}"
-    );
+    assert_eq!(phases.matches("client-close:").count(), 3, "{phases}");
+    assert!(!phases.contains("client-close-timeout"), "{phases}");
     assert!(phases.contains("client-flush:idle"), "{phases}");
+    let subscribed = subscribing.await.expect("the subscribe ends");
+    subscribed.expect_err("a subscribe its provider never answered");
+
+    let (streamed, waited) = streams.await.expect("both streams end");
+    for client in [&streaming, &waiting] {
+        assert_eq!(client.link().ended().await, LinkEnd::Shutdown);
+    }
+    for (symbol, read) in [("AAPL", streamed), ("MSFT", waited)] {
+        assert!(!read.is_empty(), "{symbol}: no trade came");
+        let tapped = tapped_trades(&tap_path, symbol).await;
+        let lost: Vec<_> = read.iter().filter(|seq| !tapped.contains(seq)).collect();
+        assert!(lost.is_empty(), "{symbol}: not in the tap log: {lost:?}");
+    }
+}
+
+/// A shutdown keeps what every WS session teed, a session with a subscribe in
+/// flight included.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "ws")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn shutdown_keeps_what_ws_sessions_teed_with_a_subscribe_in_flight() {
+    assert_a_shutdown_keeps_what_ws_sessions_teed(19027, 10).await;
+}
+
+/// So does one with only 2 s for all of it: neither the WS connections nor the
+/// waiting subscribe takes the drain's time.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(feature = "ws")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime"]
+async fn a_short_shutdown_keeps_what_ws_sessions_teed() {
+    assert_a_shutdown_keeps_what_ws_sessions_teed(19041, 2).await;
 }
 
 /// With `[server] max_concurrent_backfills = 2`, a third client backfill is not
@@ -2651,7 +2841,7 @@ async fn a_killed_daemon_ends_the_link_lost() {
     let (client, _events) = streaming_client(&daemon, "killed-link").await;
     assert_eq!(client.daemon_version(), env!("CARGO_PKG_VERSION"));
     let link = client.link();
-    assert_eq!(link.heartbeat(), Some(Duration::from_secs(1)));
+    assert_eq!(link.heartbeat(), Duration::from_secs(1));
     assert_eq!(link.status(), LinkStatus::Up);
 
     daemon.kill_abruptly();
@@ -3773,7 +3963,8 @@ fn a_query_for_a_non_ascii_or_longest_symbol_delivers_every_trade() {
     }
 }
 
-/// One raw control frame over WS, and the reply carrying its id.
+/// One raw control frame on a WS connection that has said `hello`, and the
+/// reply carrying its id.
 #[cfg(feature = "ws")]
 async fn ws_raw_request(port: u16, id: u64, frame: &str) -> serde_json::Value {
     use futures::{SinkExt as _, StreamExt as _};
@@ -3799,7 +3990,10 @@ async fn ws_raw_request(port: u16, id: u64, frame: &str) -> serde_json::Value {
             Err(e) => panic!("ws never became ready: {e}"),
         }
     };
-    ws.send(Message::text(frame)).await.expect("send");
+    let hello = serde_json::json!({"op": "hello", "id": 0, "client": ws_client_name()});
+    for line in [hello.to_string().as_str(), frame] {
+        ws.send(Message::text(line)).await.expect("send");
+    }
     loop {
         let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
             .await
@@ -4229,6 +4423,47 @@ fn no_request_across_a_shutdown_is_answered_internal() {
     assert!(refused > 0, "no request met the shutdown");
 }
 
+/// Serve `path` as a way through to the daemon's `socket`. Once told on the
+/// sender, every connection through it sends the daemon a request line past its
+/// bound, for which the daemon ends the session.
+fn relay_that_can_spoil(path: &Path, socket: &Path) -> tokio::sync::watch::Sender<()> {
+    use datamancer_client::protocol::control::MAX_REQUEST_LINE;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let listener = UnixListener::bind(path).expect("bind the relay");
+    let socket = socket.to_owned();
+    let (spoil, told) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let daemon = UnixStream::connect(&socket).await.expect("the daemon");
+            let mut told = told.clone();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_daemon, mut to_daemon) = daemon.into_split();
+            tokio::spawn(async move {
+                let up = async {
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_client, &mut to_daemon) => {
+                            let _ = to_daemon.shutdown().await;
+                        }
+                        Ok(()) = told.changed() => {
+                            let mut line = vec![b'x'; MAX_REQUEST_LINE + 1];
+                            line.push(b'\n');
+                            let _ = to_daemon.write_all(&line).await;
+                        }
+                    }
+                };
+                let down = async {
+                    let _ = tokio::io::copy(&mut from_daemon, &mut to_client).await;
+                    let _ = to_client.shutdown().await;
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    spoil
+}
+
 /// A session the daemon has ended closes its connection though a credential
 /// call hangs, on a keychain prompt nobody answers or, here, a store that is a
 /// FIFO: a client whose event stream has ended learns the link's end once that
@@ -4255,10 +4490,12 @@ async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs
     let made = std::process::Command::new("mkfifo").arg(&store).status();
     assert!(made.expect("mkfifo").success());
 
+    let relay = dir.path().join("relay.sock");
+    let spoil = relay_that_can_spoil(&relay, daemon.socket());
     let mut spawn = SpawnConfig::new("/nonexistent");
     spawn.log_path = Some(dir.path().join("log"));
     let mut config = EnsureConfig::new(spawn, "hung");
-    config.control_socket = Some(daemon.socket().to_owned());
+    config.control_socket = Some(relay);
     let Link {
         client,
         admin,
@@ -4269,10 +4506,7 @@ async fn a_session_the_daemon_ended_ends_its_link_though_a_credential_call_hangs
     let hung = admin.get_credentials(&alpaca);
     let ending = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        // A request line past its bound: the daemon ends the session.
-        let scripted = datamancer::ProviderId::from_static("scripted");
-        let many = vec![datamancer::Instrument::from_static(scripted, "AAPL"); 40_000];
-        client.capabilities(&many).await.expect_err("refused");
+        spoil.send(()).expect("the relay runs");
         while tokio::time::timeout(Duration::from_secs(10), events.next())
             .await
             .expect("the stream ends")

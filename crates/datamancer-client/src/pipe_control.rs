@@ -19,10 +19,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use zeroize::Zeroizing;
 
+use crate::error::ClientError;
 #[cfg(windows)]
 use crate::iceoryx2::Iceoryx2ClientError;
 use crate::iceoryx2::write_request;
-use crate::protocol::uds::{Reply, Request, RequestFrame, RequestId, ServerLine, control_line};
+use crate::protocol::control::{
+    Reply, Request, RequestFrame, RequestId, ServerLine, check_request_length, control_line,
+};
 use crate::reply_lines::ReplyLines;
 
 /// Failure talking to the daemon over the control pipe. It is the
@@ -79,14 +82,32 @@ impl<S: AsyncRead + AsyncWrite> PipeControlClient<S> {
         }
     }
 
-    /// Send one `Request` and read on to its reply.
+    /// Send one `Request` and read on to its reply. One longer than the daemon
+    /// takes is not sent, and the pipe goes on.
     ///
     /// Dropping the call is safe for the calls after it: its reply is skipped,
     /// and if its request was still being written, every later call fails
     /// without sending. The same holds after a write that failed. One that fails
     /// because the daemon has closed the pipe does not hide a refusal the daemon
     /// wrote first, which is then the reply.
-    pub(crate) async fn request(&mut self, req: &Request) -> Result<Reply, PipeControlError> {
+    pub(crate) async fn request(
+        &mut self,
+        req: &Request,
+    ) -> Result<Reply, ClientError<PipeControlError>> {
+        let id = RequestId::new(self.next_id);
+        self.next_id += 1;
+        let line =
+            control_line(&RequestFrame::new(id, req.clone())).map_err(PipeControlError::from)?;
+        check_request_length(line.len() - 1)?;
+        Ok(self.exchange(id, line).await?)
+    }
+
+    /// Send `line`, which carries `id`, and read on to its reply.
+    async fn exchange(
+        &mut self,
+        id: RequestId,
+        line: Zeroizing<Box<[u8]>>,
+    ) -> Result<Reply, PipeControlError> {
         if self.partly_written {
             return Err(PipeControlError::Protocol(
                 "the control pipe can carry no more requests: an earlier one was left partly \
@@ -94,9 +115,6 @@ impl<S: AsyncRead + AsyncWrite> PipeControlClient<S> {
                     .to_string(),
             ));
         }
-        let id = RequestId::new(self.next_id);
-        self.next_id += 1;
-        let line = control_line(&RequestFrame::new(id, req.clone()))?;
         let unsent = self.send(line).await?;
         loop {
             let Some(line) = self.lines.next().await? else {
@@ -148,6 +166,8 @@ mod tests {
 
     use super::*;
     use crate::codes::Code;
+    use crate::protocol::control::MAX_REQUEST_LINE;
+    use crate::protocol::control::tests::{assert_too_long, request_of_length};
 
     /// The id a request line carries.
     pub(super) fn id_of(line: &str) -> u64 {
@@ -188,6 +208,29 @@ mod tests {
             .expect("the second call is answered")
             .expect("a reply");
         assert_eq!(reply.code, Some(Code::PermissionDenied), "{reply:?}");
+        served.await.unwrap();
+    }
+
+    /// A request one byte over the longest line is refused here and not sent, and
+    /// the next call goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_over_the_line_limit_is_refused_and_not_sent() {
+        let (mut client, daemon) = client_and_daemon(4096);
+        let too_long = request_of_length(MAX_REQUEST_LINE + 1);
+
+        let refused = client.request(&too_long).now_or_never();
+
+        assert_too_long(&refused.expect("refused at once"));
+        let served = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(daemon);
+            let line = BufReader::new(read).lines().next_line().await;
+            let reply = format!(
+                "{{\"ok\":true,\"id\":{}}}\n",
+                id_of(&line.unwrap().unwrap())
+            );
+            write.write_all(reply.as_bytes()).await.unwrap();
+        });
+        assert!(client.request(&Request::Ping).await.expect("a reply").ok);
         served.await.unwrap();
     }
 
@@ -239,7 +282,7 @@ mod tests {
                     .await
                     .expect("a later call does not wait");
             assert!(
-                matches!(&later, Err(PipeControlError::Protocol(why)) if why.contains("partly written")),
+                matches!(&later, Err(ClientError::Transport(PipeControlError::Protocol(why))) if why.contains("partly written")),
                 "{later:?}"
             );
         }
@@ -267,7 +310,10 @@ mod tests {
         });
         let first = client.request(&Request::Ping).await;
         assert!(
-            matches!(first, Err(PipeControlError::Serde(_))),
+            matches!(
+                first,
+                Err(ClientError::Transport(PipeControlError::Serde(_)))
+            ),
             "{first:?}"
         );
         assert!(client.request(&Request::Ping).await.expect("a reply").ok);

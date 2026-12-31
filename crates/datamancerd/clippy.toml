@@ -14,5 +14,5 @@ disallowed-methods = [
     # would send [ws].auth_token over the ungated get-config op. The
     # constructor is the only way to put a config in a Reply, whose fields are
     # not public.
-    { path = "datamancer_client::protocol::uds::Reply::from_config", reason = "build config replies with RedactedConfig::into_reply, which carries no secret" },
+    { path = "datamancer_client::protocol::control::Reply::from_config", reason = "build config replies with RedactedConfig::into_reply, which carries no secret" },
 ]

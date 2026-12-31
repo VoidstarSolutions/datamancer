@@ -30,7 +30,7 @@ use std::process::ExitCode;
 
 use datamancer_client::app::{AdminHandle, Ensure, EnsureConfig};
 use datamancer_client::codes::Code;
-use datamancer_client::protocol::uds::CheckKind;
+use datamancer_client::protocol::control::CheckKind;
 use datamancer_client::{
     Client as _, ClientError, Connect as _, ConnectCause, Mode, ProviderCredentials, Secret,
 };

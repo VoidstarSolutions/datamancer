@@ -13,14 +13,15 @@
 #![forbid(unsafe_code)]
 
 mod client;
-
-/// The local event buffer bound every client config starts with.
-#[cfg_attr(not(any(feature = "ws", feature = "iceoryx2")), allow(dead_code))]
-pub(crate) const DEFAULT_EVENT_BUFFER: usize = 8192;
+#[cfg(any(feature = "feed", feature = "ws"))]
+mod clock;
 mod error;
 mod health;
+// What both clients read of the answer to their `hello`.
+#[cfg(any(feature = "ws", feature = "iceoryx2"))]
+mod hello;
 mod link;
-#[cfg(any(feature = "app", feature = "iceoryx2"))]
+#[cfg(any(feature = "app", feature = "iceoryx2", feature = "ws"))]
 mod version;
 
 #[cfg(feature = "app")]
@@ -43,6 +44,8 @@ pub mod protocol;
 #[cfg(feature = "iceoryx2")]
 mod reply_lines;
 pub mod spec;
+#[cfg(all(test, any(feature = "ws", all(unix, feature = "iceoryx2"))))]
+mod test_log;
 // Windows named-pipe server-identity check, shared by the iceoryx2 control
 // connection and the app-facade ping (both named-pipe clients).
 #[cfg(all(windows, feature = "iceoryx2"))]

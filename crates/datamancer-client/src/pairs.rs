@@ -6,8 +6,8 @@ use datamancer_core::{EventKind, Instrument};
 
 use crate::codes::{Code, Verdict};
 #[cfg(any(feature = "iceoryx2", test))]
-use crate::protocol::uds::Reply;
-use crate::protocol::uds::RequestId;
+use crate::protocol::control::Reply;
+use crate::protocol::control::RequestId;
 
 /// An instrument and the kind of its events: what a subscribe holds.
 pub(crate) type Pair = (Instrument, EventKind);
@@ -225,7 +225,6 @@ impl Pairs {
 
     /// The answer to subscribe `id` of `pair`, which was delivered, was dropped
     /// unread, or is not what its caller asked for. Whether to unsubscribe the pair.
-    #[cfg(any(feature = "iceoryx2", test))]
     pub(crate) fn unread(&mut self, pair: &Pair, id: RequestId) -> bool {
         let Some(asked) = self.0.get_mut(pair) else {
             return false;
@@ -234,6 +233,11 @@ impl Pairs {
             asked.unclaimed = asked.unclaimed.max(Some(id));
         }
         self.settle(pair)
+    }
+
+    #[cfg(all(feature = "ws", test))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Whether `pair` is to be given back; forgets it when nothing is left.
@@ -258,7 +262,7 @@ mod tests {
 
     use super::{Met, Pair, Pairs, SEEN_LIMIT, Says, TOLD_LIMIT};
     use crate::codes::{Code, Refusal, Verdict};
-    use crate::protocol::uds::{Reply, RequestId};
+    use crate::protocol::control::{Reply, RequestId};
 
     const FIRST: RequestId = RequestId::new(1);
     const SECOND: RequestId = RequestId::new(2);

@@ -15,13 +15,23 @@ use crate::control::{Code, Reply, outcome_unknown, refuse};
 use crate::error::{DaemonError, Result};
 use crate::key_check::KeyChecks;
 
-/// Whether a control connection's peer is the daemon's owner: the one
-/// decision behind the credential, config-mutation and `shutdown` ops. Its
-/// field is private, so every `Peer` comes from a constructor that names the
-/// check it ran.
+/// Who a connection's peer is: the one decision behind the credential,
+/// config-mutation and `shutdown` ops, and behind what a remote peer may ask.
+/// Its field is private, so every `Peer` comes from a constructor that names
+/// the check it ran.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Peer {
-    owner: bool,
+pub(crate) struct Peer(Standing);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The daemon's owner, on this host.
+    Owner,
+    /// On this host, and not known to be the owner. The Windows pipe admits no
+    /// such peer.
+    #[cfg(any(unix, test))]
+    Local,
+    /// On the network, whoever it is.
+    Remote,
 }
 
 impl Peer {
@@ -31,9 +41,11 @@ impl Peer {
     /// Unreadable peer credentials are not the owner, never defaulted.
     #[cfg(unix)]
     pub(crate) fn of_uid(peer_uid: Option<u32>, own_euid: u32) -> Self {
-        Self {
-            owner: peer_uid == Some(own_euid),
-        }
+        Self(if peer_uid == Some(own_euid) {
+            Standing::Owner
+        } else {
+            Standing::Local
+        })
     }
 
     /// The peer of a Windows control connection: always the owner, since the
@@ -41,24 +53,43 @@ impl Peer {
     /// `crate::win_control`).
     #[cfg(windows)]
     pub(crate) fn of_owner_only_pipe() -> Self {
-        Self { owner: true }
+        Self(Standing::Owner)
+    }
+
+    /// The peer of a connection from the network, which is never the owner: a
+    /// token admits it, and no uid vouches for it.
+    #[cfg_attr(
+        not(any(test, feature = "ws")),
+        expect(
+            dead_code,
+            reason = "without the `ws` surface every connection is from this host"
+        )
+    )]
+    pub(crate) fn remote() -> Self {
+        Self(Standing::Remote)
     }
 
     /// The daemon's owner, for tests that need one without a transport.
     #[cfg(test)]
     pub(crate) fn owner() -> Self {
-        Self { owner: true }
+        Self(Standing::Owner)
     }
 
     /// A peer other than the owner, for tests.
     #[cfg(test)]
     pub(crate) fn other() -> Self {
-        Self { owner: false }
+        Self(Standing::Local)
     }
 
     /// Whether the peer is the daemon's owner.
     pub(crate) fn is_owner(self) -> bool {
-        self.owner
+        self.0 == Standing::Owner
+    }
+
+    /// Whether the peer is on the network, and held to what a remote peer may
+    /// ask.
+    pub(crate) fn is_remote(self) -> bool {
+        self.0 == Standing::Remote
     }
 }
 
@@ -430,6 +461,9 @@ mod tests {
         assert!(Peer::of_uid(Some(501), 501).is_owner());
         assert!(!Peer::of_uid(Some(502), 501).is_owner());
         assert!(!Peer::of_uid(None, 501).is_owner()); // unreadable peer = denied
+        assert!(!Peer::of_uid(None, 501).is_remote());
+        assert!(Peer::remote().is_remote());
+        assert!(!Peer::remote().is_owner());
     }
 
     /// A hub for alpaca alone over a file store in `dir`.

@@ -17,7 +17,7 @@ use crate::iceoryx2::Iceoryx2Client;
 use crate::link::LinkEnd;
 #[cfg(windows)]
 use crate::pipe_control::PipeControlClient;
-use crate::protocol::uds::{BrokerageStatus, Check, Reply, Request};
+use crate::protocol::control::{BrokerageStatus, Check, Reply, Request};
 
 /// The admin calls of one link: the daemon's health, its live/paper mode, its
 /// credentials, its providers and config, and its shutdown.
@@ -76,8 +76,8 @@ impl fmt::Debug for AdminHandle {
 /// The `# Errors` of each call lists its own refusals. Each can also be
 /// [`ClientError::Refused`], with a code that
 /// [`Client`](crate::Client#failures-common-to-every-call) lists for every call
-/// among others, and can fail without an answer it can use, which reads
-/// differently by platform.
+/// among others, or [`ClientError::RequestTooLong`], and can fail without an
+/// answer it can use, which reads differently by platform.
 ///
 /// On Unix the admin calls share the one connection with the client's calls:
 ///
@@ -127,13 +127,7 @@ impl AdminHandle {
 
     #[cfg(windows)]
     async fn admin_request(&self, req: &Request) -> Result<Reply, ClientError<AdminError>> {
-        let reply = self
-            .pipe
-            .lock()
-            .await
-            .request(req)
-            .await
-            .map_err(ClientError::Transport)?;
+        let reply = self.pipe.lock().await.request(req).await?;
         reply.into_result().map_err(ClientError::Refused)
     }
 
@@ -188,9 +182,9 @@ impl AdminHandle {
     /// Check `credentials` against `brokerage` for `mode`. Nothing is stored
     /// or applied, and the running providers are not touched. The daemon ends
     /// the check within
-    /// [`CHECK_DEADLINE`](crate::protocol::uds::CHECK_DEADLINE): a provider
+    /// [`CHECK_DEADLINE`](crate::protocol::control::CHECK_DEADLINE): a provider
     /// that has not answered by then gives
-    /// [`Outcome::Unreachable`](crate::protocol::uds::Outcome::Unreachable).
+    /// [`Outcome::Unreachable`](crate::protocol::control::Outcome::Unreachable).
     ///
     /// # Arguments
     ///
@@ -218,7 +212,7 @@ impl AdminHandle {
     /// Check the key `brokerage`'s entries hold for `mode`, as
     /// [`check_credentials`](Self::check_credentials) checks a given key.
     /// When no entry holds one, the check's outcome is
-    /// [`Outcome::NothingHeld`](crate::protocol::uds::Outcome::NothingHeld).
+    /// [`Outcome::NothingHeld`](crate::protocol::control::Outcome::NothingHeld).
     ///
     /// # Arguments
     ///
@@ -428,11 +422,13 @@ impl AdminHandle {
     /// and the calls after that fail. The link's event stream goes on
     /// to its end: its last item is
     /// [`ControlKind::SessionClosing`], unless the drain is cut short. Keep
-    /// reading that stream, or drop it: one left unread can slow the daemon's
-    /// drain. Returns
-    /// `Ok` too when another shutdown or a stop signal got there first: the
-    /// daemon answers [`Code::ShuttingDown`], or closes the connection saying
-    /// that it is shutting down ([`LinkEnd::Shutdown`]).
+    /// reading that stream, or drop it, if it is of the same-host client
+    /// ([`Iceoryx2Client`](crate::iceoryx2::Iceoryx2Client)): one left unread
+    /// can slow the daemon's drain, as one of a WebSocket client cannot.
+    ///
+    /// Returns `Ok` too when another shutdown or a stop signal got there first:
+    /// the daemon answers [`Code::ShuttingDown`], or closes the connection
+    /// saying that it is shutting down ([`LinkEnd::Shutdown`]).
     ///
     /// # Errors
     ///

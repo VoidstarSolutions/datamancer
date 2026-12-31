@@ -731,7 +731,7 @@ pub(crate) mod tests {
     use datamancer::providers::{
         AccountType, AlpacaHistoryFeed, AlpacaSettings, alpaca, alpaca_crypto,
     };
-    use datamancer_client::protocol::uds::Applied;
+    use datamancer_client::protocol::control::Applied;
     use tokio::sync::watch;
 
     mod switch {
@@ -935,7 +935,7 @@ pub(crate) mod tests {
         let (hub, _seeds, dir) = hub_with("[provider.alpaca]\naccount_type = \"paper\"\n");
         let path = dir.path().join("config.toml");
         let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace("max_clients = 64", "max_clients = 65")).unwrap();
+        std::fs::write(&path, text.replace("max_queries = 2", "max_queries = 3")).unwrap();
         hub.read_file().await.unwrap();
         assert!(
             hub.restart_owed(),

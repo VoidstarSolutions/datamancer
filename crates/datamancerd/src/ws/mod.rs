@@ -1,41 +1,27 @@
-//! The remote WebSocket client surface (single bidirectional connection = one
-//! client). Owns the listener, per-connection bridge, and the WS control
-//! protocol. The event wire format + sink + writer live in the
-//! `datamancer-transport-ws` crate; this module owns the part that touches the
-//! orchestrator (`ClientSession`).
+//! The remote WebSocket client surface: the listener, the handshake and the
+//! adapters that make a socket a control connection. A connection is served as
+//! any other is (see [`serve_connection`](crate::server::serve_connection)),
+//! its peer a remote one and its session's events coming on the socket itself.
+//! The event wire format, sink and writer live in the
+//! `datamancer-transport-ws` crate.
+
+use tokio_util::sync::CancellationToken;
 
 mod conn;
 mod listener;
-mod protocol;
 
+pub(crate) use conn::SILENCE_LIMIT;
 pub use listener::{bind, serve};
 
-/// The client sessions of the WS connections that have not closed theirs.
-/// The shutdown drain reads it to wait for the ones an aborted connection
-/// left to end by themselves.
+/// The two steps in which the daemon stops the surface, each taken by
+/// cancelling its token.
 #[derive(Clone, Default)]
-pub struct WsSessions(
-    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<datamancer::ClientSessionId>>>,
-);
-
-impl WsSessions {
-    /// Note that a connection opened session `id`.
-    pub(crate) fn opened(&self, id: datamancer::ClientSessionId) {
-        if let Ok(mut ids) = self.0.lock() {
-            ids.insert(id);
-        }
-    }
-
-    /// Note that the connection holding session `id` closed it.
-    pub(crate) fn closed(&self, id: datamancer::ClientSessionId) {
-        if let Ok(mut ids) = self.0.lock() {
-            ids.remove(&id);
-        }
-    }
-
-    /// Whether `id` is a session some connection opened and did not close.
-    pub fn holds(&self, id: datamancer::ClientSessionId) -> bool {
-        self.0.lock().is_ok_and(|ids| ids.contains(&id))
-    }
+pub struct Stop {
+    /// Accept no connection, and give up on a handshake under way. The
+    /// connections already served go on: a session's ends as the drain closes
+    /// the session.
+    pub accepting: CancellationToken,
+    /// Read nothing more from any connection. Each ends once what it was sent
+    /// is written.
+    pub serving: CancellationToken,
 }
-pub use protocol::{WsHealthPush, WsReply, WsRequest};

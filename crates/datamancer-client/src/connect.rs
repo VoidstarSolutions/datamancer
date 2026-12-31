@@ -128,12 +128,12 @@ pub enum ConnectCause {
         binary: PathBuf,
     },
     /// The daemon and this client are of versions that do not talk: crate
-    /// versions, or over WebSocket event-frame wire versions. Never retried:
-    /// replace one of the two.
+    /// versions, or over WebSocket wire versions. Never retried: replace one of
+    /// the two.
     #[error("daemon {daemon} cannot work with client {client}")]
     VersionSkew {
-        /// The version the daemon speaks, as it answered; over WebSocket,
-        /// where the daemon's wire version is not read, words that name none.
+        /// The version the daemon speaks, as it answered; for a WebSocket wire
+        /// version, which is not read, words that name none.
         daemon: String,
         /// The version this client speaks.
         client: String,
@@ -195,8 +195,9 @@ pub enum ConnectCause {
     /// be slow, or have exited over something that passes.
     #[error("daemon not ready: {0}")]
     NotReady(String),
-    /// The daemon refused the session, and the [`Refusal`] says why. Retried as
-    /// [`ConnectError::refused`] says.
+    /// The session was refused: by the daemon, or by this client, which asks none
+    /// for a client name that the daemon does not take. The [`Refusal`] says why.
+    /// Retried as [`ConnectError::refused`] says.
     #[error("{0}")]
     Refused(Refusal),
     /// The connection failed. Retried unless the fault is known to last until
@@ -226,8 +227,8 @@ impl fmt::Display for PathSetting {
 
 /// A failed [`Client::connect`], for a client whose own error says whether it
 /// can be retried: a refusal by its verdict, a connection that ended or timed
-/// out as a retryable [`ConnectCause::Transport`], and the client's error as
-/// its `Into<ConnectError>` says.
+/// out as a retryable [`ConnectCause::Transport`], a `hello` too long to send as
+/// one that is not, and the client's error as its `Into<ConnectError>` says.
 impl<E> From<ClientError<E>> for ConnectError
 where
     E: std::error::Error + Into<ConnectError>,
@@ -239,8 +240,10 @@ where
             err @ (ClientError::Ended(_) | ClientError::TimedOut) => {
                 Self::retryable(ConnectCause::Transport(err.to_string()))
             }
-            // Neither is an answer to a connect; trying again asks the same.
-            err @ (ClientError::ScopeNotHonored { .. } | ClientError::QueryDropped { .. }) => {
+            // Trying again asks the same. The last two answer no connect.
+            err @ (ClientError::RequestTooLong { .. }
+            | ClientError::ScopeNotHonored { .. }
+            | ClientError::QueryDropped { .. }) => {
                 Self::fatal(ConnectCause::Transport(err.to_string()))
             }
         }
@@ -250,7 +253,8 @@ where
 /// Connects to a daemon that is already running, and starts none.
 ///
 /// Its link carries no admin calls. What a client's failures are reported as, and
-/// which are not retried, is on its error's `From` impl for [`ConnectError`].
+/// which are not retried, is on the `From` impls for [`ConnectError`] of
+/// [`ClientError`] and of the client's own error.
 pub struct Attach<C: Client> {
     config: Box<dyn FnMut(u32) -> C::Config + Send>,
 }
@@ -331,6 +335,7 @@ mod tests {
     use crate::codes::Code;
     use crate::health::HealthStream;
     use crate::link::{LinkEnd, LinkWatch};
+    use crate::protocol::control::HEARTBEAT;
     use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
     /// The fake's own failure: one a retry gets past, and one it does not.
@@ -395,7 +400,7 @@ mod tests {
             script.asked_as.lock().unwrap().push(name.clone());
             let outcome = script.outcomes.lock().unwrap().pop_front();
             outcome.expect("a scripted outcome per connect")?;
-            let (_reporter, link) = LinkWatch::channel(None);
+            let (_reporter, link) = LinkWatch::channel(HEARTBEAT);
             Ok((Self { name, link }, stream::empty()))
         }
         async fn subscribe(
@@ -523,6 +528,16 @@ mod tests {
             assert!(err.retry);
             assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hello_too_long_to_send_is_not_retried() {
+        let too_long = || ClientError::RequestTooLong { length: 9, max: 8 };
+
+        let err = failure_of(Err(too_long())).await;
+
+        let text = ClientError::<FakeError>::to_string(&too_long());
+        assert_eq!(err, ConnectError::fatal(ConnectCause::Transport(text)));
     }
 
     #[tokio::test]
