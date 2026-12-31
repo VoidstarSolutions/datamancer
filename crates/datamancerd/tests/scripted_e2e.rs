@@ -4246,9 +4246,9 @@ fn a_ws_port_already_taken_refuses_boot() {
     std::fs::write(
         &config_path,
         format!(
-            "[provider.scripted]\n\n[server]\nadmin_socket = \"{}\"\nservice_prefix = \"{}\"\n\n\
+            "[provider.scripted]\n\n[server]\nadmin_socket = {}\nservice_prefix = \"{}\"\n\n\
              [ws]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n",
-            dir.path().join("admin.sock").display(),
+            common::toml_path(&dir.path().join("admin.sock")),
             common::unique_prefix(),
         ),
     )
@@ -4290,8 +4290,8 @@ fn a_config_naming_the_unit_tests_brokerage_is_refused() {
     std::fs::write(
         &config_path,
         format!(
-            "[provider.solo]\n\n[server]\nadmin_socket = '{}'\nservice_prefix = \"{}\"\n",
-            dir.path().join("admin.sock").display(),
+            "[provider.solo]\n\n[server]\nadmin_socket = {}\nservice_prefix = \"{}\"\n",
+            common::toml_path(&dir.path().join("admin.sock")),
             common::unique_prefix(),
         ),
     )
@@ -4316,6 +4316,7 @@ fn a_config_naming_the_unit_tests_brokerage_is_refused() {
     let said = std::fs::read_to_string(&out_path).expect("stdout");
     assert!(!status.success(), "{said}");
     assert!(said.contains("failed to parse config"), "{said}");
+    assert!(said.contains("is TOML but not a daemon config"), "{said}");
 }
 
 /// The owner's `set-mode` shows on `ping` and in health at once, and a

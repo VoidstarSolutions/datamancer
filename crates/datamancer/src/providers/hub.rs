@@ -3098,14 +3098,17 @@ pub(super) mod tests {
             StreamFailure::Transient,
         ] {
             let refused = Refused(class);
-            let failing = || {
+            let failing = |refused| {
                 Ok(FakeUpstream {
                     quiet_before_add: true,
                     ..FakeUpstream::failing_with(refused)
                 })
             };
-            scripts.push(("stream failed", vec![failing()]));
-            scripts.push(("connect failed", vec![failing(), Err(refused)]));
+            scripts.push(("stream failed", vec![failing(refused)]));
+            // A stream that rejects the key would park the hub short of the
+            // connect.
+            let dropped = failing(Refused(StreamFailure::Transient));
+            scripts.push(("connect failed", vec![dropped, Err(refused)]));
             scripts.push(("subscribe", vec![Ok(FakeUpstream::refusing_adds(refused))]));
         }
         for (what, script) in scripts {
@@ -3116,9 +3119,10 @@ pub(super) mod tests {
                 standing: KeyStanding::default(),
                 reconnect: static_sources().reconnect,
             };
+            let (scripted, given) = (script.len(), Arc::default());
             let connector = SingleKeyConnector {
                 inner: FakeConnector::scripted(script),
-                given: Arc::default(),
+                given: Arc::clone(&given),
             };
             let (_hub, cmd_tx) = spawn_hub(connector, sources);
             let (sink, mut rx) = mpsc::channel(32);
@@ -3126,6 +3130,8 @@ pub(super) mod tests {
             let answer = handle.subscribe(parsed("SPY"), StreamedKind::Trades).await;
             tokio::time::sleep(Duration::from_mins(1)).await;
             let told = format!("{:?} {:?}", answer.as_ref().err(), control_kinds(&mut rx));
+            let connects = given.lock().unwrap().len();
+            assert!(connects >= scripted, "{what}: only {connects} connects ran");
             assert!(told.contains("may quote the key"), "{what}: {told}");
             assert!(
                 !told.contains("refused ("),
