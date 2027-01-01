@@ -520,8 +520,9 @@ What `Ensure` does on each `connect`:
   does it start a daemon as its `SpawnConfig` says: it spawns `binary` (detached,
   stdio to `log_path` or the platform default) and polls `ping` until ready or
   `ready_timeout` elapses. `EnsureConfig::running_only(client_name)` has no
-  `SpawnConfig` and spawns none: with no daemon answering, the attempt fails
-  as `NotRunning` and is retried. So it does on unix when the socket's path is a
+  `SpawnConfig` and spawns none: with no daemon at the socket, the attempt fails
+  as `NotRunning`, and with one that does not answer as `Transport`; either is
+  retried. So it does on unix when the socket's path is a
   symlink, which no daemon binds: one that answers through it is used.
 - **A lost spawn race is success.** If another process wins the
   single-instance daemon and this app's spawned child exits first, that's

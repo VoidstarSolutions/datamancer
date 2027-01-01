@@ -66,6 +66,12 @@ pub(super) enum EnsureFailure {
     /// No daemon answers at the control endpoint, and `reason` says why none is
     /// started.
     NotRunning { endpoint: PathBuf, reason: String },
+    /// The control endpoint gave no answer, which does not tell whether a daemon
+    /// runs there, and `reason` says why none is started.
+    NoAnswer { endpoint: PathBuf, reason: String },
+    /// The path of the daemon's config file is one that no program can be given,
+    /// so no daemon was started.
+    ConfigUnusable { path: PathBuf, reason: &'static str },
     /// The binary's path names no file.
     BinaryMissing { binary: PathBuf },
     /// The binary is there and did not start.
@@ -131,6 +137,13 @@ impl From<ClientError<crate::ws::WsClientError>> for EnsureFailure {
     }
 }
 
+/// Whether a daemon that did not start for `fault` will not on a later try
+/// either. "Not found" is the fault of one whose interpreter or loader is
+/// missing.
+pub(super) fn start_fault_stands(fault: &std::io::Error) -> bool {
+    stands(fault) || fault.kind() == std::io::ErrorKind::NotFound
+}
+
 /// A failed find-or-spawn, retried as [`Ensure`](super::Ensure#failures) lists.
 impl From<EnsureFailure> for ConnectError {
     fn from(err: EnsureFailure) -> Self {
@@ -145,6 +158,15 @@ impl From<EnsureFailure> for ConnectError {
             }
             EnsureFailure::NotRunning { endpoint, reason } => {
                 Self::retryable(ConnectCause::NotRunning { endpoint, reason })
+            }
+            EnsureFailure::NoAnswer { endpoint, reason } => Self::retryable(
+                ConnectCause::Transport(format!("no answer at {}: {reason}", endpoint.display())),
+            ),
+            EnsureFailure::ConfigUnusable { path, reason } => {
+                Self::fatal(ConnectCause::ConfigUnusable {
+                    path,
+                    reason: reason.to_string(),
+                })
             }
             // The log and its directory are created if missing: "already
             // exists" is something other than a directory where the log's is
@@ -162,10 +184,8 @@ impl From<EnsureFailure> for ConnectError {
             EnsureFailure::BinaryMissing { binary } => {
                 Self::fatal(ConnectCause::DaemonMissing { binary })
             }
-            // "Not found" with the binary there: what it needs to start (its
-            // interpreter, its loader) is missing, and stays so on a retry.
             EnsureFailure::SpawnFailed { binary, source } => Self {
-                retry: !(stands(&source) || source.kind() == NotFound),
+                retry: !start_fault_stands(&source),
                 cause: ConnectCause::BinaryUnusable {
                     binary,
                     reason: source.to_string(),

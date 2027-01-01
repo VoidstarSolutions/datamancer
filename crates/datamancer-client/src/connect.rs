@@ -149,10 +149,14 @@ pub enum ConnectCause {
         /// What is wrong with it, for a person to read.
         reason: String,
     },
-    /// No daemon answers at the control endpoint, and this attempt starts none:
+    /// Nothing is at the control endpoint, or it refuses the connection, as macOS
+    /// also does for a daemon with too many waiting. This attempt starts no daemon:
     /// [`Attach`] never does, and `Ensure` does not without a binary, or on unix
     /// where the control socket's path is a symlink, which no daemon binds.
     /// Always retried: a daemon started by other means may answer.
+    ///
+    /// An endpoint that gives no answer in time, or that this process could not
+    /// look at, may have a daemon, and is a [`Self::Transport`].
     ///
     /// Over WebSocket a daemon that is not running is a [`Self::Transport`].
     #[error("no daemon answers at {endpoint}: {reason}", endpoint = endpoint.display())]
@@ -177,6 +181,18 @@ pub enum ConnectCause {
     #[error("the daemon log at {path} cannot be opened: {reason}", path = path.display())]
     LogUnusable {
         /// The log's path.
+        path: PathBuf,
+        /// What is wrong with it, for a person to read.
+        reason: String,
+    },
+    /// The path of the config file to start a daemon with has a NUL byte in it, so
+    /// no program can be given it and none was started. Never retried: give another
+    /// path.
+    /// What the file holds is the daemon's to read, and a daemon that cannot use
+    /// it is a [`Self::NotReady`].
+    #[error("the daemon config at {path} cannot be used: {reason}", path = path.display())]
+    ConfigUnusable {
+        /// The config file's path.
         path: PathBuf,
         /// What is wrong with it, for a person to read.
         reason: String,

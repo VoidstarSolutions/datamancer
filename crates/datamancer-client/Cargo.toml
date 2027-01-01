@@ -41,7 +41,7 @@ feed = ["dep:tracing", "tokio/rt", "tokio/time", "tokio/macros"]
 # link. Pulls in `ws` because on Windows the link's data plane rides
 # WS-loopback (iceoryx2 shm is not viable on Windows). On unix `ws` is
 # compiled but unused by `app` (every WS reference is `#[cfg(windows)]`).
-app = ["feed", "iceoryx2", "ws"]
+app = ["feed", "iceoryx2", "ws", "dep:rustix"]
 
 [dependencies]
 datamancer-core = { path = "../datamancer-core", version = "0.12.0" }
@@ -76,6 +76,10 @@ tracing-subscriber = "0.3"
 # audited FFI crate; this crate itself stays forbid(unsafe_code).
 [target.'cfg(windows)'.dependencies]
 datamancer-winsec = { path = "../datamancer-winsec", version = "0.12.0", optional = true }
+
+# Opening the daemon's log without waiting on a FIFO.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
 
 [[example]]
 name = "backfill_tape"

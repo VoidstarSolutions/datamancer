@@ -4,14 +4,15 @@
 //! (detached unix spawn today, `CreateProcess` later).
 
 use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::time::Instant;
 
-use crate::app::EnsureConfig;
-use crate::app::error::{EnsureFailure, Unready};
+use crate::app::error::{EnsureFailure, Unready, start_fault_stands};
+use crate::app::{EnsureConfig, SpawnConfig};
 use crate::codes::Refusal;
 use crate::connect::PathSetting;
 use crate::iceoryx2::{Iceoryx2ClientError, write_request};
@@ -21,6 +22,11 @@ use crate::protocol::control::{Reply, Request, control_line};
 const READY_POLL: Duration = Duration::from_millis(100);
 /// Per-probe bound (connect + ping round-trip).
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an update is given to put the binary in place, before the one
+/// other try at a start that failed for good.
+const REPLACED_WITHIN: Duration = Duration::from_millis(500);
+/// How much of the daemon log to quote in an exit diagnosis.
+const LOG_TAIL_BYTES: u64 = 2048;
 
 /// A readiness probe that found no ready daemon.
 #[derive(Debug, Clone)]
@@ -33,23 +39,26 @@ pub(crate) enum PingFailure {
     /// endpoint, or on Windows this process is elevated or another user owns
     /// the pipe. No daemon it starts changes that.
     Barred(String),
-    /// Nothing answered, or the answer cannot be read (absent socket,
-    /// connection refused, stale socket, no or bad reply). The reason is
-    /// diagnostic only: every one means "not ready". Kept as
-    /// `Unready::Unresponsive::last_ping_failure`.
+    /// No daemon serves the endpoint: nothing is there, or the connection is
+    /// refused. The reason is kept as
+    /// `Unready::Unresponsive::last_ping_failure`, as that of
+    /// [`Self::Unanswered`] is.
+    Absent(String),
+    /// Nothing answered, or the answer cannot be read (no or bad reply, or a
+    /// fault of this process's own). A daemon may be running there.
     Unanswered(String),
 }
 
 impl PingFailure {
     /// Why the endpoint could not be connected to: [`Self::Barred`] for an
-    /// [`Iceoryx2ClientError::EndpointUnusable`], and [`Self::Unanswered`]
-    /// otherwise.
+    /// [`Iceoryx2ClientError::EndpointUnusable`], [`Self::Absent`] for an
+    /// [`Iceoryx2ClientError::NotRunning`], and [`Self::Unanswered`] otherwise.
     pub(crate) fn unconnected(fault: Iceoryx2ClientError) -> Self {
         match fault {
             Iceoryx2ClientError::EndpointUnusable { source, .. } => {
                 Self::Barred(source.to_string())
             }
-            Iceoryx2ClientError::NotRunning { source, .. } => Self::Unanswered(source.to_string()),
+            Iceoryx2ClientError::NotRunning { source, .. } => Self::Absent(source.to_string()),
             fault => Self::Unanswered(fault.to_string()),
         }
     }
@@ -74,8 +83,8 @@ pub(crate) struct DaemonHello {
 /// One control-surface probe: ping the socket, return the daemon's hello.
 /// A `ping` the endpoint answers with a refusal is
 /// [`PingFailure::Refused`], an endpoint this process cannot use is
-/// [`PingFailure::Barred`], and every other failure
-/// [`PingFailure::Unanswered`].
+/// [`PingFailure::Barred`], one that nothing serves is [`PingFailure::Absent`],
+/// and every other failure [`PingFailure::Unanswered`].
 pub(crate) trait ControlEndpoint {
     async fn ping(&self, socket: &Path, timeout: Duration) -> Result<DaemonHello, PingFailure>;
 }
@@ -132,6 +141,15 @@ pub(crate) enum SpawnError {
 }
 
 impl SpawnError {
+    /// Whether the binary is at fault, and not for a reason that passes.
+    fn is_final_for_the_binary(&self) -> bool {
+        match self {
+            Self::Log { .. } => false,
+            Self::Missing => true,
+            Self::Start(fault) => start_fault_stands(fault),
+        }
+    }
+
     /// Why `binary` did not start, from the fault its spawn gave and a look
     /// at its path, symlinks followed.
     ///
@@ -167,19 +185,59 @@ impl SpawnError {
     }
 }
 
+/// Open `path` as `options` say, without waiting for the other end of a FIFO:
+/// one to be written that nobody reads is an error.
+fn open_at_once(options: &OpenOptions, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let options = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let at_once = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+        options.clone().custom_flags(at_once).clone()
+    };
+    options.open(path)
+}
+
 /// Open the log file at `path` for appending, creating it and its directory.
 pub(crate) fn open_log(path: &Path) -> Result<(File, File), SpawnError> {
     let open = || {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let log = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        // The daemon's log is one that blocks. To clear the flag on this one
+        // could clear it on this process's own stderr, which `/dev/stderr` is on
+        // macOS. Held, it lets the second open find a FIFO's reader still there.
+        let _probe = open_at_once(&options, path)?;
+        let log = options.open(path)?;
         Ok((log.try_clone()?, log))
     };
     open().map_err(|source| SpawnError::Log {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Last [`LOG_TAIL_BYTES`] of the daemon log, best effort (empty on any
+/// error, and for a log that is not a regular file). The seek offset can land
+/// mid-multibyte UTF-8 character, so the raw bytes are decoded lossily rather
+/// than with `read_to_string` (which would error on the truncated char and
+/// collapse the whole tail to "" right when a `DaemonExited` diagnosis needs it
+/// most).
+pub(crate) fn log_tail(path: &Path) -> String {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut log = open_at_once(OpenOptions::new().read(true), path)?;
+        let found = log.metadata()?;
+        let mut tail = Vec::new();
+        if found.is_file() {
+            log.seek(SeekFrom::Start(found.len().saturating_sub(LOG_TAIL_BYTES)))?;
+            log.take(LOG_TAIL_BYTES).read_to_end(&mut tail)?;
+        }
+        Ok(tail)
+    };
+    let bytes = read().unwrap_or_default();
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 /// Spawns the daemon binary, detached, stdio to the log file at `log_path`.
@@ -193,13 +251,46 @@ pub(crate) trait DaemonSpawner {
     ) -> Result<Self::Proc, SpawnError>;
 }
 
+/// Start the daemon as `spawn` says, its output going to the log at `log_path`.
+/// A binary that is missing or cannot be run may be one an update is replacing:
+/// it is tried once more, [`REPLACED_WITHIN`] later.
+async fn start<S: DaemonSpawner>(
+    spawner: &S,
+    spawn: &SpawnConfig,
+    log_path: &Path,
+) -> Result<S::Proc, EnsureFailure> {
+    // A name alone would be looked for on `PATH`. Joining leaves an absolute
+    // path as it is.
+    let binary = Path::new(".").join(&spawn.binary);
+    let try_start = || spawner.spawn(&binary, spawn.config_path.as_deref(), log_path);
+    let mut started = try_start();
+    if started
+        .as_ref()
+        .is_err_and(SpawnError::is_final_for_the_binary)
+    {
+        tokio::time::sleep(REPLACED_WITHIN).await;
+        started = try_start();
+    }
+    started.map_err(|err| match err {
+        SpawnError::Log { path, source } => EnsureFailure::LogUnusable { path, source },
+        SpawnError::Missing => EnsureFailure::BinaryMissing {
+            binary: spawn.binary.clone(),
+        },
+        SpawnError::Start(source) => EnsureFailure::SpawnFailed {
+            binary: spawn.binary.clone(),
+            source,
+        },
+    })
+}
+
 /// Find a ready daemon on `socket` or spawn one and await readiness.
 /// Returns the daemon's hello (from `ping`). With no
 /// [`EnsureConfig::spawn`] it spawns nothing, and a daemon that does not
-/// answer is [`EnsureFailure::NotRunning`]. An empty binary path is
+/// answer is [`EnsureFailure::NotRunning`], or [`EnsureFailure::NoAnswer`] if one
+/// may be running. An empty binary path is
 /// [`EnsureFailure::BinaryMissing`]. On unix it spawns nothing for a `socket`
-/// that no daemon can bind either: one with no daemon answering is
-/// [`EnsureFailure::NotRunning`] if it is a symlink, however long, and otherwise,
+/// that no daemon can bind either: one with no daemon answering is either of
+/// those two if it is a symlink, however long, and otherwise,
 /// if its path is too long, [`EnsureFailure::EndpointUnusable`].
 ///
 /// A spawned process exiting is **not** failure while the deadline holds:
@@ -221,18 +312,24 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         endpoint: socket.to_path_buf(),
         reason,
     };
-    let unanswered = match endpoint.ping(socket, PROBE_TIMEOUT).await {
+    let (absent, unanswered) = match endpoint.ping(socket, PROBE_TIMEOUT).await {
         Ok(hello) => return Ok(hello),
         Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
         Err(PingFailure::Barred(reason)) => return Err(barred(reason)),
-        Err(PingFailure::Unanswered(reason)) => reason,
+        Err(PingFailure::Absent(reason)) => (true, reason),
+        Err(PingFailure::Unanswered(reason)) => (false, reason),
     };
-    let not_running = |why| EnsureFailure::NotRunning {
-        endpoint: socket.to_path_buf(),
-        reason: format!("{unanswered}; none is started, since {why}"),
+    let none_started = |why| {
+        let endpoint = socket.to_path_buf();
+        let reason = format!("{unanswered}; none is started, since {why}");
+        if absent {
+            EnsureFailure::NotRunning { endpoint, reason }
+        } else {
+            EnsureFailure::NoAnswer { endpoint, reason }
+        }
     };
     let Some(spawn) = &cfg.spawn else {
-        return Err(not_running("there is no binary to start"));
+        return Err(none_started("there is no binary to start"));
     };
     if spawn.binary.as_os_str().is_empty() {
         return Err(EnsureFailure::BinaryMissing {
@@ -241,11 +338,19 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
     }
     #[cfg(unix)]
     if std::fs::symlink_metadata(socket).is_ok_and(|there| there.is_symlink()) {
-        return Err(not_running("the path is a symlink, which no daemon binds"));
+        return Err(none_started("the path is a symlink, which no daemon binds"));
     }
     #[cfg(unix)]
     if let Err(fault) = crate::paths::control_socket_staging(socket) {
         return Err(barred(format!("no daemon can bind it: {fault}")));
+    }
+    if let Some(config) = &spawn.config_path
+        && config.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err(EnsureFailure::ConfigUnusable {
+            path: config.clone(),
+            reason: "the path has a NUL byte in it",
+        });
     }
     let log_path = spawn
         .log_path
@@ -254,21 +359,18 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
         .ok_or(EnsureFailure::NoDefaultPath {
             setting: PathSetting::DaemonLog,
         })?;
-    // A name alone would be looked for on `PATH`. Joining leaves an absolute
-    // path as it is.
-    let binary = Path::new(".").join(&spawn.binary);
-    let mut proc_ = spawner
-        .spawn(&binary, spawn.config_path.as_deref(), &log_path)
-        .map_err(|err| match err {
-            SpawnError::Log { path, source } => EnsureFailure::LogUnusable { path, source },
-            SpawnError::Missing => EnsureFailure::BinaryMissing {
-                binary: spawn.binary.clone(),
-            },
-            SpawnError::Start(source) => EnsureFailure::SpawnFailed {
-                binary: spawn.binary.clone(),
-                source,
-            },
-        })?;
+    let mut proc_ = match start(spawner, spawn, &log_path).await {
+        Ok(started) => started,
+        // Another may have started meanwhile.
+        Err(failed) => {
+            return match endpoint.ping(socket, PROBE_TIMEOUT).await {
+                Ok(hello) => Ok(hello),
+                Err(PingFailure::Refused(refusal)) => Err(EnsureFailure::Refused(refusal)),
+                Err(PingFailure::Barred(reason)) => Err(barred(reason)),
+                Err(PingFailure::Absent(_) | PingFailure::Unanswered(_)) => Err(failed),
+            };
+        }
+    };
     let deadline = Instant::now().checked_add(spawn.ready_timeout);
     let mut observed_exit: Option<ExitInfo> = None;
     let mut last_failure: Option<String>;
@@ -277,7 +379,9 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
             Ok(hello) => return Ok(hello),
             Err(PingFailure::Refused(refusal)) => return Err(EnsureFailure::Refused(refusal)),
             Err(PingFailure::Barred(reason)) => return Err(barred(reason)),
-            Err(PingFailure::Unanswered(reason)) => last_failure = Some(reason),
+            Err(PingFailure::Absent(reason) | PingFailure::Unanswered(reason)) => {
+                last_failure = Some(reason);
+            }
         }
         if observed_exit.is_none() {
             observed_exit = proc_.poll_exit();
@@ -307,9 +411,9 @@ pub(crate) async fn ensure_daemon<E: ControlEndpoint, S: DaemonSpawner>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{EnsureConfig, SpawnConfig};
     use crate::codes::{Code, Verdict};
     use crate::connect::{ConnectCause, ConnectError};
+    use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -358,48 +462,49 @@ mod tests {
     }
 
     struct ScriptedSpawner {
-        result: Mutex<Option<Result<ScriptedProc, SpawnError>>>,
+        results: Mutex<VecDeque<Result<ScriptedProc, SpawnError>>>,
         spawned: AtomicUsize,
     }
     impl ScriptedSpawner {
-        fn answering(result: Option<Result<ScriptedProc, SpawnError>>) -> Self {
+        /// One that answers each spawn with the next of `results`.
+        fn answering(results: impl IntoIterator<Item = Result<ScriptedProc, SpawnError>>) -> Self {
             Self {
-                result: Mutex::new(result),
+                results: Mutex::new(results.into_iter().collect()),
                 spawned: AtomicUsize::new(0),
             }
         }
         fn ok(proc_: ScriptedProc) -> Self {
-            Self::answering(Some(Ok(proc_)))
+            Self::answering([Ok(proc_)])
         }
         fn fails() -> Self {
-            let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
-            Self::answering(Some(Err(SpawnError::Start(not_found))))
+            let not_found = || SpawnError::Start(std::io::ErrorKind::NotFound.into());
+            Self::answering([Err(not_found()), Err(not_found())])
         }
         fn has_no_log() -> Self {
-            Self::answering(Some(Err(SpawnError::Log {
+            Self::answering([Err(SpawnError::Log {
                 path: "/logs/daemon.log".into(),
                 source: std::io::Error::from(std::io::ErrorKind::NotFound),
-            })))
+            })])
         }
         /// A spawner the test expects never to be called.
         fn unreachable() -> Self {
-            Self::answering(None)
+            Self::answering([])
         }
     }
     impl DaemonSpawner for ScriptedSpawner {
         type Proc = ScriptedProc;
         fn spawn(&self, _: &Path, _: Option<&Path>, _: &Path) -> Result<ScriptedProc, SpawnError> {
             self.spawned.fetch_add(1, Ordering::SeqCst);
-            self.result
+            self.results
                 .lock()
                 .unwrap()
-                .take()
+                .pop_front()
                 .expect("unexpected spawn")
         }
     }
 
     fn fail() -> Result<DaemonHello, PingFailure> {
-        Err(PingFailure::Unanswered("connection refused".to_string()))
+        Err(PingFailure::Absent("connection refused".to_string()))
     }
     fn spawn() -> SpawnConfig {
         let mut spawn = SpawnConfig::new("/bundle/datamancerd");
@@ -515,12 +620,14 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_that_is_absent_or_busy_is_unanswered() {
+    fn an_endpoint_nobody_serves_is_absent_and_a_busy_one_unanswered() {
         use std::io::ErrorKind::{ConnectionRefused, NotFound, ResourceBusy};
-        for kind in [NotFound, ConnectionRefused, ResourceBusy] {
+        for kind in [NotFound, ConnectionRefused] {
             let failure = unconnected(kind.into());
-            assert!(matches!(failure, PingFailure::Unanswered(_)), "{kind:?}");
+            assert!(matches!(failure, PingFailure::Absent(_)), "{kind:?}");
         }
+        let busy = unconnected(ResourceBusy.into());
+        assert!(matches!(busy, PingFailure::Unanswered(_)), "{busy:?}");
     }
 
     /// A unix socket that may not be opened is one a daemon that starts
@@ -675,7 +782,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn spawn_io_failure_is_spawn_failed() {
         let ep = ScriptedEndpoint::new(vec![fail()]);
         let sp = ScriptedSpawner::fails();
@@ -687,10 +794,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_binary_the_spawner_finds_missing_is_binary_missing() {
         let ep = ScriptedEndpoint::new(vec![fail()]);
-        let sp = ScriptedSpawner::answering(Some(Err(SpawnError::Missing)));
+        let sp = ScriptedSpawner::answering([Err(SpawnError::Missing), Err(SpawnError::Missing)]);
         match ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await {
             Err(EnsureFailure::BinaryMissing { binary }) => {
                 assert_eq!(binary, Path::new("/bundle/datamancerd"));
@@ -699,14 +806,202 @@ mod tests {
         }
     }
 
+    /// An update that moves the old binary away and then the new one in leaves
+    /// a moment with none there, or with one not yet executable.
+    #[tokio::test(start_paused = true)]
+    async fn a_binary_that_cannot_start_is_tried_once_more() {
+        let denied = || SpawnError::Start(std::io::ErrorKind::PermissionDenied.into());
+        for passing in [SpawnError::Missing, denied()] {
+            let ep = ScriptedEndpoint::new(vec![fail(), Ok(hello("0.1.0"))]);
+            let sp = ScriptedSpawner::answering([
+                Err(passing),
+                Ok(ScriptedProc {
+                    alive_polls: usize::MAX,
+                    exit: None,
+                }),
+            ]);
+            let found = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock"))
+                .await
+                .expect("the second spawn starts one");
+            assert_eq!(found.version, "0.1.0");
+            assert_eq!(sp.spawned.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    /// What replaces the binary may start the daemon itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_came_up_while_the_binary_was_waited_for_is_found() {
+        let ep = ScriptedEndpoint::new(vec![fail(), Ok(hello("0.1.0"))]);
+        let sp = ScriptedSpawner::answering([Err(SpawnError::Missing), Err(SpawnError::Missing)]);
+        let found = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock")).await;
+        assert_eq!(found.expect("one answers").version, "0.1.0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_came_up_meanwhile_and_refuses_is_running() {
+        let ep = ScriptedEndpoint::new(vec![fail(), Err(PingFailure::Refused(refused()))]);
+        let sp = ScriptedSpawner::fails();
+        let failed = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock"))
+            .await
+            .expect_err("refused");
+        assert!(matches!(failed, EnsureFailure::Refused(_)), "{failed:?}");
+    }
+
+    /// The caller's own retry covers a fault that passes.
+    #[tokio::test]
+    async fn a_start_fault_that_is_retried_anyway_is_not_tried_again_here() {
+        let ep = ScriptedEndpoint::new(vec![fail()]);
+        let busy = std::io::ErrorKind::ResourceBusy.into();
+        let sp = ScriptedSpawner::answering([Err(SpawnError::Start(busy))]);
+        let err = ensure_daemon(&ep, &sp, &cfg(), Path::new("/tmp/x.sock"))
+            .await
+            .expect_err("busy");
+        assert!(ConnectError::from(err).retry);
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 1);
+    }
+
+    /// The binary is not what such a path keeps from starting.
+    #[tokio::test]
+    async fn a_config_path_with_a_nul_byte_is_named_and_nothing_is_spawned() {
+        let ep = ScriptedEndpoint::new(vec![fail()]);
+        let sp = ScriptedSpawner::unreachable();
+        let mut spawn = spawn();
+        spawn.config_path = Some("/etc/data\0mancer.toml".into());
+        let cfg = EnsureConfig::new(spawn, "test-app");
+        let err = ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock"))
+            .await
+            .expect_err("no such path");
+        let err = ConnectError::from(err);
+        assert!(!err.retry, "{err:?}");
+        assert!(
+            matches!(&err.cause, ConnectCause::ConfigUnusable { path, .. }
+                if path == Path::new("/etc/data\0mancer.toml")),
+            "{err:?}"
+        );
+        assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn log_tail_returns_trailing_bytes_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.log");
+        // Bigger than LOG_TAIL_BYTES so the seek actually truncates.
+        let body = "x".repeat(3000);
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        let tail = log_tail(&path);
+        assert!(!tail.is_empty());
+        assert!(u64::try_from(tail.len()).unwrap() <= LOG_TAIL_BYTES);
+        assert!(tail.chars().all(|c| c == 'x'));
+    }
+
+    #[test]
+    fn log_tail_is_lossy_across_a_multibyte_boundary() {
+        // '…' is a 3-byte UTF-8 char; 2048 is not a multiple of 3, so a run
+        // of them long enough to be truncated always has the cut point land
+        // mid-character (proof: for a run of N 3-byte chars the cut's
+        // position within the run is `3*N - 2048 (mod 3)` = `-2048 mod 3` =
+        // 1, independent of N — never 0, i.e. never a char boundary).
+        let content = "…".repeat(2000);
+        let cut = content
+            .len()
+            .saturating_sub(usize::try_from(LOG_TAIL_BYTES).unwrap());
+        assert!(
+            !content.is_char_boundary(cut),
+            "fixture must land mid multibyte char for this test to be meaningful"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.log");
+        std::fs::write(&path, &content).unwrap();
+
+        // `read_to_string` would hit InvalidData on the split char and the
+        // tail would collapse to "" — assert the lossy decode doesn't.
+        let tail = log_tail(&path);
+        assert!(
+            !tail.is_empty(),
+            "lossy decode across a multibyte boundary must not collapse to empty"
+        );
+    }
+
+    #[cfg(unix)]
+    fn fifo(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join("log.fifo");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_with_nobody_at_its_other_end_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for path in [fifo(&dir), socket] {
+            assert_eq!(log_tail(&path), "", "one put there after the spawn");
+            match open_log(&path) {
+                Err(SpawnError::Log {
+                    path: named,
+                    source,
+                }) => {
+                    assert_eq!(named, path);
+                    assert!(crate::faults::stands(&source), "{source:?}");
+                }
+                other => panic!("{}: {other:?}", path.display()),
+            }
+        }
+    }
+
+    /// As `/dev/stderr` is under a supervisor that collects the output.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_a_fifo_with_a_reader_is_written_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(&dir);
+        let mut reader = open_at_once(OpenOptions::new().read(true), &path).unwrap();
+        let (mut log, other) = open_log(&path).unwrap();
+        std::io::Write::write_all(&mut log, b"line").unwrap();
+        drop((log, other));
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "line");
+    }
+
+    /// On macOS `/dev/fd/N`, and `/dev/stderr` with it, is the descriptor itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_an_open_descriptor_leaves_it_as_it_was() {
+        use rustix::fs::{OFlags, fcntl_getfl};
+        use std::os::fd::AsRawFd as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(&dir);
+        let _reader = open_at_once(OpenOptions::new().read(true), &path).unwrap();
+        let ours = open_at_once(OpenOptions::new().write(true), &path).unwrap();
+        let log = format!("/dev/fd/{}", ours.as_raw_fd());
+        open_log(Path::new(&log)).unwrap();
+        assert!(fcntl_getfl(&ours).unwrap().contains(OFlags::NONBLOCK));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_a_device_is_opened_and_has_no_tail() {
+        let (mut log, _) = open_log(Path::new("/dev/null")).unwrap();
+        std::io::Write::write_all(&mut log, b"gone").unwrap();
+        assert!(
+            !rustix::fs::fcntl_getfl(&log)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        assert_eq!(log_tail(Path::new("/dev/zero")), "");
+    }
+
     /// The platforms differ in the fault that spawning an empty path gives, so
     /// none is asked for one.
     #[tokio::test]
     async fn an_empty_binary_path_is_missing_and_is_not_spawned() {
         let ep = ScriptedEndpoint::new(vec![fail()]);
-        let sp = ScriptedSpawner::answering(Some(Err(SpawnError::Start(
-            std::io::ErrorKind::InvalidInput.into(),
-        ))));
+        let sp = ScriptedSpawner::unreachable();
         let cfg = EnsureConfig::new(SpawnConfig::new(""), "test-app");
         match ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock")).await {
             Err(EnsureFailure::BinaryMissing { binary }) => assert_eq!(binary, Path::new("")),
@@ -743,6 +1038,33 @@ mod tests {
         let found = ensure_daemon(&ep, &sp, &cfg, socket).await.expect("found");
         assert_eq!(found.version, "0.1.0");
         assert_eq!(sp.spawned.load(Ordering::SeqCst), 0);
+    }
+
+    /// An endpoint that is there, or that this process could not look at, may
+    /// have a daemon behind it.
+    #[tokio::test]
+    async fn with_no_binary_a_look_that_tells_nothing_is_not_a_daemon_missing() {
+        let out_of_files = unconnected(std::io::Error::from_raw_os_error(24));
+        let silent = PingFailure::Unanswered("probe timed out".to_string());
+        for failure in [out_of_files, silent] {
+            let PingFailure::Unanswered(why) = &failure else {
+                panic!("{failure:?}");
+            };
+            let why = why.clone();
+            let ep = ScriptedEndpoint::new(vec![Err(failure)]);
+            let cfg = EnsureConfig::running_only("test-app");
+            let sp = ScriptedSpawner::unreachable();
+            let err = ensure_daemon(&ep, &sp, &cfg, Path::new("/tmp/x.sock"))
+                .await
+                .expect_err("no answer");
+            let err = ConnectError::from(err);
+            assert!(err.retry, "{err:?}");
+            assert!(
+                matches!(&err.cause, ConnectCause::Transport(text)
+                    if text.contains(&why) && text.contains("/tmp/x.sock")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
