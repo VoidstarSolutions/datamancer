@@ -377,6 +377,143 @@ async fn bad_credentials_refuse_a_subscribe_as_unauthenticated() {
     }
 }
 
+fn rejected_key() -> CredentialsSource<AlpacaCredentials> {
+    CredentialsSource::Static(AlpacaCredentials {
+        key_id: "definitely-not-a-real-key-id".to_string(),
+        secret: datamancer::Secret::new("definitely-not-a-real-secret".to_string()),
+    })
+}
+
+fn assert_unauthenticated<T: std::fmt::Debug>(call: &str, answer: datamancer::Result<T>) {
+    match answer {
+        Err(datamancer::Error::Unauthenticated { message, .. }) => {
+            assert!(message.contains("HTTP 401"), "{call}: {message}");
+            assert!(!message.contains('<'), "{call} quotes a page: {message}");
+        }
+        other => panic!("{call}: expected Unauthenticated, got {other:?}"),
+    }
+}
+
+/// Every REST call of both providers says a key Alpaca rejects is the fault,
+/// not that the call may be tried again.
+#[tokio::test]
+#[ignore = "requires network access to Alpaca (but not valid credentials); invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn a_rejected_key_fails_every_rest_call_as_unauthenticated() {
+    let stock = AlpacaProvider::new(AlpacaProviderConfig {
+        credentials: rejected_key(),
+        ..Default::default()
+    });
+    let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+    for kind in [
+        EventKind::Trade,
+        EventKind::Quote,
+        EventKind::Bar(BarInterval::OneDay),
+    ] {
+        let (sink, _data) = tokio::sync::mpsc::channel(4096);
+        let request = HistoryRequest {
+            instrument: aapl.clone(),
+            kind,
+            from: Timestamp(1_704_205_800_000_000_000),
+            to: Timestamp(1_704_205_860_000_000_000),
+            adjustment: Adjustment::All,
+        };
+        assert_unauthenticated(
+            &format!("history of {kind:?}"),
+            stock.fetch_history(request, sink).await,
+        );
+    }
+    assert_unauthenticated("stock latest", stock.latest(&aapl, EventKind::Trade).await);
+    assert_unauthenticated("stock listing", stock.list_instruments().await);
+    assert_unauthenticated("stock lookup", stock.capabilities(&aapl).await);
+
+    let crypto = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
+        credentials: rejected_key(),
+        ..Default::default()
+    });
+    let btc = Instrument::from_static(ProviderId::from_static("alpaca-crypto"), "BTC/USD");
+    assert_unauthenticated("crypto latest", crypto.latest(&btc, EventKind::Trade).await);
+    assert_unauthenticated("crypto listing", crypto.list_instruments().await);
+    assert_unauthenticated("crypto lookup", crypto.capabilities(&btc).await);
+}
+
+/// A key replaced while a call made with the old one is in flight has not been
+/// tried, so the old one's refusal is worth another call.
+#[tokio::test]
+#[ignore = "requires network access to Alpaca (but not valid credentials); invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn a_key_replaced_during_a_rest_call_is_not_called_rejected() {
+    let key = |id: &str| {
+        Some(AlpacaCredentials {
+            key_id: id.to_string(),
+            secret: datamancer::Secret::new("definitely-not-a-real-secret".to_string()),
+        })
+    };
+    let (keys, watched) = tokio::sync::watch::channel(key("not-a-real-old-key"));
+    let provider = AlpacaProvider::new(AlpacaProviderConfig {
+        credentials: CredentialsSource::watch(watched),
+        ..Default::default()
+    });
+    let aapl = Instrument::from_static(ProviderId::from_static("alpaca"), "AAPL");
+    let mut call = provider.latest(&aapl, EventKind::Trade);
+    assert!(futures::poll!(call.as_mut()).is_pending());
+    keys.send(key("not-a-real-new-key"))
+        .expect("the provider is watching");
+
+    let answer = call.await;
+    assert!(
+        matches!(&answer, Err(datamancer::Error::Provider { message, .. }) if message.contains("HTTP 401")),
+        "{answer:?}"
+    );
+}
+
+/// Alpaca answers a snapshot it does not have with a 404, for a symbol it lists
+/// as for one it does not.
+#[tokio::test]
+#[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn a_symbol_without_a_snapshot_has_no_latest_value() {
+    let provider = AlpacaProvider::new(AlpacaProviderConfig::default());
+    let instrument = Instrument::from_static(ProviderId::from_static("alpaca"), "ZZZZQ");
+    let latest = provider.latest(&instrument, EventKind::Trade).await;
+    assert!(matches!(latest, Ok(None)), "{latest:?}");
+}
+
+/// A symbol Alpaca does not list is no error: nothing resolves for it, and the
+/// others of the request still do.
+#[tokio::test]
+#[ignore = "requires real Alpaca credentials; invoke with `cargo test --test alpaca_real -- --ignored`"]
+async fn an_unlisted_symbol_does_not_fail_a_lookup() {
+    let dm = Datamancer::builder()
+        .provider(Box::new(AlpacaProvider::new(
+            AlpacaProviderConfig::default(),
+        )))
+        .provider(Box::new(AlpacaCryptoProvider::new(
+            AlpacaCryptoProviderConfig::default(),
+        )))
+        .build()
+        .unwrap();
+    let stock = ProviderId::from_static("alpaca");
+    let crypto = ProviderId::from_static("alpaca-crypto");
+    let asked = [
+        Instrument::from_static(stock.clone(), "ZZZZQ"),
+        Instrument::from_static(stock, "AAPL"),
+        Instrument::from_static(crypto.clone(), "ZZZ/USD"),
+        Instrument::from_static(crypto, "BTC/USD"),
+    ];
+    let entries = dm.instrument_capabilities(&asked).await.expect("a lookup");
+    let classes: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.metadata.asset_class)
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            None,
+            Some(AssetClass::Equity),
+            None,
+            Some(AssetClass::Crypto)
+        ]
+    );
+}
+
 /// History smoke test on the free data plan: daily AAPL bars for a window
 /// ending **now**. With no feed named, Alpaca defaults to SIP and a free plan
 /// answers `403 subscription does not permit querying recent SIP data` for

@@ -1,26 +1,197 @@
-//! What the two Alpaca providers share on the streaming side: the one
-//! classifier of `oxidized_alpaca` failures the hub parks or backs off on,
-//! the symbol lists of an Alpaca subscription list the hub fills, the
-//! upstream that wraps either streaming client and reports each applied
-//! pair's data state, the instruments a connection's messages name, and the
-//! live handle that refuses a symbol not of its feed's shape.
+//! What the two Alpaca providers share: the one mapping of a failed REST call
+//! to a provider's error and, on the streaming side, the one classifier of
+//! `oxidized_alpaca` failures the hub parks or backs off on, the symbol lists
+//! of an Alpaca subscription list the hub fills, the upstream that wraps
+//! either streaming client and reports each applied pair's data state, the
+//! instruments a connection's messages name, and the live handle that refuses
+//! a symbol not of its feed's shape.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datamancer_core::{
-    BarInterval, CloseOutcome, EventKind, Instrument, LiveHandle, LiveSubscription,
-    MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError, Timestamp,
+    BarInterval, CloseOutcome, EventKind, Instrument, InstrumentMetadata, LiveHandle,
+    LiveSubscription, MarketDataState, ProviderEvent, ProviderId, Result, SubscribeError,
+    Timestamp,
 };
 use oxidized_alpaca::jiff;
 use oxidized_alpaca::streaming::{StreamError, StreamErrorCode};
+use oxidized_alpaca::{AccountType, MarketDataClient, TradingClient};
 use tokio::sync::mpsc;
 
+use super::credentials::{AlpacaCredentials, CredentialsSource, PresentCredentials};
 use super::hub::{
     Classify, HubSlot, HubSubscription, StreamFailure, SubscriptionSet, Upstream, UpstreamEvent,
 };
+use super::runtime::{SettingsSource, Watched, no_rest_client};
+
+/// An Alpaca provider's REST clients, rebuilt when its key or settings are set.
+pub(super) struct Rest<S> {
+    provider: ProviderId,
+    credentials: CredentialsSource<AlpacaCredentials>,
+    settings: SettingsSource<S>,
+    account_type: fn(&S) -> AccountType,
+    clients: Mutex<RestClients<S>>,
+}
+
+impl<S: Clone> Rest<S> {
+    pub(super) fn new(
+        provider: ProviderId,
+        credentials: &CredentialsSource<AlpacaCredentials>,
+        settings: &SettingsSource<S>,
+        account_type: fn(&S) -> AccountType,
+    ) -> Self {
+        Self {
+            provider,
+            credentials: credentials.clone(),
+            settings: settings.clone(),
+            account_type,
+            clients: Mutex::new(RestClients::build(credentials, settings, account_type)),
+        }
+    }
+
+    /// `client` for market data until the key or the settings are next set.
+    pub(super) fn with_market_data(mut self, client: MarketDataClient) -> Self {
+        let clients = self.clients.get_mut().expect("REST clients poisoned");
+        clients.market_data = Some(client);
+        self
+    }
+
+    /// The current market-data client with the call that judges its failure.
+    pub(super) fn market_data(&self) -> Result<(MarketDataClient, RestCall<S>)> {
+        self.hand_out(|clients| clients.market_data.clone())
+    }
+
+    /// The current trading client with the call that judges its failure.
+    pub(super) fn trading(&self) -> Result<(TradingClient, RestCall<S>)> {
+        self.hand_out(|clients| clients.trading.clone())
+    }
+
+    fn hand_out<C>(
+        &self,
+        client: impl FnOnce(&RestClients<S>) -> Option<C>,
+    ) -> Result<(C, RestCall<S>)> {
+        let mut clients = self.clients.lock().expect("REST clients poisoned");
+        if clients.key.take_change() || clients.settings.take_change() {
+            *clients = RestClients::build(&self.credentials, &self.settings, self.account_type);
+        }
+        let client = client(&clients)
+            .ok_or_else(|| no_rest_client(self.provider.clone(), clients.enabled))?;
+        let call = RestCall {
+            provider: self.provider.clone(),
+            key: clients.key.clone(),
+            settings: clients.settings.clone(),
+        };
+        Ok((client, call))
+    }
+}
+
+/// Both clients, `None` when the provider is disabled or has no credentials,
+/// with the watches of what they were built from.
+struct RestClients<S> {
+    key: Watched<Option<AlpacaCredentials>>,
+    settings: Watched<Option<S>>,
+    /// Whether the settings they were built from enabled the provider.
+    enabled: bool,
+    market_data: Option<MarketDataClient>,
+    trading: Option<TradingClient>,
+}
+
+impl<S: Clone> RestClients<S> {
+    fn build(
+        credentials: &CredentialsSource<AlpacaCredentials>,
+        settings: &SettingsSource<S>,
+        account_type: fn(&S) -> AccountType,
+    ) -> Self {
+        let (credentials, key) = credentials.read().split();
+        let (current, settings) = settings.read().split();
+        let account = current.as_ref().map(account_type);
+        let clients = account.zip(credentials).and_then(|(account, credentials)| {
+            let credentials = match credentials {
+                PresentCredentials::Env => AlpacaCredentials::from_env(account).ok()?,
+                PresentCredentials::Creds(c) => c,
+            };
+            let key = credentials.to_api_key();
+            Some((
+                MarketDataClient::new_with_credentials(account, key.clone()).ok()?,
+                TradingClient::new_with_credentials(account, key).ok()?,
+            ))
+        });
+        let (market_data, trading) = clients.unzip();
+        Self {
+            key,
+            settings,
+            enabled: account.is_some(),
+            market_data,
+            trading,
+        }
+    }
+}
+
+/// What a REST call's client was built from, still watched, so that a failure
+/// can tell whether it has been set since. [`Rest`] hands it out with the
+/// client.
+pub(super) struct RestCall<S> {
+    provider: ProviderId,
+    key: Watched<Option<AlpacaCredentials>>,
+    settings: Watched<Option<S>>,
+}
+
+impl<S: Clone> RestCall<S> {
+    /// `error`, the failure of the call named `name`, as the provider's error,
+    /// by the rule in [failed REST calls](super::alpaca#failed-rest-calls).
+    pub(super) fn failed(
+        mut self,
+        name: &str,
+        error: &oxidized_alpaca::Error,
+    ) -> datamancer_core::Error {
+        let provider = self.provider;
+        let status = match error {
+            oxidized_alpaca::Error::ApiError { status, .. } => Some(*status),
+            _ => None,
+        };
+        let message = match status {
+            Some(401) => format!("{name}: Alpaca rejected the key (HTTP 401)"),
+            _ => format!("{name}: {error}"),
+        };
+        if self.key.take_change() || self.settings.take_change() {
+            return datamancer_core::Error::Provider {
+                provider,
+                message: format!("{message}; the key or the settings have been set since"),
+            };
+        }
+        match status {
+            Some(401) => datamancer_core::Error::Unauthenticated { provider, message },
+            Some(400 | 404) => datamancer_core::Error::ProviderRefused { provider, message },
+            _ => datamancer_core::Error::Provider { provider, message },
+        }
+    }
+
+    /// As [`failed`](Self::failed), for a call a 404 answers: Alpaca has nothing
+    /// of the name asked for.
+    pub(super) fn found_nothing_or_failed<T>(
+        self,
+        name: &str,
+        error: &oxidized_alpaca::Error,
+    ) -> Result<Option<T>> {
+        let not_found = matches!(error, oxidized_alpaca::Error::ApiError { status: 404, .. });
+        match self.failed(name, error) {
+            datamancer_core::Error::ProviderRefused { .. } if not_found => Ok(None),
+            error => Err(error),
+        }
+    }
+
+    /// The failure of the `get_asset` of `symbol`.
+    pub(super) fn lookup_failed(
+        self,
+        symbol: AlpacaSymbol<'_>,
+        error: &oxidized_alpaca::Error,
+    ) -> Result<Option<InstrumentMetadata>> {
+        self.found_nothing_or_failed(&format!("get_asset({})", symbol.as_str()), error)
+    }
+}
 
 /// The instrument `symbol` names under `provider`, read from an Alpaca stream
 /// message, or `None`, with a warning naming the provider and the text, when
@@ -532,21 +703,24 @@ impl<'a> SymbolLists<'a> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use oxidized_alpaca::AccountType;
     use std::collections::VecDeque;
     use std::marker::PhantomData;
 
     use datamancer_core::{
-        EventKind, Instrument, MarketDataState, Price, ProviderData, ProviderTrade, Quantity,
-        Timestamp,
+        EventKind, Instrument, MarketDataState, Price, ProviderData, ProviderId, ProviderTrade,
+        Quantity, Timestamp,
     };
     use oxidized_alpaca::Error;
     use oxidized_alpaca::streaming::StreamError;
 
     use super::{
-        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, Feed,
-        StreamedKind, SymbolCache, alpaca_event_ts,
+        AlpacaInstrument, AlpacaStream, AlpacaSubs, AlpacaSymbol, AlpacaUpstream, Feed, Rest,
+        RestCall, StreamedKind, SymbolCache, alpaca_event_ts,
     };
+    use crate::providers::credentials::{AlpacaCredentials, CredentialsSource};
     use crate::providers::hub::{SubscriptionSet, Upstream, UpstreamEvent};
+    use crate::providers::runtime::SettingsSource;
 
     /// A scripted streaming client: it takes every subscribe unless
     /// `refuse` is set, then refuses it as over the symbol limit, and its
@@ -859,6 +1033,239 @@ pub(super) mod tests {
         assert!(
             decoded.is_err(),
             "a time past jiff's range decoded: {decoded:?}"
+        );
+    }
+
+    const PROVIDER: ProviderId = ProviderId::from_static("alpaca");
+
+    fn key(id: &str) -> AlpacaCredentials {
+        AlpacaCredentials {
+            key_id: id.to_owned(),
+            secret: datamancer_provider::Secret::new("secret".to_owned()),
+        }
+    }
+
+    fn call_from<S: Clone>(
+        credentials: &CredentialsSource<AlpacaCredentials>,
+        settings: &SettingsSource<S>,
+    ) -> RestCall<S> {
+        RestCall {
+            provider: PROVIDER,
+            key: credentials.read().split().1,
+            settings: settings.read().split().1,
+        }
+    }
+
+    fn call() -> RestCall<()> {
+        call_from(
+            &CredentialsSource::Static(key("only")),
+            &SettingsSource::Static(()),
+        )
+    }
+
+    fn api_error(status: u16, body: &str) -> Error {
+        Error::ApiError {
+            status,
+            body: body.to_owned(),
+        }
+    }
+
+    fn answered(status: u16, body: &str) -> datamancer_core::Error {
+        call().failed("stock_bars", &api_error(status, body))
+    }
+
+    #[test]
+    fn a_rest_client_is_judged_by_the_key_it_was_built_from() {
+        let refused = api_error(401, "unauthorized.");
+        let (keys, watched) = tokio::sync::watch::channel(Some(key("first")));
+        let rest = Rest::new(
+            PROVIDER,
+            &CredentialsSource::watch(watched),
+            &SettingsSource::Static(AccountType::Paper),
+            |account| *account,
+        );
+
+        keys.send_replace(Some(key("second")));
+        let (_, trading) = rest.trading().expect("a key is in place");
+        let (_, market_data) = rest.market_data().expect("a key is in place");
+        let error = trading.failed("call", &refused);
+        assert!(
+            matches!(error, datamancer_core::Error::Unauthenticated { .. }),
+            "{error:?}"
+        );
+
+        keys.send_replace(Some(key("third")));
+        rest.trading().expect("a key is in place");
+        let error = market_data.failed("call", &refused);
+        assert!(
+            matches!(error, datamancer_core::Error::Provider { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_rest_client_not_to_be_had_says_why() {
+        let (settings, watched) = tokio::sync::watch::channel(None);
+        let (keys, watched_keys) = tokio::sync::watch::channel(None);
+        let rest = Rest::new(
+            PROVIDER,
+            &CredentialsSource::watch(watched_keys),
+            &SettingsSource::Watch(watched),
+            |account| *account,
+        );
+        let refusal = || rest.trading().err();
+
+        let error = refusal();
+        assert!(
+            matches!(error, Some(datamancer_core::Error::ProviderDisabled { .. })),
+            "{error:?}"
+        );
+        settings.send_replace(Some(AccountType::Paper));
+        let error = refusal();
+        assert!(
+            matches!(error, Some(datamancer_core::Error::Unauthenticated { .. })),
+            "{error:?}"
+        );
+        keys.send_replace(Some(key("first")));
+        let error = refusal();
+        assert!(error.is_none(), "{error:?}");
+        settings.send_replace(None);
+        let error = refusal();
+        assert!(
+            matches!(error, Some(datamancer_core::Error::ProviderDisabled { .. })),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_rest_call_answered_401_for_a_key_since_changed_is_a_fault() {
+        let (keys, watched) = tokio::sync::watch::channel(Some(key("old")));
+        let credentials = CredentialsSource::watch(watched);
+        let call = call_from(&credentials, &SettingsSource::Static(()));
+        keys.send(Some(key("new"))).expect("the source is watching");
+
+        let error = call.failed("stock_bars", &api_error(401, "unauthorized."));
+        let datamancer_core::Error::Provider { message, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            message,
+            "stock_bars: Alpaca rejected the key (HTTP 401); the key or the settings have been set since"
+        );
+
+        let error = call_from(&credentials, &SettingsSource::Static(()))
+            .failed("stock_bars", &api_error(401, "unauthorized."));
+        assert!(
+            matches!(error, datamancer_core::Error::Unauthenticated { .. }),
+            "the key in place was rejected: {error:?}"
+        );
+    }
+
+    /// The settings choose the host and the feed asked, so another may answer.
+    #[test]
+    fn a_rest_call_refused_under_settings_since_changed_is_a_fault() {
+        for status in [400, 401, 404] {
+            let (settings, watched) = tokio::sync::watch::channel(Some("paper"));
+            let call = call_from(
+                &CredentialsSource::Static(key("only")),
+                &SettingsSource::Watch(watched),
+            );
+            settings.send(Some("live")).expect("the source is watching");
+
+            let error = call.failed("list_assets", &api_error(status, "refused"));
+            assert!(
+                matches!(error, datamancer_core::Error::Provider { .. }),
+                "{status}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lookup_of_an_instrument_alpaca_does_not_list_resolves_nothing() {
+        let found =
+            call().lookup_failed(AlpacaSymbol("X"), &api_error(404, "asset not found for X"));
+        assert!(matches!(found, Ok(None)), "{found:?}");
+    }
+
+    #[test]
+    fn a_lookup_not_found_under_settings_since_changed_is_a_fault() {
+        let (settings, watched) = tokio::sync::watch::channel(Some("paper"));
+        let call = call_from(
+            &CredentialsSource::Static(key("only")),
+            &SettingsSource::Watch(watched),
+        );
+        settings.send(Some("live")).expect("the source is watching");
+
+        let found = call.lookup_failed(AlpacaSymbol("X"), &api_error(404, "asset not found for X"));
+        assert!(
+            matches!(found, Err(datamancer_core::Error::Provider { .. })),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_fails_otherwise_says_why() {
+        let found = call().lookup_failed(AlpacaSymbol("X"), &api_error(401, "unauthorized."));
+        assert!(
+            matches!(found, Err(datamancer_core::Error::Unauthenticated { .. })),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_rest_call_answered_401_is_unauthenticated_without_the_body() {
+        let error = answered(401, "<html>401 Authorization Required</html>");
+        let datamancer_core::Error::Unauthenticated { provider, message } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(provider, PROVIDER);
+        assert_eq!(message, "stock_bars: Alpaca rejected the key (HTTP 401)");
+    }
+
+    #[test]
+    fn a_rest_call_alpaca_will_always_refuse_is_refused_for_good() {
+        for status in [400, 404] {
+            let error = answered(status, "invalid symbol");
+            let datamancer_core::Error::ProviderRefused { provider, message } = error else {
+                panic!("{status}: {error:?}");
+            };
+            assert_eq!(provider, PROVIDER);
+            assert_eq!(
+                message,
+                format!("stock_bars: API error (HTTP {status}): invalid symbol")
+            );
+        }
+    }
+
+    #[test]
+    fn a_rest_call_that_may_succeed_later_is_a_fault() {
+        for status in [403, 408, 409, 422, 429, 500, 502, 503, 504] {
+            let error = answered(status, "busy");
+            let datamancer_core::Error::Provider { provider, message } = error else {
+                panic!("{status}: {error:?}");
+            };
+            assert_eq!(provider, PROVIDER);
+            assert_eq!(
+                message,
+                format!("stock_bars: API error (HTTP {status}): busy")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rest_call_that_got_no_answer_is_a_fault() {
+        let unsent = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a client")
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let error = call().failed("stock_bars", &Error::ReqwestSend(unsent.into()));
+        assert!(
+            matches!(error, datamancer_core::Error::Provider { .. }),
+            "{error:?}"
         );
     }
 }

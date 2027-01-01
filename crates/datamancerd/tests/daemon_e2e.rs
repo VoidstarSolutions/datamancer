@@ -459,6 +459,76 @@ fn open_query_on_a_disabled_provider_is_refused_at_open_without_a_cache() {
     assert_eq!(reply["code"], "provider_disabled", "{reply}");
 }
 
+/// [`spawn_daemon`] with a key pair Alpaca rejects stored for its stock
+/// provider.
+fn spawn_daemon_with_a_rejected_key(dir: &Path) -> Daemon {
+    let daemon = spawn_daemon(dir);
+    let stored = round_trip(
+        daemon.socket(),
+        r#"{"op":"set-credentials","provider":"alpaca","credentials":{"type":"api_key_pair","key_id":"definitely-not-a-real-key-id","secret":"definitely-not-a-real-secret"}}"#,
+    );
+    assert_eq!(stored["ok"], true, "{stored}");
+    daemon
+}
+
+#[test]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime and network access to Alpaca"]
+fn a_lookup_with_a_key_alpaca_rejects_answers_unauthenticated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_daemon_with_a_rejected_key(dir.path());
+
+    let reply = round_trip(
+        daemon.socket(),
+        r#"{"op":"capabilities","instruments":[{"provider":"alpaca","symbol":"AAPL"}]}"#,
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], "unauthenticated", "{reply}");
+    assert_eq!(reply["verdict"], "refused", "{reply}");
+    let message = reply["message"].as_str().expect("message");
+    assert!(message.contains("HTTP 401"), "no key was tried: {message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns the daemon, needs a live iceoryx2 runtime and network access to Alpaca"]
+async fn a_query_with_a_key_alpaca_rejects_ends_unauthenticated() {
+    use datamancer_client::codes::{Code, Verdict};
+    use datamancer_client::iceoryx2::{Iceoryx2Client, Iceoryx2Config};
+    use datamancer_client::{Client as _, ClientError};
+    use futures::StreamExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = spawn_daemon_with_a_rejected_key(dir.path());
+    let (client, _events) = Iceoryx2Client::connect(Iceoryx2Config::new(daemon.socket(), "asker"))
+        .await
+        .expect("connect");
+
+    let (_id, stream) = client
+        .query(&datamancer_client::spec::QuerySpec::new(
+            datamancer::Instrument::from_static(
+                datamancer::ProviderId::from_static("alpaca"),
+                "AAPL",
+            ),
+            datamancer::EventKind::Bar(datamancer::BarInterval::OneDay),
+            datamancer::Timestamp(1_704_067_200_000_000_000),
+            datamancer::Timestamp(1_704_672_000_000_000_000),
+        ))
+        .await
+        .expect("query accepted");
+    let items: Vec<_> = tokio::time::timeout(Duration::from_secs(30), stream.collect())
+        .await
+        .expect("the query stream ends");
+
+    let [Err(ClientError::Refused(refusal))] = items.as_slice() else {
+        panic!("{items:?}");
+    };
+    assert_eq!(refusal.code, Code::Unauthenticated);
+    assert_eq!(refusal.verdict, Verdict::Refused);
+    assert!(
+        refusal.message.contains("HTTP 401"),
+        "no key was tried: {refusal:?}"
+    );
+}
+
 #[test]
 #[ignore = "spawns the daemon, needs a live iceoryx2 runtime and Alpaca credentials"]
 fn cancel_query_reports_unknown_for_a_stale_id_and_caps_concurrency() {

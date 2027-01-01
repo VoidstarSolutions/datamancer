@@ -33,6 +33,9 @@
 //! configured [`ReconnectPolicy`]. Which of its failures are rejected
 //! credentials and which are transient is the `Classify` impl's to say, in
 //! `alpaca_common`.
+//!
+//! A failed REST call becomes the error it does for the stock provider
+//! ([failed REST calls](super::alpaca#failed-rest-calls)).
 
 use std::sync::Arc;
 
@@ -44,7 +47,7 @@ use datamancer_core::{
     StartError, Surface, TimeInForce, Timestamp,
 };
 use oxidized_alpaca::{
-    AccountType, CryptoFeed, MarketDataClient, TradingClient,
+    AccountType, CryptoFeed,
     restful::market_data::crypto::{CryptoBar, CryptoQuote, CryptoSnapshot, CryptoTrade},
     restful::trading::assets::{
         Asset, AssetClass as AlpacaAssetClass, Status as AlpacaAssetStatus,
@@ -57,14 +60,12 @@ use oxidized_alpaca::{
 use tokio::sync::mpsc;
 
 use super::alpaca_common::{
-    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, ShapedHandle, StreamedKind,
-    SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
+    AlpacaInstrument, AlpacaStream, AlpacaSymbol, AlpacaUpstream, Feed, Rest, ShapedHandle,
+    StreamedKind, SymbolCache, SymbolLists, alpaca_event_ts, venue_error,
 };
-use super::credentials::{
-    AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials, Resolved,
-};
+use super::credentials::{AlpacaCredentials, CredentialsSource, KeyStanding, PresentCredentials};
 use super::hub::{Connector, HubSlot, HubSources, SubscriptionSet, UpstreamEvent, hub_slot};
-use super::runtime::{SettingsSource, Watched, wall_clock_ts};
+use super::runtime::{SettingsSource, wall_clock_ts};
 use crate::session::ReconnectPolicy;
 
 /// Stable provider identifier for the Alpaca crypto provider.
@@ -224,68 +225,6 @@ impl Default for AlpacaCryptoProviderConfig {
     }
 }
 
-/// The crypto provider's REST surface, rebuilt whenever the credential or
-/// settings source changes (watch bump) — cheap relative to REST call
-/// frequency, and `has_changed` makes the common path a no-op. One
-/// `std::sync::Mutex` (never held across an await) guards the
-/// check-and-rebuild.
-struct RestState {
-    /// Trading API client, used for the reference-data surface (crypto
-    /// asset catalog). `None` when disabled or without credentials.
-    trading: Option<TradingClient>,
-    /// Market-data API client, used for the snapshot/latest surface. `None`
-    /// when disabled or without credentials.
-    market_data: Option<MarketDataClient>,
-    /// Whether the settings read the clients were built from found the
-    /// provider enabled.
-    enabled: bool,
-    /// The credentials watch; a change on it is a rebuild trigger.
-    cred_rx: Watched<Option<AlpacaCredentials>>,
-    /// The settings watch; a change on it is a rebuild trigger.
-    settings_rx: Watched<Option<AlpacaCryptoSettings>>,
-}
-
-impl RestState {
-    /// Rebuild both clients from one settings read.
-    fn rebuild(&mut self, cfg: &AlpacaCryptoProviderConfig) {
-        let Some(settings) = cfg.settings.current() else {
-            self.trading = None;
-            self.market_data = None;
-            self.enabled = false;
-            return;
-        };
-        (self.trading, self.market_data) = match cfg.credentials.current() {
-            Resolved::Env => (
-                TradingClient::new(settings.account_type).ok(),
-                MarketDataClient::new(settings.account_type).ok(),
-            ),
-            Resolved::Creds(c) => {
-                let key = c.to_api_key();
-                (
-                    TradingClient::new_with_credentials(settings.account_type, key.clone()).ok(),
-                    MarketDataClient::new_with_credentials(settings.account_type, key).ok(),
-                )
-            }
-            Resolved::Missing => (None, None),
-        };
-        self.enabled = true;
-    }
-
-    /// The trading client, or the refusal this state decides.
-    fn trading(&self) -> Result<TradingClient> {
-        self.trading
-            .clone()
-            .ok_or_else(|| super::runtime::no_rest_client(PROVIDER_ID, self.enabled))
-    }
-
-    /// The market-data client, or the refusal this state decides.
-    fn market_data(&self) -> Result<MarketDataClient> {
-        self.market_data
-            .clone()
-            .ok_or_else(|| super::runtime::no_rest_client(PROVIDER_ID, self.enabled))
-    }
-}
-
 /// Alpaca-backed crypto [`Provider`].
 ///
 /// A time Alpaca's client cannot parse loses events as it does for
@@ -295,7 +234,7 @@ pub struct AlpacaCryptoProvider {
     /// The one hub task behind every live session (see the module docs);
     /// spawned lazily by the first well-shaped subscribe.
     hub: Arc<HubSlot>,
-    rest: std::sync::Mutex<RestState>,
+    rest: Rest<AlpacaCryptoSettings>,
     /// Whether the hub's key stands rejected, as the hub judges it.
     standing: KeyStanding,
 }
@@ -303,22 +242,9 @@ pub struct AlpacaCryptoProvider {
 impl AlpacaCryptoProvider {
     #[must_use]
     pub fn new(cfg: AlpacaCryptoProviderConfig) -> Self {
-        // Ordering invariant — receiver before build: a rotation after
-        // capture triggers rebuild; before capture is included in the build.
-        // (Capturing after building would mark an in-between rotation seen
-        // while the cached client is stale.) Applies to both the
-        // credentials and the settings receiver.
-        let cred_rx = cfg.credentials.read().into_watch();
-        let settings_rx = cfg.settings.read().into_watch();
-        let mut state = RestState {
-            trading: None,
-            market_data: None,
-            enabled: false,
-            cred_rx,
-            settings_rx,
-        };
-        state.rebuild(&cfg);
-        let rest = std::sync::Mutex::new(state);
+        let rest = Rest::new(PROVIDER_ID, &cfg.credentials, &cfg.settings, |s| {
+            s.account_type
+        });
         let standing = KeyStanding::default();
         Self {
             hub: hub_slot(
@@ -334,21 +260,6 @@ impl AlpacaCryptoProvider {
             rest,
             standing,
         }
-    }
-
-    /// Lock the REST state, rebuilding **both** clients first if the credential
-    /// or settings source changed since the last check. Returns the locked guard
-    /// so the caller can clone out the one field it needs; cloning out of the
-    /// mutex keeps the guard from crossing an await (each client is a cheaply
-    /// cloneable handle). Both clients are rebuilt together off the same `changed`
-    /// detection so they stay in lockstep on a credential/settings watch bump.
-    fn refresh_rest(&self) -> std::sync::MutexGuard<'_, RestState> {
-        let mut state = self.rest.lock().expect("REST client state poisoned");
-        let changed = state.cred_rx.take_change() | state.settings_rx.take_change();
-        if changed {
-            state.rebuild(&self.cfg);
-        }
-        state
     }
 }
 
@@ -417,42 +328,30 @@ impl Provider for AlpacaCryptoProvider {
         let Some(symbol) = AlpacaSymbol::pair(instrument.symbol()) else {
             return Ok(None);
         };
-        let rest = self.refresh_rest().market_data()?;
+        let (rest, call) = self.rest.market_data()?;
         let venue = self
             .cfg
             .settings
             .current()
             .map_or(AlpacaCryptoVenue::Us, |s| s.venue);
-        let mut snaps = rest
+        let snaps = rest
             .crypto_snapshots(&[symbol.as_str()], venue_location(venue))
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("crypto_snapshots: {e}"),
-            })?;
-        let Some(snap) = snaps.remove(symbol.as_str()) else {
-            return Ok(None);
-        };
-        Ok(crypto_snapshot_to_event(
-            &snap,
-            instrument,
-            kind,
-            wall_clock_ts(),
-        ))
+            .map_err(|e| call.failed("crypto_snapshots", &e))?;
+        Ok(snaps
+            .get(symbol.as_str())
+            .and_then(|snap| crypto_snapshot_to_event(snap, instrument, kind, wall_clock_ts())))
     }
 
     async fn list_instruments(&self) -> Result<Vec<(String, InstrumentMetadata)>> {
-        let trading = self.refresh_rest().trading()?;
+        let (trading, call) = self.rest.trading()?;
         let assets = trading
             .list_assets()
             .status(AlpacaAssetStatus::Active)
             .asset_class(AlpacaAssetClass::Crypto)
             .execute()
             .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("list_assets: {e}"),
-            })?;
+            .map_err(|e| call.failed("list_assets", &e))?;
         Ok(assets_to_rows(&assets))
     }
 
@@ -460,15 +359,11 @@ impl Provider for AlpacaCryptoProvider {
         let Some(symbol) = AlpacaSymbol::pair(instrument.symbol()) else {
             return Ok(None);
         };
-        let trading = self.refresh_rest().trading()?;
-        let asset = trading
-            .get_asset(symbol.as_str())
-            .await
-            .map_err(|e| Error::Provider {
-                provider: PROVIDER_ID,
-                message: format!("get_asset({}): {e}", symbol.as_str()),
-            })?;
-        Ok(lookup_metadata(instrument, &asset))
+        let (trading, call) = self.rest.trading()?;
+        match trading.get_asset(symbol.as_str()).await {
+            Ok(asset) => Ok(lookup_metadata(instrument, &asset)),
+            Err(e) => call.lookup_failed(symbol, &e),
+        }
     }
 }
 
@@ -949,35 +844,6 @@ mod tests {
                 .await;
             assert!(matches!(latest, Ok(None)), "latest({symbol}): {latest:?}");
         }
-    }
-
-    #[test]
-    fn a_rest_refusal_is_decided_from_one_snapshot() {
-        let (settings_tx, settings_rx) = tokio::sync::watch::channel(None);
-        let (_creds_tx, creds_rx) = tokio::sync::watch::channel(None);
-        let p = AlpacaCryptoProvider::new(AlpacaCryptoProviderConfig {
-            settings: SettingsSource::Watch(settings_rx),
-            credentials: CredentialsSource::watch(creds_rx),
-            ..Default::default()
-        });
-
-        let disabled = p.refresh_rest();
-        settings_tx
-            .send(Some(AlpacaCryptoSettings {
-                account_type: AccountType::Paper,
-                venue: AlpacaCryptoVenue::Us,
-            }))
-            .unwrap();
-        let err = disabled.trading().expect_err("taken while disabled");
-        assert!(matches!(err, Error::ProviderDisabled { .. }), "{err:?}");
-        drop(disabled);
-
-        let enabled = p.refresh_rest();
-        settings_tx.send(None).unwrap();
-        let err = enabled
-            .market_data()
-            .expect_err("taken without credentials");
-        assert!(matches!(err, Error::Unauthenticated { .. }), "{err:?}");
     }
 
     /// Disabled is the answer although no crypto history is wired up.

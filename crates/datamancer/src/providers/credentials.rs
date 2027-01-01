@@ -257,12 +257,7 @@ impl AlpacaCredentials {
     }
 
     /// Read the pair from the environment for `account_type` (see
-    /// [`env_var_names`]). The streaming path needs the credentials in hand
-    /// rather than `oxidized_alpaca`'s env-var constructor, because that
-    /// constructor couples the key pair *and* the stream host to one
-    /// account type (see `alpaca::STREAM_ACCOUNT_TYPE`). A missing variable
-    /// surfaces as the same [`oxidized_alpaca::Error`] the upstream
-    /// constructor raises, so callers classify it identically.
+    /// [`env_var_names`]).
     ///
     /// # Errors
     ///
@@ -494,38 +489,13 @@ impl std::fmt::Debug for KeyIdentity {
     }
 }
 
-/// The credentials a streaming connect is made with. A source with none yet
-/// never reaches a connect: the hub parks on the empty read.
+/// The credentials a connect or a REST client is made with. A source with none
+/// yet never reaches a connect: the hub parks on the empty read.
 pub(crate) enum PresentCredentials<K> {
     /// Read the provider's environment variables.
     Env,
     /// Use these.
     Creds(K),
-}
-
-/// One resolution of a [`CredentialsSource`]. `Debug` shows nothing of a
-/// key, as the source's does.
-#[derive(Clone)]
-pub(crate) enum Resolved<K> {
-    /// Read the provider's environment variables (for Alpaca, the
-    /// `ALPACA_*` pair for the account type: REST clients through
-    /// `oxidized_alpaca`'s env constructors, the stream through
-    /// [`AlpacaCredentials::from_env`]).
-    Env,
-    /// Use these.
-    Creds(K),
-    /// A `Watch` source with no value yet.
-    Missing,
-}
-
-impl<K> std::fmt::Debug for Resolved<K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Env => "Env",
-            Self::Creds(_) => "Creds(..)",
-            Self::Missing => "Missing",
-        })
-    }
 }
 
 impl<K: ProviderKey> CredentialsSource<K> {
@@ -545,17 +515,6 @@ impl<K: ProviderKey> CredentialsSource<K> {
         match self {
             Self::Watch { refusals, .. } => Some(refusals),
             Self::Env | Self::Static(_) => None,
-        }
-    }
-
-    pub(crate) fn current(&self) -> Resolved<K> {
-        match self {
-            Self::Env => Resolved::Env,
-            Self::Static(c) => Resolved::Creds(c.clone()),
-            Self::Watch { keys: rx, .. } => match rx.borrow().as_ref() {
-                Some(c) => Resolved::Creds(c.clone()),
-                None => Resolved::Missing,
-            },
         }
     }
 
@@ -588,7 +547,7 @@ impl<K: ProviderKey> CredentialsSource<K> {
 pub(super) mod tests {
     use super::{
         AlpacaCredentials, ApiKeyShape, CredentialsSource, KeyIdentity, KeyParts, KeyShape,
-        PresentCredentials, ProviderCredentials, ProviderKey, Resolved, Secret, WatchRead, Watched,
+        PresentCredentials, ProviderCredentials, ProviderKey, Secret, WatchRead, Watched,
     };
 
     /// The credential of a provider keyed by one API key.
@@ -720,7 +679,6 @@ pub(super) mod tests {
             let fixed = CredentialsSource::Static(key.clone());
             vec![
                 format!("{fixed:?}"),
-                format!("{:?}", fixed.current()),
                 format!("{:?}", CredentialsSource::watch(rx)),
                 format!("{:?}", KeyIdentity::of(key)),
             ]
@@ -909,10 +867,8 @@ pub(super) mod tests {
 
     #[test]
     fn env_source_resolves_to_env() {
-        assert!(matches!(
-            CredentialsSource::<AlpacaCredentials>::Env.current(),
-            Resolved::Env
-        ));
+        let (credentials, _) = CredentialsSource::<AlpacaCredentials>::Env.read().split();
+        assert!(matches!(credentials, Some(PresentCredentials::Env)));
     }
 
     /// The `Env` source's contract is the `ALPACA_{PAPER,LIVE}_API_*` pair
@@ -933,21 +889,17 @@ pub(super) mod tests {
 
     #[test]
     fn static_source_resolves_to_its_credentials() {
-        match CredentialsSource::Static(creds("A")).current() {
-            Resolved::Creds(c) => assert_eq!(c.key_id, "A"),
-            other => panic!("expected Creds, got {other:?}"),
-        }
+        let (credentials, _) = CredentialsSource::Static(creds("A")).read().split();
+        assert!(matches!(credentials, Some(PresentCredentials::Creds(c)) if c.key_id == "A"));
     }
 
     #[test]
     fn watch_source_tracks_updates_and_none_is_missing() {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let source = CredentialsSource::watch(rx);
-        assert!(matches!(source.current(), Resolved::Missing));
+        assert!(source.read().split().0.is_none());
         tx.send(Some(creds("B"))).unwrap();
-        match source.current() {
-            Resolved::Creds(c) => assert_eq!(c.key_id, "B"),
-            other => panic!("expected Creds, got {other:?}"),
-        }
+        let (credentials, _) = source.read().split();
+        assert!(matches!(credentials, Some(PresentCredentials::Creds(c)) if c.key_id == "B"));
     }
 }

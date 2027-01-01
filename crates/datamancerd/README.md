@@ -1068,8 +1068,9 @@ asked. Every instrument's provider is resolved and checked before any is
 asked, so an unknown provider anywhere in a mixed request wins, then a
 disabled one anywhere; otherwise the first instrument, in request order,
 whose lookup fails names the error. That reply carries the code of the
-provider's error (usually `provider`) and a message that names the
-instrument by its key, then gives the provider's error:
+provider's error (such as `provider`, `provider_refused` or `unauthenticated`)
+and a message that names the instrument by its key, then gives the provider's
+error:
 `lookup of alpaca:AAPL failed: provider alpaca: …`. Like `instruments`, it
 is an **ungated** read op and, because it awaits a live provider REST call, is
 dispatched off the single-actor control loop as `instruments` is. The reply is a list of `InstrumentEntry`
@@ -1081,8 +1082,9 @@ supplies only metadata, so its reply cannot rename the instrument. A provider
 that resolves the symbol adds the instrument's `asset_class` (Alpaca returns
 `crypto` for a crypto pair, `equity` for an equity); for a provider with no
 reference-data surface the entry has no `asset_class`. Alpaca resolves only
-its own listed spelling of a symbol (`AAPL`, `BTC/USD`): an asset id, or
-`BTCUSD` for `BTC/USD`, is not found and comes back as asked.
+its own listed spelling of a symbol (`AAPL`, `BTC/USD`): a symbol it does not
+list, an asset id, or `BTCUSD` for `BTC/USD`, is not found and comes back as
+asked, with no `asset_class`.
 
 `ping` needs no session on the control socket, and reports the daemon's crate
 version plus the active credential-store backend; the app facade uses it for
