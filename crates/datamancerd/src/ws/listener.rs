@@ -12,11 +12,7 @@ use tokio::task::JoinSet;
 use super::Stop;
 use super::conn::handle_connection;
 use crate::config::WsConfig;
-use crate::server::{Backends, ServerCommand};
-
-/// How long the listener waits after a failed accept. One that has no file
-/// descriptor to accept with fails again at once.
-const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+use crate::server::{ACCEPT_PAUSE, Backends, ServerCommand};
 
 /// Bind the WS client surface's listener on `cfg`'s address. Boot binds it
 /// before it starts serving, so a port already taken refuses boot rather than

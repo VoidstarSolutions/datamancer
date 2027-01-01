@@ -3206,6 +3206,11 @@ pub(crate) struct Backends {
     config_hub: Arc<crate::config_hub::ConfigHub>,
 }
 
+/// How long a listener waits after a failed accept. One that has no file
+/// descriptor to accept with fails again at once.
+#[cfg(any(unix, feature = "ws"))]
+pub(crate) const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
 /// Accept control connections and spawn a reader per connection.
 #[cfg(unix)]
 async fn accept_loop(
@@ -3215,17 +3220,26 @@ async fn accept_loop(
     own_euid: u32,
 ) {
     loop {
+        let stream = next_connection(&listener).await;
+        tokio::spawn(handle_connection(
+            stream,
+            cmd_tx.clone(),
+            backends.clone(),
+            own_euid,
+        ));
+    }
+}
+
+/// The next connection on `listener`. A failed accept is logged and tried
+/// again after [`ACCEPT_PAUSE`].
+#[cfg(unix)]
+async fn next_connection(listener: &UnixListener) -> UnixStream {
+    loop {
         match listener.accept().await {
-            Ok((stream, _addr)) => {
-                tokio::spawn(handle_connection(
-                    stream,
-                    cmd_tx.clone(),
-                    backends.clone(),
-                    own_euid,
-                ));
-            }
+            Ok((stream, _addr)) => return stream,
             Err(e) => {
                 tracing::warn!(error = %e, "control accept failed");
+                tokio::time::sleep(ACCEPT_PAUSE).await;
             }
         }
     }
@@ -5258,6 +5272,24 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::BufReader;
+
+    /// A socket that is no listener fails each accept at once, as one with no
+    /// file descriptor left does.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_accept_is_tried_again_after_a_pause() {
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        socket.set_nonblocking(true).unwrap();
+        let socket = std::os::fd::OwnedFd::from(socket);
+        let listener = UnixListener::from_std(socket.into()).unwrap();
+
+        let (logged, _guard) = capture_logs();
+        let accepted = tokio::time::timeout(ACCEPT_PAUSE * 7 / 2, next_connection(&listener)).await;
+        assert!(accepted.is_err(), "there is nobody to accept");
+        let failures = logged().matches("control accept failed").count();
+        assert_eq!(failures, 4, "at 0, 100, 200 and 300 ms");
+    }
 
     #[test]
     fn an_exit_deadline_past_instant_range_does_not_panic() {
