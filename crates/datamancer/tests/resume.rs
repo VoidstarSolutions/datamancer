@@ -1068,6 +1068,49 @@ async fn an_edge_claim_does_not_mask_the_rest_of_its_last_instant() {
     );
 }
 
+/// A print can reach the history endpoint after a later one has. The edge
+/// fetch claims nothing of the last minute, so a later request gets both.
+#[tokio::test]
+async fn an_edge_claim_does_not_mask_a_recent_hole_before_its_last_instant() {
+    let now = wall_now();
+    let [first, late, last] = [20, 10, 5].map(|secs| now - secs * 1_000_000_000);
+    let live = now + 60_000_000_000;
+    let (provider, handles) = FakeProvider::new("fake");
+    handles.set_history(vec![trade(first), trade(last)]).await;
+    let dm = Datamancer::builder()
+        .provider_arc(Arc::new(provider))
+        .historical_cache_arc(Arc::new(
+            TursoCache::open(TursoCacheConfig::Memory).await.unwrap(),
+        ))
+        .build()
+        .unwrap();
+    let session = dm
+        .session(
+            inst("AAPL"),
+            EventKind::Trade,
+            LiveScope::backfill(Timestamp(0)),
+            PersistenceOptions::cached(),
+        )
+        .await
+        .unwrap();
+    let mut stream = session.take_events().await.unwrap();
+    handles.push_live(trade(live)).await;
+    let (data, _) = drain_data(&mut stream, 3).await;
+    assert_eq!(
+        data.iter().map(|d| d.0).collect::<Vec<_>>(),
+        [first, last, live]
+    );
+    drop(stream);
+    let _ = session.close().await;
+
+    let all = [first, late, last];
+    handles.set_history(all.map(trade).to_vec()).await;
+    let request = QueryRequest::new(inst("AAPL"), EventKind::Trade, Timestamp(0), Timestamp(now))
+        .with_persistence(PersistenceOptions::cached());
+    let got = drain_query(dm.query(request).await.unwrap()).await;
+    assert_eq!(got.into_iter().map(|(_, ts)| ts).collect::<Vec<_>>(), all);
+}
+
 /// The instant where a fetched stretch meets a cached one is the cached
 /// one's, whatever the provider sends for it.
 #[tokio::test]

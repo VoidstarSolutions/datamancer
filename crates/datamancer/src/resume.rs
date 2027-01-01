@@ -122,9 +122,10 @@
 //! on the first subscribe has its socket up and the pair acknowledged by
 //! then. Coverage for the segment touching the live edge is claimed only up
 //! to the last instant before the edge the fetch received (history endpoints
-//! lag the live feed and may not yet hold every event of that instant). That
-//! instant and the sliver after it are not stored, and a later request
-//! re-fetches them; the fetch succeeded, so no `Gap` is sent.
+//! lag the live feed and may not yet hold every event of that instant), and
+//! never into the last minute (for bars, plus one bar's length), which history
+//! may not hold in its final form. What is not claimed is not stored, and a
+//! later request re-fetches it; the fetch succeeded, so no `Gap` is sent.
 //!
 //! Every fetch and every cache read delivers only the data inside the range
 //! it asked for, whatever the source yields, so an event stamped at or after

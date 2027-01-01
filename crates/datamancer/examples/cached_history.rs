@@ -37,9 +37,13 @@ struct SyntheticProvider {
     fetch_count: Arc<AtomicUsize>,
 }
 
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+/// The days of history served and asked for. They are long past: the cache
+/// does not keep what may still change.
+const DAYS: i64 = 30;
+
 impl SyntheticProvider {
     fn new(symbol: &str, count: i64, fetch_count: Arc<AtomicUsize>) -> Self {
-        const DAY_NS: i64 = 86_400 * 1_000_000_000;
         let bars = (0..count)
             .map(|i| {
                 // No seq: datamancer stamps the query's at receipt.
@@ -111,7 +115,7 @@ async fn run_once(dm: &Datamancer, label: &str) -> Result<usize> {
         instrument("ACME"),
         EventKind::Bar(BarInterval::OneDay),
         Timestamp(0),
-        Timestamp(i64::MAX),
+        Timestamp(DAYS * DAY_NS),
     )
     .with_persistence(PersistenceOptions::cached());
     let mut query = dm.query(request).await?;
@@ -132,7 +136,7 @@ async fn main() -> Result<()> {
     let dir = tempfile::tempdir().expect("create temp dir");
 
     let fetch_count = Arc::new(AtomicUsize::new(0));
-    let provider = SyntheticProvider::new("ACME", 30, fetch_count.clone());
+    let provider = SyntheticProvider::new("ACME", DAYS, fetch_count.clone());
     let cache = TursoCache::open(TursoCacheConfig::embedded(dir.path().join("cache.db"))).await?;
 
     let dm = Datamancer::builder()

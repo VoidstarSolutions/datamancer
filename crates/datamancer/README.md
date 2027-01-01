@@ -397,7 +397,8 @@ to the consumer, and stored back. A fetch or a cache read keeps only the data
 inside the range it asked for, for a query and a live backfill alike: whatever
 else the source yields is dropped, neither delivered nor stored. Because segments are
 emitted in time order, the merged stream is `source_ts`-ordered and `seq` is monotonic — requesting a
-year and later requesting ten years only ever fetches the missing nine.
+year and later requesting ten years only ever fetches the missing nine (and the
+end of the year, if it had not settled).
 
 Coverage is recorded honestly: a range is "covered" only once its fetch
 completes. If a provider fetch fails partway, only the confirmed prefix is
@@ -406,6 +407,12 @@ The prefix stops short of the last instant received, since the failure may have
 cut between two events of that instant: that instant is not stored. An
 empty result over a successfully-fetched range is legitimately covered
 (markets close; symbols have an inception date).
+
+A provider's history can lag the market, and a bar is not final until it has
+closed. So a range has settled only up to one minute ago (for bars, one minute
+plus one bar's length, a day counted as 25 hours). A fetch that reaches past that
+point delivers everything it got, but nothing past it is covered or stored.
+Asking again fetches the rest.
 
 A query ends at its first failure: its stream yields the `Err` after the events
 it had, serving no later cached span and fetching no later uncached one.
@@ -452,7 +459,9 @@ it fetches; the next may fetch the same range meanwhile, and the cache keeps one
 copy of it. Behind a `cached()` query that stored the whole range there is
 nothing left, so a cold-cache parameter sweep that opens hundreds of queries over
 the same window, and reads them, fetches it once; a `read_only()` query stores
-nothing, so the next one fetches again.
+nothing, so the next one fetches again. A window is not stored whole until it
+has settled, so until then each query fetches its end again; end it earlier to
+share one fetch.
 
 A query that finds its provider disabled, as it plans or once its wait ends,
 holds no slot. An uncached stretch at the start of its range is then refused.

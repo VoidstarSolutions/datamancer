@@ -58,8 +58,9 @@ use super::turso_common::{
 /// opened as the wrong store type is refused by the version guard instead of
 /// silently colliding. 11: coverage keyed by real columns instead of a
 /// `|`-joined id string. 13: event rows keyed by their place within their
-/// instant (`ord`), so events sharing a `source_ts` are all kept.
-const CACHE_SCHEMA_VERSION: i64 = 13;
+/// instant (`ord`), so events sharing a `source_ts` are all kept. 14: the same
+/// tables; older coverage could take in data that was not yet final.
+const CACHE_SCHEMA_VERSION: i64 = 14;
 
 /// The lowest `user_version` of the cache's band. A file stamped in
 /// `CACHE_BAND_FLOOR..CACHE_SCHEMA_VERSION` was written by an older cache

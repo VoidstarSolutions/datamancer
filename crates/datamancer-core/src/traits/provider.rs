@@ -111,6 +111,13 @@ pub trait Provider: Send + Sync + 'static {
     /// Returns once the range is exhausted; pagination and rate-limit handling
     /// are the provider's responsibility.
     ///
+    /// Datamancer may cache what was sent and not ask for it again. So an `Ok`
+    /// says that it is complete, and final as adjusted today, for everything
+    /// more than a minute old when the call began: for bars, every bar that
+    /// opened more than its interval and a minute before, a day counted as 25
+    /// hours. A provider whose history is further behind sends what is final,
+    /// then returns an error.
+    ///
     /// # Arguments
     ///
     /// * `request` — the pair, the range and the adjustment to fetch under.
