@@ -267,6 +267,34 @@ mod tests {
         assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
     }
 
+    /// A daemon that answers the `ping` and then nothing more, `hello`
+    /// included, is a failed connection worth another attempt.
+    #[tokio::test]
+    async fn a_daemon_silent_after_its_ping_is_a_failed_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut spawn = SpawnConfig::new("/nonexistent/datamancerd");
+        spawn.log_path = Some(dir.path().join("daemon.log"));
+        let mut cfg = EnsureConfig::new(spawn, "app");
+        cfg.control_socket = Some(socket);
+        tokio::spawn(async move {
+            answer_one(&listener, pong(env!("CARGO_PKG_VERSION"))).await;
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+            drop(listener);
+        });
+
+        let mut ensure = Ensure::new(cfg);
+        let limit = std::time::Duration::from_hours(1);
+        let err = tokio::time::timeout(limit, ensure.connect(1))
+            .await
+            .expect("connect has a limit of its own")
+            .expect_err("it never answers");
+        assert!(err.retry, "{err:?}");
+        assert!(matches!(err.cause, ConnectCause::Transport(_)), "{err:?}");
+    }
+
     /// A daemon replaced by one of another version after it answered the
     /// `ping` is the same version skew as one the `ping` reports.
     #[tokio::test]

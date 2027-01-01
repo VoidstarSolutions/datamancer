@@ -138,9 +138,9 @@ A call that gets no answer it can read fails in one of these ways:
   `LinkWatch::MISSED_BEATS` beats more, 38 s in all. It says nothing of the
   connection, which goes on, and the request may still take effect. The daemon's
   own bound runs out first, so a daemon that is alive usually answers before
-  this, with the refusal `timed_out`. `WsClient::connect` takes 38 s at most,
-  from the dial to the answer to its `hello`; `Iceoryx2Client::connect` has no
-  limit.
+  this, with the refusal `timed_out`. `connect` takes 38 s at most on either
+  client: over WebSocket from the dial to the answer to its `hello`, on iceoryx2
+  from the socket to the attached event stream.
 
 `ClientError::verdict()` says what a failed call calls for, as a
 [verdict](#refusals-codes-and-verdicts): a refusal's own, or the client's reading

@@ -1818,7 +1818,7 @@ impl Drop for QueryStream {
 /// is given back when its answer comes. There are two exceptions: the daemon
 /// can give up on the request that gives it back, and a query whose answer
 /// cannot be read has no id to cancel it by. A pair this client holds by another
-/// subscribe is kept. [`connect`](Client::connect) has no limit.
+/// subscribe is kept. [`connect`](Client::connect) has a limit of its own.
 ///
 /// The event stream ends in one of four ways:
 ///
@@ -1908,35 +1908,11 @@ impl Drop for Inner {
     }
 }
 
-impl Client for Iceoryx2Client {
-    type Config = Iceoryx2Config;
-    type Error = Iceoryx2ClientError;
-    type Events = ReceiverStream<MarketEvent>;
-
-    /// Connect to the control socket, make the connection this client's
-    /// session with `hello`, and attach to the session's data service.
-    ///
-    /// # Errors
-    ///
-    /// - [`ClientError::Refused`] when the daemon refuses `hello`, with its
-    ///   own code, verdict and message.
-    /// - [`ClientError::RequestTooLong`] when the client's name makes a `hello`
-    ///   longer than the daemon reads. None is sent.
-    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::VersionSkew`]
-    ///   when the daemon is of a version this client does not talk to. A
-    ///   daemon that does not know `hello` refuses it `bad_request`; it is
-    ///   then sent a `ping` on the same connection, and the error is the skew
-    ///   if that reads an incompatible version, and the refusal otherwise.
-    /// - [`ClientError::Ended`] when the daemon closes the connection before it
-    ///   answers.
-    /// - [`ClientError::Transport`] with
-    ///   [`Iceoryx2ClientError::EndpointUnusable`] when the control socket
-    ///   cannot be used, whatever daemon starts.
-    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::NotRunning`] when
-    ///   no daemon answers there.
-    /// - [`ClientError::Transport`] when the socket cannot be reached or read,
-    ///   a reply cannot be used, or the data service cannot be attached.
-    async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
+impl Iceoryx2Client {
+    /// [`connect`](Client::connect), for as long as it takes.
+    async fn open(
+        cfg: Iceoryx2Config,
+    ) -> Result<(Self, ReceiverStream<MarketEvent>), ClientError<Iceoryx2ClientError>> {
         let mut control = ControlConn::connect(&cfg.control_socket)
             .await
             .map_err(ClientError::Transport)?;
@@ -1986,6 +1962,47 @@ impl Client for Iceoryx2Client {
             })),
             events,
         ))
+    }
+}
+
+impl Client for Iceoryx2Client {
+    type Config = Iceoryx2Config;
+    type Error = Iceoryx2ClientError;
+    type Events = ReceiverStream<MarketEvent>;
+
+    /// Connect to the control socket, make the connection this client's
+    /// session with `hello`, and attach to the session's data service. The
+    /// whole of it takes at most
+    /// [`ANSWER_WITHIN`](crate::protocol::control::ANSWER_WITHIN) and
+    /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of
+    /// [`HEARTBEAT`](crate::protocol::control::HEARTBEAT). A connect that failed
+    /// or was dropped leaves no connection behind.
+    ///
+    /// # Errors
+    ///
+    /// - [`ClientError::Refused`] when the daemon refuses `hello`, with its
+    ///   own code, verdict and message.
+    /// - [`ClientError::RequestTooLong`] when the client's name makes a `hello`
+    ///   longer than the daemon reads. None is sent.
+    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::VersionSkew`]
+    ///   when the daemon is of a version this client does not talk to. A
+    ///   daemon that does not know `hello` refuses it `bad_request`; it is
+    ///   then sent a `ping` on the same connection, and the error is the skew
+    ///   if that reads an incompatible version, and the refusal otherwise.
+    /// - [`ClientError::Ended`] when the daemon closes the connection before it
+    ///   answers.
+    /// - [`ClientError::Transport`] with
+    ///   [`Iceoryx2ClientError::EndpointUnusable`] when the control socket
+    ///   cannot be used, whatever daemon starts.
+    /// - [`ClientError::Transport`] with [`Iceoryx2ClientError::NotRunning`] when
+    ///   no daemon answers there.
+    /// - [`ClientError::Transport`] when the socket cannot be reached or read,
+    ///   a reply cannot be used, or the data service cannot be attached.
+    /// - [`ClientError::TimedOut`] when it is not done in time.
+    async fn connect(cfg: Self::Config) -> Result<(Self, Self::Events), ClientError<Self::Error>> {
+        tokio::time::timeout(Figures::CONNECT.call(), Self::open(cfg))
+            .await
+            .unwrap_or(Err(ClientError::TimedOut))
     }
 
     async fn subscribe(
@@ -2548,6 +2565,26 @@ mod tests {
             Ok(_) => panic!("connected"),
             Err(err) => err,
         }
+    }
+
+    /// A daemon that takes the connection and never answers `hello` holds the
+    /// caller no longer than the limit.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn connect_gives_up_on_a_daemon_that_never_answers() {
+        use super::{Iceoryx2Client, Iceoryx2Config};
+
+        let (path, _silent) = listening();
+        let started = tokio::time::Instant::now();
+        let connecting = Iceoryx2Client::connect(Iceoryx2Config::new(&path, "test-client"));
+        let connected = tokio::time::timeout(Duration::from_hours(1), connecting)
+            .await
+            .expect("connect has a limit of its own");
+        let Err(error) = connected else {
+            panic!("connected");
+        };
+        assert!(matches!(error, ClientError::TimedOut), "{error:?}");
+        assert!(started.elapsed() >= super::Figures::CONNECT.call());
     }
 
     /// The error of a `connect` to a daemon that answers `hello` with `reply`
