@@ -1781,13 +1781,18 @@ bind = "127.0.0.1"                 # an IP address (not a host name); loopback d
 port = 9001
 auth_token = "change-me"           # optional shared bearer token; omit to disable auth
 channel_depth = 1024               # bounded per-connection outbound channel; must be > 0
-max_connections = 32               # hard cap on concurrent connections (must be > 0); accepts past this close immediately
+max_connections = 32               # hard cap on concurrent connections (must be > 0); a client past it is refused with HTTP 503
 ```
 
-A peer has 5 s to complete the WS handshake, and is dropped after that. A
-connection counts against `max_connections` until its socket is done with: one
-whose peer has stopped reading keeps its place until the queued frames are
-sent, TCP fails the socket, or a frame waits 30 s (the library's stall limit,
+A peer has 5 s to complete the WS handshake, and is dropped after that. Up to 64
+handshakes, or `max_connections` of them if that is more, may be under way at
+once beside the connections; one more drops the oldest of them. So the daemon
+holds up to 96 sockets here by default, each a file descriptor.
+
+A connection counts against `max_connections` from when its handshake is
+accepted, its token checked, until its socket is done with: one whose peer has
+stopped reading keeps its place until the queued frames are sent, TCP fails the
+socket, or a frame waits 30 s (the library's stall limit,
 `STALL_LIMIT`) to be taken, which ends the connection with a warn. Its session
 takes one of the `[server] max_clients` slots as well, which it shares with the
 control socket's sessions. The defaults, 32 of 64, leave half the slots to
