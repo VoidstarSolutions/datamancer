@@ -491,9 +491,9 @@ pub struct WsConfig {
     pub auth_token: Option<Secret>,
     #[serde(default = "default_ws_channel_depth")]
     pub channel_depth: usize,
-    /// Hard cap on concurrent client connections. New accepts past this are
-    /// closed immediately, bounding memory/FD/session growth from an abusive or
-    /// runaway client. Each connection's session counts toward
+    /// Hard cap on concurrent client connections. A client past it is refused with
+    /// HTTP 503, once its token is checked, bounding memory/FD/session growth from
+    /// an abusive or runaway client. Each connection's session counts toward
     /// `[server].max_clients` too. The default is half of that one's, which
     /// leaves the other half to the clients on the daemon's host; raised to
     /// `max_clients`, it leaves them none that remote clients cannot take, which

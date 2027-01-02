@@ -22,7 +22,7 @@ use datamancer_provider::Secret;
 use futures::{FutureExt as _, Sink, Stream, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
@@ -35,7 +35,6 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_util::io::{InspectReader, StreamReader};
 use tokio_util::sync::{CancellationToken, PollSender};
 
-use super::Stop;
 use crate::control::{Code, refuse};
 use crate::credentials::Peer;
 use crate::server::{Backends, DataPlane, ServerCommand, recover_id, serve_connection};
@@ -90,26 +89,55 @@ where
     (InspectReader::new(socket, note), LastHeard(heard))
 }
 
-/// Accept the WS handshake (enforcing the bearer token if configured), then
-/// serve the connection as a remote peer's until it ends. Returns only once the
-/// connection's writer has ended and its peer has closed or had its time to, so
-/// whatever the caller holds for the connection is held as long as its socket is.
-pub(super) async fn handle_connection(
+/// A connection that has finished its handshake.
+pub(super) struct Admitted<S> {
+    ws: WebSocketStream<S>,
+    heard: LastHeard,
+    peer: SocketAddr,
+    /// Its place of `max_connections`.
+    place: OwnedSemaphorePermit,
+}
+
+/// Accept the WS handshake (enforcing the bearer token if configured), with one
+/// of `places` for the connection. `None`, with the refusal or timeout logged,
+/// when there is no connection to serve.
+pub(super) async fn admit(
     tcp: TcpStream,
     peer: SocketAddr,
     auth_token: Option<Arc<Secret>>,
+    places: Arc<Semaphore>,
+    accepting: CancellationToken,
+) -> Option<Admitted<impl AsyncRead + AsyncWrite + Send + Unpin + 'static>> {
+    let (socket, heard) = heard_on(tcp);
+    let (ws, place) = handshake(socket, peer, auth_token, places, &accepting).await?;
+    Some(Admitted {
+        ws,
+        heard,
+        peer,
+        place,
+    })
+}
+
+/// Serve an admitted connection as a remote peer's until it ends. Returns only
+/// once the connection's writer has ended and its peer has closed or had its time
+/// to, so it holds its place as long as its socket is.
+pub(super) async fn serve_admitted<S>(
+    Admitted {
+        ws,
+        heard,
+        peer,
+        place: _place,
+    }: Admitted<S>,
     channel_depth: usize,
-    stop: Stop,
+    serving: CancellationToken,
     cmd_tx: mpsc::Sender<ServerCommand>,
     backends: Backends,
-) {
-    let (socket, heard) = heard_on(tcp);
-    let Some(ws) = handshake(socket, peer, auth_token, &stop.accepting).await else {
-        return;
-    };
+) where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     tracing::info!(%peer, "ws client connected");
     let lines = outbound(channel_depth);
-    serve_socket(ws, heard, peer, lines, stop.serving, cmd_tx, backends).await;
+    serve_socket(ws, heard, peer, lines, serving, cmd_tx, backends).await;
     tracing::info!(%peer, "ws client disconnected");
 }
 
@@ -435,18 +463,20 @@ async fn handshake<S>(
     socket: S,
     peer: SocketAddr,
     auth_token: Option<Arc<Secret>>,
+    places: Arc<Semaphore>,
     accepting: &CancellationToken,
-) -> Option<WebSocketStream<S>>
+) -> Option<(WebSocketStream<S>, OwnedSemaphorePermit)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let accept = tokio::time::timeout(HANDSHAKE_LIMIT, accept_with_auth(socket, auth_token));
+    let accept = accept_with_auth(socket, auth_token, places);
+    let accept = tokio::time::timeout(HANDSHAKE_LIMIT, accept);
     let accepted = tokio::select! {
         accepted = accept => accepted,
         () = accepting.cancelled() => return None,
     };
     match accepted {
-        Ok(Ok(ws)) => Some(ws),
+        Ok(Ok(accepted)) => Some(accepted),
         Ok(Err(e)) => {
             tracing::warn!(%peer, error = %e, "ws handshake rejected");
             None
@@ -463,19 +493,22 @@ where
 /// (every browser does, and lets a page of any site open a socket to this host),
 /// and with 400 if the client does not offer the [`WS_SUBPROTOCOL`] wire-version
 /// token — a peer built against a different version must fail here, before any
-/// frame it would misread crosses the socket. The accepted socket takes messages
-/// of up to [`MAX_MESSAGE`].
+/// frame it would misread crosses the socket. A peer that passes them all takes
+/// one of `places`, or is refused with 503 if none is free. The accepted socket
+/// takes messages of up to [`MAX_MESSAGE`].
 // The `ErrorResponse` (an `http::Response`) is the callback's imposed return
 // type from `accept_hdr_async`; its size is not ours to shrink.
 #[allow(clippy::result_large_err)]
 async fn accept_with_auth<S>(
     socket: S,
     auth_token: Option<Arc<Secret>>,
-) -> Result<WebSocketStream<S>, tokio_tungstenite::tungstenite::Error>
+    places: Arc<Semaphore>,
+) -> Result<(WebSocketStream<S>, OwnedSemaphorePermit), tokio_tungstenite::tungstenite::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let answer = move |req: &HsRequest, mut resp: HsResponse| {
+    let mut place = None;
+    let answer = |req: &HsRequest, mut resp: HsResponse| {
         if let Some(expected) = auth_token.as_ref() {
             // RFC 7235 auth schemes are case-insensitive, so match "Bearer"
             // ignoring case; the token value itself is compared exactly.
@@ -523,10 +556,19 @@ where
                 .insert("sec-websocket-protocol", spoken);
             return Err(refusal);
         }
+        let Ok(free) = places.try_acquire_owned() else {
+            return Err(refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "every connection place is taken".into(),
+            ));
+        };
+        place = Some(free);
         resp.headers_mut().insert("sec-websocket-protocol", spoken);
         Ok(resp)
     };
-    tokio_tungstenite::accept_hdr_async_with_config(socket, answer, Some(limits())).await
+    let ws =
+        tokio_tungstenite::accept_hdr_async_with_config(socket, answer, Some(limits())).await?;
+    Ok((ws, place.expect("an accepted peer took one")))
 }
 
 /// The answer that refuses an upgrade with `status`, saying `why`.
@@ -556,11 +598,12 @@ fn authorized(presented: Option<&str>, expected: &Secret) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CancellationToken, FrameLines, MAX_REQUEST_LINE, Message, Stop, WebSocketStream, WriterEnd,
+        CancellationToken, FrameLines, MAX_REQUEST_LINE, Message, WebSocketStream, WriterEnd,
         authorized, mpsc, request_lines,
     };
     use crate::server::ServerCommand;
     use crate::server::tests::{assert_live_sessions, backends_in, run_as_actor, test_server};
+    use crate::ws::Stop;
     use crate::ws::listener;
     use datamancer::transport_ws::{outbound, to_wire};
     use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
@@ -865,6 +908,26 @@ mod tests {
         datamancer::Datamancer::builder().build().expect("build")
     }
 
+    /// The places of a surface that takes one connection.
+    fn one_place() -> Arc<super::Semaphore> {
+        Arc::new(super::Semaphore::new(1))
+    }
+
+    /// Admit the one connection there is, and serve it.
+    async fn handle_connection(
+        tcp: tokio::net::TcpStream,
+        peer: std::net::SocketAddr,
+        channel_depth: usize,
+        stop: Stop,
+        cmd_tx: mpsc::Sender<ServerCommand>,
+        backends: crate::server::Backends,
+    ) {
+        let admitted = super::admit(tcp, peer, None, one_place(), stop.accepting).await;
+        if let Some(admitted) = admitted {
+            super::serve_admitted(admitted, channel_depth, stop.serving, cmd_tx, backends).await;
+        }
+    }
+
     /// How to hand commands to an actor that has stopped.
     fn stopped_actor() -> mpsc::Sender<ServerCommand> {
         mpsc::channel(1).0
@@ -993,10 +1056,9 @@ mod tests {
         let conn = tokio::spawn(async move {
             let (tcp, peer) = listener.accept().await.expect("accept");
             let dir = tempfile::tempdir().expect("tempdir");
-            super::handle_connection(
+            handle_connection(
                 tcp,
                 peer,
-                None,
                 4,
                 Stop::default(),
                 stopped_actor(),
@@ -1389,10 +1451,9 @@ mod tests {
         let (tcp, peer) = listener.accept().await.expect("accept");
         let stop = Stop::default();
         let dir = tempfile::tempdir().expect("tempdir");
-        let conn = tokio::spawn(super::handle_connection(
+        let conn = tokio::spawn(handle_connection(
             tcp,
             peer,
-            None,
             1,
             stop.clone(),
             stopped_actor(),
@@ -1452,7 +1513,7 @@ mod tests {
             let addr = listener.local_addr().expect("addr");
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.expect("accept");
-                let ws = super::accept_with_auth(tcp, None).await.ok()?;
+                let (ws, _) = super::accept_with_auth(tcp, None, one_place()).await.ok()?;
                 Some(ws.get_config().max_write_buffer_size)
             });
             let mut request = format!("ws://{addr}/")
@@ -1513,16 +1574,7 @@ mod tests {
             let (tcp, peer) = listener.accept().await.expect("accept");
             let dir = tempfile::tempdir().expect("tempdir");
             let backends = backends_in(datamancer(), dir.path());
-            super::handle_connection(
-                tcp,
-                peer,
-                None,
-                256,
-                Stop::default(),
-                stopped_actor(),
-                backends,
-            )
-            .await;
+            handle_connection(tcp, peer, 256, Stop::default(), stopped_actor(), backends).await;
         });
         let socket = tokio::net::TcpSocket::new_v4().expect("socket");
         socket.set_recv_buffer_size(16 * 1024).expect("buffer");
@@ -1578,7 +1630,7 @@ mod tests {
         let conn = tokio::spawn(async move {
             let (tcp, peer) = listener.accept().await.expect("accept");
             let cmd_tx = stopped_actor();
-            super::handle_connection(tcp, peer, None, 256, Stop::default(), cmd_tx, backends).await;
+            handle_connection(tcp, peer, 256, Stop::default(), cmd_tx, backends).await;
         });
         let socket = tokio::net::TcpSocket::new_v4().expect("socket");
         socket.set_recv_buffer_size(16 * 1024).expect("buffer");
@@ -1691,7 +1743,7 @@ mod tests {
         let token = token.map(|token| Arc::new(super::Secret::new(token.to_owned())));
         let (client, server) = tokio::io::duplex(4096);
         let (_accepted, answered) = tokio::join!(
-            super::accept_with_auth(server, token),
+            super::accept_with_auth(server, token, one_place()),
             tokio_tungstenite::client_async(request, client),
         );
         match answered {
