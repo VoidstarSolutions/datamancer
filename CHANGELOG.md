@@ -6,6 +6,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/VoidstarSolutions/datamancer/compare/v0.12.0...v0.13.0) - 2027-01-02
+
+### Added
+
+- *(datamancer)* [**breaking**] a provider declares its own credential type
+- *(provider)* a provider can be keyed by one API key
+- *(daemon)* answer credential, config and mode calls within the stated bound
+- *(datamancer-provider)* Mode reads its wire name back
+- *(datamancer-provider)* credentials that read a newer launcher's fields and never quote a secret
+- *(datamancer-provider)* a secret that redacts, clears and compares in constant time
+- *(datamancer-provider)* a crate for the credential wire, with the provider id and mode
+- *(ws)* [**breaking**] a WebSocket connection is a session of the daemon's connection machine
+- *(client)* [**breaking**] a judged key may have no public id
+- *(client)* [**breaking**] the WebSocket client times its link, its calls and its connect
+- *(client)* [**breaking**] a slow event reader costs a gap, not the connection's replies
+- *(daemon,client)* [**breaking**] a session's data plane is an argument of hello
+- *(client)* a feed carries a subscription across links
+- *(client)* a feed, end to end, with an example
+- *(client)* Ensure names each link's client by its attempt
+- *(client)* a feed keeps a link and its wanted pairs subscribed
+- *(client)* what each pair of a feed reads
+- *(client)* a feed's wanted set and what each verdict does to it
+- *(client)* a feed's policy and its backoff
+- *(client)* [**breaking**] how Ensure starts a daemon is one value, and may be none
+- *(client)* [**breaking**] Ensure and AdminHandle take the place of AppHandle
+- *(client)* Ensure finds or spawns a daemon as a Connect, with an AdminHandle in its link
+- *(client)* a link is obtained through Connect
+- *(daemon)* check and provision any brokerage's key
+
+### Fixed
+
+- *(datamancer)* what Alpaca does not have is not an error
+- *(datamancer)* an Alpaca REST call says when its key was rejected
+- *(credentials)* an unreadable entry locks out no other key
+- *(client,daemon)* a refusal sent before the ping is written is read
+- *(client)* a control endpoint no daemon can open up ends the connect
+- *(client)* an I/O fault is retried unless it stands until something changes
+- *(client)* a wss URL is dialed, and refused only where no TLS is built in
+- *(client,daemon)* a socket path no daemon can bind ends the connect
+- *(client)* a ping the daemon refuses ends the connect with the refusal
+- *(datamancerd)* the unix control socket waits after a failed accept
+
+### Other
+
+- two single-key tests check what they name
+- *(datamancer)* [**breaking**] key-check results belong to no one provider
+- a WebSocket connection is a session of the daemon
+- release v0.12.0
+- one credential type, the provider crate's
+- [**breaking**] one ProviderCredentials, the provider crate's
+- *(client)* [**breaking**] the control vocabulary's module is protocol::control
+- a feed across a link
+- *(daemon)* a feed backfills across a daemon restart
+- a feed
+- *(client)* wait for the closed flag after a hang-up
+- obtaining a link with Connect, Attach and Ensure
+- credentials of different shapes
+- *(daemon)* a brokerage describes its own key
+
 ## [0.12.0](https://github.com/VoidstarSolutions/datamancer/compare/v0.11.1...v0.12.0) - 2026-12-30
 
 ### Added
