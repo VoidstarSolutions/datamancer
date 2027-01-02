@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::link::{LinkEnd, LinkWatch};
-use crate::protocol::control::Reply;
+use crate::protocol::control::{ANSWER_WITHIN, HEARTBEAT, Reply};
 
 /// Why the answer to an accepted `hello` cannot be used.
 #[derive(Debug)]
@@ -51,6 +51,13 @@ pub(crate) struct Figures {
 const LONGEST_FIGURE: Duration = Duration::from_hours(1);
 
 impl Figures {
+    /// What limits a [`connect`](crate::Client::connect), which has yet to hear
+    /// the figures its daemon states.
+    pub(crate) const CONNECT: Self = Self {
+        heartbeat: HEARTBEAT,
+        answer_within: ANSWER_WITHIN,
+    };
+
     /// The figures `reply` states.
     pub(crate) fn stated_in(reply: &Reply) -> Result<Self, HelloFault> {
         Ok(Self {

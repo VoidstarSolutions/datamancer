@@ -40,8 +40,7 @@ use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 ///   transports.
 /// - The daemon says how long it takes at most to answer. A call that has no
 ///   answer some time after that fails with [`ClientError::TimedOut`]. It may
-///   still take effect. [`connect`](Client::connect) has a limit of its own over
-///   WebSocket, and none on iceoryx2.
+///   still take effect. [`connect`](Client::connect) has a limit of its own.
 /// - [`link`](Client::link) says how the connection stands, and once it has
 ///   ended, why; a call it leaves without an answer, and every later one, fails
 ///   with [`ClientError::Ended`], which says the same. Over WebSocket a call
@@ -135,8 +134,8 @@ pub trait Client: Clone + Send + Sync + 'static {
     ///   a `hello` longer than the daemon reads.
     /// - [`ClientError::Ended`] when the daemon closes the connection before it
     ///   answers.
-    /// - [`ClientError::TimedOut`] over WebSocket, when the connection was not
-    ///   made and the session accepted in time. On iceoryx2 it has no time limit.
+    /// - [`ClientError::TimedOut`] when the connection was not made and the
+    ///   session accepted in time.
     fn connect(
         cfg: Self::Config,
     ) -> impl Future<Output = Result<(Self, Self::Events), ClientError<Self::Error>>> + Send;

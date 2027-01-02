@@ -55,10 +55,9 @@ Consumer-side surface for datamancerd: the shared control vocabulary
   the answer bound (35 s); the client's limits derive from them: `Unresponsive`
   after three silent beats, a call, the wait on an ending session and a query
   stream's wait to be told its end after the bound and three beats (38 s).
-  `WsClient::connect` has no figures to go by yet, so it is limited by the
-  constants the daemon states them from (`protocol::control::{HEARTBEAT,
-  ANSWER_WITHIN}`); `Iceoryx2Client::connect` has no
-  limit.
+  `connect` has no figures to go by yet, so on either client it is limited by
+  the constants the daemon states them from (`protocol::control::{HEARTBEAT,
+  ANSWER_WITHIN}`), as `hello.rs`'s `Figures::CONNECT`.
 - **Loss contract is documented, not normalized.** iceoryx2: in-band
   `ControlKind::Gap`, with the losses no `Gap` reports, and every way the
   stream ends, listed in the `Iceoryx2Client` rustdoc, which is the contract.

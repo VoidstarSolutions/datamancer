@@ -47,8 +47,8 @@ use crate::hello::{Figures, HelloFault, daemon_end, daemon_version};
 use crate::link::{LinkEnd, LinkReporter, LinkWatch};
 use crate::pairs::{Met, Pair, Pairs, Says};
 use crate::protocol::control::{
-    ANSWER_WITHIN, HEARTBEAT, Push, Reply, Request, RequestFrame, RequestId, ServerLine,
-    check_remote_client_name, check_request_length,
+    Push, Reply, Request, RequestFrame, RequestId, ServerLine, check_remote_client_name,
+    check_request_length,
 };
 use crate::spec::{QueryId, QuerySpec, SubscriptionSpec, UnsubscribeSpec};
 
@@ -933,13 +933,6 @@ impl Drop for Awaited<'_> {
     }
 }
 
-/// What limits a [`connect`](Client::connect), which has yet to hear the figures
-/// its daemon states.
-const CONNECT: Figures = Figures {
-    heartbeat: HEARTBEAT,
-    answer_within: ANSWER_WITHIN,
-};
-
 impl WsClient {
     /// Say `hello` as `client_name` on `ws`, a connection just made, and start the
     /// tasks that serve it.
@@ -1286,9 +1279,11 @@ impl Client for WsClient {
 
     /// Open the connection and say `hello` on it as [`WsConfig::client_name`].
     /// The whole of it, the dial, the WebSocket handshake and the answer to
-    /// `hello`, takes at most [`ANSWER_WITHIN`] and
-    /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of [`HEARTBEAT`]. A connect that
-    /// failed or was dropped leaves no connection behind.
+    /// `hello`, takes at most
+    /// [`ANSWER_WITHIN`](crate::protocol::control::ANSWER_WITHIN) and
+    /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of
+    /// [`HEARTBEAT`](crate::protocol::control::HEARTBEAT). A connect that failed
+    /// or was dropped leaves no connection behind.
     ///
     /// # Errors
     ///
@@ -1308,7 +1303,7 @@ impl Client for WsClient {
             let ws = dial(&cfg).await?;
             Self::over(ws, cfg.client_name, cfg.event_buffer).await
         };
-        timeout(CONNECT.call(), connecting)
+        timeout(Figures::CONNECT.call(), connecting)
             .await
             .unwrap_or(Err(ClientError::TimedOut))
     }
@@ -2515,7 +2510,7 @@ mod tests {
         pending: super::Pending,
         link: LinkWatch,
     ) -> WsClient {
-        let figures = super::CONNECT;
+        let figures = super::Figures::CONNECT;
         tokio::spawn(super::run_writer(
             write,
             std::sync::Arc::clone(&pending),
