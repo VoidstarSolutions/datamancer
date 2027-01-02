@@ -468,7 +468,7 @@ async fn a_backfilled_crypto_open_just_before_midnight_gets_its_bars_in_order() 
 }
 
 /// History behind an instance that caches it: a range once answered whole
-/// is served from the cache as it was first answered.
+/// is served from the cache, except its end while that has not settled.
 #[cfg(feature = "storage-turso")]
 mod cached {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -586,48 +586,10 @@ mod cached {
         assert_eq!(unstamped_all(&again), unstamped_all(&complete));
     }
 
-    /// The same for any day in progress: a cached range keeps the day's bar
-    /// as it was when the range was first asked. Asked again once the day
-    /// has finished at another close, the range is served from the cache,
-    /// with the bar as it was, and Yahoo is not asked again.
-    #[tokio::test]
-    async fn a_cached_range_keeps_the_day_in_progress_as_it_was_when_first_asked() {
-        let last_start = *row_starts(BTC).last().unwrap();
-        let finished = edited(BTC, |result| {
-            result["meta"]["regularMarketTime"] = (last_start + SECS_PER_DAY - 1).into();
-            let close = result["indicators"]["quote"][0]["close"]
-                .as_array_mut()
-                .unwrap();
-            *close.last_mut().unwrap() = 61234.5.into();
-        });
-        assert_ne!(
-            decoded(&finished).bars.last(),
-            decoded(BTC).bars.last(),
-            "Yahoo's second answer has the day at another close"
-        );
-        let mut script = serve_script(vec![(200, BTC.to_vec()), (200, finished)]).await;
-        let datamancer = cached_instance(&script.base, pinned_clock).await;
-        let (from, to) = (last_start - 4 * SECS_PER_DAY, last_start + SECS_PER_DAY);
-
-        let forming = cached_history(&datamancer, from, to).await;
-        served(&mut script).await;
-        assert_eq!(days(&forming).last(), Some(&last_start));
-
-        let later = cached_history(&datamancer, from, to).await;
-        assert!(
-            script.served.try_recv().is_err(),
-            "the cached range is served without asking Yahoo again"
-        );
-        let unstamped_all = |bars: &[Bar]| bars.iter().map(unstamped).collect::<Vec<_>>();
-        assert_eq!(unstamped_all(&later), unstamped_all(&forming));
-    }
-
     static MIDNIGHT_CLOCK: AtomicI64 = AtomicI64::new(0);
 
     /// Module docs: "A history request made after the split has the finished
-    /// day's final values, unless the instance caches history and the same
-    /// range was first asked before Yahoo had split the two days". Here the
-    /// range, every day up to the new day's start, is first asked five
+    /// day's final values". Here the range, every day up to the new day's start, is first asked five
     /// minutes after the day finished, and again two hours later, after the
     /// split.
     #[tokio::test]

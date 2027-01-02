@@ -13,6 +13,7 @@
 //!
 //! This is the read-through coalescer: it usually bounds a cold-cache
 //! parameter sweep to one provider fetch per key instead of one per query.
+//! Until the end of a range has settled, each query fetches that end again.
 //! Only a query that reads the cache takes a slot: `refresh()` queries and
 //! backfills fetch without one. It is in-process only (one `Datamancer` instance);
 //! cross-process coalescing is the parked consumer-transport design,

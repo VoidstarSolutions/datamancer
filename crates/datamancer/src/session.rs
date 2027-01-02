@@ -62,13 +62,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use datamancer_core::{
-    Adjustment, Bar, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseOutcome, Control,
-    ControlKind, CredentialStanding, Error, EventKind, GapSpan, HealthView, HistoricalCache,
-    HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry, InstrumentInfo, Interruption,
-    LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar, ProviderData, ProviderEvent,
-    ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot, ProviderTrade, Quote,
-    ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef, SubscriptionState,
-    Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
+    Adjustment, Bar, BarInterval, CacheKey, CacheSnapshot, ClientSessionSnapshot, CloseOutcome,
+    Control, ControlKind, CredentialStanding, Error, EventKind, GapSpan, HealthView,
+    HistoricalCache, HistoryRequest, Instrument, InstrumentCatalog, InstrumentEntry,
+    InstrumentInfo, Interruption, LiveScope, LiveSubscription, MarketEvent, Provider, ProviderBar,
+    ProviderData, ProviderEvent, ProviderId, ProviderNotes, ProviderQuote, ProviderSnapshot,
+    ProviderTrade, Quote, ReplayRequest, Result, Seq, SubscribeError, Subscribed, SubscriptionRef,
+    SubscriptionState, Surface, SurfaceOutcome, SystemSnapshot, TapLog, Timestamp, Trade,
 };
 use futures::StreamExt;
 use futures::stream::Stream;
@@ -158,7 +158,8 @@ pub struct PersistenceOptions {
     /// A query or a backfill: serve covered subranges from the cache and fetch
     /// only the gaps. When false, always fetch the full range from the provider.
     pub read_cache: bool,
-    /// A query or a backfill: write fetched gap data back to the cache. A
+    /// A query or a backfill: write fetched gap data back to the cache, except
+    /// what is too recent to be final, which the next request fetches again. A
     /// failed write is logged and does not end the query or the backfill.
     pub write_cache: bool,
     /// Live: tee live data events to the configured tap log. A query writes
@@ -2212,15 +2213,16 @@ impl Controller {
     /// data inside it. The two readers differ:
     ///
     /// - A backfill tees and buffers live arrivals concurrently, the segment
-    ///   touching its live edge gets a conservative coverage claim (history
-    ///   endpoints lag the live feed), a cached stretch whose read fails is a
-    ///   gap from the last instant read, and a failed fetch gaps through to the
-    ///   edge and abandons the remaining segments.
+    ///   touching its live edge claims only its confirmed prefix, a cached
+    ///   stretch whose read fails is a gap from the last instant read, and a
+    ///   failed fetch gaps through to the edge and abandons the remaining
+    ///   segments.
     /// - A query delivers data alone, and the first failure, a fetch's or a
     ///   cache read's, stops it ([`Stop::Failed`]) with the remaining
     ///   segments undelivered.
     ///
-    /// Either way only the confirmed prefix of the failed segment is claimed.
+    /// Either way a fetched segment is claimed up to [`settled_end`] at most,
+    /// and only the confirmed prefix of one that failed.
     #[allow(
         clippy::too_many_lines,
         reason = "linear per-segment dispatch kept inline; extraction would obscure the covered/gap handling symmetry"
@@ -2310,28 +2312,25 @@ impl Controller {
                         adjustment: self.inner.adjustment,
                     };
                     let store = options.write_cache && self.historical_cache.is_some();
+                    let settled = settled_end(kind, wall_clock_ts());
                     let FetchedGap {
                         batch,
                         max_data_ts,
                         conclusion,
                     } = self.fetch_gap(reader, request, store).await?;
-                    // A fetch that succeeded claims all of `[f, t)`, except a
-                    // segment ending at the live edge: history endpoints lag
-                    // the live feed, so a "successful" fetch may silently lack
-                    // the last seconds, the rest of its last instant included.
-                    // That one, like a failed fetch, claims only up to the
-                    // last instant received; that instant and what follows it
-                    // stay uncovered, for the next request to fetch.
-                    let may_lag = match reader {
+                    // What is not claimed stays uncovered, for the next
+                    // request to fetch.
+                    let at_live_edge = match reader {
                         Reader::Query(_) => false,
                         Reader::Backfill(io) => io.edge == t,
                     };
                     let claim_to = match conclusion {
-                        FetchConclusion::Succeeded if !may_lag => t,
+                        FetchConclusion::Succeeded if !at_live_edge => t,
                         FetchConclusion::Succeeded
                         | FetchConclusion::Failed(_)
                         | FetchConclusion::Ended { .. } => confirmed_prefix_end(max_data_ts, f, t),
-                    };
+                    }
+                    .min(settled);
                     if options.write_cache && claim_to > f {
                         let batch = batch
                             .into_iter()
@@ -2379,9 +2378,8 @@ impl Controller {
     /// segments (from `gaps()` when `read_cache`, else the whole range), then
     /// streams them in order: covered segments replay from the cache, gap
     /// segments fetch from the provider -- forwarded to the consumer and, when
-    /// `write_cache`, stored back. The first failure ends it: only the
-    /// confirmed prefix of the failed segment is claimed, and no later segment
-    /// is delivered.
+    /// `write_cache`, stored back as far as [`Self::stream_segments`] claims.
+    /// The first failure ends it, and no later segment is delivered.
     ///
     /// A range whose coverage cannot be read is planned as one gap. A plan
     /// that starts with a gap fails at once if the provider was read disabled
@@ -3286,12 +3284,40 @@ fn ended_if_closed(ev: Option<ProviderEvent>) -> ProviderEvent {
     ev.unwrap_or(ProviderEvent::Subscription { active: false })
 }
 
+/// How far a provider's history is allowed to lag the market before a fetch is
+/// trusted to be complete.
+const HISTORY_LAG: Duration = Duration::from_mins(1);
+
+/// The end of what a fetch started at `now` can read in its final form: an
+/// event from before it has reached the provider's history, and a bar that
+/// opened before it has closed.
+fn settled_end(kind: EventKind, now: Timestamp) -> Timestamp {
+    let open = match kind {
+        EventKind::Bar(interval) => longest(interval),
+        EventKind::Trade | EventKind::Quote => Duration::ZERO,
+    };
+    let unsettled = i64::try_from((HISTORY_LAG + open).as_nanos()).unwrap_or(i64::MAX);
+    Timestamp(now.0.saturating_sub(unsettled))
+}
+
+/// The longest a bar of `interval` stays open. A day is 25 hours long when
+/// summer time ends.
+const fn longest(interval: BarInterval) -> Duration {
+    match interval {
+        BarInterval::OneSecond => Duration::from_secs(1),
+        BarInterval::OneMinute => Duration::from_mins(1),
+        BarInterval::FiveMinute => Duration::from_mins(5),
+        BarInterval::FifteenMinute => Duration::from_mins(15),
+        BarInterval::OneHour => Duration::from_hours(1),
+        BarInterval::OneDay => Duration::from_hours(25),
+    }
+}
+
 /// Largest data-event `source_ts` of a fetch, clamped to `[f, t]`; `f` when
 /// no data events arrived. The end of what a fetch that may have stopped
 /// short confirmed: one that failed, or one at the live edge, whose history
-/// endpoint may lag the live feed. Several events can share an instant and
-/// the fetch may have stopped between them, so its last instant received is
-/// not confirmed.
+/// endpoint may lag the live feed. It may have stopped between two events of
+/// its last instant, so that instant is not confirmed.
 fn confirmed_prefix_end(max_data_ts: Option<Timestamp>, f: Timestamp, t: Timestamp) -> Timestamp {
     max_data_ts.map_or(f, |m| m.clamp(f, t))
 }
@@ -4340,8 +4366,8 @@ mod tile_tests {
 
 #[cfg(test)]
 mod prefix_tests {
-    use super::{confirmed_prefix_end, unconfirmed};
-    use datamancer_core::{GapSpan, Timestamp};
+    use super::{confirmed_prefix_end, settled_end, unconfirmed};
+    use datamancer_core::{BarInterval, EventKind, GapSpan, Timestamp};
 
     const F: Timestamp = Timestamp(0);
     const T: Timestamp = Timestamp(1000);
@@ -4358,6 +4384,24 @@ mod prefix_tests {
             GapSpan::new(Timestamp(200), T)
         );
         assert_eq!(unconfirmed(None, F, T), GapSpan::new(F, T));
+    }
+
+    #[test]
+    fn a_bar_settles_once_it_has_closed_and_reached_history() {
+        let minute = 60_000_000_000;
+        let now = Timestamp(3_000 * minute);
+        for (kind, minutes) in [
+            (EventKind::Trade, 1),
+            (EventKind::Bar(BarInterval::OneMinute), 2),
+            (EventKind::Bar(BarInterval::OneHour), 61),
+            (EventKind::Bar(BarInterval::OneDay), 25 * 60 + 1),
+        ] {
+            assert_eq!(
+                settled_end(kind, now),
+                Timestamp(now.0 - minutes * minute),
+                "{kind:?}"
+            );
+        }
     }
 }
 

@@ -843,6 +843,98 @@ async fn a_failed_fetch_claims_its_confirmed_prefix() {
     assert_eq!(asked(&fetched), [(2, 10)]);
 }
 
+/// The wall clock, moved by `offset` seconds.
+fn seconds_from_now(offset: i64) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(now.as_nanos()).unwrap() + offset * 1_000_000_000
+}
+
+/// The `(source_ts, close)` of each bar a cached query of `[from, to)` yields
+/// when the provider holds `data`, and what the provider was asked for.
+async fn cached_bars(
+    cache: &Arc<TursoCache>,
+    data: Vec<ProviderData>,
+    (from, to): (i64, i64),
+) -> (Vec<(i64, f64)>, Vec<(i64, i64)>) {
+    let (provider, fetched) = RecordingProvider::new("rec", data);
+    let request = bars_query(from, to, PersistenceOptions::cached());
+    let query = over(provider, cache.clone()).query(request).await.unwrap();
+    let bars = collect(query)
+        .await
+        .into_iter()
+        .map(|item| match item {
+            Ok(MarketEvent::Bar(b)) => (b.source_ts.0, b.close.to_f64()),
+            other => panic!("not a bar: {other:?}"),
+        })
+        .collect();
+    (bars, asked(&fetched))
+}
+
+#[tokio::test]
+async fn a_query_ending_now_asks_again_for_what_history_lacked() {
+    let (_dir, cache) = cache().await;
+    let [from, old, late, now] = [-3600, -600, -5, 0].map(seconds_from_now);
+    let range = (from, now);
+
+    let (bars, _) = cached_bars(&cache, vec![bar(old, 1.0)], range).await;
+    assert_eq!(bars, [(old, 1.0)]);
+
+    let (bars, fetched) = cached_bars(&cache, vec![bar(old, 1.0), bar(late, 2.0)], range).await;
+    assert_eq!(bars, [(old, 1.0), (late, 2.0)]);
+    let [(asked_from, asked_to)] = fetched[..] else {
+        panic!("one fetch: {fetched:?}");
+    };
+    assert!((old + 1..late).contains(&asked_from), "{asked_from}");
+    assert_eq!(asked_to, now);
+}
+
+/// The range is over, but the last bar that opened in it is not.
+#[tokio::test]
+async fn a_bar_still_forming_is_not_kept() {
+    let (_dir, cache) = cache().await;
+    let [from, forming, to] = [-3600, -5, -2].map(seconds_from_now);
+    let range = (from, to);
+
+    let (bars, _) = cached_bars(&cache, vec![bar(forming, 1.0)], range).await;
+    assert_eq!(bars, [(forming, 1.0)]);
+    let (bars, _) = cached_bars(&cache, vec![bar(forming, 2.0)], range).await;
+    assert_eq!(bars, [(forming, 2.0)]);
+}
+
+#[tokio::test]
+async fn a_settled_range_is_fetched_once() {
+    let (_dir, cache) = cache().await;
+    let old = seconds_from_now(-1800);
+    let range = (seconds_from_now(-3600), seconds_from_now(-600));
+
+    for fetches in [vec![range], vec![]] {
+        let (bars, fetched) = cached_bars(&cache, vec![bar(old, 1.0)], range).await;
+        assert_eq!(bars, [(old, 1.0)]);
+        assert_eq!(fetched, fetches);
+    }
+}
+
+/// A refresh that reaches now replaces all that was settled in its range: the
+/// last bar it got is restated, and one the provider withdrew after it is gone.
+#[tokio::test]
+async fn a_refresh_ending_now_replaces_the_settled_bars_it_passes() {
+    let (_dir, cache) = cache().await;
+    let [from, a, b, c, settled, now] = [-3600, -1800, -1500, -1200, -600, 0].map(seconds_from_now);
+    let before = vec![bar(a, 100.0), bar(b, 100.0), bar(c, 100.0)];
+    cached_bars(&cache, before, (from, settled)).await;
+
+    let after = vec![bar(a, 50.0), bar(b, 50.0)];
+    let (provider, _) = RecordingProvider::new("rec", after.clone());
+    let refresh = bars_query(from, now, PersistenceOptions::refresh());
+    collect(over(provider, cache.clone()).query(refresh).await.unwrap()).await;
+
+    let (bars, fetched) = cached_bars(&cache, after, (from, settled)).await;
+    assert_eq!(bars, [(a, 50.0), (b, 50.0)]);
+    assert_eq!(fetched, []);
+}
+
 /// The confirmed prefix ends at the last instant delivered, not at one
 /// dropped for lying past the range.
 #[tokio::test]

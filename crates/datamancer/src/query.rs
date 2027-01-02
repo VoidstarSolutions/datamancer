@@ -94,7 +94,8 @@ impl QueryRequest {
 /// - the cache's own error when the read of a cached stretch failed, at its
 ///   start or part-way.
 ///
-/// A clean end proves delivery, not that the range was stored. With
+/// A clean end proves delivery, not that the range was stored: what is too
+/// recent to be final is not. With
 /// [`write_cache`](PersistenceOptions::write_cache), a failed cache write is
 /// logged and does not end the query. The stream ends cleanly after each
 /// write was attempted, except that a write does not run once the query's
@@ -131,7 +132,9 @@ impl QueryRequest {
 /// [`STALL_LIMIT`](crate::STALL_LIMIT); a reader that makes room within
 /// that limit each time keeps the turn for its whole range. A query that gave its
 /// turn up still delivers its whole range as it is read. The next query then
-/// goes ahead, and may fetch what the unread one is fetching too.
+/// goes ahead, and may fetch what the unread one is fetching too. Until a
+/// range's end is a minute past (for bars, plus one bar's length), it is not
+/// stored whole, so each query fetches the end of it again.
 ///
 /// That timed wait needs a runtime with time enabled (`enable_time` or
 /// `enable_all`). Without it, a query that must wait for room while it holds

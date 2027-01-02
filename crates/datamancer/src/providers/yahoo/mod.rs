@@ -58,10 +58,10 @@
 //! its own values, but the finished day's final row is older than the bar
 //! last sent and is never sent: sending it would put a bar out of order. A
 //! history request made after the split has the finished day's final values,
-//! unless the instance caches history and the same range was first asked
-//! before Yahoo had split the two days: the cached answer then stands, and
-//! Yahoo is not asked again. The same goes for any day in progress: a cached
-//! range keeps the day's bar as it was when the range was first asked.
+//! unless the instance caches history and the same range was first asked when
+//! the finished day's start was more than 25 hours and a minute past and Yahoo
+//! had still not split the two days: the cached answer then stands, and Yahoo
+//! is not asked again. A day younger than that is not cached.
 //!
 //! Nothing is requested for symbols nobody watches. A large
 //! subscription set, or a slow answer, can make a round take longer than the
