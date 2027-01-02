@@ -37,7 +37,8 @@ use crate::ws::{WsClient, WsConfig};
 ///
 /// - A daemon is started only when none answers, and none is if there is no
 ///   binary, or on unix if the control socket's path is a symlink
-///   ([`ConnectCause::NotRunning`]) or too long to bind
+///   ([`ConnectCause::NotRunning`], or [`ConnectCause::Transport`] if the socket
+///   is there and does not answer or could not be looked at) or too long to bind
 ///   ([`ConnectCause::EndpointUnusable`]). A daemon that answers there is
 ///   connected to.
 /// - One that answers with a refusal is running, so none is started, and a wait
@@ -45,9 +46,15 @@ use crate::ws::{WsClient, WsConfig};
 /// - An [`EnsureConfig::client_name`] that a daemon could refuse is refused first,
 ///   as a [`ConnectCause::Refused`] that is not retried: no daemon is looked for
 ///   or started.
+/// - A [`SpawnConfig::config_path`](super::SpawnConfig::config_path) with a NUL
+///   byte in it is final ([`ConnectCause::ConfigUnusable`]).
 /// - A missing binary, an empty path included, is final
 ///   ([`ConnectCause::DaemonMissing`]). One that is there and cannot be run
 ///   ([`ConnectCause::BinaryUnusable`]) is final if the fault is known to last.
+///   Before either is, the start is tried once more, half a second later, since an
+///   update may be replacing the file; an empty path is final at once.
+/// - A log that is a FIFO nobody reads is refused at once
+///   ([`ConnectCause::LogUnusable`]).
 /// - The log is opened before the binary is looked for, so with both at fault the
 ///   log's ([`ConnectCause::LogUnusable`]) is the one reported, unless the
 ///   binary's path is empty.
@@ -60,12 +67,14 @@ use crate::ws::{WsClient, WsConfig};
 ///
 /// [`ConnectCause`]: crate::ConnectCause
 /// [`ConnectCause::BinaryUnusable`]: crate::ConnectCause::BinaryUnusable
+/// [`ConnectCause::ConfigUnusable`]: crate::ConnectCause::ConfigUnusable
 /// [`ConnectCause::DaemonMissing`]: crate::ConnectCause::DaemonMissing
 /// [`ConnectCause::EndpointUnusable`]: crate::ConnectCause::EndpointUnusable
 /// [`ConnectCause::LogUnusable`]: crate::ConnectCause::LogUnusable
 /// [`ConnectCause::NotReady`]: crate::ConnectCause::NotReady
 /// [`ConnectCause::NotRunning`]: crate::ConnectCause::NotRunning
 /// [`ConnectCause::Refused`]: crate::ConnectCause::Refused
+/// [`ConnectCause::Transport`]: crate::ConnectCause::Transport
 pub struct Ensure {
     cfg: EnsureConfig,
 }

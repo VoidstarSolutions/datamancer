@@ -185,10 +185,11 @@ pub struct SpawnConfig {
     /// current directory.
     pub binary: PathBuf,
     /// Daemon config file. `None` = the daemon's platform default (which
-    /// self-scaffolds on first run).
+    /// self-scaffolds on first run). A path with a NUL byte in it is refused.
     pub config_path: Option<PathBuf>,
     /// The daemon's stdout/stderr destination. `None` = the platform
-    /// default (`crate::paths::default_daemon_log()`).
+    /// default (`crate::paths::default_daemon_log()`). A FIFO that nobody reads is
+    /// refused.
     pub log_path: Option<PathBuf>,
     /// Bound on spawn-to-ready. Default 10 s.
     /// One too long for the clock to count, such as [`Duration::MAX`], is no
