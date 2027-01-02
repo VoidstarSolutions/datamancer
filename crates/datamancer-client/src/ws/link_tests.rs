@@ -11,14 +11,16 @@ use std::time::Duration;
 use datamancer_core::{Control, ControlKind, LiveScope, MarketEvent, Subscribed, Timestamp};
 use datamancer_transport_ws::to_wire;
 use futures::{SinkExt as _, StreamExt as _, poll};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
+};
 use tokio::time::{Instant, sleep};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::tests::{cfg, raw_server, read_request, reply_text, trade, unseeded_spec, welcome};
-use super::{WsClient, WsClientError, WsEvents};
+use super::{Connection, WsClient, WsClientError, WsEvents, heard_on};
 use crate::client::Client as _;
 use crate::codes::{Code, Refusal, Verdict};
 use crate::error::ClientError;
@@ -101,16 +103,30 @@ fn session_closing() -> MarketEvent {
     })
 }
 
+/// The client's end of a connection over `stream`.
+pub(super) async fn ours<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> Connection<impl AsyncRead + AsyncWrite + Unpin> {
+    let (stream, heard) = heard_on(stream);
+    let ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+    Connection { ws, heard }
+}
+
 /// The two ends of a connection that holds `room` bytes each way.
-async fn connection(room: usize) -> (WebSocketStream<DuplexStream>, Daemon) {
-    let (ours, theirs) = tokio::io::duplex(room);
-    let ours = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+async fn connection(
+    room: usize,
+) -> (
+    Connection<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+    Daemon,
+) {
+    let (stream, theirs) = tokio::io::duplex(room);
+    let ours = ours(stream).await;
     let theirs = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
     (ours, Daemon(theirs))
 }
 
 /// The client of `ours`, whose `hello` the daemon accepts.
-async fn opened<S>(ours: WebSocketStream<S>, daemon: &mut Daemon) -> (WsClient, WsEvents)
+async fn opened<S>(ours: Connection<S>, daemon: &mut Daemon) -> (WsClient, WsEvents)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -196,6 +212,43 @@ async fn an_event_frame_counts_as_a_beat() {
         daemon.0.send(frame.clone()).await.unwrap();
     }
     assert_eq!(watch.changed().await, Some(LinkStatus::Unresponsive));
+}
+
+/// A frame whose bytes take longer to come than the daemon may be silent, as
+/// a piece of a long line does on a slow connection.
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_comes_slowly_is_not_silence() {
+    let (client, mut events, mut daemon) = session().await;
+    let event = trade();
+    let text = serde_json::to_string(&to_wire(&event).unwrap()).unwrap();
+    let frame = unmasked(&text);
+    let (first, rest) = frame.split_at(frame.len() / 2);
+    let (second, last) = rest.split_at(rest.len() / 2);
+    assert_no_change(&mut client.link(), async {
+        for part in [first, second, last] {
+            daemon.0.get_mut().write_all(part).await.unwrap();
+            sleep(BEAT * 2).await;
+        }
+    })
+    .await;
+    assert_eq!(events.next().await, Some(event));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_byte_after_a_silence_reports_up() {
+    let (client, _events, mut daemon) = session().await;
+    let mut watch = client.link();
+    assert_eq!(watch.changed().await, Some(LinkStatus::Unresponsive));
+    let frame = unmasked(r#"{"push":"beat"}"#);
+    daemon.0.get_mut().write_all(&frame[..1]).await.unwrap();
+    let status = tokio::time::timeout(BEAT, watch.changed()).await;
+    assert_eq!(status, Ok(Some(LinkStatus::Up)));
+}
+
+/// The bytes of `text` as a daemon's text frame.
+fn unmasked(text: &str) -> Vec<u8> {
+    let length = u16::try_from(text.len()).unwrap().to_be_bytes();
+    [&[0x81, 126], &length[..], text.as_bytes()].concat()
 }
 
 /// Whether it has been woken.
@@ -286,7 +339,7 @@ async fn hesitant_session() -> (WsClient, WsEvents, Daemon) {
         is_late: Arc::clone(&is_late),
         is_asked: false,
     };
-    let ours = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+    let ours = self::ours(ours).await;
     let mut daemon = Daemon(WebSocketStream::from_raw_socket(theirs, Role::Server, None).await);
     let (client, events) = opened(ours, &mut daemon).await;
     is_late.store(true, Ordering::Relaxed);
@@ -305,6 +358,18 @@ async fn a_frame_received_in_time_counts_though_the_read_is_not_ready_at_once() 
         sleep(SILENCE + BEAT).await;
     })
     .await;
+}
+
+/// The reader's task can come to ask only once the limit is past.
+#[tokio::test(start_paused = true)]
+async fn a_byte_received_in_time_counts_though_the_silence_is_asked_for_late() {
+    let (mut received, mut heard) = heard_on(&b"x"[..]);
+    sleep(SILENCE * 2).await;
+    let mut silent = pin!(heard.silent_for(SILENCE));
+    assert!(poll!(silent.as_mut()).is_pending());
+    received.read_u8().await.unwrap();
+    let judged = tokio::time::timeout(BEAT, silent).await;
+    assert!(judged.is_err(), "a byte was there to be read");
 }
 
 #[tokio::test(start_paused = true)]

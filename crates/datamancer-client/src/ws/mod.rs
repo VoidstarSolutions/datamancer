@@ -34,9 +34,12 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::http::Response;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::http::{self, Response};
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_with_config, connect_async_with_config,
+};
+use tokio_util::io::InspectReader;
 
 use crate::Secret;
 use crate::client::Client;
@@ -283,8 +286,6 @@ fn url_fault(uri: &tokio_tungstenite::tungstenite::http::Uri) -> Option<&'static
     }
     None
 }
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 type WriteHalf<S> = SplitSink<WebSocketStream<S>, Message>;
 
@@ -570,10 +571,10 @@ struct Outgoing {
 /// [`link`](Client::link) reports from the socket. It is
 /// [`Unresponsive`](crate::LinkStatus::Unresponsive) once nothing has come for
 /// [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of the beats the daemon states,
-/// which ends no stream and no call, and `Up` again at the next frame, whatever
-/// it carries. A frame counts once it has arrived whole, so a very large reply on
-/// a slow connection can read as silence. When the connection ends it is
-/// `Ended`, with the first of these that holds:
+/// which ends no stream and no call, and `Up` again at the next byte, so a large
+/// reply on a slow connection does not read as silence while it is arriving. Over
+/// TLS a byte comes only with the whole of its record, of 16 KiB at most. When
+/// the connection ends it is `Ended`, with the first of these that holds:
 ///
 /// - [`LinkEnd::Closed`]: this client was closed, or its last clone dropped;
 /// - [`LinkEnd::Shutdown`]: the daemon had said that it was shutting down;
@@ -831,6 +832,53 @@ async fn run_writer<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = timeout(silence, write.close()).await;
 }
 
+/// When a byte last came from the daemon.
+struct LastHeard(watch::Receiver<Instant>);
+
+impl LastHeard {
+    /// Ready once nothing has come for `limit`, as [`overdue`] judges it.
+    async fn silent_for(&mut self, limit: Duration) {
+        loop {
+            let heard = *self.0.borrow_and_update();
+            overdue(heard + limit).await;
+            if *self.0.borrow_and_update() == heard {
+                return;
+            }
+        }
+    }
+
+    /// Ready once the daemon's silence begins or ends: while it is `silent`, at
+    /// the next byte, and otherwise once none has come for `limit`.
+    async fn turned(&mut self, silent: bool, limit: Duration) {
+        if !silent {
+            self.silent_for(limit).await;
+        } else if self.0.changed().await.is_err() {
+            // The socket is gone, and its reader is told so by reading.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A connection to the daemon, and when it was last heard on it.
+struct Connection<S> {
+    ws: WebSocketStream<S>,
+    heard: LastHeard,
+}
+
+/// `socket`, and when a byte was last read from it.
+fn heard_on<S: AsyncRead>(
+    socket: S,
+) -> (
+    InspectReader<S, impl FnMut(&[u8]) + Send + 'static>,
+    LastHeard,
+) {
+    let (last, heard) = watch::channel(Instant::now());
+    let note = move |_: &[u8]| {
+        last.send_replace(Instant::now());
+    };
+    (InspectReader::new(socket, note), LastHeard(heard))
+}
+
 /// Ready once `at` has come and the runtime has looked at its sockets since. A
 /// `select!` that polls this behind a read so finds what was received before
 /// `at`, however late its task runs.
@@ -848,6 +896,7 @@ async fn overdue(at: Instant) {
 /// caller is let go, so each finds it.
 async fn run_reader<S: AsyncRead + AsyncWrite + Unpin>(
     mut read: SplitStream<WebSocketStream<S>>,
+    mut heard: LastHeard,
     mut readers: Readers,
     mut closed_here: watch::Receiver<bool>,
     figures: Figures,
@@ -855,7 +904,6 @@ async fn run_reader<S: AsyncRead + AsyncWrite + Unpin>(
     // Neither a slow event stream nor a dropped one ends this loop or holds it
     // up: the socket carries the replies too.
     let mut server_closed = false;
-    let mut heard = Instant::now();
     let mut silent = false;
     // When the daemon's time to close the connection of an ending session is
     // up, and when reading what had come by then is to be over.
@@ -879,7 +927,6 @@ async fn run_reader<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(Err(e)) => break read_failure(&e, server_closed),
                     None => break LinkEnd::lost(SERVER_CLOSED),
                 };
-                heard = Instant::now();
                 if std::mem::take(&mut silent) {
                     readers.reporter.up();
                 }
@@ -894,11 +941,15 @@ async fn run_reader<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             Ok(()) = closed_here.changed() => {}
-            () = overdue(heard + figures.silence()), if !silent => {
-                silent = true;
-                readers.reporter.unresponsive();
+            () = heard.turned(silent, figures.silence()) => {
+                silent = !silent;
+                if silent {
+                    readers.reporter.unresponsive();
+                } else {
+                    readers.reporter.up();
+                }
             }
-            () = overdue(limit.unwrap_or(heard)), if limit.is_some() => {
+            () = overdue(limit.unwrap_or_else(Instant::now)), if limit.is_some() => {
                 break kept_open(server_closed);
             }
         }
@@ -941,10 +992,10 @@ const CONNECT: Figures = Figures {
 };
 
 impl WsClient {
-    /// Say `hello` as `client_name` on `ws`, a connection just made, and start the
+    /// Say `hello` as `client_name` on a connection just made, and start the
     /// tasks that serve it.
     async fn over<S>(
-        ws: WebSocketStream<S>,
+        Connection { ws, heard }: Connection<S>,
         client_name: String,
         event_buffer: usize,
     ) -> Result<(Self, WsEvents), ClientError<WsClientError>>
@@ -982,7 +1033,7 @@ impl WsClient {
             health: health_reporter,
             closing: ahead.closing,
         };
-        tokio::spawn(run_reader(read, readers, closed_here, figures));
+        tokio::spawn(run_reader(read, heard, readers, closed_here, figures));
         let shared = Shared {
             pending,
             next_id: AtomicU64::new(FIRST_CALL),
@@ -1126,16 +1177,43 @@ impl WsClient {
     }
 }
 
+/// Dial `request`'s URL, which has no [`url_fault`], and shake hands on it.
+async fn open_socket(
+    request: http::Request<()>,
+    limits: WebSocketConfig,
+) -> Result<
+    Connection<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>,
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let uri = request.uri();
+    if uri.scheme_str() == Some("wss") {
+        // Which TLS library there is only tokio-tungstenite knows, so it dials.
+        // What the daemon sent in one piece with its side of the handshake is
+        // lost here: before `hello` that can only be a ping or its Close frame.
+        let (ws, _) = connect_async_with_config(request, Some(limits), false).await?;
+        let (socket, heard) = heard_on(ws.into_inner());
+        let ws = WebSocketStream::from_raw_socket(socket, Role::Client, Some(limits)).await;
+        return Ok(Connection { ws, heard });
+    }
+    let host = uri.host().unwrap_or_default();
+    let address = format!("{host}:{}", uri.port_u16().unwrap_or(80));
+    let tcp = TcpStream::connect(address).await?;
+    let (socket, heard) = heard_on(MaybeTlsStream::Plain(tcp));
+    let (ws, _) = client_async_with_config(request, socket, Some(limits)).await?;
+    Ok(Connection { ws, heard })
+}
+
 /// Dial `cfg.url`, offering this client's wire version and `cfg.auth_token`.
-async fn dial(cfg: &WsConfig) -> Result<Socket, WsClientError> {
+async fn dial(
+    cfg: &WsConfig,
+) -> Result<Connection<impl AsyncRead + AsyncWrite + Unpin + Send + 'static>, WsClientError> {
     let mut request = cfg
         .url
         .as_str()
         .into_client_request()
         .map_err(|e| WsClientError::Config(format!("url cannot be used: {e}")))?;
-    // Judged before anything is dialed: the dial comes first in
-    // `connect_async`, so with nothing listening these faults would read
-    // as a refused socket.
+    // Judged before anything is dialed: with nothing listening these faults
+    // would read as a refused socket.
     if let Some(fault) = url_fault(request.uri()) {
         return Err(WsClientError::Config(format!(
             "url cannot be used: {fault}"
@@ -1161,36 +1239,33 @@ async fn dial(cfg: &WsConfig) -> Result<Socket, WsClientError> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_LINE))
         .max_frame_size(Some(MAX_LINE));
-    tokio_tungstenite::connect_async_with_config(request, Some(limits), false)
-        .await
-        .map(|(ws, _response)| ws)
-        .map_err(|e| {
-            use tokio_tungstenite::tungstenite::Error;
-            use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
-            use tokio_tungstenite::tungstenite::http::StatusCode;
+    open_socket(request, limits).await.map_err(|e| {
+        use tokio_tungstenite::tungstenite::Error;
+        use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
+        use tokio_tungstenite::tungstenite::http::StatusCode;
 
-            let wire_version = WsClientError::WireVersion {
-                client: WS_SUBPROTOCOL,
-            };
-            match e {
-                Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
-                Error::Http(refusal)
-                    if refusal.status() == StatusCode::BAD_REQUEST
-                        && refuses_the_wire_version(&refusal) =>
-                {
-                    wire_version
-                }
-                Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
-                    WsClientError::Unauthorized
-                }
-                // The URL parsed, but no WebSocket request can be made from
-                // it: its scheme, its host, or `wss` with no TLS built in.
-                Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
-                    WsClientError::Config(format!("url cannot be used: {fault}"))
-                }
-                other => WsClientError::from(other),
+        let wire_version = WsClientError::WireVersion {
+            client: WS_SUBPROTOCOL,
+        };
+        match e {
+            Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => wire_version,
+            Error::Http(refusal)
+                if refusal.status() == StatusCode::BAD_REQUEST
+                    && refuses_the_wire_version(&refusal) =>
+            {
+                wire_version
             }
-        })
+            Error::Http(refusal) if refusal.status() == StatusCode::UNAUTHORIZED => {
+                WsClientError::Unauthorized
+            }
+            // The URL parsed, but no WebSocket request can be made from
+            // it: its scheme, its host, or `wss` with no TLS built in.
+            Error::Url(fault) if !matches!(fault, UrlError::UnableToConnect(_)) => {
+                WsClientError::Config(format!("url cannot be used: {fault}"))
+            }
+            other => WsClientError::from(other),
+        }
+    })
 }
 
 /// What the daemon says in accepting a `hello`.
@@ -1784,7 +1859,7 @@ mod tests {
         Fut: Future<Output = ()> + Send,
     {
         let (ours, theirs) = tokio::io::duplex(4096);
-        let ours = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+        let ours = super::link_tests::ours(ours).await;
         let mut theirs = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
         tokio::spawn(async move {
             answer_hello(&mut theirs).await;

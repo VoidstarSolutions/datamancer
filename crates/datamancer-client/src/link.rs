@@ -13,7 +13,7 @@ pub enum LinkStatus {
     /// Nothing was heard for [`MISSED_BEATS`](LinkWatch::MISSED_BEATS) of the
     /// link's [beats](LinkWatch::heartbeat). Streams and calls go on. What is
     /// next heard from the daemon makes this `Up`: a line on the same-host
-    /// client's control connection, or any frame on a WebSocket.
+    /// client's control connection, or any byte on a WebSocket.
     Unresponsive,
     /// The connection has ended, and with it the session. Final. The event
     /// stream may still have events to yield. On the same-host client it may

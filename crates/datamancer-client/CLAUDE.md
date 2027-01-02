@@ -46,11 +46,14 @@ Consumer-side surface for datamancerd: the shared control vocabulary
 - **Two tasks own the WebSocket client's socket** (`ws/mod.rs`): `run_writer`
   writes the requests, and `run_reader` reads every frame, reports the
   `LinkStatus`, decides how the link ended and settles what an answer nobody
-  read left held, by the rules of the control task above. The reader never waits
-  for the event stream's consumer: replies, beats and health views come on the
-  same socket. Events pass to the stream through `ws/events.rs`, bounded by
-  `WsConfig::event_buffer`, and `ws/behind.rs` keeps what a pair is owed for
-  those that found no room. Both clients say `hello` by `hello.rs`.
+  read left held, by the rules of the control task above. Silence is judged
+  by the bytes read from the socket (`heard_on`), not by whole frames: one piece
+  of a long line can take longer to come than the daemon may be silent. The
+  reader never waits for the event stream's consumer: replies, beats and health
+  views come on the same socket. Events pass to the stream through
+  `ws/events.rs`, bounded by `WsConfig::event_buffer`, and `ws/behind.rs` keeps
+  what a pair is owed for those that found no room. Both clients say `hello` by
+  `hello.rs`.
 - **The figures are the daemon's.** The `hello` reply states the beat (1 s) and
   the answer bound (35 s); the client's limits derive from them: `Unresponsive`
   after three silent beats, a call, the wait on an ending session and a query
